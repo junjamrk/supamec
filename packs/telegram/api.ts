@@ -42,9 +42,15 @@ export type TelegramUpdate =
   | { readonly kind: 'new' | 'edited', readonly message: TelegramMessage }
   | { readonly kind: 'deleted', readonly ids: readonly number[], readonly peer?: string }
 
+export type TelegramMembersResult =
+  | readonly TelegramPeer[]
+  | { readonly members: readonly TelegramPeer[]; readonly complete: boolean }
+
 export interface TelegramApi {
   me(): Promise<TelegramAccount>
   dialogs(): Promise<TelegramPeer[]>
+  /** Optional complete group member roster for verified group auto-send audience (E5/F7). */
+  members?(peer: string): Promise<TelegramMembersResult>
   /** Newest first. offsetId pages strictly older messages; offsetDate (seconds) bounds the first page. */
   history(peer: string, page: { limit: number, offsetId?: number, offsetDate?: number }): Promise<TelegramMessage[]>
   messages(peer: string, ids: readonly number[]): Promise<TelegramMessage[]>

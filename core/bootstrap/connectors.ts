@@ -19,8 +19,10 @@ import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DelegationCoordinator } from '../proactivity/delegation-coordinator.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { type RoutineScheduler } from '../proactivity/routines.ts'
+import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { SensorBus } from '../connectors/sensor-bus.ts'
 import { SourceRunner, type SourceRunnerOptions } from '../connectors/source-runner.ts'
+import { extractConnectorMeta } from '../connectors/source-runner-helpers.ts'
 import type { Store } from '../storage/store.ts'
 import type { CardSource } from '../watch/card-source.ts'
 import { runIsolatedGit } from '../workspace/isolated-git.ts'
@@ -605,6 +607,22 @@ export function createSourcesAndWorkspaceWatcher(params: {
     options, config, ownerForKnowledge, runtimeConnectors, store, publish,
     cards, chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
   } = params
+  const inboxRuntime = resolveInboxSourceRuntime(
+    store.context.services as unknown as Record<string, unknown>,
+    () => new InboxSourceRuntime({
+      db: store.rawDb,
+      owner: ownerForKnowledge,
+      vault: options.security?.vault,
+      loopLedger: store.openLoops,
+      nowMs: () => options.clock.now().getTime(),
+      onError: err => config?.onError?.(err),
+    }),
+    {
+      ...(options.security?.vault ? { vault: options.security.vault } : {}),
+      onError: err => config?.onError?.(err),
+    },
+  )
+  const unifiedInbox = inboxRuntime.inbox
 
   // The archive receipt and queue entry share SourceRunner's input/cursor transaction.
   // Only replay a receipt after the connector has re-established the same grant.
@@ -665,6 +683,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
         store.archive.finishProjection(name, member, item.id)
       }
     }
+    const meta = extractConnectorMeta(connector, name)
     const runner = new SourceRunner(name, connector, options.clock, store, publish,
       (source, member, row, at, version, live) => {
         // Persist watch receipts and chat work before advancing this account's cursor.
@@ -681,7 +700,11 @@ export function createSourcesAndWorkspaceWatcher(params: {
         withdrawn: (...args) => chats?.withdrawn(...args),
         ready: (...args) => chats?.ready(...args),
       }, hookBus, {
-        mailbox: store.mailbox, accountId: grant?.owner, expectedGrant: grant,
+        mailbox: store.mailbox, unifiedInbox, inboxRuntime,
+        canonicalSourceId: meta.sourceId,
+        ...(meta.trusted !== undefined ? { trustedSource: meta.trusted } : {}),
+        ...(meta.localOnly !== undefined ? { localOnlySource: meta.localOnly } : {}),
+        accountId: grant?.owner, expectedGrant: grant,
         owner: ownerForKnowledge,
         initialSyncMode: config?.proactivity?.initialSyncMode ?? options.runtime?.initialSyncMode ?? 'backfill',
       })

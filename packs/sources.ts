@@ -25,6 +25,7 @@ export function createSourceAdapters(computerUse?: LocalComputerUse, desktopHost
   return [
     createGitHubSource(), createSlackSource(), createTelegramSource(),
     office.createLarkCliSource(), office.createLarkAgentSource(), office.createDingTalkSource(),
+    office.createCalendarSource(), office.createMailSource(),
     ...createLocalSources({ fetch, computerUse, desktopHost }),
   ]
 }

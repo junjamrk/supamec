@@ -66,6 +66,19 @@ export function agentBound({ prompt, instruction, schema }: AgentPrompt, output 
   return Buffer.byteLength(prompt) + Buffer.byteLength(instruction) + Buffer.byteLength(JSON.stringify(schema ?? {})) + output + 128
 }
 
+export interface WarmReadingExecutor {
+  execute<T>(input: {
+    readonly trustDomainId: string
+    readonly program: string
+    readonly model: string
+    readonly prompt: string
+    readonly instruction: string
+    readonly schema?: Record<string, unknown>
+    readonly decode: (data: unknown) => T
+    readonly signal: AbortSignal
+  }): Promise<{ readonly value: T; readonly usage?: UsageReading } | null>
+}
+
 interface SingleCall<T> extends AgentPrompt {
   key?: AgentKey & { id: string; local: boolean; pricing?: ModelPricing; budget?: { limits: BudgetLimits; runId: string } }
   outputBound?: number
@@ -77,6 +90,8 @@ interface SingleCall<T> extends AgentPrompt {
   ledger: UsageLedger
   decode: (data: unknown) => T
   started?: (id: string) => void
+  trustDomainId?: string
+  warmExecutor?: WarmReadingExecutor
 }
 
 function invalid(): never { throw new ConnectionError('provider_invalid', 502) }
@@ -152,6 +167,26 @@ export async function oneShot<T>(request: SingleCall<T>): Promise<T> {
       ticket = request.ledger.begin({ provider: 'cli', program, model: billedAs, sourceKind: 'subscription', context })
     }
     request.started?.(ticket.id)
+    // B2: Reuse a trust-domain-isolated warm session when provided, falling back cleanly to one-shot CLI.
+    if (request.warmExecutor && request.trustDomainId) {
+      const warm = await request.warmExecutor.execute({
+        trustDomainId: request.trustDomainId,
+        program,
+        model,
+        prompt: request.prompt,
+        instruction: request.instruction,
+        schema: request.schema,
+        decode: request.decode,
+        signal,
+      })
+      if (warm !== null) {
+        if (warm.usage) usage = warm.usage
+        if (key?.secret) checkProviderOutput(key.secret, warm.value)
+        completed = true
+        settle('ok')
+        return warm.value
+      }
+    }
     // Codex 自带沙盒，外套会被 macOS 拒绝；订阅直接用它自己的登录目录。
     const launch = subscribedCodex ? { command: reader.command, args } : programLaunch(reader.command, args, HOME)
     const child = spawn(launch.command, launch.args, {

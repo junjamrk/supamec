@@ -71,6 +71,16 @@ const historyDataSchema = z.object({
   items: z.array(officialMessageSchema).max(defaultPageSize),
 })
 
+const openIdStrict = z.string().regex(/^ou_[\w-]+$/u)
+const chatMembersDataSchema = z.object({
+  has_more: z.boolean(),
+  page_token: z.string().nullish(),
+  items: z.array(z.union([
+    z.object({ member_id: openIdStrict, open_id: openIdStrict.optional() }).passthrough(),
+    z.object({ member_id: openIdStrict.optional(), open_id: openIdStrict }).passthrough(),
+  ])),
+})
+
 const sourceConfigSchema = z.object({
   tenant: nonEmpty,
   profile: profileName,
@@ -99,6 +109,8 @@ export interface FeishuCliTransport {
   status(): Promise<FeishuCliStatus>
   listChats(page?: string): Promise<{ items: FeishuCliChat[], next?: string }>
   exactHistory(chatId: string, fromMs: number, toMs: number, page?: string): Promise<{ items: OfficialMessage[], next?: string, gaps?: Gap[] }>
+  /** F7/E5: Optional group roster fetch so group auto-send has verified audience size. */
+  listChatMembers?(chatId: string): Promise<string[]>
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 60_000
@@ -137,6 +149,36 @@ function unwrapHistoryData(json: unknown): z.infer<typeof historyDataSchema> {
   const official = officialEnvelopeSchema.safeParse(json)
   if (official.success) return historyDataSchema.parse(official.data.data)
   throw new Error('Feishu CLI returned invalid history envelope')
+}
+
+function assertFeishuEnvelopeAgreement(value: unknown): void {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return
+  const rec = value as Record<string, unknown>
+  if ('ok' in rec && rec.ok !== true) throw new Error('Feishu envelope reported ok !== true')
+  if ('success' in rec && rec.success !== true) throw new Error('Feishu envelope reported success !== true')
+  if ('code' in rec && rec.code !== 0) throw new Error(`Feishu envelope reported non-zero code: ${String(rec.code)}`)
+}
+
+function unwrapChatMembersData(json: unknown): z.infer<typeof chatMembersDataSchema> {
+  // E5 (#5): Require every supplied success/code indicator on outer & inner envelopes to agree!
+  assertFeishuEnvelopeAgreement(json)
+  const envelope = cliEnvelopeSchema.safeParse(json)
+  if (envelope.success) {
+    const inner = envelope.data.data
+    assertFeishuEnvelopeAgreement(inner)
+    if (inner && typeof inner === 'object' && 'code' in inner) {
+      const wrapped = officialEnvelopeSchema.safeParse(inner)
+      if (!wrapped.success) throw new Error('Feishu group roster returned non-zero application error')
+      return chatMembersDataSchema.parse(wrapped.data.data)
+    }
+    return chatMembersDataSchema.parse(inner)
+  }
+  const official = officialEnvelopeSchema.safeParse(json)
+  if (official.success) {
+    assertFeishuEnvelopeAgreement(official.data.data)
+    return chatMembersDataSchema.parse(official.data.data)
+  }
+  throw new Error('Feishu group roster returned invalid or error envelope')
 }
 
 function nextPageToken(hasMore: boolean, rawToken: string | null | undefined, previous: string | undefined): string | undefined {
@@ -221,6 +263,44 @@ export function createFeishuCliTransport(profile: string, runner?: Runner): Feis
       const next = crossedWindowStart ? undefined : nextPageToken(data.has_more, data.page_token, page)
       return next !== undefined ? { items, next } : { items }
     },
+
+    async listChatMembers(chatId: string): Promise<string[]> {
+      const validChatId = chatID.parse(chatId)
+      const chatMembersPath = `/open-apis/im/v1/chats/${validChatId}/members`
+      const members = new Set<string>()
+      const seenTokens = new Set<string>()
+      let pageTok: string | undefined
+      const MAX_PAGES = 10
+      for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
+        const cmd = pageTok
+          ? commandFor('larkChatMembersPage', {
+              profileOption,
+              chatMembersPath,
+              chatMembersParams: JSON.stringify({ page_size: 100, page_token: pageTok }),
+            })
+          : commandFor('larkChatMembers', { profileOption, chatMembersPath })
+        const raw = await invoke(cmd.command, cmd.args)
+        // E5 (#6): Validate envelope success (`code === 0` / `ok === true`) and exact member rows on EVERY page!
+        const page = unwrapChatMembersData(raw)
+        for (const m of page.items) {
+          const id = String(m.member_id ?? m.open_id ?? '').trim()
+          if (!/^ou_[\w-]+$/u.test(id)) {
+            throw new Error('Feishu group roster contained unparseable member identity')
+          }
+          members.add(id)
+        }
+        if (!page.has_more) return [...members]
+        const nextTok = typeof page.page_token === 'string' && page.page_token.trim()
+          ? page.page_token.trim()
+          : undefined
+        if (!nextTok || seenTokens.has(nextTok)) {
+          throw new Error('Feishu group roster pagination stalled before completion')
+        }
+        seenTokens.add(nextTok)
+        pageTok = nextTok
+      }
+      throw new Error('Feishu group roster exceeded safe pagination limit (fail closed)')
+    },
   }
 }
 
@@ -238,6 +318,7 @@ export class FeishuCliSource implements UserSessionConnector {
   private ocToNumeric = new Map<string, string>()
   private numericToOc = new Map<string, string>()
   private directory = new Map<string, Conversation>()
+  private groupRoster = new Map<string, Set<Ref>>()
   private people = new Map<Ref, Participant>()
   private link: Link = 'online'
   private revoked = false
@@ -370,9 +451,28 @@ export class FeishuCliSource implements UserSessionConnector {
     return cached.ref === ref ? cached : { ...cached, ref }
   }
 
-  async probe(_target: Ref): Promise<Probe> {
+  async probe(target: Ref, options?: { audience: boolean }): Promise<Probe> {
     if (this.revoked) return { live: 'none', history: 'none', actions: {} }
-    return { live: this.deliveryMode === 'push' ? 'push' : 'none', history: 'range', actions: {} }
+    const base: Probe = { live: this.deliveryMode === 'push' ? 'push' : 'none', history: 'range', actions: {} }
+    if (!options?.audience) return base
+    const chatId = this.toOfficialChatId(target)
+    const room = chatId ? this.directory.get(chatId) : undefined
+    if (!chatId || !room || room.kind === 'dm') return base
+    // E5 Safety: fail closed (omit groupMembers) unless complete live roster pagination succeeds!
+    if (!this.transport.listChatMembers) return base
+    try {
+      const member = await this.me()
+      const fetched = await this.transport.listChatMembers(chatId)
+      if (fetched.length === 0) return base
+      const roster = new Set<Ref>([member.owner, ...fetched.map(openId => this.ref('participant', openId))])
+      if (roster.size >= 2) {
+        const members = [...roster].sort()
+        this.groupRoster.set(chatId, new Set(members))
+        this.directory.set(chatId, { ...room, members })
+        return { ...base, groupMembers: members }
+      }
+    } catch { /* Fail closed: omit groupMembers whenever live roster verification fails or is truncated. */ }
+    return base
   }
 
   async status(): Promise<{ link: Link }> {
@@ -451,6 +551,11 @@ export class FeishuCliSource implements UserSessionConnector {
           ownerOpenId: this.config.openId,
           stream,
         })
+        if (change.authorKind === 'human') {
+          let set = this.groupRoster.get(chatId)
+          if (!set) { set = new Set(); this.groupRoster.set(chatId, set) }
+          set.add(change.author)
+        }
         const createdMs = Date.parse(change.occurredAt)
         const edit = officialEdit(row, change)
         if (createdMs >= fromMs && createdMs <= toMs) items.push(change, ...edit ? [edit] : [])
@@ -489,6 +594,7 @@ export class FeishuCliSource implements UserSessionConnector {
     this.revoked = true
     this.link = 'revoked'
     this.directory.clear()
+    this.groupRoster.clear()
     this.people.clear()
   }
 }

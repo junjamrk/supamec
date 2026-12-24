@@ -1,3 +1,4 @@
+import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
 import { parseRef, type Ref } from '../domain.ts'
 import type { Clock, Link as ConnectionLink, UserSessionConnector } from '../ports.ts'
 import type { SecretVault } from '../security/vault.ts'
@@ -6,6 +7,7 @@ import { ConnectorSetupError, type ConnectorAccount } from './manifest.ts'
 import { defineSource, transitionSource, type SourceAdapter, type SourceEvent, type SourceState, type SourceTriage } from './source-adapter.ts'
 import { SourceDelivery, type Link } from './source-delivery.ts'
 import { authorizationFailed, pollBackoffMs } from './source-runner.ts'
+import { attachConnectorAdapterMeta } from './source-runner-helpers.ts'
 import type { SourceStore } from './source-store.ts'
 
 export interface SourceCatalog {
@@ -79,9 +81,45 @@ function recovering(entry: Entry) {
 function listing(entry: Entry, triage?: SourceTriage) {
   const { adapter, mounted } = entry
   const state = currentState(entry)
-  const { connect, setup, ...description } = adapter
+  const { connect, setup, declaration: _declaration, ...description } = adapter
   const writeEnabled = state.phase === 'connected' && Boolean(mounted?.delivery && mounted.link.writable)
   return { ...description, ...state, writeEnabled, ...(state.phase === 'connected' && triage && { triage }) }
+}
+
+function synthesizeDeclaration(adapter: SourceAdapter): SourceDeclaration {
+  if (adapter.declaration) return adapter.declaration
+  return {
+    id: adapter.id,
+    platform: adapter.platform,
+    name: adapter.name,
+    version: '1.0.0',
+    origin: 'builtin',
+    transport: 'builtin_connector',
+    configFields: [],
+    itemSchema: {
+      idField: 'id',
+      statusField: 'status',
+      refField: 'ref',
+      titleField: 'title',
+      bodyField: 'body',
+      occurredAtField: 'occurredAt',
+    },
+    risk: {
+      level: adapter.risk.level,
+      readOnly: !adapter.capabilities.send,
+      allowedDomains: [],
+      identityMode: adapter.identity === 'owner' ? 'owner' : 'bot',
+      note: adapter.risk.note,
+    },
+    trusted: adapter.trusted ?? (adapter.identity === 'owner'),
+    localOnly: adapter.localOnly ?? false,
+    sessionProjection: {
+      unit: adapter.platform === 'github' ? 'per-connection' : 'per-stream',
+      surface: adapter.platform === 'github' ? 'builtin:review' : 'builtin:conversation',
+      supportsOutboundReply: adapter.capabilities.send,
+      supportedActions: adapter.capabilities.send ? ['send', 'reply'] : [],
+    },
+  }
 }
 
 export class SourceService {
@@ -154,6 +192,15 @@ export class SourceService {
     return [...this.entries.values()].map(entry => this.listing(entry))
   }
 
+  listDeclarations(): readonly SourceDeclaration[] {
+    return [...this.entries.values()].map(entry => synthesizeDeclaration(entry.adapter))
+  }
+
+  getDeclaration(id: string): SourceDeclaration | null {
+    const entry = this.entries.get(id)
+    return entry ? synthesizeDeclaration(entry.adapter) : null
+  }
+
   private listing(entry: Entry) {
     return listing(entry, this.host.triage?.(entry.adapter.connectorId))
   }
@@ -217,6 +264,20 @@ export class SourceService {
     let feed: Feed | undefined
     try {
       const connector = client = await adapter.connect({ owner, clock, vault, live, writeEnabled, config })
+      const effectiveLocalOnly = Boolean((connector as { localOnly?: boolean }).localOnly ?? adapter.localOnly)
+      const effectiveDeclaration = synthesizeDeclaration(adapter)
+      attachConnectorAdapterMeta(connector, {
+        sourceId: adapter.id,
+        connectorId: adapter.connectorId,
+        declaration: effectiveDeclaration,
+        trusted: adapter.trusted,
+        localOnly: effectiveLocalOnly,
+      })
+      store.ensureBuiltinDeclaration?.(effectiveDeclaration, {
+        trusted: adapter.trusted,
+        localOnly: effectiveLocalOnly,
+        nowMs: clock.now().getTime(),
+      })
       const { owner: member, grantVersion: version } = await connector.me()
       const identity = parseRef(member)
       if (identity.kind !== 'participant' || identity.platform !== adapter.platform ||

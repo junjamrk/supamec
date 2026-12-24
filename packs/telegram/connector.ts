@@ -55,6 +55,7 @@ export class TelegramUserConnector implements UserSessionConnector {
   private readonly writable: boolean
   get ownerDeliveryEnabled() { return this.writable }
   private readonly peers = new Map<string, TelegramPeer>()
+  private readonly groupRoster = new Map<string, Set<Ref>>()
   private readonly directoryPages = new Map<string, { refs: Ref[], start: number }>()
   private readonly origin = new Map<string, { peer: string, sender: string }>()
   private readonly authors = new Map<Ref, Participant>()
@@ -180,7 +181,10 @@ export class TelegramUserConnector implements UserSessionConnector {
     const peer = id ? this.peers.get(id) : undefined
     if (!id || !peer) return null
     const title = id === this.ctx.selfId ? 'Saved Messages' : peer.title
-    if (peer.kind !== 'user') return { ref, kind: 'group', title }
+    if (peer.kind !== 'user') {
+      const known = this.groupRoster.get(id)
+      return { ref, kind: 'group', title, ...(known && known.size >= 2 ? { members: [...known].sort() } : {}) }
+    }
     const members = id === this.ctx.selfId ? [this.owner] : [this.owner, telegramRef(this.ctx, 'participant', id)]
     return { ref, kind: 'dm', title, members }
   }
@@ -197,13 +201,42 @@ export class TelegramUserConnector implements UserSessionConnector {
     } catch { return null }
   }
 
-  async probe(ref: Ref): Promise<Probe> {
+  async probe(ref: Ref, options?: { audience: boolean }): Promise<Probe> {
     const id = this.peer(ref)
     if (!id) return noAccess
-    return { live: 'push', history: 'range', actions: this.canSend(id) ? { send: 'user' } : {} }
+    const send = this.canSend(id)
+    const peer = this.peers.get(id)
+    let groupMembers: Ref[] | undefined
+    if (options?.audience && peer?.kind === 'group' && this.#api.members) {
+      try {
+        // E5 Safety: fail closed (omit groupMembers) whenever live roster API fails or truncates!
+        const fetchedRaw = await this.call(() => this.#api.members!(id))
+        const complete = 'members' in fetchedRaw ? fetchedRaw.complete : true
+        const fetched = 'members' in fetchedRaw ? fetchedRaw.members : fetchedRaw
+        if (complete && fetched.length > 0) {
+          const roster = new Set<Ref>([this.owner])
+          for (const m of fetched) {
+            if (!m.bot) roster.add(telegramRef(this.ctx, 'participant', m.id))
+          }
+          if (roster.size >= 2) {
+            groupMembers = [...roster].sort()
+            this.groupRoster.set(id, new Set(groupMembers))
+          }
+        }
+      } catch { /* Fail closed: never return partial observed speakers as full groupMembers. */ }
+    }
+    return {
+      live: 'push', history: 'range', actions: send ? { send: 'user' } : {},
+      ...(groupMembers ? { groupMembers } : {}),
+    }
   }
 
   private remember(m: TelegramMessage) {
+    if (!m.senderBot && m.peer !== m.sender && !this.config.excludePeers.includes(m.sender)) {
+      let roster = this.groupRoster.get(m.peer)
+      if (!roster) { roster = new Set([this.owner]); this.groupRoster.set(m.peer, roster) }
+      roster.add(telegramRef(this.ctx, 'participant', m.sender))
+    }
     if (m.senderName && m.sender !== this.ctx.selfId && !this.config.excludePeers.includes(m.sender)) {
       if (this.authors.size >= indexLimit) this.authors.delete(this.authors.keys().next().value!)
       const ref = telegramRef(this.ctx, 'participant', m.sender)
@@ -434,6 +467,7 @@ export class TelegramUserConnector implements UserSessionConnector {
     this.revoked = true
     this.listening?.abort()
     this.peers.clear()
+    this.groupRoster.clear()
     this.origin.clear()
     this.authors.clear()
     this.deliveries.clear()

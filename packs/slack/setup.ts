@@ -26,6 +26,23 @@ const tokens = z.object({
   step: z.literal('tokens').optional(), userToken: z.string().trim().min(1), appToken: z.string().trim().min(1),
 }).strict()
 
+const oauthInstall = z.object({
+  step: z.literal('tokens').optional(),
+  oauthAccessToken: z.string().trim().min(1).optional(),
+  appToken: z.string().trim().min(1).optional(),
+}).strict()
+
+function readVaultOAuthUserToken(vault: Pick<SecretVault, 'getSecret'>): string | null {
+  try {
+    const raw = vault.getSecret('oauth/slack.user')
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { accessToken?: string }
+    return typeof parsed.accessToken === 'string' && parsed.accessToken.trim() ? parsed.accessToken.trim() : null
+  } catch {
+    return null
+  }
+}
+
 const tokenStep: ConnectorSetupResult = {
   state: 'input_required', step: 'tokens',
   fields: [
@@ -95,6 +112,30 @@ export function createSlackSetup(api: SlackApiFactory = createSlackApi): Connect
     async submit(input, ctx) {
       const parsed = tokens.safeParse(input)
       if (parsed.success) return authorize(parsed.data, ctx)
+      // F8 (#19): Complete OAuth2 PKCE installation using the explicit xoxp- user token + appToken.
+      const oauthParsed = oauthInstall.safeParse(input)
+      if (oauthParsed.success) {
+        const hasOAuthInput = Boolean(oauthParsed.data.oauthAccessToken || oauthParsed.data.appToken)
+        const savedOAuthToken = readVaultOAuthUserToken(ctx.vault)
+        const userToken = oauthParsed.data.oauthAccessToken ?? (hasOAuthInput ? savedOAuthToken : null)
+        const appToken = oauthParsed.data.appToken ?? readSlackInstallation(ctx.vault)?.appToken
+        if (userToken && !/^xoxp-[A-Za-z0-9-]+$/u.test(userToken)) {
+          throw new ConnectorSetupError(400, 'Slack OAuth returned a non-user token; a user token (xoxp-) is required.')
+        }
+        if (userToken && appToken) {
+          return authorize({ userToken, appToken }, ctx)
+        }
+        if (userToken && !appToken) {
+          return {
+            state: 'input_required',
+            step: 'tokens',
+            fields: [
+              { name: 'appToken', label: 'App-level token (xapp-…)', secret: true, placeholder: 'xapp-' },
+            ],
+            hint: 'OAuth user token saved securely in Vault. Provide your Slack App-level token (xapp-…) with connections:write to activate Socket Mode.',
+          }
+        }
+      }
       const command = z.object({ step: z.literal('restore').optional() }).strict().safeParse(input)
       const saved = command.success && readSlackInstallation(ctx.vault)
       if (!saved) return tokenStep

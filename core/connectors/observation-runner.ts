@@ -1,6 +1,7 @@
 import type { Clock } from '../clock.ts'
 import type { Observation, ObservationStore } from '../storage/observations.ts'
 import type { ObservationSourceV1, SignalV1 } from './observation-source.ts'
+import type { UnifiedInbox } from './unified-inbox.ts'
 
 // No re-emission of a source event. Resume the same grant-bound delivery on a later scan.
 export class ObservationDeferred extends Error {}
@@ -11,6 +12,7 @@ export class ObservationRunner {
   readonly log: ObservationStore
   private readonly execute: (item:Observation)=>Promise<void>
   private readonly onError: (error:unknown)=>void
+  private readonly inbox?: { readonly store: UnifiedInbox; readonly owner: string; readonly sourceId: string; readonly trusted: boolean; readonly localOnly: boolean }
   private cancel?:()=>void
   private scanning?:Promise<void>
   private processing?:Promise<void>
@@ -19,12 +21,22 @@ export class ObservationRunner {
   private problem?: string
 
   constructor(clock:Clock, source:ObservationSourceV1, log:ObservationStore,
-      execute:(item:Observation)=>Promise<void>, onError:(error:unknown)=>void) {
+      execute:(item:Observation)=>Promise<void>, onError:(error:unknown)=>void,
+      inbox?: { readonly store: UnifiedInbox; readonly owner: string; readonly sourceId: string; readonly trusted?: boolean; readonly localOnly?: boolean }) {
     this.clock=clock
     this.source=source
     this.log=log
     this.execute=execute
     this.onError=onError
+    if (inbox) {
+      this.inbox = {
+        store: inbox.store,
+        owner: inbox.owner,
+        sourceId: inbox.sourceId,
+        trusted: inbox.trusted ?? false,
+        localOnly: inbox.localOnly ?? (source.archive === 'private'),
+      }
+    }
   }
   get active() { return !this.ended }
   health() {
@@ -92,7 +104,59 @@ export class ObservationRunner {
         cursors.add(page)
       }
     } while (page!==undefined)
-    this.log.save(items,now,previous===undefined && this.source.initialSync!=='backfill')
+    // B1 (#14): Commit ObservationStore receipts, baseline dedupe, inbox entries, and cursor atomically in ONE savepoint!
+    const commitBatch = () => {
+      const currentCheckpoint = this.log.checkpoint()
+      const isBaseline = currentCheckpoint === undefined && this.source.initialSync !== 'backfill'
+      this.log.save(items, now, isBaseline)
+      if (this.inbox) {
+        const { store, owner, sourceId, trusted, localOnly } = this.inbox
+        if (!isBaseline && items.length > 0) {
+          // Never enqueue baseline-suppressed observations on overlapping or follow-up scans (#14).
+          const liveItems = items.filter(sig => {
+            const receipt = this.log.eventReceipt(sig.subject, sig.revision)
+            return receipt !== undefined && receipt.status !== 'baseline'
+          })
+          if (liveItems.length > 0) {
+            store.enqueueBatch(liveItems.map(sig => ({
+              owner,
+              sourceId,
+              externalId: sig.subject,
+              revision: sig.revision,
+              streamRef: `${this.source.tenant}:${sig.subject}`,
+              trustDomain: {
+                domainId: trusted ? `obs:trusted:${localOnly ? 'local:' : ''}${sourceId}` : `obs:untrusted:${localOnly ? 'local:' : ''}${sourceId}`,
+                trusted,
+                localOnly,
+                sensitivity: localOnly ? 'l4' : (trusted ? 'normal' : 'unknown'),
+                sourceId,
+              },
+              occurredAtMs: Date.parse(sig.observedAt) || now,
+              receivedAtMs: now,
+              payload: {
+                kind: 'observation_v1',
+                itemId: sig.subject,
+                status: typeof sig.fields.status === 'string' && sig.fields.status === 'resolved'
+                  ? 'resolved'
+                  : typeof sig.fields.status === 'string' && sig.fields.status === 'progressed'
+                    ? 'progressed'
+                    : 'new',
+                entityRef: `${this.source.tenant}:${sig.subject}`,
+                title: sig.title,
+                ...(sig.summary ? { summary: sig.summary } : {}),
+                fields: sig.fields,
+              },
+            })))
+          }
+        }
+        store.advanceCursor({ owner, sourceId, watermarkMs: now, nowMs: now })
+      }
+    }
+    if (this.inbox) {
+      this.inbox.store.runInTransaction(commitBatch)
+    } else {
+      commitBatch()
+    }
   }
   private async process() {
     while (!this.ended) {

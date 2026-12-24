@@ -12,7 +12,7 @@ import type { ProgramDirectory } from '../runtime/programs.ts'
 import { chatDecision, decodeChat } from './codecs.ts'
 import { checkedRequest, type Answers, type DecisionRequest } from './decision.ts'
 import type { unavailableReason } from './policy.ts'
-import { agentBound, oneShot } from './one-shot.ts'
+import { agentBound, oneShot, type WarmReadingExecutor } from './one-shot.ts'
 
 export type UnavailableReason = z.infer<typeof unavailableReason>
 export type Unavailable = { status: 'unavailable'; reason: UnavailableReason; call?: string }
@@ -29,6 +29,10 @@ export interface ReadingContext {
   parts?: DecisionParts
   origin?: 'owner' | 'reading'
   sensitivity: 'normal' | 'unknown' | 'l4'
+  /** Per-source local-only privacy override (F7): refuses cloud/remote providers when true. */
+  localOnly?: boolean
+  /** Trust-domain isolation key for warm worker session reuse (B2). */
+  trustDomainId?: string
   source?: string
   session?: string
   routineRun?: string
@@ -47,6 +51,7 @@ export interface ReadingOptions {
   connections: ProviderConnections
   programs: ProgramDirectory
   ledger: UsageLedger
+  warmExecutor?: WarmReadingExecutor
 }
 type Task<T> = {
   purpose: string
@@ -210,14 +215,18 @@ export class ReadingModels {
       const target = this.describe(ctx.use)
       if (!target) return { status: 'unavailable', reason: 'no_reading_source' }
       const { choice, local, judge, available } = target
-      if (!local && (ctx.sensitivity === 'l4' || (ctx.sensitivity === 'unknown' && ctx.use === 'shadow'))) {
+      if (!local && (ctx.localOnly === true || ctx.sensitivity === 'l4' || (ctx.sensitivity === 'unknown' && ctx.use === 'shadow'))) {
         return { status: 'unavailable', reason: 'privacy' }
       }
       if (!available) return { status: 'unavailable', reason: 'provider_error' }
       if (task.needsScores) {
         return { status: 'unavailable', reason: 'unsupported' }
       }
-      const common = { ledger, context, signal, started, model: choice.model, outputBound: task.tokens }
+      const common = {
+        ledger, context, signal, started, model: choice.model, outputBound: task.tokens,
+        ...(ctx.trustDomainId ? { trustDomainId: ctx.trustDomainId } : {}),
+        ...(this.options.warmExecutor ? { warmExecutor: this.options.warmExecutor } : {}),
+      }
       let answers: T
       if (choice.kind === 'program') {
         const reader = programs.reader(choice.id)

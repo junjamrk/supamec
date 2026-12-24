@@ -1,0 +1,302 @@
+import { createHash } from 'node:crypto'
+import type {
+  AutonomyLevel,
+  InitialHistoryScanBudget,
+  MatterLedgerPort,
+  NormalizedSourceItem,
+} from '../contracts/plan-to-nine.ts'
+import type { TimerService } from '../proactivity/scheduler/timers.ts'
+import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
+import type { DeclarativeSourceRegistry, HistoryConsentStatus } from './declarative-source.ts'
+import type { UnifiedInbox } from './unified-inbox.ts'
+
+export interface MatterTransitionOutcome {
+  readonly sourceId: string
+  readonly itemId: string
+  readonly status: NormalizedSourceItem['status']
+  readonly effect: 'opened' | 'updated' | 'resolved' | 'noop'
+  readonly matterId: string | null
+  readonly cancelledTimerIds: readonly string[]
+  readonly effectiveAutonomyCap: AutonomyLevel
+  readonly inboxId?: string
+  readonly deduplicated?: boolean
+  readonly staleSkipped?: boolean
+}
+
+export interface SourceItemMatterBridgeOptions {
+  readonly registry: DeclarativeSourceRegistry
+  readonly inbox?: UnifiedInbox
+  readonly timers?: TimerService
+  /** Preferred unified Track C matter ledger when available. */
+  readonly matterLedger?: MatterLedgerPort
+  /** Immediate fallback to existing open_loops ledger until Track C ledger is wired. */
+  readonly loopLedger?: UnifiedLoopLedger
+  readonly nowMs?: () => number
+}
+
+export interface IngestItemsOptions {
+  readonly nowMs?: number
+  readonly cursorUpdate?: {
+    readonly streamKey?: string
+    readonly cursor: string | null
+    readonly watermarkMs: number
+    readonly expectedCursor?: string | null
+    readonly expectedGeneration?: number
+  }
+  /** B1/B6 (#1/#2/#4): Persisted atomically inside the same CAS-guarded transaction! */
+  readonly historyProgressUpdate?: {
+    readonly consumedBudget?: number
+    readonly fallbackMaxItems?: number
+    readonly baselineAtMs?: number | null
+    readonly baselineUndatedSeen?: readonly { readonly itemId: string; readonly contentHash: string }[]
+  }
+  /** B6 (#3): Abort in-flight poll inside tx if consent status or budget changed concurrently! */
+  readonly expectedHistoryConsent?: {
+    readonly status: HistoryConsentStatus
+    readonly budget?: InitialHistoryScanBudget | null
+  }
+}
+
+/**
+ * F6 Trust Downgrade Rule:
+ * Any third-party / MCP source with `trusted === false` caps downstream automatic actions
+ * (`auto_undo`, `silent_auto`) down to `'ask'` until the owner explicitly marks the source trusted.
+ */
+export function effectiveAutonomyForSource(requested: AutonomyLevel, trusted: boolean): AutonomyLevel {
+  if (trusted) return requested
+  if (requested === 'auto_undo' || requested === 'silent_auto') return 'ask'
+  return requested
+}
+
+/**
+ * F5 Item Status -> Matter Lifecycle Bridge + F6 Untrusted Source Downgrade Enforcement.
+ * Wraps inbox enqueue + stale/dedupe guards + matter lifecycle transitions + timer cancellation +
+ * source item persistence + optional cursor advance inside ONE atomic SQLite savepoint.
+ */
+export class SourceItemMatterBridge {
+  private readonly registry: DeclarativeSourceRegistry
+  private readonly inbox?: UnifiedInbox
+  private readonly timers?: TimerService
+  private readonly matterLedger?: MatterLedgerPort
+  private readonly loopLedger?: UnifiedLoopLedger
+  private readonly nowMs: () => number
+
+  constructor(options: SourceItemMatterBridgeOptions) {
+    this.registry = options.registry
+    this.inbox = options.inbox
+    this.timers = options.timers
+    this.matterLedger = options.matterLedger
+    this.loopLedger = options.loopLedger
+    this.nowMs = options.nowMs ?? (() => Date.now())
+  }
+
+  ingestItems(
+    owner: string,
+    sourceId: string,
+    items: readonly NormalizedSourceItem[],
+    opts: IngestItemsOptions = {},
+  ): readonly MatterTransitionOutcome[] {
+    const source = this.registry.get(owner, sourceId)
+    if (!source) throw new Error(`Unknown declared source: ${sourceId}`)
+    const now = opts.nowMs ?? this.nowMs()
+
+    return this.registry.transaction(() => {
+      // B6 (#3): Re-check live consent status/budget inside tx so an in-flight poll never commits after decline or clobbers post-approval cursor rewind!
+      const liveSource = this.registry.get(owner, sourceId)
+      if (!liveSource) return []
+      if (opts.expectedHistoryConsent) {
+        if (liveSource.historyConsentStatus !== opts.expectedHistoryConsent.status) return []
+        if (opts.expectedHistoryConsent.budget !== undefined
+          && JSON.stringify(liveSource.historyBudget ?? null) !== JSON.stringify(opts.expectedHistoryConsent.budget ?? null)) {
+          return []
+        }
+      }
+      // B1/F5 (#4): Verify cursor CAS precondition BEFORE mutating inbox, source_items, matters, or timers!
+      if (opts.cursorUpdate && this.inbox) {
+        const casOk = this.inbox.checkCursorCas({
+          owner,
+          sourceId,
+          ...(opts.cursorUpdate.streamKey ? { streamKey: opts.cursorUpdate.streamKey } : {}),
+          watermarkMs: opts.cursorUpdate.watermarkMs,
+          ...(opts.cursorUpdate.expectedCursor !== undefined ? { expectedCursor: opts.cursorUpdate.expectedCursor } : {}),
+          ...(opts.cursorUpdate.expectedGeneration !== undefined ? { expectedGeneration: opts.cursorUpdate.expectedGeneration } : {}),
+        })
+        if (!casOk) {
+          return []
+        }
+      }
+
+      const outcomes: MatterTransitionOutcome[] = []
+
+      for (const item of items) {
+        const existingItem = this.registry.getItem(owner, sourceId, item.id)
+        const isUndated = item.attributes.__undated === true
+        const isStale = Boolean(existingItem && !isUndated && item.occurredAtMs < existingItem.occurredAtMs)
+
+        // B1/F5 (#12): Check staleness BEFORE enqueueing into UnifiedInbox so stale items NEVER emit false wakes!
+        if (isStale) {
+          outcomes.push({
+            sourceId,
+            itemId: item.id,
+            status: existingItem!.status,
+            effect: 'noop',
+            matterId: existingItem!.matterId,
+            cancelledTimerIds: [],
+            effectiveAutonomyCap: effectiveAutonomyForSource('silent_auto', source.trusted),
+            staleSkipped: true,
+          })
+          continue
+        }
+
+        // B1/F5 (#11): Canonical content hash + transition_seq on durable source_items suppresses
+        // consecutive duplicates (even after inbox retention pruning!) while permitting new -> resolved -> new reversals!
+        const contentHash = createHash('sha256')
+          .update(JSON.stringify([
+            item.status,
+            item.title,
+            item.body ?? '',
+            item.ref,
+            item.counterpartRef ?? '',
+            isUndated ? null : item.occurredAtMs,
+          ]))
+          .digest('hex')
+          .slice(0, 24)
+        if (existingItem && existingItem.contentHash === contentHash && existingItem.status === item.status) {
+          outcomes.push({
+            sourceId,
+            itemId: item.id,
+            status: existingItem.status,
+            effect: 'noop',
+            matterId: existingItem.matterId,
+            cancelledTimerIds: [],
+            effectiveAutonomyCap: effectiveAutonomyForSource('silent_auto', source.trusted),
+            deduplicated: true,
+          })
+          continue
+        }
+
+        const nextSeq = (existingItem?.transitionSeq ?? 0) + 1
+        const transitionRevision = `t${nextSeq}:${item.status}:${contentHash.slice(0, 12)}`
+
+        const inboxResult = this.inbox?.enqueueNormalizedItem({
+          owner,
+          item,
+          trusted: source.trusted,
+          localOnly: source.localOnly,
+          revision: transitionRevision,
+          sessionId: item.sessionKey ?? sourceId,
+          receivedAtMs: now,
+        })
+
+        // Skip duplicate revisions before mutating matters or overwriting source_items.
+        if (inboxResult?.deduplicated && existingItem) {
+          outcomes.push({
+            sourceId,
+            itemId: item.id,
+            status: existingItem.status,
+            effect: 'noop',
+            matterId: existingItem.matterId,
+            cancelledTimerIds: [],
+            effectiveAutonomyCap: effectiveAutonomyForSource('silent_auto', source.trusted),
+            inboxId: inboxResult.entry.inboxId,
+            deduplicated: true,
+          })
+          continue
+        }
+
+        let matterId: string | null = existingItem?.matterId ?? null
+        let effect: MatterTransitionOutcome['effect'] = 'noop'
+        let cancelledTimerIds: readonly string[] = []
+
+        if (this.matterLedger) {
+          const applied = this.matterLedger.applySourceItem({
+            owner,
+            sourceId,
+            trustedSource: source.trusted,
+            sessionId: item.sessionKey ?? sourceId,
+            item,
+            inboxId: inboxResult?.entry.inboxId,
+            nowMs: now,
+          })
+          matterId = applied.matter.matterId
+          effect = applied.effect
+          cancelledTimerIds = applied.cancelledTimerIds
+          if (item.status === 'resolved' && this.timers) {
+            const extra = this.timers.cancelByMatter(owner, matterId, now)
+            cancelledTimerIds = [...new Set([...cancelledTimerIds, ...extra])]
+          }
+        } else if (this.loopLedger) {
+          const sourceRef = `${sourceId}:${item.id}`
+          const dedupeKey = `declared:${sourceId}:${item.id}`
+          const existing = this.loopLedger.getUnifiedByDedupeKey(dedupeKey)
+          if (item.status === 'resolved') {
+            if (existing && existing.owner === owner && existing.state !== 'done') {
+              this.loopLedger.resolveLoop(owner, existing.loopId, 'source_resolved')
+              matterId = existing.loopId
+              effect = 'resolved'
+              if (this.timers) {
+                cancelledTimerIds = this.timers.cancelByMatter(owner, existing.loopId, now)
+              }
+            } else {
+              matterId = existing?.loopId ?? null
+              effect = 'noop'
+            }
+          } else {
+            const upserted = this.loopLedger.upsertLoop({
+              owner,
+              kind: 'follow_up',
+              title: item.title,
+              summary: item.body ?? item.title,
+              sourceRef,
+              counterparty: item.counterpartRef,
+              metadata: {
+                sourceId,
+                itemId: item.id,
+                itemStatus: item.status,
+                trustedSource: source.trusted,
+                touchedByUntrustedSource: !source.trusted,
+                dedupeKey,
+                entityKeys: [item.ref],
+              },
+            })
+            matterId = upserted.loopId
+            effect = existing ? 'updated' : 'opened'
+          }
+        }
+
+        this.registry.upsertItem(owner, item, matterId, now, { contentHash, transitionSeq: nextSeq })
+
+        outcomes.push({
+          sourceId,
+          itemId: item.id,
+          status: item.status,
+          effect,
+          matterId,
+          cancelledTimerIds,
+          effectiveAutonomyCap: effectiveAutonomyForSource('silent_auto', source.trusted),
+          ...(inboxResult ? { inboxId: inboxResult.entry.inboxId, deduplicated: inboxResult.deduplicated } : {}),
+        })
+      }
+
+      if (opts.cursorUpdate && this.inbox) {
+        this.inbox.advanceCursor({
+          owner,
+          sourceId,
+          ...(opts.cursorUpdate.streamKey ? { streamKey: opts.cursorUpdate.streamKey } : {}),
+          cursor: opts.cursorUpdate.cursor,
+          watermarkMs: opts.cursorUpdate.watermarkMs,
+          ...(opts.cursorUpdate.expectedCursor !== undefined ? { expectedCursor: opts.cursorUpdate.expectedCursor } : {}),
+          ...(opts.cursorUpdate.expectedGeneration !== undefined ? { expectedGeneration: opts.cursorUpdate.expectedGeneration } : {}),
+          throwOnConflict: true,
+          nowMs: now,
+        })
+      }
+
+      if (opts.historyProgressUpdate) {
+        this.registry.applyTransactionalHistoryProgress(owner, sourceId, opts.historyProgressUpdate, now)
+      }
+
+      return outcomes
+    })
+  }
+}

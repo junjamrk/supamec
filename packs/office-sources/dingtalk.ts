@@ -12,6 +12,7 @@ import { localLogin } from './setup.ts'
 const token = z.union([z.string().min(1).max(4096).regex(/^[^\s\p{Cc}]+$/u), z.number().int().safe().nonnegative().transform(String)])
 const envelope = z.object({
   outcome: z.literal('success').optional(), success: z.literal(true).optional(), ok: z.literal(true).optional(),
+  code: z.literal(0).optional(),
   data: z.unknown(), meta: z.object({
     pagination: z.object({ endpoint_exhausted: z.boolean(), next_token: token.nullish() }).optional(),
   }).optional(),
@@ -26,6 +27,12 @@ const pageFields = {
 }
 const directory = z.object({ ...pageFields, conversations: z.array(conversationRow) })
 const history = z.object({ ...pageFields, messages: z.array(messageRow).optional(), items: z.array(messageRow).optional() })
+const groupMemberRow = z.union([
+  identifier,
+  z.object({ openDingTalkId: identifier, userId: identifier.optional() }),
+  z.object({ openDingTalkId: identifier.optional(), userId: identifier }),
+])
+const groupMembersPage = z.object({ ...pageFields, members: z.array(groupMemberRow) })
 const receipt = z.object({
   openTaskId: identifier.nullish(), openMessageId: identifier.nullish(), messageId: identifier.nullish(),
   openConversationId: identifier.nullish(), conversationId: identifier.nullish(),
@@ -39,6 +46,14 @@ function dws(cli: OfficeCli, selected: string) {
     const result = await cli.run('dws', ['--profile', selected, ...args, '--format', 'json'])
     if (result.exitCode !== 0) throw new Error('DingTalk CLI unavailable')
     const raw: unknown = JSON.parse(result.stdout)
+    // E5 (#5): Require every supplied success/code indicator to agree!
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const obj = raw as Record<string, unknown>
+      if ('ok' in obj && obj.ok !== true) throw new Error('DingTalk CLI reported ok !== true')
+      if ('success' in obj && obj.success !== true) throw new Error('DingTalk CLI reported success !== true')
+      if ('outcome' in obj && obj.outcome !== 'success') throw new Error('DingTalk CLI reported non-success outcome')
+      if ('code' in obj && obj.code !== 0) throw new Error('DingTalk CLI reported non-zero error code')
+    }
     const parsed = envelope.parse(raw)
     return { data: parsed.data ?? raw, pagination: parsed.meta?.pagination }
   }
@@ -54,6 +69,41 @@ function continuation(
   if (next && next !== '0') return { flag: directory ? '--cursor' : '--page-token', value: next }
   if (page.nextPage?.time) return { flag: '--time', value: page.nextPage.time }
   if (reply.pagination || page.hasMore || page.complete === false) throw new Error('Incomplete page')
+}
+
+export const DINGTALK_SOURCE_DECLARATION: NonNullable<SourceAdapter['declaration']> = {
+  id: 'dingtalk.dws',
+  platform: 'dingtalk',
+  name: 'DingTalk Workspace CLI',
+  version: '1.0.0',
+  origin: 'builtin',
+  transport: 'builtin_connector',
+  configFields: [
+    { key: 'profile', label: 'DingTalk profile (corpId:userId)', kind: 'text', required: true, secret: false, placeholder: 'corpId:userId' },
+  ],
+  itemSchema: {
+    idField: 'id',
+    statusField: 'status',
+    refField: 'ref',
+    titleField: 'title',
+    bodyField: 'text',
+    occurredAtField: 'occurredAt',
+  },
+  risk: {
+    level: 'low',
+    readOnly: false,
+    allowedDomains: [],
+    identityMode: 'owner',
+    note: 'Official DingTalk CLI. Organization administrators must enable access to messages and personal events.',
+  },
+  trusted: true,
+  localOnly: false,
+  sessionProjection: {
+    unit: 'per-stream',
+    surface: 'builtin:conversation',
+    supportsOutboundReply: true,
+    supportedActions: ['send', 'reply'],
+  },
 }
 
 export function createDingTalkSource(factory?: CliFactory): SourceAdapter {
@@ -72,6 +122,9 @@ export function createDingTalkSource(factory?: CliFactory): SourceAdapter {
     id: 'dingtalk.dws', connectorId, platform: 'dingtalk', name: 'DingTalk Workspace CLI', identity: 'owner',
     capabilities: { history: true, realtime: true, send: true, media: false },
     risk: { level: 'low', note: 'Official DingTalk CLI. Organization administrators must enable access to messages and personal events.' },
+    trusted: true,
+    localOnly: false,
+    declaration: DINGTALK_SOURCE_DECLARATION,
     setup: login.setup,
     async connect(ctx) {
       if (!ctx.live && !factory) throw new Error('Live DingTalk access disabled')
@@ -80,16 +133,20 @@ export function createDingTalkSource(factory?: CliFactory): SourceAdapter {
       const cli = cliFor(selected)
       const call = dws(cli, selected)
       async function identify() {
+        let lastError: unknown
         try {
           const account = identity((await call('contact', 'user', 'get-self')).data, selected)
           if (account.id === binding.id && account.realm === binding.realm) return account
-        } catch {}
-        throw new Error('DingTalk account unavailable')
+        } catch (err) {
+          lastError = err
+        }
+        throw new Error('DingTalk account unavailable', lastError ? { cause: lastError } : undefined)
       }
       const account = await identify()
       const owner = native(account, 'participant', account.id)
       const grantVersion = sha256Hex(JSON.stringify([connectorId, selected, account.openId, binding.generation]))
       const rooms = new Map<Ref, Room>()
+      const groupRoster = new Map<Ref, Set<Ref>>()
       const people = new Map<Ref, Participant>([[owner, { ref: owner, displayName: account.name, kind: 'human' }]])
       const pages = new Map<string, { scope: string, cursor: Cursor, seen: Set<string> }>()
       let revoked = false
@@ -133,6 +190,11 @@ export function createDingTalkSource(factory?: CliFactory): SourceAdapter {
           }
           if (mentions.has(key)) block.spans.push({ type: 'mention', ref: owner, label: '' })
         }
+        if (change.conversationKind === 'group' && change.authorKind === 'human') {
+          let roster = groupRoster.get(change.stream)
+          if (!roster) { roster = new Set([owner]); groupRoster.set(change.stream, roster) }
+          roster.add(change.author)
+        }
         if (name && !change.isSelf) people.set(change.author, { ref: change.author, displayName: name, kind: change.authorKind })
         return change
       }
@@ -155,8 +217,11 @@ export function createDingTalkSource(factory?: CliFactory): SourceAdapter {
       }
 
       function register(room: Room) {
-        const { ref, members, title } = room.conversation
-        const peer = members?.[1]
+        const { ref, members, title, kind } = room.conversation
+        if (kind === 'group' && members?.length) {
+          groupRoster.set(ref, new Set([owner, ...members]))
+        }
+        const peer = kind === 'dm' ? members?.[1] : undefined
         if (peer) people.set(peer, { ref: peer, displayName: title, kind: 'human' })
         rooms.set(ref, room)
       }
@@ -205,8 +270,62 @@ export function createDingTalkSource(factory?: CliFactory): SourceAdapter {
           for (const room of result.batch.values()) register(room)
           return { items: [...result.batch.keys()], gaps: [], next }
         },
-        async probe(ref) {
-          return rooms.has(ref) ? { live: 'push', history: 'range', actions: {} } : { live: 'none', history: 'none', actions: {} }
+        async probe(ref, options) {
+          const room = rooms.get(ref)
+          if (!room) return { live: 'none', history: 'none', actions: {} }
+          let groupMembers: Ref[] | undefined
+          if (options?.audience && room.conversation.kind === 'group') {
+            try {
+              // E5 Safety: paginate complete live roster and fail closed (omit groupMembers) on error or truncation!
+              const roster = new Set<Ref>([owner])
+              const seenTokens = new Set<string>()
+              let pageCursor: Cursor | undefined
+              let complete = false
+              const MAX_PAGES = 10
+              for (let pageIdx = 0; pageIdx < MAX_PAGES; pageIdx++) {
+                const args = pageCursor
+                  ? ['chat', '+group-members', '--chat-id', room.id, pageCursor.flag, pageCursor.value]
+                  : ['chat', '+group-members', '--chat-id', room.id]
+                const reply = await call(...args)
+                // E5 (#5): Validate every member ID & pagination token (string or numeric!) against strict Zod schemas!
+                const pageInput = Array.isArray(reply.data) ? { members: reply.data } : reply.data
+                const parsedPage = groupMembersPage.safeParse(pageInput)
+                if (!parsedPage.success || parsedPage.data.partial === true || parsedPage.data.complete === false) {
+                  complete = false
+                  break
+                }
+                for (const item of parsedPage.data.members) {
+                  const uid = typeof item === 'string' ? item : (item.openDingTalkId ?? item.userId)!
+                  roster.add(native(account, 'participant', uid))
+                }
+                const rawNextTok = reply.pagination?.next_token
+                  ?? parsedPage.data.nextPageToken
+                  ?? parsedPage.data.nextCursor
+                  ?? parsedPage.data.nextPage?.pageToken
+                const nextTok = rawNextTok && rawNextTok !== '0' ? rawNextTok : undefined
+                const hasMore = parsedPage.data.hasMore === true
+                const exhausted = reply.pagination
+                  ? reply.pagination.endpoint_exhausted === true && !nextTok && !hasMore
+                  : !hasMore && !nextTok
+                if (exhausted) {
+                  complete = true
+                  break
+                }
+                if (!nextTok || seenTokens.has(nextTok)) {
+                  complete = false
+                  break
+                }
+                seenTokens.add(nextTok)
+                pageCursor = { flag: '--page-token', value: nextTok }
+              }
+              if (complete && roster.size >= 2) {
+                groupMembers = [...roster].sort()
+                groupRoster.set(ref, new Set(groupMembers))
+                rooms.set(ref, { ...room, conversation: { ...room.conversation, members: groupMembers } })
+              }
+            } catch { /* Fail closed: omit groupMembers whenever live roster verification fails. */ }
+          }
+          return { live: 'push', history: 'range', actions: {}, ...(groupMembers ? { groupMembers } : {}) }
         },
         async backfill(ref, start, end, cursor) {
           const room = rooms.get(ref)

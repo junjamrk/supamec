@@ -1,3 +1,6 @@
+import { resolveInboxSourceRuntime, InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
+import { parseQuietHoursSpec } from '../proactivity/scheduler/outbox-scheduler.ts'
+import { runFullRetentionPass } from '../proactivity/scheduler/retention-bridge.ts'
 import { dailyCheckins } from '../proactivity/reading-checkin.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import { executeAutomation } from './execute-automation.ts'
@@ -18,7 +21,6 @@ import type {
   RoutineDelegationTriggerOptions,
 } from '../proactivity/delegation-coordinator.ts'
 import type { RoutineRecord, RoutineScheduler } from '../proactivity/routines.ts'
-import { runRetentionPrune } from '../storage/retention.ts'
 import type { Store } from '../storage/store.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
@@ -241,6 +243,72 @@ export function startEngineBackgroundTimers(params: {
     refs.stallTimer.unref?.()
   }
 
+  const ownerTz = config?.proactivity?.timeZone ?? config?.chief?.timeZone ?? config?.briefing?.timeZone ?? 'UTC'
+  const quietHours = parseQuietHoursSpec(config?.proactivity?.quietHours, ownerTz)
+  const runtimeConfigPatch = {
+    ...(options.security?.vault ? { vault: options.security.vault } : {}),
+    ...(quietHours ? { outboxPolicy: { quietHours } } : {}),
+    onInboxProcessed: (lease: import('../contracts/plan-to-nine.ts').InboxBatchLease) => {
+      // B1–B5 (#7): NEVER falsely ack app_event / poll_item / chat_change as processed when delivery sink is absent!
+      if (!refs.api) {
+        return { processedEntryIds: [], mergeToNextWindowIds: lease.entries.map(e => e.inboxId) }
+      }
+      refs.api.inboxEvents.changed(ownerForKnowledge)
+      refs.api.publishCustom('inbox.batch_processed', {
+        trustDomainId: lease.trustDomain.domainId,
+        trusted: lease.trustDomain.trusted,
+        localOnly: lease.trustDomain.localOnly,
+        count: lease.entries.length,
+        entryIds: lease.entries.map(e => e.inboxId),
+      })
+      return { processedEntryIds: lease.entries.map(e => e.inboxId) }
+    },
+    onTimerDue: async (entry: import('../contracts/plan-to-nine.ts').InboxBatchLease['entries'][number]) => {
+      if (entry.payload.kind !== 'timer_due') return
+      const now = options.clock.now().getTime()
+      if (entry.payload.timerKind === 'subscription_renewal') {
+        // B3 (#7): Target renewal directly to the specific source and propagate failures instead of swallowing!
+        const targetSourceId = entry.sourceId.replace(/^timer:/u, '')
+        await inboxRuntime.renewSourceSubscription(targetSourceId, now)
+        refs.api?.publishCustom('source.subscription_renewal_due', entry.payload)
+      } else if (entry.payload.timerKind === 'periodic' || entry.payload.timerKind === 'proactive_opening') {
+        outboxScheduler.enqueue({
+          owner: entry.owner,
+          recipientKey: entry.sessionId ?? entry.owner,
+          kind: 'alert',
+          urgent: false,
+          coalesceKey: `timer:${entry.payload.timerId}`,
+          payload: {
+            timerId: entry.payload.timerId,
+            timerKind: entry.payload.timerKind,
+            matterId: entry.payload.matterId,
+            delayedByMs: entry.payload.delayedByMs,
+            instructions: entry.payload.instructions,
+          },
+          nowMs: now,
+        })
+        refs.api?.publishCustom('timer.due', entry.payload)
+      } else {
+        refs.api?.publishCustom('timer.due', entry.payload)
+      }
+      refs.api?.inboxEvents.changed(ownerForKnowledge)
+    },
+    onError: (err: unknown) => config?.onError?.(err),
+  }
+  const inboxRuntime = resolveInboxSourceRuntime(
+    store.context.services as unknown as Record<string, unknown>,
+    () => new InboxSourceRuntime({
+      db: store.rawDb,
+      owner: ownerForKnowledge,
+      vault: options.security?.vault,
+      loopLedger: store.openLoops,
+      nowMs: () => options.clock.now().getTime(),
+      ...runtimeConfigPatch,
+    }),
+    runtimeConfigPatch,
+  )
+  const { outbox: outboxScheduler, decisionLog } = inboxRuntime
+
   const routineIntervalMs = config?.proactivity?.routineIntervalMs ?? (options.dbPath !== ':memory:' ? 60_000 : 0)
   if (routineIntervalMs > 0) {
     const checkins = dailyCheckins(store, routineScheduler, ownerForKnowledge,
@@ -266,6 +334,9 @@ export function startEngineBackgroundTimers(params: {
             config?.onError?.(err)
           }
         }
+        // B1/B2/B3/F2/F3: Fire due timers, poll enabled MCP/generic/file/cron sources, and drain trust-isolated inbox pool.
+        await inboxRuntime.tick(tickNow).catch(err => config?.onError?.(err))
+        // B7: Cron tick catches up missed periodic routines (03:00 Dream, 09:00 Briefing) once on wake.
         await routineScheduler.runCronTick(ownerForKnowledge, tickNow, { onTrigger })
         const escalations = await routineScheduler.runSlaDueScan(ownerForKnowledge, tickNow, {
           onTrigger,
@@ -279,10 +350,118 @@ export function startEngineBackgroundTimers(params: {
         })
         const nowMs = options.clock.now().getTime()
         try {
-          await notifySessionAlerts(params, lastCardScan, nowMs, escalations)
+          // B4 (#15): Route session alerts through OutboxScheduler so screen-lock, DND, throttle, and daily budget apply.
+          const proxiedRefs: MutableBootRefs = refs.api
+            ? {
+                ...refs,
+                api: new Proxy(refs.api, {
+                  get(target, prop, receiver) {
+                    if (prop === 'sessionAlert') {
+                      return (targetOwner: string, alert: { kind: 'waiting' | 'deadline'; id: string; at: number; sessionId?: string }) => {
+                        outboxScheduler.enqueue({
+                          owner: targetOwner,
+                          recipientKey: alert.sessionId ?? targetOwner,
+                          kind: 'alert',
+                          urgent: false,
+                          coalesceKey: `session_alert:${alert.id}`,
+                          payload: { __sessionAlert: true, alert },
+                          nowMs: options.clock.now().getTime(),
+                        })
+                      }
+                    }
+                    const value = Reflect.get(target, prop, receiver)
+                    return typeof value === 'function' ? value.bind(target) : value
+                  },
+                }),
+              }
+            : refs
+          await notifySessionAlerts({ ...params, refs: proxiedRefs }, lastCardScan, nowMs, escalations)
         } catch (error) {
           config?.onError?.(error)
         }
+        // B4: Drain pre-gate outbox queue with real OutboundGate & local delivery sink acknowledgement (#15).
+        await outboxScheduler.drainReady(ownerForKnowledge, async item => {
+          if (item.kind === 'outbound_intent') {
+            const outboundGate = getOutboundGate()
+            if (!outboundGate) {
+              return { ok: false, retryable: true, error: 'outbound_gate_unavailable' }
+            }
+            if (typeof item.payload.idempotencyKey === 'string' && item.payload.idempotencyKey.trim()) {
+              const execRes = await outboundGate.tryExecuteAutoUndo(ownerForKnowledge, item.payload.idempotencyKey.trim())
+              if (execRes.executed || execRes.intent.state === 'confirmed') {
+                return { ok: true }
+              }
+              return {
+                ok: false,
+                retryable: execRes.intent.state === 'draft' || execRes.remainingMs !== undefined,
+                error: execRes.reason ?? execRes.intent.state ?? 'outbound_not_dispatched',
+              }
+            }
+            if (item.payload.draftInput && typeof item.payload.draftInput === 'object') {
+              await outboundGate.createDraftAsync(item.payload.draftInput as Parameters<OutboundGate['createDraftAsync']>[0])
+              return { ok: true }
+            }
+            return { ok: false, retryable: false, error: 'invalid_outbound_intent_payload' }
+          }
+          if (item.payload.__sessionAlert === true && item.payload.alert && typeof item.payload.alert === 'object') {
+            if (!refs.api || typeof refs.api.sessionAlert !== 'function') {
+              return { ok: false, retryable: true, error: 'local_delivery_sink_unavailable' }
+            }
+            const alert = item.payload.alert as { kind: 'waiting' | 'deadline'; id: string; at: number; sessionId?: string }
+            const alertRes = refs.api.sessionAlert(ownerForKnowledge, alert) as unknown
+            // B4 (#14/#7): Require explicit confirmation (truthy boolean / { ok: true } / delivered > 0), never void/undefined!
+            let confirmed = alertRes === true
+              || (alertRes !== null && typeof alertRes === 'object'
+                && ((alertRes as { ok?: unknown }).ok === true || Number((alertRes as { delivered?: unknown }).delivered ?? 0) > 0))
+            if (!confirmed && config?.onProactiveDecision) {
+              const decRes = config.onProactiveDecision({
+                action: 'notify_now',
+                level: 2,
+                burstCount: 1,
+                mergedRefs: [item.deliveryIdempotencyKey],
+                reason: `outbox:session_alert:${alert.kind}`,
+              }, { kind: 'candidate', ref: item.deliveryIdempotencyKey, title: `Session ${alert.kind} alert`, tier: 'L1', alert: alert.kind }) as unknown
+              if (decRes !== false) confirmed = true
+            }
+            if (!confirmed) return { ok: false, retryable: true, error: 'session_alert_unconfirmed' }
+            refs.api.inboxEvents.changed(ownerForKnowledge)
+          } else {
+            // B4 (#14/#7): Check actual return values before marking dispatched!
+            let confirmed = false
+            if (config?.onProactiveDecision) {
+              const title = typeof item.payload.instructions === 'string' && item.payload.instructions.trim()
+                ? item.payload.instructions.trim().slice(0, 140)
+                : `Scheduled ${item.kind}`
+              const decRes = config.onProactiveDecision({
+                action: 'notify_now',
+                level: 2,
+                burstCount: 1,
+                mergedRefs: [item.deliveryIdempotencyKey],
+                reason: `outbox:${item.kind}`,
+              }, { kind: 'candidate', ref: item.deliveryIdempotencyKey, title, tier: 'L1' }) as unknown
+              if (decRes !== false) confirmed = true
+            }
+            if (refs.api) {
+              const pubRes = refs.api.publishCustom('outbox.scheduled_delivered', item) as unknown
+              if (pubRes === true || (pubRes !== null && typeof pubRes === 'object'
+                && ((pubRes as { ok?: unknown }).ok === true || Number((pubRes as { delivered?: unknown }).delivered ?? 0) > 0))) {
+                confirmed = true
+              }
+              refs.api.inboxEvents.changed(ownerForKnowledge)
+            }
+            if (!confirmed) {
+              return { ok: false, retryable: true, error: 'local_delivery_sink_unconfirmed' }
+            }
+          }
+          decisionLog.append({
+            owner: ownerForKnowledge,
+            kind: 'interrupt',
+            occurredAtMs: options.clock.now().getTime(),
+            sessionId: item.recipientKey,
+            note: `outbox:${item.kind}:${item.entryId}`,
+          })
+          return { ok: true }
+        }, nowMs).catch(err => config?.onError?.(err))
         lastCardScan = nowMs
         await checkins(tickNow, onTrigger)
         const ambientResults = await ambientEngagement.flushReadyRooms(ownerForKnowledge, { nowMs: tickNow })
@@ -317,9 +496,9 @@ export function startEngineBackgroundTimers(params: {
         if (outboundGate) void refs.chats?.followUp(ownerForKnowledge).catch(err => config?.onError?.(err))
         if (mNow - lastPruneAt >= 3_600_000) {
           lastPruneAt = mNow
-          runRetentionPrune(store.rawDb, {
-            nowMs: mNow,
+          runFullRetentionPass(store.rawDb, ownerForKnowledge, mNow, {
             vacuum: false,
+            walCheckpoint: true,
           })
         }
         store.preferences.rebuildIfStale(ownerForKnowledge, 3_600_000, mNow)

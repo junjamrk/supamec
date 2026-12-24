@@ -1,4 +1,45 @@
 import type { SourceHooks } from './source-hooks.ts'
+import type { InboxSourceRuntime } from './inbox-runtime.ts'
+import type { UnifiedInbox } from './unified-inbox.ts'
+import {
+  attachConnectorStateStore,
+  authorizationFailed,
+  configureConnectorConsentWindow,
+  consumeSourceHistoryBudget,
+  duplicateOfficialIdsForBatch,
+  enqueueRunnerChangeToInbox,
+  ensureBuiltinConnectorDeclaration,
+  extractConnectorMeta,
+  hasReadingArchiveInit,
+  INITIAL_HISTORY_CAP_GAP_REASON,
+  isCursorExpiredError,
+  isHookBusInstance,
+  markReadingArchiveInit,
+  markSourceHistoryCompleted,
+  notifyConnectorBackfillOutcome,
+  persistCursorV2,
+  pollBackoffMs,
+  recordSourceHistoryBaseline,
+  repairableGapWindowsBefore,
+  resolveDeclaredHistoryBounds,
+  type InitialSyncMode,
+  type OnArchivedChange,
+  type ResolvedHistoryBounds,
+  type SourceRunnerConfig,
+  type SourceRunnerOptions,
+  type SourceSyncDescriptorOverrides,
+} from './source-runner-helpers.ts'
+export { authorizationFailed, pollBackoffMs } from './source-runner-helpers.ts'
+export type {
+  InitialSyncMode,
+  OnArchivedChange,
+  PlatformDedupeHook,
+  PreIngestReconciliationResult,
+  SourceRunnerConfig,
+  SourceRunnerOptions,
+  SourceSyncDescriptorOverrides,
+  StreamAliasMap,
+} from './source-runner-helpers.ts'
 import { ConnectorSetupError } from './manifest.ts'
 import type { SensorBus } from './sensor-bus.ts'
 import type { DatabaseSync } from 'node:sqlite'
@@ -9,77 +50,12 @@ import type { Clock, Gap, Link, UserSessionConnector } from '../ports.ts'
 import { WatchCursorExpired, unverifiedLocalGap } from '../ports.ts'
 import { connectorStatus } from '../api/schemas.ts'
 import type { ApiEvent } from '../api/schemas.ts'
-import { changeSchema, parseRef } from '../domain.ts'
+import { changeSchema } from '../domain.ts'
 import type { Change, Conversation, Ref } from '../domain.ts'
 import type { Store } from '../storage/store.ts'
 
-export type StreamAliasMap = ReadonlyMap<Ref, Ref>
-export type InitialSyncMode = 'baseline_only' | 'backfill'
-
-export interface SourceSyncDescriptorOverrides {
-  readonly initialSyncMode?: InitialSyncMode
-  readonly descriptor?: { readonly initialSyncMode?: InitialSyncMode }
-  readonly options?: { readonly initialSyncMode?: InitialSyncMode }
-}
-
-export interface SourceRunnerOptions {
-  initialSyncMode?: InitialSyncMode
-  mailbox?: EventMailboxStore
-  owner?: string
-  accountId?: string
-  expectedGrant?: Awaited<ReturnType<UserSessionConnector['me']>>
-  sensorBus?: SensorBus
-  hookBus?: HookBus
-}
-
-export interface SourceRunnerConfig extends SourceRunnerOptions {
-  name: string
-  connector: UserSessionConnector & SourceSyncDescriptorOverrides
-  clock: Clock
-  store: Store
-  publish: (event: ApiEvent) => void
-  onArchived?: OnArchivedChange
-  onRegistered?: (source: string, member: Ref, stream: Ref, version: string) => void
-  privateEvents?: {
-    withdrawn: (source: string, member: Ref, stream: Ref, version: string, target: Ref, event: Ref, live: boolean) => void
-    ready: (source: string, member: Ref, version: string) => void
-  }
-}
-
-function isHookBusInstance(value: unknown): value is HookBus {
-  return Boolean(
-    value
-    && typeof value === 'object'
-    && typeof (value as HookBus).emit === 'function'
-    && typeof (value as HookBus).register === 'function',
-  )
-}
-
-export interface PreIngestReconciliationResult {
-  toIngest: Array<{ change: Change; canonicalStream: Ref }>
-  skippedDuplicates: Array<{ officialId: Ref }>
-  reconciliation?: unknown
-}
-
-export interface PlatformDedupeHook {
-  resolveOfficialCandidate?(row: Change, canonicalStream: Ref): { officialStream: Ref; item: Change } | null
-  isNativeMessage?(row: Change): boolean
-  reconcile(nativeChanges: readonly Change[], incomingChanges: readonly Change[], confirmedAliases: StreamAliasMap, options?: { toleranceMs?: number }): PreIngestReconciliationResult
-}
-
 const overlapMs = 60_000
 const pollMs = 5_000
-const defaultPollModeIntervalMs = 60_000
-
-export function pollBackoffMs(interval: number | undefined, failures: number) {
-  const base = interval !== undefined && Number.isFinite(interval) && interval >= 1
-    ? Math.floor(interval) : defaultPollModeIntervalMs
-  return Math.min(base * 2 ** Math.min(failures, 5), Math.max(base * 8, 5 * 60_000))
-}
-
-export function authorizationFailed(error: unknown) {
-  return error instanceof ConnectorSetupError && (error.status === 401 || error.status === 403)
-}
 
 interface Session {
   abort: AbortController
@@ -88,7 +64,6 @@ interface Session {
   buffer?: Change[]
   done?: Promise<void>
 }
-export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number, grantVersion: string, live: boolean) => void
 
 export class SourceRunner {
   readonly name: string
@@ -101,6 +76,11 @@ export class SourceRunner {
   private pollWatermark = Number.POSITIVE_INFINITY
   private configuredInitialSyncMode?: InitialSyncMode
   private mailbox?: EventMailboxStore
+  private unifiedInbox?: UnifiedInbox
+  private inboxRuntime?: InboxSourceRuntime
+  private canonicalSourceId?: string
+  private trustedSource?: boolean
+  private localOnlySource?: boolean
   private configuredOwner?: string
   private accountId = 'default'
   private expectedGrant?: SourceRunnerOptions['expectedGrant']
@@ -176,6 +156,14 @@ export class SourceRunner {
     if (opts.hookBus !== undefined) this.hookBus = opts.hookBus
     if (opts.initialSyncMode !== undefined) this.configuredInitialSyncMode = opts.initialSyncMode
     if (opts.mailbox !== undefined) this.mailbox = opts.mailbox
+    if (opts.inboxRuntime !== undefined) {
+      this.inboxRuntime = opts.inboxRuntime
+      this.unifiedInbox ??= opts.inboxRuntime.inbox
+    }
+    if (opts.unifiedInbox !== undefined) this.unifiedInbox = opts.unifiedInbox
+    if (opts.canonicalSourceId !== undefined) this.canonicalSourceId = opts.canonicalSourceId
+    if (opts.trustedSource !== undefined) this.trustedSource = opts.trustedSource
+    if (opts.localOnlySource !== undefined) this.localOnlySource = opts.localOnlySource
     if (opts.owner !== undefined) this.configuredOwner = opts.owner
     if (opts.accountId !== undefined) this.accountId = opts.accountId.trim() || 'default'
     if (opts.expectedGrant) this.expectedGrant = opts.expectedGrant
@@ -196,17 +184,7 @@ export class SourceRunner {
     if (explicit) return explicit
     return this.sessionOwner ?? 'default'
   }
-  private isCursorExpiredError(error: unknown): boolean {
-    if (error instanceof WatchCursorExpired) return true
-    if (!error || typeof error !== 'object') return false
-    const rec = error as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown }
-    if (rec.status === 410 || rec.statusCode === 410 || rec.code === 410 || rec.code === '410') return true
-    if (typeof rec.message === 'string') {
-      const lower = rec.message.toLowerCase()
-      if (lower.includes('410') || lower.includes('cursor expired') || lower.includes('cursor_expired')) return true
-    }
-    return false
-  }
+  private isCursorExpiredError(error: unknown): boolean { return isCursorExpiredError(error) }
   private isAlreadyHandledInMailbox(logicalEventKey: string): boolean {
     if (!this.mailbox) return false
     const owner = this.effectiveOwner()
@@ -222,12 +200,7 @@ export class SourceRunner {
     this.hookBus = hookBus
   }
   private persistCursorV2(streamKey: Ref, cursor: { watermark: string, cursor?: string }, updatedAtMs: number) {
-    const db = this.store.rawDb
-    if (!db) return
-    const hasTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_cursors_v2'").get())
-    if (!hasTable) return
-    db.prepare('INSERT OR REPLACE INTO sync_cursors_v2(connector_id, stream_key, cursor_json, updated_at) VALUES (?, ?, ?, ?)')
-      .run(this.cursorSource, streamKey, JSON.stringify(cursor), updatedAtMs)
+    persistCursorV2(this.store.rawDb, this.cursorSource, streamKey, cursor, updatedAtMs)
   }
   private emitIngestedHook(change: Change, receivedAtMs: number) {
     if (!this.hookBus) return
@@ -268,6 +241,14 @@ export class SourceRunner {
     }
     if (shouldWake && firstReceipt && owner && this.grantVersion) {
       this.onArchived?.(this.name, owner, { ...row, stream: canonical }, Date.parse(at), this.grantVersion, live)
+    }
+    if (this.unifiedInbox && shouldWake && owner) {
+      enqueueRunnerChangeToInbox({
+        db: this.store.rawDb, inbox: this.unifiedInbox, inboxRuntime: this.inboxRuntime,
+        owner: this.effectiveOwner(), sourceId: this.name, connector: this.connector,
+        canonicalRow: { ...row, stream: canonical }, ownerRef: owner,
+        trusted: this.trustedSource, localOnly: this.localOnlySource, live, receivedAtMs: Date.parse(at),
+      })
     }
     const target = withdrawal(row, this.store.context.sourceHooks)
     if (shouldWake && owner && this.grantVersion && target) {
@@ -354,47 +335,7 @@ export class SourceRunner {
     row.conversationKind = kind
   }
   private duplicateOfficialIdsForBatch(rows: readonly Change[], mapped: readonly Ref[]): Set<Ref> {
-    const duplicates = new Set<Ref>()
-    const groups = new Map<string, { platform: string; officialStream: Ref; canonicalStream: Ref; items: Change[]; maxMs: number }>()
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i]!
-      const canonicalStream = mapped[i]!
-      let platform = ''
-      try { platform = parseRef(row.id).platform } catch { continue }
-      const hook = this.store.context.sourceHooks.dedupe.get(platform)
-      if (!hook) continue
-      let officialStream: Ref | null = null
-      let itemForReconcile = row
-      if (row.stream !== canonicalStream) {
-        officialStream = row.stream
-      } else if (hook.resolveOfficialCandidate) {
-        const candidate = hook.resolveOfficialCandidate(row, canonicalStream)
-        if (candidate) {
-          officialStream = candidate.officialStream
-          itemForReconcile = candidate.item
-        }
-      }
-      if (!officialStream) continue
-      const key = `${platform}\0${officialStream}\0${canonicalStream}`
-      const ms = Date.parse(row.occurredAt)
-      const group = groups.get(key)
-      if (group) {
-        group.items.push(itemForReconcile)
-        if (Number.isFinite(ms) && ms > group.maxMs) group.maxMs = ms
-      } else {
-        groups.set(key, { platform, officialStream, canonicalStream, items: [itemForReconcile], maxMs: Number.isFinite(ms) ? ms : this.clock.now().getTime() })
-      }
-    }
-    for (const group of groups.values()) {
-      const hook = this.store.context.sourceHooks.dedupe.get(group.platform)
-      if (!hook) continue
-      const existingNative = this.store.messages(group.canonicalStream, Math.max(50, group.items.length * 4), { time: new Date(group.maxMs + 2_000).toISOString(), id: '\uffff' })
-        .items.filter(m => hook.isNativeMessage ? hook.isNativeMessage(m) : true)
-      if (!existingNative.length) continue
-      const result = hook.reconcile(existingNative, group.items, new Map([[group.officialStream, group.canonicalStream]]))
-      for (const match of result.skippedDuplicates) duplicates.add(match.officialId)
-    }
-    return duplicates
+    return duplicateOfficialIdsForBatch(this.store, this.clock.now().getTime(), rows, mapped)
   }
   private async live(row: Change) {
     const stream = await this.register(row.stream)
@@ -460,17 +401,77 @@ export class SourceRunner {
   private get archiveAll() {
     return !!this.expectedGrant || !!(this.onArchived && this.store.context.services.readingLane)
   }
+  private resolveHistoryBounds(): ResolvedHistoryBounds {
+    const canonicalId = this.canonicalSourceId ?? extractConnectorMeta(this.connector, this.name).sourceId
+    return resolveDeclaredHistoryBounds(this.store.rawDb, this.effectiveOwner(), this.name, canonicalId)
+  }
   private async backfill(canonical: Ref, until: string, baselineOnly = false) {
     const saved = this.store.checkpoint(this.cursorSource, canonical)
-    // An old forward checkpoint alone does not prove that history before the old cutoff was scanned.
+    const bounds = this.resolveHistoryBounds()
+    const untilMs = Date.parse(until)
     const archive = this.archiveAll && this.sessionOwner && this.grantVersion
-      ? [this.effectiveOwner(), this.name, this.sessionOwner, this.grantVersion, canonical] : undefined
-    const extend = archive && !this.store.rawDb.prepare(`SELECT 1 FROM reading_archives
-      WHERE owner=? AND source=? AND member=? AND version=? AND stream=?`).get(...archive)
-    const first = archive || this.connector.initialHistoryMs === undefined ? 0 : Date.parse(until) - this.connector.initialHistoryMs
+      ? [this.effectiveOwner(), this.name, this.sessionOwner, this.grantVersion, canonical] as const : undefined
+    const hasArchiveInit = hasReadingArchiveInit(this.store.rawDb, archive)
+    const markArchiveInit = () => {
+      if (archive && !hasArchiveInit && !this.stopped) markReadingArchiveInit(this.store.rawDb, archive, this.clock.now().getTime())
+    }
+    if (bounds.skipBackfill) {
+      // B6 (#1/#8): Never mark reading_archives completed while declined/pending so later owner approval can still backfill!
+      if (!saved) {
+        if (bounds.baselineAtMs == null || bounds.baselineAtMs >= untilMs) {
+          this.store.transaction(() => {
+            this.store.finishPage(this.cursorSource, canonical, [], until, undefined, until, until)
+            recordSourceHistoryBaseline(this.store.rawDb, this.effectiveOwner(), bounds.resolvedSourceId, untilMs, this.grantVersion, untilMs)
+          })
+          return []
+        }
+        // Newly discovered stream created AFTER baseline was established (#8): scan strictly from live baseline!
+        const newStreamFrom = new Date(bounds.baselineAtMs).toISOString()
+        const { history } = await this.connector.probe(canonical)
+        if (history === 'none') { await this.verifySession(); return [] }
+        await this.scan(canonical, newStreamFrom, until, { watermark: newStreamFrom, cursor: undefined }, baselineOnly)
+        return []
+      }
+      const { history } = await this.connector.probe(canonical)
+      if (history === 'none') { await this.verifySession(); return [] }
+      const liveFrom = new Date(Math.max(bounds.baselineAtMs ?? 0, Date.parse(saved.source_updated_at))).toISOString()
+      await this.scan(canonical, liveFrom, until, { watermark: saved.source_updated_at, cursor: saved.cursor ?? undefined }, baselineOnly)
+      return []
+    }
+    const extend = Boolean(archive && !hasArchiveInit)
+    const isApprovedInitial = bounds.status === 'approved'
+    const isCompletedNewLive = bounds.status === 'completed' && !saved
+    const isInitialBackfill = !isCompletedNewLive && (isApprovedInitial || !saved || (extend && bounds.status !== 'completed'))
+    const lookbackMs = bounds.maxLookbackMs ?? this.connector.initialHistoryMs
+    const first = lookbackMs !== undefined ? untilMs - lookbackMs : 0
     const initialFrom = new Date(Math.max(0, first)).toISOString()
-    const from = saved && !extend
-      ? new Date(Math.max(0, Date.parse(saved.source_updated_at) - overlapMs)).toISOString() : initialFrom
+    if (isInitialBackfill && isApprovedInitial && bounds.remainingItems === 0) {
+      // Cross-stream history budget exhausted (#2/#8): still scan live window >= baselineAtMs when present!
+      if (bounds.baselineAtMs != null && bounds.baselineAtMs < untilMs) {
+        const baselineIso = new Date(bounds.baselineAtMs).toISOString()
+        const { history } = await this.connector.probe(canonical)
+        if (history !== 'none') {
+          if (initialFrom < baselineIso) {
+            this.store.transaction(() => this.store.gap(this.cursorSource, canonical, { from: initialFrom, to: baselineIso, reason: INITIAL_HISTORY_CAP_GAP_REASON }, until))
+          }
+          await this.scan(canonical, baselineIso, until, { watermark: saved?.source_updated_at ?? baselineIso, cursor: saved?.cursor ?? undefined }, baselineOnly)
+          markArchiveInit()
+          return []
+        }
+      }
+      this.store.transaction(() => this.store.finishPage(this.cursorSource, canonical,
+        [{ from: initialFrom, to: until, reason: INITIAL_HISTORY_CAP_GAP_REASON }], until, undefined, until, undefined))
+      markArchiveInit()
+      return []
+    }
+    const minIncrementalMs = bounds.baselineAtMs ?? 0
+    const from = isCompletedNewLive
+      ? new Date(minIncrementalMs > 0 ? minIncrementalMs : Math.max(0, first)).toISOString()
+      : (isInitialBackfill ? initialFrom : new Date(Math.max(minIncrementalMs, Date.parse(saved!.source_updated_at) - overlapMs)).toISOString())
+    const scanMaxItems = isInitialBackfill ? (bounds.remainingItems ?? bounds.maxItems) : undefined
+    const budgetTracking = isInitialBackfill && bounds.declaredRowExists && scanMaxItems !== undefined
+      ? { resolvedSourceId: bounds.resolvedSourceId, fallbackMaxItems: bounds.maxItems ?? scanMaxItems }
+      : undefined
     const { history } = await this.connector.probe(canonical)
     if (history === 'none') {
       await this.verifySession()
@@ -479,20 +480,17 @@ export class SourceRunner {
       return []
     }
     try {
-      await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined }, baselineOnly)
+      await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined }, baselineOnly, scanMaxItems, budgetTracking)
     } catch (error) {
       if (this.stopped || !this.isCursorExpiredError(error)) throw error
-      await this.scan(canonical, initialFrom, until, { watermark: initialFrom, cursor: undefined }, baselineOnly)
+      await this.scan(canonical, initialFrom, until, { watermark: initialFrom, cursor: undefined }, baselineOnly, scanMaxItems, budgetTracking)
     }
-    if (archive && extend && !this.stopped) {
-      this.store.rawDb.prepare(`INSERT OR IGNORE INTO reading_archives
-        (owner,source,member,version,stream,scanned_at) VALUES(?,?,?,?,?,?)`).run(...archive, this.clock.now().getTime())
-    }
-    return this.store.gapWindowsBefore(this.cursorSource, canonical, from)
+    markArchiveInit()
+    return repairableGapWindowsBefore(this.store.gaps(this.cursorSource), canonical, from)
   }
-  private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }, baselineOnly = false) {
+  private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }, baselineOnly = false, maxItems?: number, budgetTracking?: { resolvedSourceId: string; fallbackMaxItems: number }) {
     const reported = new Map<string, Gap>()
-    let page: string | undefined, cursor = forward?.cursor
+    let page: string | undefined, cursor = forward?.cursor, scannedItems = 0
     const pages = new Set<string>()
     do {
       const result = await this.connector.backfill(canonical, from, until, page)
@@ -501,7 +499,17 @@ export class SourceRunner {
         pages.add(result.next)
       }
       for (const gap of result.gaps) reported.set(JSON.stringify([gap.from, gap.to, gap.reason]), gap)
-      const rows = result.items.map(row => this.parseChange(row))
+      const remaining = maxItems !== undefined ? Math.max(0, maxItems - scannedItems) : result.items.length
+      const sliced = maxItems !== undefined ? result.items.slice(0, remaining) : result.items
+      const discarded = maxItems !== undefined && sliced.length < result.items.length ? result.items.slice(sliced.length) : []
+      const truncatedInPage = discarded.length > 0
+      const rows = sliced.map(row => this.parseChange(row))
+      scannedItems += rows.length
+      const hitItemCap = maxItems !== undefined && scannedItems >= maxItems && (truncatedInPage || Boolean(result.next))
+      if (hitItemCap) {
+        const capGap: Gap = { from, to: until, reason: INITIAL_HISTORY_CAP_GAP_REASON }
+        reported.set(JSON.stringify([capGap.from, capGap.to, capGap.reason]), capGap)
+      }
       const mapped: Ref[] = []
       for (const row of rows) {
         const canonical = await this.register(row.stream)
@@ -547,17 +555,23 @@ export class SourceRunner {
         if (baselineOnly && this.mailbox && baselineEntries.length > 0) {
           this.mailbox.recordBaselineBatch(baselineEntries, receivedAtMs)
         }
-        const gaps = result.next ? result.gaps : [...reported.values()]
-        const completedFrom = result.next ? undefined : from
+        const hasMorePages = Boolean(result.next) && !hitItemCap
+        const gaps = hasMorePages ? result.gaps : [...reported.values()]
+        const completedFrom = hasMorePages || hitItemCap ? undefined : from
         if (forward) {
           // Until the last page succeeds only the previous window is known complete.
-          const nextWatermark = result.next ? forward.watermark : until
+          const nextWatermark = hasMorePages ? forward.watermark : until
           this.store.finishPage(this.cursorSource, canonical, gaps, nextWatermark, cursor, at, completedFrom)
           this.persistCursorV2(canonical, { watermark: nextWatermark, ...(cursor !== undefined ? { cursor } : {}) }, receivedAtMs)
         } else {
           // A historical row's opaque cursor cannot supersede the forward checkpoint.
           this.store.recordPageGaps(this.cursorSource, canonical, gaps, until, at, completedFrom)
         }
+        if (budgetTracking && rows.length > 0) {
+          consumeSourceHistoryBudget(this.store.rawDb, this.effectiveOwner(), budgetTracking.resolvedSourceId, rows.length, budgetTracking.fallbackMaxItems, receivedAtMs)
+        }
+        // F7 (#5/#16): Persist connector item state atomically INSIDE the checkpoint SQLite transaction!
+        notifyConnectorBackfillOutcome(this.connector, rows.map(r => r.id), discarded.map(r => r.id))
         return events
       })
       for (const data of added) {
@@ -565,15 +579,15 @@ export class SourceRunner {
         this.publish({ type: 'change.ingested', data })
         this.emitIngestedHook(data, receivedAtMs)
       }
-      page = result.next
+      page = hitItemCap ? undefined : result.next
     } while (page && !this.stopped)
   }
-  private async collectStreams(until: string): Promise<Set<Ref>> {
+  private async collectStreams(until: string, allowAllHistory = this.archiveAll): Promise<Set<Ref>> {
     const streams = new Set<Ref>()
     const pages = new Set<string>()
     let page: string | undefined
     do {
-      const result = await this.connector.streams(page, this.archiveAll)
+      const result = await this.connector.streams(page, allowAllHistory)
       if (result.next) {
         if (pages.has(result.next)) throw new Error('Source list pagination did not advance')
         pages.add(result.next)
@@ -631,8 +645,21 @@ export class SourceRunner {
     this.aliases.clear()
     this.audience.clear()
     this.people.clear()
+    if (this.connector.projectPerception) {
+      ensureBuiltinConnectorDeclaration({
+        db: this.store.rawDb, owner: this.effectiveOwner(), runnerName: this.name, connector: this.connector,
+        registry: this.inboxRuntime?.registry, trusted: this.trustedSource, localOnly: this.localOnlySource,
+        nowMs: Date.parse(until),
+      })
+    }
+    const connectBounds = this.resolveHistoryBounds()
+    attachConnectorStateStore(this.connector, this.store.rawDb, this.effectiveOwner(), connectBounds.resolvedSourceId)
+    configureConnectorConsentWindow(this.connector, connectBounds, Date.parse(until))
+    if (connectBounds.skipBackfill && connectBounds.baselineAtMs == null) {
+      recordSourceHistoryBaseline(this.store.rawDb, this.effectiveOwner(), connectBounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
+    }
     await this.registerPerson(this.sessionOwner)
-    const streams = await this.collectStreams(until)
+    const streams = await this.collectStreams(until, (this.archiveAll || connectBounds.status === 'approved') && !connectBounds.skipBackfill)
     const repairs: { stream: Ref, from: string, to: string, baselineOnly: boolean }[] = []
     for (const stream of streams) {
       if (this.stopped) return
@@ -640,6 +667,9 @@ export class SourceRunner {
       const baselineOnly = !this.initialSyncCompleted && this.initialSyncMode === 'baseline_only' && !hadPriorCheckpoint
       const olderGaps = await this.backfill(stream, until, baselineOnly)
       for (const gap of olderGaps) repairs.push({ stream, ...gap, baselineOnly })
+    }
+    if (connectBounds.status === 'approved' && !this.stopped) {
+      markSourceHistoryCompleted(this.store.rawDb, this.effectiveOwner(), connectBounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
     }
     // Refresh every forward checkpoint before retrying older holes on their respective streams.
     for (const gap of repairs) {
@@ -672,12 +702,17 @@ export class SourceRunner {
   private async pollSync() {
     if (!this.isPollMode || !this.session || this.session.catchingUp || this.stopped) return
     const until = this.clock.now().toISOString()
-    const streams = await this.collectStreams(until)
+    const pollBounds = this.resolveHistoryBounds()
+    configureConnectorConsentWindow(this.connector, pollBounds, Date.parse(until))
+    const streams = await this.collectStreams(until, (this.archiveAll || pollBounds.status === 'approved') && !pollBounds.skipBackfill)
     const repairs: { stream: Ref, from: string, to: string }[] = []
     for (const stream of streams) {
       if (this.stopped) return
       const olderGaps = await this.backfill(stream, until)
       for (const gap of olderGaps) repairs.push({ stream, ...gap })
+    }
+    if (pollBounds.status === 'approved' && !this.stopped) {
+      markSourceHistoryCompleted(this.store.rawDb, this.effectiveOwner(), pollBounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
     }
     for (const gap of repairs) {
       if (this.stopped) return
@@ -694,7 +729,7 @@ export class SourceRunner {
     this.repairAfter = now + 60_000
     const before = new Date(now + 1).toISOString()
     const windows = [...new Set(this.aliases.values())].flatMap(stream =>
-      this.store.gapWindowsBefore(this.cursorSource,stream,before).map(window => ({stream,...window})))
+      repairableGapWindowsBefore(this.store.gaps(this.cursorSource), stream, before).map(window => ({ stream, ...window })))
     if (!windows.length) return
     const window = windows[this.repairIndex++ % windows.length]!
     if ((await this.connector.probe(window.stream)).history === 'none') return

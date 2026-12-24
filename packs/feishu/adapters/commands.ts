@@ -12,7 +12,7 @@ import {
   type Runner,
   validCursor,
 } from '../../../core/sdk/index.ts'
-import { approvalCode, chatID, exactHistoryParams, pageToken, profileName } from './lark-read-fields.ts'
+import { approvalCode, chatID, chatMembersParams, exactHistoryParams, pageToken, profileName } from './lark-read-fields.ts'
 
 export { isoPattern, positiveIdPattern, repoPattern, validCursor }
 export type { Command, Operands, Result, Runner }
@@ -38,6 +38,8 @@ const grammars = {
   larkHistory: history + asUser,
   larkHistoryPage: history + ' <pageOption>' + asUser,
   larkExactHistory: 'lark-cli <profileOption> api GET /open-apis/im/v1/messages --as user --params <historyParams> --format json',
+  larkChatMembers: 'lark-cli <profileOption> api GET <chatMembersPath> --as user --format json',
+  larkChatMembersPage: 'lark-cli <profileOption> api GET <chatMembersPath> --as user --params <chatMembersParams> --format json',
 } as const
 
 export type FeishuOperation = keyof typeof grammars
@@ -59,6 +61,8 @@ const checkedFields: Record<string, (v: string) => boolean> = {
   '<approvalCode>': v => approvalCode.safeParse(v).success,
   '<chatSize>': v => /^(?:[1-9]|[1-4]\d|50)$/u.test(v),
   '<historyParams>': exactHistoryParams,
+  '<chatMembersPath>': v => /^\/open-apis\/im\/v1\/chats\/oc_[A-Za-z0-9_-]{1,180}\/members$/u.test(v),
+  '<chatMembersParams>': chatMembersParams,
 }
 
 const helpers = createCommandGrammarHelpers<FeishuOperation>({

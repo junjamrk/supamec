@@ -23,6 +23,26 @@ export const retryableWaits = ['provider_error', 'deadline', 'invalid_response']
 /** 同一段窗口最多送四次：整段一次，之后每次对半拆。再失败就放弃，不能把这个群的简报一直卡住。 */
 const digestRetries = 4
 
+/**
+ * Shared SQLite predicate matching any `reading_items` row with pending `judge`, `digest`, `graph`,
+ * or `deep` stage work (matching `ReadingWork.next()` eligibility so B8 retention never deletes
+ * unresolved direct/owner-required deep work or pending digest/graph items — #11).
+ */
+export function pendingReadingWorkSqlClause(alias: string, hasFindingsTable: boolean): string {
+  const taskExists = hasFindingsTable
+    ? `EXISTS (SELECT 1 FROM reading_findings f WHERE f.scope = ${alias}.scope AND f.version = ${alias}.version AND f.event = ${alias}.event AND f.kind IN ('task','commitment'))`
+    : '0'
+  const findingExists = hasFindingsTable
+    ? `EXISTS (SELECT 1 FROM reading_findings f WHERE f.scope = ${alias}.scope AND f.version = ${alias}.version AND f.event = ${alias}.event AND f.kind <> 'unread')`
+    : '0'
+  return `(
+    (${alias}.next_digest IS NOT NULL AND ${alias}.digest_at IS NULL)
+    OR (${alias}.judged_at IS NULL AND ${alias}.digest_at IS NULL)
+    OR (${alias}.projected_at IS NULL AND (${alias}.judged_at IS NOT NULL OR (${alias}.digest_at IS NOT NULL AND ${findingExists})))
+    OR (${alias}.deep_at IS NULL AND ${alias}.resolved_at IS NULL AND ((${alias}.lane = 'live' AND (${alias}.direct = 1 OR json_extract(${alias}.judgment, '$.needs_owner'))) OR ${taskExists}))
+  )`
+}
+
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
   rules: exclusion.nullable(), wake_reason: z.string().nullable(),
@@ -88,10 +108,17 @@ export class ReadingWork {
   put(l: ChatLane, version: string, event: Ref, revision: string, occurred: string, received: number, live: boolean, direct: boolean,
       reason?: WakeReason, digestAt?: number) {
     const s = l.scope
+    // Fix wake.ts:56 openAt read-all leak (B2): group rooms waking solely for an open matter
+    // are assigned to a single digest window instead of triggering per-message immediate judging.
+    const effectiveDigestAt = digestAt ?? (
+      live && !direct && (reason === 'open' || reason === 'clue')
+        ? this.window({ scope: l.key, version, lane: 'live' }, received, 15 * 60_000)
+        : undefined
+    )
     this.db.prepare(`INSERT OR IGNORE INTO reading_items
       (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane,direct,wake_reason,next_digest)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(s.owner, l.key, version, event, s.connector, s.sessionOwner, s.stream,
-        s.session ?? s.stream, revision, rubricVersion, occurred, received, live ? 'live' : 'history', Number(direct), reason ?? null, digestAt ?? null)
+        s.session ?? s.stream, revision, rubricVersion, occurred, received, live ? 'live' : 'history', Number(direct), reason ?? null, effectiveDigestAt ?? null)
   }
 
   get(key: WorkKey, id: Ref) {
@@ -118,22 +145,33 @@ export class ReadingWork {
     }
     const oldest = 'received,occurred,event'
     take('judge', "lane='live' AND judged_at IS NULL AND (direct=1 OR wake_reason IN ('reply','deadline'))", 0, 1, oldest)
-    take('judge', "lane='live' AND judged_at IS NULL AND direct=0 AND COALESCE(wake_reason,'') NOT IN ('briefing','reply','deadline')", 2, batch.size, oldest, batch.idleMs)
+    take('judge', "lane='live' AND judged_at IS NULL AND direct=0 AND COALESCE(wake_reason,'') NOT IN ('briefing','open','clue','reply','deadline')", 2, batch.size, oldest, batch.idleMs)
     const recent = 'occurred DESC,event DESC'
     take('judge', "lane='history' AND judged_at IS NULL", 12, batch.size, recent)
     for (const past of [false, true]) {
       const prefix = (past ? "lane='history'" : "lane='live'") + ' AND judged_at IS NOT NULL AND '
       const order = past ? recent : oldest
       const priority = past ? 10 : 0
-      take('graph', prefix + `projected_at IS NULL AND (digest_at IS NOT NULL OR json_extract(judgment,'$.needs_owner')
-        OR json_extract(judgment,'$.commitment') OR json_extract(judgment,'$.answered')
-        OR json_extract(judgment,'$.same_matter')='none')`, priority + 3, batch.size, order)
-      if (embedded) continue
       const task = `EXISTS(SELECT 1 FROM reading_findings f WHERE f.scope=reading_items.scope
         AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind IN ('task','commitment'))`
+      const hasFinding = `EXISTS(SELECT 1 FROM reading_findings f WHERE f.scope=reading_items.scope
+        AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind <> 'unread')`
+      const graphClause = past
+        ? `${prefix}projected_at IS NULL AND (digest_at IS NOT NULL OR json_extract(judgment,'$.needs_owner')
+        OR json_extract(judgment,'$.commitment') OR json_extract(judgment,'$.answered')
+        OR json_extract(judgment,'$.same_matter')='none')`
+        : `lane='live' AND projected_at IS NULL AND (
+          (judged_at IS NOT NULL AND (digest_at IS NOT NULL OR json_extract(judgment,'$.needs_owner')
+            OR json_extract(judgment,'$.commitment') OR json_extract(judgment,'$.answered')
+            OR json_extract(judgment,'$.same_matter')='none'))
+          OR (judged_at IS NULL AND digest_at IS NOT NULL AND ${hasFinding})
+        )`
+      take('graph', graphClause, priority + 3, batch.size, order)
+      if (embedded) continue
       const deep = past ? task : `(direct=1 OR json_extract(judgment,'$.needs_owner') OR ${task})`
-      take('deep', prefix + 'deep_at IS NULL AND resolved_at IS NULL AND ' + deep, priority + 1, 1, order)
-      const digest = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR wake_reason='briefing') AND "
+      const deepPrefix = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR (digest_at IS NOT NULL AND " + task + ')) AND '
+      take('deep', deepPrefix + 'deep_at IS NULL AND resolved_at IS NULL AND ' + deep, priority + 1, 1, order)
+      const digest = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR wake_reason IN ('briefing','open','clue')) AND "
       take('digest', digest + 'digest_at IS NULL AND next_digest IS NOT NULL', priority + 4, past ? 120 : -1, 'next_digest,' + order)
     }
     return jobs.sort((a,b) => Number(a.due > now) - Number(b.due > now) || workOrder(a,b))
@@ -145,7 +183,7 @@ export class ReadingWork {
     const pending = (clause: string, bind?: string) => this.db.prepare(`SELECT event,COALESCE(digest_tries,0) tries
         FROM reading_items WHERE scope=? AND version=? AND lane='live'
         AND rules IS NULL AND digest_at IS NULL AND received<=? AND ${clause}
-        AND (wake_reason='briefing' OR judged_at IS NOT NULL)
+        AND (wake_reason IN ('briefing','open','clue') OR judged_at IS NOT NULL)
         ORDER BY received,occurred,event`)
       .all(key.scope, key.version, cut, ...bind === undefined ? [] : [bind])
     const batch = (rows: readonly Record<string, unknown>[]): WorkBatch | undefined => rows.length
@@ -184,6 +222,36 @@ export class ReadingWork {
     return Number(row?.due ?? at + interval)
   }
 
+  /**
+   * When windowed digest (`open` / `clue` / `briefing`) uncovers actionable findings on an item that
+   * skipped per-message judging, synthesize a grounded `Judgment` so downstream `graph` & `deep`
+   * stages process those findings seamlessly without stranding them (B2).
+   */
+  private promoteDigestFindingJudgment(key: WorkKey, event: Ref, at: number, call?: string) {
+    const existing = this.db.prepare(
+      'SELECT judged_at, digest_at FROM reading_items WHERE scope=? AND version=? AND event=? AND rules IS NULL',
+    ).get(key.scope, key.version, event) as { judged_at: number | null; digest_at: number | null } | undefined
+    if (!existing || existing.judged_at !== null || existing.digest_at === null) return
+    const kinds = (this.db.prepare(
+      "SELECT DISTINCT kind FROM reading_findings WHERE scope=? AND version=? AND event=? AND kind <> 'unread'",
+    ).all(key.scope, key.version, event) as Array<{ kind: string }>).map(r => String(r.kind))
+    if (kinds.length === 0) return
+    const hasTask = kinds.includes('task')
+    const hasCommitment = kinds.includes('commitment')
+    const derived: Judgment = {
+      needs_owner: hasTask,
+      worth_knowing: true,
+      commitment: hasCommitment,
+      urgency: hasTask || hasCommitment ? 'normal' : 'low',
+      same_matter: 'none',
+      answered: false,
+      should_speak: false,
+    }
+    this.db.prepare(`UPDATE reading_items SET judgment=?,judge='digest',judged_at=?,judge_call=COALESCE(judge_call,?),
+      projected_at=NULL WHERE scope=? AND version=? AND event=? AND rules IS NULL AND judged_at IS NULL`)
+      .run(JSON.stringify(derived), at, call ?? null, key.scope, key.version, event)
+  }
+
   // A later summary may improve the wording, but the original call discovered the fact.
   finding(key: WorkKey, fact: Finding, at: number, call?: string) {
     this.db.prepare(`INSERT INTO reading_findings(owner,scope,version,event,recorded,kind,summary,quote,target,call)
@@ -193,6 +261,7 @@ export class ReadingWork {
       .run(at, fact.kind, fact.summary, fact.quote, fact.related ?? '', call ?? null, key.scope, key.version, fact.id)
     this.db.prepare('UPDATE reading_items SET projected_at=NULL WHERE scope=? AND version=? AND event=?')
       .run(key.scope, key.version, fact.id)
+    this.promoteDigestFindingJudgment(key, fact.id, at, call)
   }
 
   findings(key: WorkKey, event: Ref) {
@@ -205,6 +274,9 @@ export class ReadingWork {
     const update = this.db.prepare(`UPDATE reading_items SET ${stage}_call=?,${stage}_at=?,${stage}_wait=NULL,
       pending_call=NULL WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
     for (const id of job.ids) update.run(call, at, job.scope, job.version, id)
+    if (stage === 'digest') {
+      for (const id of job.ids) this.promoteDigestFindingJudgment(job, id, at, call)
+    }
   }
 
   resolved(job: WorkBatch, id: Ref, at: number) {

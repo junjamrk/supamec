@@ -140,9 +140,9 @@ export function officeSession({ reader, active, deliver, events }: {
         return result
       } catch { throw new Error('Conversation directory unavailable') }
     },
-    async probe(target): Promise<Probe> {
+    async probe(target, options): Promise<Probe> {
       if (stop.signal.aborted || !active() || !await reader.resolve(target)) return { live: 'none', history: 'none', actions: {} }
-      const probe = await reader.probe(target)
+      const probe = await reader.probe(target, options)
       if (!deliver || stop.signal.aborted || probe.history === 'none' || !(await reader.conversation?.(target))) return probe
       return { ...probe, actions: { send: 'user' } }
     },

@@ -13,6 +13,42 @@ type AgentClient = FeedClient & Pick<Lark, 'send'>
 type Settings = Parameters<typeof loadAccountClient>[0]
 type AgentFactory = (settings: Settings) => AgentClient | Promise<AgentClient>
 
+export const LARK_AGENT_SOURCE_DECLARATION: NonNullable<SourceAdapter['declaration']> = {
+  id: 'feishu.larkagentx',
+  platform: 'feishu',
+  name: 'LarkAgentX',
+  version: '1.0.0',
+  origin: 'builtin',
+  transport: 'builtin_connector',
+  configFields: [
+    { key: 'account', label: 'LarkAgentX account', kind: 'text', required: true, secret: false, defaultValue: 'default', placeholder: 'default' },
+    { key: 'tenant', label: 'Tenant label', kind: 'text', required: false, secret: false, defaultValue: 'local' },
+  ],
+  itemSchema: {
+    idField: 'id',
+    statusField: 'status',
+    refField: 'ref',
+    titleField: 'title',
+    bodyField: 'text',
+    occurredAtField: 'occurredAt',
+  },
+  risk: {
+    level: 'high',
+    readOnly: false,
+    allowedDomains: [],
+    identityMode: 'owner',
+    note: 'Unofficial web protocol. LarkAgentX has no license file. Use may violate service terms and lead to account suspension.',
+  },
+  trusted: true,
+  localOnly: false,
+  sessionProjection: {
+    unit: 'per-stream',
+    surface: 'builtin:conversation',
+    supportsOutboundReply: true,
+    supportedActions: ['send', 'reply'],
+  },
+}
+
 export function createLarkAgentSource(factory?: AgentFactory, local: Partial<Omit<Settings, 'account'>> = {}): SourceAdapter {
   const connectorId = 'feishu-read'
   const settings = (account: string) => ({
@@ -37,6 +73,9 @@ export function createLarkAgentSource(factory?: AgentFactory, local: Partial<Omi
     id: 'feishu.larkagentx', connectorId, platform: 'feishu', name: 'LarkAgentX', identity: 'owner',
     capabilities: { history: true, realtime: true, send: true, media: false },
     risk: { level: 'high', note: 'Unofficial web protocol. LarkAgentX has no license file. Use may violate service terms and lead to account suspension.' },
+    trusted: true,
+    localOnly: false,
+    declaration: LARK_AGENT_SOURCE_DECLARATION,
     setup: login.setup,
     async connect(ctx) {
       if (!ctx.live && !factory) throw new Error('Live LarkAgentX access disabled')

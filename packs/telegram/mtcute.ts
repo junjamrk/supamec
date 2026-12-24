@@ -25,6 +25,7 @@ interface Client {
   getMe(): Promise<{ raw: unknown }>
   notifyLoggedIn(user: unknown): Promise<unknown>
   iterDialogs(params: { archived: 'keep' }): AsyncIterable<{ peer: { raw: unknown } }>
+  iterChatMembers?(peer: number, params?: { limit?: number }): AsyncIterable<{ user: { raw: unknown } }>
   getPeer(peer: number): Promise<{ raw: unknown }>
   getHistory(peer: number, params: { limit: number, offset: { id: number, date: number } }): Promise<unknown[]>
   getMessages(peer: number, ids: number[]): Promise<unknown[]>
@@ -239,6 +240,26 @@ export function connectTelegram(options: Omit<TelegramConnectorOptions, 'api'>):
         if (peer) peers.push(peer)
       }
       return peers
+    }),
+    members: (peer) => run(async (client, sdk) => {
+      if (!client.iterChatMembers) return { members: [], complete: false }
+      const MAX_MEMBERS = 250
+      const result: TelegramPeer[] = []
+      let rawCount = 0
+      for await (const item of client.iterChatMembers(Number(peer), { limit: MAX_MEMBERS + 1 })) {
+        rawCount++
+        if (rawCount > MAX_MEMBERS) {
+          // E5 (#6): Raw member count exceeded safe enumeration cap — fail closed rather than returning partial roster!
+          return { members: [], complete: false }
+        }
+        const parsed = dialog(item?.user?.raw, sdk)
+        if (!parsed || parsed.kind !== 'user') {
+          // E5 (#6): Any unparseable/deleted/non-user member leaves audience completeness unverified — fail closed!
+          return { members: [], complete: false }
+        }
+        result.push(parsed)
+      }
+      return { members: result, complete: true }
     }),
     history: (peer, page) => run(async (client, sdk) => {
       const rows = await client.getHistory(Number(peer), {

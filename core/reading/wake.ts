@@ -35,6 +35,26 @@ type Arrival = {
   own: boolean; direct: boolean; mentions: readonly string[]; account: Ref; author?: Ref; replyToOwner: boolean
 }
 
+function hasOpenMatterForRoom(db: DatabaseSync, owner: string, stream: string, session?: string): boolean {
+  if (db.prepare(`SELECT 1 FROM open_loops WHERE owner=? AND stream=? AND state IN ('pending_me','waiting_other')
+      AND closed_at IS NULL AND superseded_by_id IS NULL AND (conversation_key IS NULL OR conversation_key IN (?,?))
+      LIMIT 1`).get(owner, stream, session ?? stream, stream)) {
+    return true
+  }
+  const hasMatters = Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='matters'").get())
+  if (!hasMatters) return false
+  try {
+    const targetSession = session ?? stream
+    return Boolean(db.prepare(`SELECT 1 FROM matters WHERE owner=? AND status IN ('pending_owner','waiting_other','in_progress')
+      AND (
+        primary_session_id IN (?, ?)
+        OR EXISTS (SELECT 1 FROM json_each(session_ids_json) WHERE value IN (?, ?))
+      ) LIMIT 1`).get(owner, targetSession, stream, targetSession, stream))
+  } catch {
+    return false
+  }
+}
+
 export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'clue' | undefined) {
   if (row.direct) return 'direct'
   if (!row.own && row.mentions.includes(row.account)) return 'mention'
@@ -47,16 +67,35 @@ export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'cl
   const watched = db.prepare('SELECT 1 FROM reading_watches WHERE owner=? AND instr(?,term)>0 LIMIT 1')
   const author = row.author && store.participantName(row.author)
   if (watched.get(row.owner, clean(row.text)) || (author && watched.get(row.owner, clean(author)))) return 'watch'
-  // 「十分钟后到」只是行程。群里要先说出期限，才值得立刻送判。
-  if (/(?:截止|到期|到点|之前|以内|(?:分钟|小时)(?:以?内|前)|午前|点前|[0-9]\s*前|due\b|deadline|within|\bby\b)/iu.test(row.text)) {
-    const { dueAt } = parseGroundedDeadline(row.at, row.text, null, row.timeZone)
-    // 沿用会话判断里两小时内为紧急的定义。
-    if (dueAt && Date.parse(dueAt) >= row.now && Date.parse(dueAt) - row.now <= 2 * 3_600_000) return 'deadline'
-  }
-  if (db.prepare(`SELECT 1 FROM open_loops WHERE owner=? AND stream=? AND state IN ('pending_me','waiting_other')
-      AND closed_at IS NULL AND superseded_by_id IS NULL AND (conversation_key IS NULL OR conversation_key IN (?,?))
-      LIMIT 1`).get(row.owner, row.stream, row.session ?? row.stream, row.stream)) return 'open'
+  // D2: No semantic phrase regexes — ground explicit ISO deadlines via deterministic timestamp validation.
+  const { dueAt } = parseGroundedDeadline(row.at, row.text, null, row.timeZone)
+  if (dueAt && Date.parse(dueAt) >= row.now && Date.parse(dueAt) - row.now <= 2 * 3_600_000) return 'deadline'
+  // Open matters in a group room must be read once per window (never per individual chatter message — B2).
+  if (hasOpenMatterForRoom(db, row.owner, row.stream, row.session)) return 'open'
   return open?.() ?? 'briefing'
 }
 
 export type WakeReason = ReturnType<typeof wakeReason>
+
+/**
+ * Only direct messages, mentions, replies, explicit watches, and imminent deadlines wake the immediate
+ * per-message LLM judge. Group messages waking solely for an open matter (`open` / `clue`) or `briefing`
+ * are coalesced and read once per window — guaranteeing 0 immediate LLM calls on irrelevant group chatter (B2).
+ */
+export function isImmediateWakeReason(reason: WakeReason | null | undefined): boolean {
+  return reason === 'direct' || reason === 'mention' || reason === 'reply' || reason === 'watch' || reason === 'deadline'
+}
+
+export function isWindowedWakeReason(reason: WakeReason | null | undefined): boolean {
+  return reason === 'briefing' || reason === 'open' || reason === 'clue'
+}
+
+export function wakePlan(store: Store, row: Arrival, open?: () => 'open' | 'clue' | undefined): {
+  readonly reason: WakeReason
+  readonly immediate: boolean
+  readonly windowScoped: boolean
+} {
+  const reason = wakeReason(store, row, open)
+  const immediate = isImmediateWakeReason(reason)
+  return { reason, immediate, windowScoped: !immediate }
+}

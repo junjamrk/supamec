@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
 import type { SecretVault } from '../security/vault.ts'
 import type { ConnectorSetup } from './manifest.ts'
@@ -22,6 +23,10 @@ export const sourceDescription = z.object({
   missingDependency: z.string().regex(/^(?:@[a-z0-9_-]+\/)?[a-z0-9_-]+$/u).max(100).optional(),
   // A send-only adapter may service an archive only on the same platform and verified account.
   deliversFor: z.array(key).max(8).optional(),
+  /** F6: Third-party / untrusted sources default to false; built-in owner IM sources may declare true. */
+  trusted: z.boolean().optional(),
+  /** F7: Per-source local-only privacy switch replacing blanket platform hardcoding. */
+  localOnly: z.boolean().optional(),
 }).strict()
 
 export type SourceDescription = z.infer<typeof sourceDescription>
@@ -35,17 +40,18 @@ export interface SourceContext {
 }
 
 export type SourceAdapter = SourceDescription & {
+  readonly declaration?: SourceDeclaration
   readonly setup: ConnectorSetup
   connect(context: SourceContext): UserSessionConnector | Promise<UserSessionConnector>
 }
 
 export function defineSource(adapter: SourceAdapter): SourceAdapter {
-  const { setup, connect, ...data } = adapter
+  const { setup, connect, declaration, ...data } = adapter
   const description = sourceDescription.parse(data)
   if (description.deliversFor?.length && (!description.capabilities.send || description.identity !== 'owner')) {
     throw new Error('Only owner senders can deliver for another archive')
   }
-  return { ...description, setup, connect }
+  return { ...description, ...(declaration ? { declaration } : {}), setup, connect }
 }
 
 export const connectionPhase = z.enum(['available', 'setup', 'connecting', 'connected', 'failed', 'disconnecting'])
