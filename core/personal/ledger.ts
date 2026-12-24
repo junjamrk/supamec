@@ -14,6 +14,7 @@ import { parseRef,type Obligation } from '../domain.ts'
 
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import { UnifiedMatterLedger } from './matters.ts'
+import { recordResponsibility } from './matter-obligations.ts'
 import { isNativeMatterVisible, listVerifiedNativeMatters, loadResolvedMatterStatuses } from './matters-projection.ts'
 import { describe, parsePredicate, propose } from '../rules/predicate.ts'
 import { baselineOnly, RuleLabels, ruleItem, type RuleSubject } from '../rules/facts.ts'
@@ -25,6 +26,14 @@ const open=(state:string)=>state==='pending_me' || state==='waiting_other' || st
 type PrivateObligation=Obligation & {actionVersion?:string,owner:string,project:string,sourceTitle:{zh:string,en:string},
   confidence?:ConfidenceLevel,urgency?:UrgencyLevel,tier?:FunnelTier,freshness?:'FRESH'|'SWR'|'EXPIRED'|'UNVERIFIED',checkedAt?:string|null,
   ignoredBy?:{rule:string,version:number,description:string,reason:'confirmed'|'new_item'}}
+/** The matter ledger decides whether an item is closed. The source row beside it only supplies its text and history. */
+function applyMatterClosure(closures:ReturnType<typeof loadResolvedMatterStatuses>,item:PrivateObligation):PrivateObligation {
+  const closed=closures.get(item.id)
+  if(!closed || item.state==='done' || item.state==='ignored')return item
+  if(closed.status==='ignored')return {...item,state:'ignored'}
+  return {...item,state:'done',resolution:{kind:'manual',ref:item.id},history:[...item.history,
+    {state:'done',occurredAt:new Date(closed.resolvedAtMs).toISOString(),reason:'Unified matter resolved',evidence:item.evidence}]}
+}
 export class PersonalLedger {
   private store:Store
   private caps:Capabilities
@@ -102,18 +111,6 @@ export class PersonalLedger {
     const allObligations:PrivateObligation[]=[]
     let latestCheckedMs=0
     const resolvedMatters = loadResolvedMatterStatuses(this.store.rawDb, owner)
-    const reconcileCachedClosure = (item: PrivateObligation): PrivateObligation => {
-      const closed = resolvedMatters.get(item.id)
-      if (!closed || item.state === 'done' || item.state === 'ignored') return item
-      if (closed.status === 'ignored') return { ...item, state: 'ignored' }
-      return {
-        ...item,
-        state: 'done',
-        resolution: { kind: 'manual', ref: item.id },
-        history: [...item.history, { state: 'done', occurredAt: new Date(closed.resolvedAtMs).toISOString(), reason: 'Unified matter resolved', evidence: item.evidence }],
-      }
-    }
-
     for(const row of this.store.responsibilities.candidates(owner,start)){
       const presented=this.present(owner,row,now)
       if(!presented)continue
@@ -127,7 +124,7 @@ export class PersonalLedger {
         freshness,
         checkedAt:checkedMs?new Date(checkedMs).toISOString():null,
       }
-      const item=reconcileCachedClosure(this.ignore(owner,enriched))
+      const item=applyMatterClosure(resolvedMatters,this.ignore(owner,enriched))
       allObligations.push(item)
       if(item.state==='ignored')ignored.push(item)
       else if(item.state==='snoozed')groups.snoozed.push(item)
@@ -143,7 +140,7 @@ export class PersonalLedger {
           || (row.counterparty?.ref ? muteLookup.senders.has(row.counterparty.ref) : false)
         if(muted)continue
         const enriched:PrivateObligation={...row,freshness:'UNVERIFIED',checkedAt:null}
-        const item=reconcileCachedClosure(this.ignore(owner,enriched))
+        const item=applyMatterClosure(resolvedMatters,this.ignore(owner,enriched))
         if(item.state==='done' && item.history.at(-1)!.occurredAt<start)continue
         allObligations.push(item)
         if(item.state==='ignored')ignored.push(item)
@@ -226,14 +223,29 @@ export class PersonalLedger {
     if(!origin)throw new CorrectionError(404,'Not found')
     const description=describe(parsePredicate(input.predicate),scope.labels.label)
     // Known IDs are re-read inside the transaction: an item recorded after the dry run changes the proof and is never swept in unconfirmed.
-    return this.store.transaction(()=>this.store.personal.rules.activate(owner,{...input,predicate:input.predicate,project:origin.project,description},
-      scope.items(origin.project),now.getTime()))
+    const items=scope.items(origin.project)
+    return this.store.transaction(()=>{
+      const result=this.store.personal.rules.activate(owner,{...input,predicate:input.predicate,project:origin.project,description},items,now.getTime())
+      this.rewriteMatters(owner,items,now)
+      return result
+    })
+  }
+  /** A rule that starts, stops or is removed changes which matters the owner still has. */
+  private rewriteMatters(owner:string,items:readonly {id:string}[],now:Date) {
+    for(const {id} of items){
+      recordResponsibility(this.store.rawDb,this.store.personal,id,now.getTime())
+      this.chats?.rewriteMatter(owner,id)
+    }
   }
   async changeRule(owner:string,id:string,kind:'disable'|'delete',input:{requestId:string,baseVersion:number},clock:()=>Date) {
     const now=clock(), rule=this.store.personal.rules.view(owner,id)
     const items=rule ? (await this.ruleScope(owner,now)).items(rule.project) : []
     const rules=this.store.personal.rules
-    return this.store.transaction(()=>kind==='disable' ? rules.disable(owner,{...input,id},items,now.getTime()) : rules.remove(owner,{...input,id},items,now.getTime()))
+    return this.store.transaction(()=>{
+      const result=kind==='disable' ? rules.disable(owner,{...input,id},items,now.getTime()) : rules.remove(owner,{...input,id},items,now.getTime())
+      this.rewriteMatters(owner,items,now)
+      return result
+    })
   }
   rules(owner:string) { return {items:this.store.personal.rules.list(owner)} }
   async rule(owner:string,id:string,clock:()=>Date) {
@@ -266,6 +278,7 @@ export class PersonalLedger {
       const snoozes=this.store.personal.snoozes
       if(snoozes.apply(owner,row.data,input,now.getTime())) {
         if(enrollment)this.store.replies.save(owner,id,input.requestId,enrollment.binding,enrollment.head)
+        recordResponsibility(this.store.rawDb,this.store.personal,id,now.getTime())
         this.store.personal.obligationChanged(owner,row.project,row.entity,id,input.requestId,now.getTime())
       }
       const result=this.present(owner,row,now)
@@ -324,10 +337,11 @@ export class PersonalLedger {
         else if('kind' in error && error.kind==='not_found')gone.push(row.id)
       }
     }
+    const resolvedMatters = loadResolvedMatterStatuses(this.store.rawDb, owner)
     for(let i=0;i<rows.length;i+=3){
       for(const found of await Promise.all(rows.slice(i,i+3).map(verify))){
         if(!found)continue
-        const item=this.ignore(owner,found)
+        const item=applyMatterClosure(resolvedMatters,this.ignore(owner,found))
         if (id) detail=item
         else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)
@@ -336,25 +350,12 @@ export class PersonalLedger {
         else if(item.state==='pending_me' || item.state==='waiting_other')groups[item.state].push(item)
       }
     }
-    const resolvedMatters = loadResolvedMatterStatuses(this.store.rawDb, owner)
-    const reconcileUnifiedClosure = (item: PrivateObligation): PrivateObligation => {
-      const closed = resolvedMatters.get(item.id)
-      if (!closed || item.state === 'done' || item.state === 'ignored') return item
-      if (closed.status === 'ignored') return { ...item, state: 'ignored' }
-      const atIso = new Date(closed.resolvedAtMs).toISOString()
-      return {
-        ...item,
-        state: 'done',
-        resolution: { kind: 'manual', ref: item.id },
-        history: [...item.history, { state: 'done', occurredAt: atIso, reason: 'Unified matter resolved', evidence: item.evidence }],
-      }
-    }
     if(this.chats) {
       const chat=await this.chats.read(owner,id)
       chatsIncomplete=chat.incomplete
       verificationIncomplete ||= chatsIncomplete
       for(const row of chat.rows){
-        const item=reconcileUnifiedClosure(this.ignore(owner,row))
+        const item=applyMatterClosure(resolvedMatters,this.ignore(owner,row))
         if(id)detail=item
         else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)

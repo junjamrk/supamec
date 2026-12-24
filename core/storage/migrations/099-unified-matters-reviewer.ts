@@ -54,6 +54,7 @@ export function ensureUnifiedMattersReviewerSchema(
       updated_at_ms INTEGER NOT NULL,
       resolved_at_ms INTEGER,
       resolution_reason TEXT,
+      resume_status TEXT,
       PRIMARY KEY(owner, matter_id)
     ) STRICT;
 
@@ -244,6 +245,7 @@ export function ensureUnifiedMattersReviewerSchema(
     CREATE INDEX IF NOT EXISTS idx_session_autonomy_calibrations_session
       ON session_autonomy_calibrations(owner, session_id, evaluated_at_ms DESC);
   `)
+  if (!hasColumn(db, 'matters', 'resume_status')) db.exec('ALTER TABLE matters ADD COLUMN resume_status TEXT')
   // Major #9: Run idempotent legacy backfill automatically when `matters` initializes freshly.
   if (isNewMattersTable && !opts.skipAutoBackfill) {
     backfillLegacyLedgersToMatters(db)
@@ -344,7 +346,10 @@ export function backfillLegacyLedgersToMatters(db: DatabaseSync, nowMs = Date.no
         ${hasOrigin ? ', origin_source' : ''}
         ${hasOriginId ? ', origin_id' : ''}
       FROM open_loops
-      ${hasOrigin ? "WHERE COALESCE(origin_source, '') <> 'responsibility'" : ''}
+      WHERE 1=1
+        ${hasOrigin ? "AND COALESCE(origin_source, '') NOT IN ('responsibility','funnel_candidates')" : ''}
+        ${hasColumn(db, 'open_loops', 'kind') ? "AND kind <> 'candidate'" : ''}
+        ${hasColumn(db, 'open_loops', 'superseded_by_id') ? 'AND superseded_by_id IS NULL' : ''}
     `).all() as Array<Record<string, unknown>>
 
     for (const row of rows) {
@@ -506,14 +511,21 @@ export function backfillLegacyLedgersToMatters(db: DatabaseSync, nowMs = Date.no
   // Major #6 fix: also backfill legacy `chat_signals` into `matters` with facets & FTS5 indexing.
   if (hasTable(db, 'chat_signals')) {
     const hasReadingItems = hasTable(db, 'reading_items')
+    // A judgement the owner took back is still in the table; it must not close the matter again.
+    const standing = hasColumn(db, 'obligation_actions', 'chat_scope')
+      ? `WHERE NOT EXISTS (SELECT 1 FROM obligation_actions a WHERE a.obligation = c.item AND a.chat_scope = c.scope
+          AND a.chat_version = c.version AND a.chat_root = c.root AND a.payload->>'action' = 'undo_progress'
+          AND a.payload->>'event' = c.anchor AND json_extract(c.data, '$.signal.progress') IS NOT NULL)`
+      : ''
     const signalRows = (hasReadingItems
       ? db.prepare(`
           SELECT c.item, c.scope, c.version, c.anchor, c.root, c.data, r.owner, r.session, r.source
           FROM chat_signals c
           LEFT JOIN reading_items r ON r.scope = c.scope AND r.version = c.version AND r.event = c.root
+          ${standing}
           ORDER BY c.rowid ASC
         `).all()
-      : db.prepare('SELECT item, scope, version, anchor, root, data FROM chat_signals ORDER BY rowid ASC').all()
+      : db.prepare(`SELECT c.item, c.scope, c.version, c.anchor, c.root, c.data FROM chat_signals c ${standing} ORDER BY c.rowid ASC`).all()
     ) as Array<Record<string, unknown>>
 
     const grouped = new Map<string, {

@@ -139,10 +139,14 @@ export class ChatWorker {
         refuse: (l, lines, sensitivity) => this.refuse(l, lines, sensitivity),
         resumeChecks: (l, version) => this.resumeChecks(l, version),
         enroll: (l, version, saved) => this.enroll(l, version, saved, true),
+        recorded: (l, version, item) => this.views.recordMatter(l, version, item),
         linked: (l, version, row, now) => {
+          const origin = this.readingLane(l.scope.owner, row.scope, row.version)
+          if (origin) this.views.recordMatter(origin, row.version, row.signal.item)
           this.signalOrigin(l, row.root, row.version, 'cross-signal/' + row.signal.id, now)
           const duplicate = this.store.chats.atAnchor(l.key, version, row.signal.anchor)
           if (duplicate?.root !== row.signal.anchor) return
+          this.views.recordMatter(l, version, duplicate.signal.item)
           const previous = watchId(l, version, duplicate.signal.item)
           if (this.store.personal.watch(previous)) this.store.personal.signal(previous, 'merged/' + row.signal.id, now)
         },
@@ -445,6 +449,7 @@ export class ChatWorker {
     }
     return result
   }
+  rewriteMatter(owner:string,id:string) {this.views.rewriteMatter(owner,id)}
   readCached(owner:string) {return this.views.readCached(owner)}
   alertCandidates(owner:string,now:number,until:number){return this.views.alertCandidates(owner,now,until)}
   alertItem(owner:string,id:string){return this.views.alertItem(owner,id)}
@@ -533,6 +538,8 @@ export class ChatWorker {
       actions.apply(owner,item.data,input,at,scope)
       const restored=this.views.project(l,this.store.chats.signals(l.key,access.version,id),visible).get(id)
       if(!restored || restored.progress?.event===input.event)throw new CorrectionError(409,'Progress changed')
+      // 先把这件事在账本里重新打开，再收回以它办结为由写好的后件。
+      this.views.recordMatter(l,access.version,id,true)
       cancelBlocked(this.store,owner,at)
       const draft=this.work.get(scope,input.event)?.draft
       const intent=draft && this.store.outbound.getIntent(owner,draft)
@@ -566,6 +573,7 @@ export class ChatWorker {
         if(!checked.current() || (recipientCurrent && !recipientCurrent()))throw new CorrectionError(409,'Chat history changed')
         const at=this.clock.now().getTime(),w=watchId(l,access.version,id)
         if(this.store.personal.snoozes.apply(owner,item.data,input,at,scope)) {
+          this.views.recordMatter(l,access.version,id)
           if(binding)this.store.replies.save(owner,id,input.requestId,binding,checked.head)
           if(l.scope.session)this.store.context.services.readingModels?.quality.feedback(
             l.scope.connector,l.scope.session,item.anchor,input.action==='undo'?null:true,
@@ -608,23 +616,7 @@ export class ChatWorker {
     }
     return [...ids]
   }
-  async original(owner:string,id:string,event:Ref) {
-    for(const l of this.lanes.filter(l=>l.scope.owner===owner)){
-      try {
-        if(!this.store.chats.hasItem(l.key,id))continue
-        const access=await this.access(l)
-        if(!access)continue
-        const item=(await this.views.projected(l,access,id)).get(id)
-        if(!item?.data.evidence.some(e=>e.ref===event))continue
-        const cited=this.store.archive.forAccount(event,l.scope)
-        if(!cited || !item.data.streams.includes(cited.stream))continue
-        const w=this.store.archive.window(cited.stream,event,l.scope,()=>true,0)
-        if(w)return {...w,focus:event,before:null,after:null,gaps:[],owner,checkedAt:this.clock.now().getTime(),
-          related:{decisions:[],watches:[],knowledge:[],obligations:[id]}}
-      } catch { /* Source access can change between opening the ledger and clicking. */ }
-    }
-    return null
-  }
+  original(owner:string,id:string,event:Ref) {return this.views.original(owner,id,event)}
   readingLane(owner:string,scope:string,version:string) {
     for(const l of this.rooms.values()) {
       if(l.scope.owner===owner && l.key===scope && this.current(l,version))return l

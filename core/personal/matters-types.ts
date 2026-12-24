@@ -42,6 +42,8 @@ export interface UpsertMatterInput {
   readonly clueFrameId?: string | null
   readonly dueAtMs?: number | null
   readonly snoozedUntilMs?: number | null
+  /** What the matter goes back to when its snooze ends. */
+  readonly resumeStatus?: MatterStatus
   readonly evidence?: readonly MatterEvidence[]
   readonly touchedByUntrustedSource?: boolean
   readonly legacyOrigin?: string

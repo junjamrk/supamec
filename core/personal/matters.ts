@@ -43,6 +43,7 @@ import {
   removeMatterRelation,
   upsertMatterRelation,
 } from './matters-relations.ts'
+import { cancelAttachedToMatter } from './matters-closure.ts'
 import { nominateCrossAppMatterCandidates } from './matters-recall.ts'
 
 export {
@@ -75,7 +76,8 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     this.db = db
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.similarityPort = opts.similarityPort
-    ensureUnifiedMattersReviewerSchema(this.db)
+    // The ledger is built per call; a store that ran its migrations already has all of this.
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('matters') WHERE name='resume_status'").get()) ensureUnifiedMattersReviewerSchema(db)
   }
 
   withTx<T>(work: () => T): T {
@@ -98,6 +100,12 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     return rows.map(r => String(r.timer_id))
   }
 
+  /** A snooze whose time has passed needs no write to end: the matter is simply what it was before. */
+  private currentStatus(row: Record<string, unknown>): MatterStatus {
+    const ended = row.status === 'snoozed' && row.snoozed_until_ms != null && Number(row.snoozed_until_ms) <= this.nowMs()
+    return String(ended ? row.resume_status ?? 'pending_owner' : row.status) as MatterStatus
+  }
+
   mapMatter(row: Record<string, unknown>): MatterRecord {
     const matterId = String(row.matter_id)
     const owner = String(row.owner)
@@ -114,7 +122,7 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       owner,
       title: String(row.title),
       summary: String(row.summary ?? ''),
-      status: String(row.status) as MatterStatus,
+      status: this.currentStatus(row),
       urgency: (String(row.urgency || 'normal') as 'low' | 'normal' | 'high'),
       category: (String(row.category || 'work') as 'work' | 'life'),
       ...(row.primary_session_id ? { primarySessionId: String(row.primary_session_id) } : {}),
@@ -229,8 +237,9 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     const params: Array<string | number> = [owner]
 
     if (filter.statuses && filter.statuses.length > 0) {
-      clauses.push(`status IN (${filter.statuses.map(() => '?').join(', ')})`)
-      params.push(...filter.statuses)
+      clauses.push(`CASE WHEN status='snoozed' AND snoozed_until_ms<=? THEN COALESCE(resume_status,'pending_owner') ELSE status END
+        IN (${filter.statuses.map(() => '?').join(', ')})`)
+      params.push(this.nowMs(), ...filter.statuses)
     } else if (filter.includeResolvedSinceMs !== undefined) {
       clauses.push("(status NOT IN ('resolved', 'cancelled', 'ignored') OR resolved_at_ms >= ?)")
       params.push(filter.includeResolvedSinceMs)
@@ -251,95 +260,6 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       `SELECT * FROM matters WHERE ${clauses.join(' AND ')} ORDER BY updated_at_ms DESC, matter_id ASC`,
     ).all(...params) as Array<Record<string, unknown>>
     return rows.map(r => this.mapMatter(r))
-  }
-
-  /**
-   * Cancels all bound timers, pending outbound drafts, and reading follow-ups attached to a terminal matter.
-   * Must be called inside a transaction.
-   */
-  private cascadeCancelForTerminalMatter(
-    owner: string,
-    matterId: string,
-    now: number,
-    aliases: readonly (string | null | undefined)[] = [],
-  ): {
-    readonly cancelledTimerIds: string[]
-    readonly cancelledDraftKeys: string[]
-    readonly unblockedMatterIds: string[]
-  } {
-    const timerRows = this.db.prepare(
-      "SELECT timer_id FROM matter_timers WHERE owner = ? AND matter_id = ? AND status = 'scheduled'",
-    ).all(owner, matterId) as Array<{ timer_id: string }>
-    const cancelledTimerIds = timerRows.map(r => String(r.timer_id))
-    if (cancelledTimerIds.length > 0) {
-      this.db.prepare(`
-        UPDATE matter_timers
-        SET status = 'cancelled_with_matter', updated_at_ms = ?
-        WHERE owner = ? AND matter_id = ? AND status = 'scheduled'
-      `).run(now, owner, matterId)
-    }
-
-    const cancelledDraftKeys: string[] = []
-    if (hasTable(this.db, 'personal_outbound_intents')) {
-      const matchIds = uniqueStrings([matterId, ...aliases])
-      const ph = matchIds.map(() => '?').join(',')
-      const draftRows = this.db.prepare(`
-        SELECT idempotency_key, data
-        FROM personal_outbound_intents
-        WHERE owner = ? AND state = 'draft'
-          AND (
-            json_extract(data, '$.matterId') IN (${ph})
-            OR json_extract(data, '$.sourceReply.task.item') IN (${ph})
-            OR json_extract(data, '$.sourceReply.followUp.item') IN (${ph})
-            OR json_extract(data, '$.sourceReply.followUp.matterId') IN (${ph})
-          )
-      `).all(owner, ...matchIds, ...matchIds, ...matchIds, ...matchIds) as Array<{
-        idempotency_key: string
-        data: string
-      }>
-
-      for (const row of draftRows) {
-        let parsed: Record<string, unknown>
-        try {
-          parsed = JSON.parse(String(row.data)) as Record<string, unknown>
-        } catch {
-          continue
-        }
-        const updatedIntent = {
-          ...parsed,
-          state: 'denied',
-          revertedReason: 'matter_resolved',
-          updatedAt: now,
-          resolvedAt: now,
-        }
-        this.db.prepare(`
-          UPDATE personal_outbound_intents
-          SET state = 'denied', updated_at = ?, data = ?
-          WHERE owner = ? AND idempotency_key = ? AND state = 'draft'
-        `).run(now, JSON.stringify(updatedIntent), owner, String(row.idempotency_key))
-        cancelledDraftKeys.push(String(row.idempotency_key))
-      }
-    }
-
-    if (hasTable(this.db, 'reading_items') && cancelledDraftKeys.length > 0) {
-      const clearDraft = this.db.prepare(
-        'UPDATE reading_items SET draft = NULL WHERE owner = ? AND draft = ?',
-      )
-      for (const key of cancelledDraftKeys) clearDraft.run(owner, key)
-    }
-
-    const dependents = this.db.prepare(`
-      SELECT to_matter_id FROM matter_relations
-      WHERE owner = ? AND from_matter_id = ? AND kind = 'wait' AND origin <> 'removed'
-    `).all(owner, matterId) as Array<{ to_matter_id: string }>
-    const unblockedMatterIds: string[] = []
-    for (const dep of dependents) {
-      const depId = String(dep.to_matter_id)
-      const readiness = this.evaluateReadiness(owner, depId)
-      if (readiness.canStart) unblockedMatterIds.push(depId)
-    }
-
-    return { cancelledTimerIds, cancelledDraftKeys, unblockedMatterIds }
   }
 
   upsertMatter(input: UpsertMatterInput): MatterRecord {
@@ -420,14 +340,14 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
           entity_refs_json, facets_json, clue_frame_id, excluded_clue_frame_ids_json,
           linked_harness_task_id, due_at_ms, snoozed_until_ms, reschedule_json,
           evidence_json, touched_by_untrusted_source, legacy_origin, legacy_id,
-          created_at_ms, updated_at_ms, resolved_at_ms, resolution_reason
+          created_at_ms, updated_at_ms, resolved_at_ms, resolution_reason, resume_status
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?
+          ?, ?, ?, ?, ?
         )
         ON CONFLICT(owner, matter_id) DO UPDATE SET
           title = excluded.title,
@@ -451,7 +371,8 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
           legacy_id = COALESCE(excluded.legacy_id, matters.legacy_id),
           updated_at_ms = excluded.updated_at_ms,
           resolved_at_ms = excluded.resolved_at_ms,
-          resolution_reason = excluded.resolution_reason
+          resolution_reason = excluded.resolution_reason,
+          resume_status = excluded.resume_status
       `).run(
         matterId, input.owner, title, summary, status, urgency, category,
         primarySessionId, JSON.stringify(sessionIds), JSON.stringify(sourceIds), JSON.stringify(counterpartRefs),
@@ -459,6 +380,7 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
         existing?.linkedHarnessTaskId ?? null, dueAtMs, snoozedUntilMs, reschedule ? JSON.stringify(reschedule) : null,
         JSON.stringify(evidence), touchedByUntrustedSource ? 1 : 0, input.legacyOrigin ?? null, input.legacyId ?? null,
         existing?.createdAtMs ?? now, now, resolvedAtMs, resolutionReason,
+        status === 'snoozed' ? input.resumeStatus ?? (existing?.status === 'snoozed' ? null : existing?.status ?? null) : null,
       )
 
       syncMatterFtsRow(this.db, { matterId, owner: input.owner, title, summary, facets })
@@ -469,7 +391,7 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
         const storedLegacy = this.db.prepare(
           'SELECT legacy_id FROM matters WHERE owner = ? AND matter_id = ?',
         ).get(input.owner, matterId) as { legacy_id?: string | null } | undefined
-        this.cascadeCancelForTerminalMatter(input.owner, matterId, now, [
+        cancelAttachedToMatter(this, input.owner, matterId, now, [
           storedLegacy?.legacy_id,
           input.legacyId,
           ...entityRefs,
@@ -673,6 +595,8 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     readonly status?: 'resolved' | 'cancelled' | 'ignored'
     readonly reason: MatterResolutionReason
     readonly evidence?: MatterEvidence
+    /** When the source says it was finished, if that is not now. */
+    readonly resolvedAtMs?: number
     readonly nowMs: number
   }): {
     readonly matter: MatterRecord
@@ -697,12 +621,13 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
             evidence_json = ?,
             updated_at_ms = ?
         WHERE owner = ? AND matter_id = ?
-      `).run(status, now, input.reason, JSON.stringify(nextEvidence.slice(-50)), now, input.owner, existing.matterId)
+      `).run(status, input.resolvedAtMs ?? now, input.reason, JSON.stringify(nextEvidence.slice(-50)), now, input.owner, existing.matterId)
 
       const legacyRow = this.db.prepare(
         'SELECT legacy_id FROM matters WHERE owner = ? AND matter_id = ?',
       ).get(input.owner, existing.matterId) as { legacy_id?: string | null } | undefined
-      const cascaded = this.cascadeCancelForTerminalMatter(
+      const cascaded = cancelAttachedToMatter(
+        this,
         input.owner,
         existing.matterId,
         now,

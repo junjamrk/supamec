@@ -48,6 +48,8 @@ interface Hooks {
   assess(lane: Lane, at: number): void
   refuse(lane: Lane, lines: ChatLine[], sensitivity: ChatScope['sensitivity']): void
   enroll(lane: Lane, version: string, signal: SavedChatSignal): void
+  /** Writes the item's current state into the matter ledger. */
+  recorded(lane: Lane, version: string, item: string): void
   linked(lane: Lane, version: string, row: LinkedSignal, at: number): void
   resumeChecks(lane: Lane, version: string): void
   changed?: () => void
@@ -702,61 +704,14 @@ export function createBatchReader(input: {
       if (l.scope.observeOnly) continue
       const newRoot = root === s.anchor && !store.chats.atAnchor(l.key, version, root)
       store.chats.save(l.key, version, saved)
-      // C1 (Blocker #3): Route chat lifecycle mutations into the authoritative UnifiedMatterLedger!
-      const matterLedger = new UnifiedMatterLedger(store.rawDb, { nowMs: () => nowMs })
-      const evidenceItem = {
-        sourceId: l.scope.connector,
-        ...(l.scope.session ? { sessionId: l.scope.session } : {}),
-        ref: s.anchor,
-        excerpt: s.quote.slice(0, 240),
-        observedAtMs: Date.parse(s.at) || nowMs,
-      }
-      if (s.kind === 'resolution') {
-        const existingMatter = matterLedger.getMatter(l.scope.owner, s.item)
-        if (existingMatter) {
-          matterLedger.resolveMatter({
-            owner: l.scope.owner,
-            matterId: existingMatter.matterId,
-            reason: 'completed',
-            evidence: evidenceItem,
-            nowMs,
-          })
-        }
-        store.funnel.markCandidateDoneByEntity(l.scope.owner, chatEntity(s.item), nowMs)
-      } else {
-        // Major #10 fix: Incoming peer commitments (`kind === 'commitment' && !source.own`) represent
-        // `waiting_other`, NOT `pending_owner`; progress updates without a new due date preserve existing `dueAtMs`.
-        const derivedStatus =
-          s.kind === 'waiting' || (s.kind === 'commitment' && !source.own)
-            ? 'waiting_other'
-            : 'pending_owner'
-        const parsedDueMs = s.dueAt && Number.isFinite(Date.parse(s.dueAt)) ? Date.parse(s.dueAt) : undefined
-        matterLedger.upsertMatter({
-          matterId: s.item,
-          legacyOrigin: 'chat',
-          legacyId: s.item,
-          owner: l.scope.owner,
-          title: s.summary,
-          summary: s.quote,
-          status: derivedStatus,
-          urgency: s.urgency === 'immediate' ? 'high' : s.urgency === 'fyi' ? 'low' : 'normal',
-          category: s.kind === 'life' ? 'life' : 'work',
-          primarySessionId: l.scope.session ?? l.scope.stream,
-          sessionIds: l.scope.session ? [l.scope.session, l.scope.stream] : [l.scope.stream],
-          sourceIds: [l.scope.connector],
-          counterpartRefs: [s.peer],
-          entityRefs: [chatEntity(s.item), s.anchor],
-          ...(parsedDueMs !== undefined ? { dueAtMs: parsedDueMs } : (s.progress === 'progress' ? {} : { dueAtMs: null })),
-          evidence: [evidenceItem],
-          nowMs,
-        })
-      }
       if (newRoot) {
         // Owner rules see a new request in the transaction that records it, before its Watch exists.
         const created = transition(l.scope, s, source)
         if (created && created.data.state !== 'done') store.personal.rules.apply(l.scope.owner,
           ruleItem({ ...created.data, project: l.scope.project, counterparty: { ref: s.peer, name: '' } }), nowMs)
       }
+      hooks.recorded(l, version, s.item)
+      if (s.kind === 'resolution') store.funnel.markCandidateDoneByEntity(l.scope.owner, chatEntity(s.item), nowMs)
       if (newRoot) for (const id of store.links.forwards(root)) {
         const bridge = store.archive.forAccount(id, l.scope)
         const other = bridge && sources.lanes().find(o => sameProject(l, o) && o.scope.stream === bridge.stream)
