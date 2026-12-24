@@ -108,10 +108,3 @@ export class OwnerRulesStore {
     }))
   }
 }
-
-export function formatOwnerRulesForPrompt(rules: readonly OwnerPlaintextRule[] | undefined): string {
-  if (!rules?.length) return ''
-  return rules
-    .map(r => `[${r.ruleId}] (${r.scope}${r.targetId ? `:${r.targetId}` : ''}) ${r.text}`)
-    .join('\n')
-}

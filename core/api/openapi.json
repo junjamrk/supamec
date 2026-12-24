@@ -7333,6 +7333,107 @@
         }
       }
     },
+    "/api/outbound/rules": {
+      "post": {
+        "operationId": "addOwnerRule",
+        "summary": "Saves one rule in the owner's words. Read whenever a message is judged or reviewed.",
+        "tags": [
+          "outbound"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddOwnerRuleBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saves one rule in the owner's words. Read whenever a message is judged or reviewed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerRule"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listOwnerRules",
+        "summary": "The rules the owner has stated, as readable text.",
+        "tags": [
+          "outbound"
+        ],
+        "responses": {
+          "200": {
+            "description": "The rules the owner has stated, as readable text.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListOwnerRulesResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/outbound/rules/:ruleId": {
+      "delete": {
+        "operationId": "removeOwnerRule",
+        "summary": "Removes a rule. Drafts that cited it are no longer sent automatically.",
+        "tags": [
+          "outbound"
+        ],
+        "responses": {
+          "200": {
+            "description": "Removes a rule. Drafts that cited it are no longer sent automatically.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RemoveOwnerRuleResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/outbound/settings": {
       "get": {
         "operationId": "getOutboundSettings",
@@ -11783,6 +11884,24 @@
           "revision",
           "keyStored",
           "local"
+        ],
+        "additionalProperties": false
+      },
+      "AddOwnerRuleBody": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 400
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "text"
         ],
         "additionalProperties": false
       },
@@ -28248,6 +28367,21 @@
         ],
         "additionalProperties": false
       },
+      "ListOwnerRulesResponse": {
+        "type": "object",
+        "properties": {
+          "rules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnerRule"
+            }
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "additionalProperties": false
+      },
       "ListPacksResponse": {
         "type": "object",
         "properties": {
@@ -31980,6 +32114,35 @@
           }
         ]
       },
+      "OwnerRule": {
+        "type": "object",
+        "properties": {
+          "ruleId": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "global",
+              "session",
+              "source"
+            ]
+          },
+          "targetId": {
+            "type": "string",
+            "description": "Session or source the rule is limited to. Absent for a rule that applies everywhere."
+          }
+        },
+        "required": [
+          "ruleId",
+          "text",
+          "scope"
+        ],
+        "additionalProperties": false
+      },
       "PairRemoteDeviceBody": {
         "type": "object",
         "properties": {
@@ -35366,6 +35529,18 @@
         "required": [
           "deleted",
           "id"
+        ],
+        "additionalProperties": false
+      },
+      "RemoveOwnerRuleResponse": {
+        "type": "object",
+        "properties": {
+          "removed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "removed"
         ],
         "additionalProperties": false
       },

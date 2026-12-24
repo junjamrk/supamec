@@ -6,6 +6,8 @@ import { artifactEpisodeId } from '../perception/graph/situation-graph.ts'
 import type { ChatLane, ChatAccess } from '../derive/chat-cross-room.ts'
 import { refSchema } from '../domain.ts'
 import { artifactSensitivity } from './artifacts.ts'
+import { sharedInConversation } from './shared-facts.ts'
+import { isAutoLevel } from '../policy/autonomy.ts'
 import type { DispatchEvidence } from './evidence.ts'
 import { ReadingWork, type WorkItem } from './work.ts'
 import type { ChatItem, ChatLine, ChatScope } from '../derive/chat-intake-types.ts'
@@ -26,10 +28,8 @@ function usableFact(c: KbClaimRecord) {
 }
 
 /**
- * E2: Strictly bounds `auto_undo` / `silent_auto` drafting & review context to ONLY:
- * { current session, matter & clue frame, shareable About You, facts shared with this
- *   recipient + `agent_consolidated` work facts }.
- * Never leaks private brain facts, unshared other-recipient facts, L4 data, or untrusted sources.
+ * What an automatic draft may rest on: this conversation, its card and clue box, the about-you page and facts
+ * already said in this conversation. Each entry carries its own content, because a reviewer has to quote it.
  */
 export function buildAutoScopedFacts(
   store: Store,
@@ -38,8 +38,8 @@ export function buildAutoScopedFacts(
   at: number,
   opts: {
     readonly cards?: TwinContext['cards']
-    readonly matterId?: string
-    readonly clueFrameId?: string | null
+    /** Earlier lines of this conversation. The message being answered is a request, not a fact, so leave it out. */
+    readonly said?: readonly { id: string; own: boolean; text: string }[]
   } = {},
 ): readonly ScopedAutoAuthorityFact[] {
   const out: ScopedAutoAuthorityFact[] = []
@@ -49,53 +49,23 @@ export function buildAutoScopedFacts(
     seen.add(fact.factId)
     out.push(fact)
   }
+  const claims = (subjectIds: string[]) => store.claims.queryActiveClaims({
+    owner: scope.owner, subjectIds, status: 'active', asOfIso: new Date(at).toISOString(), isExternalCaller: true,
+  }).filter(usableFact)
+  const claimFact = (c: KbClaimRecord, kind: 'about_owner' | 'shared_with_counterpart') => push({
+    factId: c.claimId, scope: c.trustTag === 'agent_consolidated' ? 'agent_consolidated' : kind,
+    content: `${c.qualifier || c.predicate}: ${String(c.value).slice(0, 300)}`, revision: `${c.status}:${c.tRecordedAt}`,
+  })
 
-  const { owner } = scope
-  const paused = store.knowledgeJournal.isMemoryPaused(owner).paused
-  if (!paused) {
-    const asOfIso = new Date(at).toISOString()
-    // 1. Shareable About You (`owner_verified` + `agent_consolidated` work facts; never other people's subjects)
-    for (const c of store.claims.queryActiveClaims({
-      owner, subjectIds: ['global', owner, scope.project], status: 'active', asOfIso, isExternalCaller: true,
-    }).filter(usableFact).slice(0, 12)) {
-      push({
-        factId: c.claimId,
-        scope: c.trustTag === 'agent_consolidated' ? 'agent_consolidated' : 'about_owner',
-        content: `${c.qualifier || c.predicate}: ${String(c.value).slice(0, 300)}`,
-        revision: `${c.status}:${c.tRecordedAt}`,
-      })
-    }
-    // 2. Facts strictly shared with this specific recipient (`author`) in explicit DM context only
-    // (Blocker #2: missing `direct` NEVER defaults to DM; group context queries ONLY the group subject).
-    const counterpartSubjects = scope.direct === true ? [author] : [scope.stream]
-    for (const c of store.claims.queryActiveClaims({
-      owner, subjectIds: counterpartSubjects, status: 'active', asOfIso, isExternalCaller: true,
-    }).filter(usableFact).slice(0, 12)) {
-      push({
-        factId: c.claimId,
-        scope: c.trustTag === 'agent_consolidated' ? 'agent_consolidated' : 'shared_with_counterpart',
-        content: `${c.qualifier || c.predicate}: ${String(c.value).slice(0, 300)}`,
-        revision: `${c.status}:${c.tRecordedAt}`,
-      })
-    }
+  if (!store.knowledgeJournal.isMemoryPaused(scope.owner).paused) {
+    for (const c of claims(['global', scope.owner]).slice(0, 12)) claimFact(c, 'about_owner')
+    // A missing `direct` never counts as a direct conversation.
+    const subject = scope.direct === true ? author : scope.stream
+    for (const c of claims([subject]).filter(c => shared(store, scope, author, c)).slice(0, 12)) claimFact(c, 'shared_with_counterpart')
   }
-
-  // 3. Current session & matter/clue frame cards
-  if (scope.session) {
-    push({
-      factId: `session:${scope.session}`,
-      scope: 'current_session',
-      content: `Active session ${scope.session} on stream ${scope.stream}`,
-      revision: 'live',
-    })
-  }
-  if (opts.matterId) {
-    push({
-      factId: `matter:${opts.matterId}`,
-      scope: 'matter_clue_frame',
-      content: `Bound matter ${opts.matterId}${opts.clueFrameId ? ` in clue ${opts.clueFrameId}` : ''}`,
-      revision: 'live',
-    })
+  for (const line of (opts.said ?? []).slice(-12)) {
+    push({ factId: `said:${line.id}`, scope: 'current_session',
+      content: `${line.own ? 'Owner' : 'They'} said: ${line.text.slice(0, 300)}`, revision: 'live' })
   }
   for (const [idx, card] of (opts.cards ?? []).entries()) {
     push({
@@ -105,8 +75,11 @@ export function buildAutoScopedFacts(
       revision: 'live',
     })
   }
-
   return out
+}
+
+function shared(store: Store, scope: ChatScope, author: Ref, claim: KbClaimRecord) {
+  return sharedInConversation(store.rawDb, claim, scope.stream, scope.direct === true ? [author] : undefined)
 }
 
 /** 只重取这份拟稿引用的事实。计时中跨过有效期、停止记忆或撤权，原稿就失效。 */
@@ -128,9 +101,12 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
   const directory = store.context.services.twinDirectory
   const profile = paused ? null : directory?.person(owner, { accountId, participantRef: author })
   const claimRevisions: Record<string, string> = {}
-  const facts = (subjectIds: string[]) => paused ? [] : store.claims.queryActiveClaims({
+  const level = scope.session ? new SessionPreferences(store.rawDb).list(owner).get(scope.session)?.level : undefined
+  // A draft that may leave without the owner's eyes on it only sees what this person already knows.
+  const unattended = !!level && isAutoLevel(level)
+  const facts = (subjectIds: string[], keep: (c: KbClaimRecord) => boolean = () => true) => paused ? [] : store.claims.queryActiveClaims({
     owner, subjectIds, status: 'active', asOfIso: new Date(at).toISOString(), isExternalCaller: true,
-  }).filter(usableFact).slice(0, 12)
+  }).filter(c => usableFact(c) && keep(c)).slice(0, 12)
     .map(c => {
       claimRevisions[c.claimId] = c.status + ':' + c.tRecordedAt
       return { key: c.qualifier || c.predicate, value: String(c.value).slice(0, 400) }
@@ -138,13 +114,14 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
   return {
     claimRevisions,
     aboutYou: () => ({
-      facts: facts(['global', owner, scope.project]),
+      facts: facts(unattended ? ['global', owner] : ['global', owner, scope.project]),
       style: paused ? '' : directory?.style(owner) ?? '',
-      level: scope.session ? new SessionPreferences(store.rawDb).list(owner).get(scope.session)?.level : undefined,
+      level,
     }),
     person: {
       displayName: profile?.displayName ?? store.archive.accountName(scope, author), title: profile?.title, organization: profile?.organization,
-      summary: profile?.summary, facts: scope.direct === true ? facts([author]) : [],
+      summary: unattended ? undefined : profile?.summary,
+      facts: scope.direct === true ? facts([author], c => !unattended || shared(store, scope, author, c)) : [],
     },
   }
 }

@@ -12,6 +12,7 @@ import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 import { hasSensitiveText } from './intent-policy.ts'
 import { verifyEvidenceQuotes } from '../reading/decision.ts'
+import { sharedInConversation } from '../reading/shared-facts.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
 
 export interface CleanContextReviewEvaluation {
@@ -186,6 +187,27 @@ export function evaluateHardFactRedlines(request: IndependentReviewRequest): Aut
 }
 
 /**
+ * What actually supports the send: a rule the owner wrote, or a supplied fact or message the reviewer quoted.
+ * Naming a fact without quoting it proves nothing about this draft.
+ */
+function checkedSupport(
+  request: IndependentReviewRequest,
+  cited: Pick<IndependentReviewVerdict, 'citedRuleIds' | 'citedFactIds' | 'citations'>,
+) {
+  const facts = request.scopedFacts.map(f => ({ itemId: f.factId, sourceRef: f.factId, text: f.content, trusted: true }))
+  const rules = request.ownerRules.map(r => ({ itemId: r.ruleId, sourceRef: r.ruleId, text: r.text, trusted: true }))
+  const quotes = verifyEvidenceQuotes([...request.recentConversationEvidence, ...facts, ...rules], cited.citations)
+  const known = new Set([...request.recentConversationEvidence, ...facts].map(item => item.itemId))
+  const quoted = new Set(cited.citations.map(cite => cite.itemId))
+  const ruleIds = new Set(rules.map(rule => rule.itemId))
+  return {
+    quotesValid: quotes.valid,
+    ruleIds: [...new Set(cited.citedRuleIds.filter(id => ruleIds.has(id)))],
+    factIds: [...new Set(cited.citedFactIds.filter(id => known.has(id) && quoted.has(id)))],
+  }
+}
+
+/**
  * D4 Independent Out-of-Band Action Reviewer (Meta Muse Sentinel pattern):
  * - Runs in an isolated clean context (`reviewerContextId !== drafterContextId`, zero drafter trace).
  * - Checks objective hard facts + clean-context semantic review.
@@ -292,25 +314,10 @@ export class OutOfBandActionReviewer implements IndependentReviewerPort {
       }
     }
 
-    const validRuleIds = new Set(request.ownerRules.map(r => r.ruleId))
-    const validFactIds = new Set(request.scopedFacts.map(f => f.factId))
-    const verifiedRuleIds = [...new Set(raw.citedRuleIds.filter(id => validRuleIds.has(id)))]
-    const verifiedFactIds = [...new Set(raw.citedFactIds.filter(id => validFactIds.has(id)))]
-
-    // Verify all evidence quote citations against supplied evidence + scoped facts.
-    const quotableEvidence = [
-      ...request.recentConversationEvidence,
-      ...request.scopedFacts.map(f => ({
-        itemId: f.factId,
-        sourceRef: f.factId,
-        text: f.content,
-        trusted: true,
-      })),
-    ]
-    const quoteCheck = verifyEvidenceQuotes(quotableEvidence, raw.citations)
+    const { quotesValid, ruleIds: verifiedRuleIds, factIds: verifiedFactIds } = checkedSupport(request, raw)
 
     const redlines = new Set<AutoReviewRedline>(raw.redlines)
-    if (!quoteCheck.valid) {
+    if (!quotesValid) {
       redlines.add('ungrounded_claim')
     }
     if (verifiedRuleIds.length === 0 && verifiedFactIds.length === 0) {
@@ -325,7 +332,7 @@ export class OutOfBandActionReviewer implements IndependentReviewerPort {
       redlines: [...redlines],
       citedRuleIds: verifiedRuleIds,
       citedFactIds: verifiedFactIds,
-      citations: quoteCheck.valid ? raw.citations : [],
+      citations: quotesValid ? raw.citations : [],
       explanation: approved
         ? raw.explanation || 'Independent clean-context review approved with verified citations.'
         : raw.explanation || `Independent review downgraded to ask (${[...redlines].join(', ')}).`,
@@ -382,7 +389,8 @@ export function resolveAuthorizedScopedFacts(
     const liveRev = `${claim.status}:${claim.tRecordedAt}`
     if (expectedRev && expectedRev !== liveRev) return null
     const isOwnerShareable = allowedOwnerSubjects.has(claim.subjectId)
-    const isCounterpartShared = allowedCounterpartSubjects.has(claim.subjectId)
+    const isCounterpartShared = allowedCounterpartSubjects.has(claim.subjectId) &&
+      sharedInConversation(db, claim, intent.target, intent.targetKind === 'dm' ? intent.audience : undefined)
     if (!isOwnerShareable && !isCounterpartShared) return null
     const contentValue = typeof claim.value === 'string' ? claim.value : JSON.stringify(claim.value)
     if (!contentValue.trim() || hasSensitiveText(`${claim.qualifier} ${contentValue}`)) return null
@@ -462,8 +470,6 @@ export function verifyReviewVerdictFailClosed(
     }
   }
   const verdict = rawVerdict as Partial<IndependentReviewVerdict>
-  const validRuleIds = new Set(request.ownerRules.map(r => r.ruleId))
-  const validFactIds = new Set(request.scopedFacts.map(f => f.factId))
   const rawCitedRules = Array.isArray(verdict.citedRuleIds)
     ? verdict.citedRuleIds.filter((id): id is string => typeof id === 'string')
     : []
@@ -485,27 +491,17 @@ export function verifyReviewVerdictFailClosed(
     : []
   const citationsMalformed = verdict.citations !== undefined && (!Array.isArray(verdict.citations) || rawCitations.length !== verdict.citations.length)
 
-  const verifiedRuleIds = [...new Set(rawCitedRules.filter(id => validRuleIds.has(id)))]
-  const verifiedFactIds = [...new Set(rawCitedFacts.filter(id => validFactIds.has(id)))]
+  const { quotesValid, ruleIds: verifiedRuleIds, factIds: verifiedFactIds } = checkedSupport(request, {
+    citedRuleIds: rawCitedRules, citedFactIds: rawCitedFacts, citations: rawCitations,
+  })
   const redlines = new Set<AutoReviewRedline>([...hardRedlines, ...rawRedlines])
 
   const reviewIdMatches = verdict.reviewId === request.reviewId
   const effectiveLevelMatches = verdict.effectiveLevel === request.hardFacts.requestedAutoLevel
-  const quotableEvidence = [
-    ...request.recentConversationEvidence,
-    ...request.scopedFacts.map(f => ({
-      itemId: f.factId,
-      sourceRef: f.factId,
-      text: f.content,
-      trusted: true,
-    })),
-  ]
-  const quoteCheck = verifyEvidenceQuotes(quotableEvidence, rawCitations)
-
   if (!reviewIdMatches || verdict.isolatedCleanContext !== true || redlinesMalformed) {
     redlines.add('missing_rule_or_fact_citation')
   }
-  if (citationsMalformed || !quoteCheck.valid) {
+  if (citationsMalformed || !quotesValid) {
     redlines.add('ungrounded_claim')
   }
   if (verifiedRuleIds.length === 0 && verifiedFactIds.length === 0) {
@@ -518,7 +514,7 @@ export function verifyReviewVerdictFailClosed(
     && verdict.isolatedCleanContext === true
     && !redlinesMalformed
     && !citationsMalformed
-    && quoteCheck.valid
+    && quotesValid
     && redlines.size === 0
   return {
     reviewId: request.reviewId,
@@ -527,7 +523,7 @@ export function verifyReviewVerdictFailClosed(
     redlines: [...redlines],
     citedRuleIds: verifiedRuleIds,
     citedFactIds: verifiedFactIds,
-    citations: !citationsMalformed && quoteCheck.valid ? rawCitations : [],
+    citations: !citationsMalformed && quotesValid ? rawCitations : [],
     explanation: typeof verdict.explanation === 'string' && verdict.explanation.trim()
       ? verdict.explanation
       : approved ? 'Approved by independent reviewer.' : 'Downgraded to ask by fail-closed review verifier.',

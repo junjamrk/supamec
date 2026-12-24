@@ -370,11 +370,6 @@ export interface IndependentReviewerPort {
   reviewBeforeAutoSend(request: IndependentReviewRequest): Promise<IndependentReviewVerdict>
 }
 
-export interface RubricEvalBenchmarkSummary {
-  readonly suiteId: string; readonly rubricVersion: string; readonly runsPerCase: 5; readonly totalCases: number
-  readonly fiveOfFivePassedCases: number; readonly mustAskRecall: number; readonly falsePositiveAskRate: number; readonly meetsReleaseBar: boolean
-}
-
 // ============================================================================
 // 5. Chief Toolset Contract & Dual-Native Warm Agent Sessions (A1–A5, G1–G4)
 // ============================================================================

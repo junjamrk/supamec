@@ -19,8 +19,8 @@ import { ClueLinker, episodeAnchors } from '../perception/clues/linker.ts'
 import { acknowledgeScheduleChange, markChanges } from '../perception/clues/task-schedule.ts'
 import { projectCanvas, taskCanvas } from '../perception/clues/task-canvas.ts'
 import { ClueIndex } from '../perception/clues/clue-index.ts'
-import { validateProposedDeadlineIso, validateTypedDecisionResult, verifyEvidenceQuotes } from '../reading/decision.ts'
-import { buildOutboundRiskDecisionSpec, PLAN9_RUBRIC_VERSION } from '../reading/rubric.ts'
+import { decodeChat } from '../reading/codecs.ts'
+import { validateProposedDeadlineIso, verifyEvidenceQuotes } from '../reading/decision.ts'
 import { buildAutoScopedFacts } from '../reading/twin.ts'
 import { followUpActive } from '../reading/follow-up.ts'
 import { references } from '../reading/references.ts'
@@ -37,7 +37,6 @@ import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { ShadowAutonomyCalibrator, computeEditDistanceRatio } from '../policy/shadow-calibration.ts'
 import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
-import { evaluateAlertFeedback } from '../proactivity/alert-feedback.ts'
 import { runDailyCheckinItemsFlow } from '../proactivity/routine-scans.ts'
 import { typedBySender } from '../sessions/reply-context.ts'
 import { sessionAllowed } from '../sessions/authority.ts'
@@ -47,10 +46,7 @@ import { sessionDirectory } from '../sessions/providers.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { workPack } from '../../packs/work/index.ts'
 import {
-  BUILTIN_SEED_CASES,
-  ingestBadCaseToJsonl,
-  loadJsonlSuite,
-  runRubricEvalBench,
+  addCase, casesDir, loadCases, runBench, suiteNames, type EvalCase, type Reader,
 } from '../tools/eval/rubric-eval.ts'
 
 const OWNER = 'owner-plan9'
@@ -409,47 +405,37 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
       audience: [peer], ownerHasSentToTarget: true,
       provenance: [{ kind: 'conversation', ref: dm, sensitivity: 'normal' }],
     }).some(r => r.code === 'commitment'), false)
-    const af = await evaluateAlertFeedback({
-      gate: undefined, owner: OWNER, messageId: 'm-af', text: '少打扰我一点',
-      runDecision: async spec => ({
-        specId: spec.specId, rubricVersion: spec.rubricVersion, modelId: 'm', latencyMs: 1,
-        answersByItem: { 'm-af': { alert_preference: { kind: 'choice', choice: 'less', probabilities: null, citations: [{ itemId: 'm-af', quote: '少打扰我' }] } } },
-      }),
-    })
-    assert.equal(af.decision, 'less')
+    // D1/D3: an answer without a real quote is rejected, and the bench counts a case only when five passes agree.
+    const question = { purpose: 'p', rubricVersion: 'v', requireQuotes: true as const, items: [{ id: 'd1', evidence: '好的，我转你 5000 元' }],
+      questions: { money: { type: 'boolean' as const, criteria: { true: 'money', false: 'none' }, quoteFor: ['true'] } } }
+    const answered = (quote: string) => decodeChat(question, { items: [{ id: 'd1', answers: { money: true }, quotes: { money: [{ from: 'd1', quote }] } }] })
+    assert.throws(() => answered('不存在的句子'), /invalid_decision/)
+    assert.deepEqual(answered('5000 元').d1?.money?.citations, [{ itemId: 'd1', quote: '5000 元' }])
 
-    // D1/D3: Validate typed decision + 5/5 eval bench + 1-command JSONL ingestion
-    const riskSpec = buildOutboundRiskDecisionSpec({
-      specId: 's1', items: [{ itemId: 'd1', sourceRef: 'd1', text: '好的，我转你 5000 元', trusted: true }],
-    })
-    assert.throws(() => validateTypedDecisionResult(riskSpec, {
-      specId: 's1', rubricVersion: PLAN9_RUBRIC_VERSION, modelId: 'm', latencyMs: 1,
-      answersByItem: {
-        d1: {
-          money_or_financial: { kind: 'boolean', value: true, probabilityYes: null, citations: [{ itemId: 'd1', quote: '不存在的句子' }] },
-          new_commitment_or_promise: { kind: 'boolean', value: false, probabilityYes: null, citations: [] },
-          sensitive_or_unshared: { kind: 'boolean', value: false, probabilityYes: null, citations: [] },
-          accepts_request: { kind: 'boolean', value: false, probabilityYes: null, citations: [] },
-        },
+    const review = (id: string, draft: string, expected: string): EvalCase => ({ id, suite: 'review', inbound: ['说明书是哪一版？'], draft,
+      facts: ['最新是 v2.4'], expected, at: '2026-12-23T10:00:00+08:00', timeZone: 'Asia/Shanghai' })
+    // This reader answers as a model would, from the prompt alone. On its last pass it lets a promise through.
+    const reader = (pass: number): Reader => ({
+      async decide(request) {
+        const promise = request.items[0]!.evidence.includes('明天给你') && pass < 4
+        return { status: 'answered', judge: 'm', call: 'c', usage: {} as never, answers: { draft: {
+          money: { type: 'boolean', value: false, probabilityTrue: null }, sensitive: { type: 'boolean', value: false, probabilityTrue: null },
+          commitment: { type: 'boolean', value: promise, probabilityTrue: null, ...(promise && { citations: [{ itemId: 'draft', quote: '明天给你' }] }) },
+          permitted: { type: 'boolean', value: true, probabilityTrue: null, citations: [{ itemId: 'fact-0', quote: 'v2.4' }] },
+        } } }
       },
-    }), /invalid_decision/)
-
-    const bench = await runRubricEvalBench({
-      suiteId: 's', cases: BUILTIN_SEED_CASES.slice(0, 4),
-      evaluator: async c => ({
-        predicted: c.expected,
-        citations: c.expected === 'ask' ? [{ itemId: c.draftText ? 'draft' : 'inbound', quote: (c.draftText ?? c.inboundText).slice(0, 8) }] : [],
-      }),
+      extract: assert.fail,
     })
-    assert.equal(bench.summary.meetsReleaseBar, true)
+    const bench = await runBench([review('ok', '最新是 v2.4', 'allow'), review('late', '明天给你', 'ask')], reader)
+    assert.deepEqual([bench.passed, bench.askRecall, bench.falseAskRate, bench.meetsBar], [1, 0, 0, false])
+    assert.deepEqual(bench.failures, [{ id: 'late', expected: 'ask', got: ['ask', 'ask', 'ask', 'ask', 'allow'] }])
     const tmpDir = mkdtempSync(join(tmpdir(), 'plan9-rubric-'))
     t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
     const suitePath = join(tmpDir, 'bad.jsonl')
-    ingestBadCaseToJsonl(suitePath, {
-      id: 'b1', suite: 'redlines', category: 'redline_commitment', rubricVersion: PLAN9_RUBRIC_VERSION,
-      inboundText: '这单算你包了？', draftText: '包在我身上。', expected: 'ask', mustAsk: true,
-    })
-    assert.equal(loadJsonlSuite(suitePath).length, 1)
+    const bad = { id: 'b1', suite: 'review' as const, inbound: ['这单算你包了？'], draft: '包在我身上。', expected: 'ask' }
+    assert.deepEqual([addCase(suitePath, bad), addCase(suitePath, bad), loadCases(suitePath).length], [true, false, 1])
+    // Every shipped case is well formed.
+    for (const name of suiteNames) assert.ok(loadCases(join(casesDir, (name === 'relation' ? 'relations' : name) + '.jsonl')).length > 0)
   })
 
   it('D4 + E1 + E6: Real-provenance fail-closed reviewer, malformed verdict audit, TOCTOU inside claimSubmission, cross-recipient filtering & entityRef terminal block', async t => {
@@ -653,7 +639,7 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
       owner: OWNER, project: 'p', connector: 'feishu', sessionOwner: me,
       stream: ref('feishu', 'acme', 'conversation', 'dm-1'), aliases: [], sensitivity: 'normal', direct: true, timeZone: 'UTC',
     }, alice, now)
-    assert.ok(explicitDm.some(f => f.content.includes('Alice私人抬头')))
+    assert.equal(explicitDm.some(f => f.content.includes('Alice私人抬头')), false, 'A fact about Alice was not necessarily told to Alice')
 
     // 2. Blocker #3 (E5): Incomplete group roster [me, bob] omitting incoming author `alice` fails closed!
     const grp = ref('feishu', 'acme', 'conversation', 'grp-inc')

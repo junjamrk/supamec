@@ -150,6 +150,11 @@ export type AddConnectionResponse = {
   local: boolean
 }
 
+export type AddOwnerRuleBody = {
+  text: string
+  sessionId?: string
+}
+
 export type AgentSpec = {
   specId: string
   owner: string
@@ -3433,6 +3438,10 @@ export type ListOpenLoopsResponse = {
   cards: ActiveLoopCard[]
 }
 
+export type ListOwnerRulesResponse = {
+  rules: OwnerRule[]
+}
+
 export type ListPacksResponse = {
   items: ScenarioPackSummary[]
   available: ScenarioPackSummary[]
@@ -4224,6 +4233,14 @@ export type OutcomeEvidence = {
   kind: "historical_unverified"
 }
 
+export type OwnerRule = {
+  ruleId: string
+  text: string
+  scope: "global" | "session" | "source"
+  /** Session or source the rule is limited to. Absent for a rule that applies everywhere. */
+  targetId?: string
+}
+
 export type PairRemoteDeviceBody = {
   name: string
 }
@@ -4946,6 +4963,10 @@ export type RemoteDevice = {
 export type RemoveAssistantNoteResponse = {
   deleted: true
   id: string
+}
+
+export type RemoveOwnerRuleResponse = {
+  removed: boolean
 }
 
 export type ReplaceConnectionBody = {

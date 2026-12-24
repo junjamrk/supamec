@@ -252,7 +252,7 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     },
     row.author,
     at,
-    { ...(boundMatterId ? { matterId: boundMatterId } : {}) },
+    { said: sessionMessages(store, seed, 13).filter(m => m.id !== row.id).map(({ id, isSelf, text }) => ({ id, own: isSelf, text })) },
   )
   const resultSend = await gate.executeAutoSend({
     ...draft, sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,

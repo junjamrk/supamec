@@ -119,24 +119,20 @@ export function requestedBriefing(question:string) {
   return /^(?:请)?(?:帮我)?看看「([^」\n]+)」的变化[。？?]?$/u.exec(question)?.[1]
 }
 
-/** 只由本人主对话调用。收到的消息是待比较的内容，不能修改关注词。 */
-export function watchInstruction(db: DatabaseSync, owner: string, text: string) {
-  if (/^(?:列出|查看)(?:我)?(?:正在)?关注的词[。！!]?$/u.test(text)) {
-    const terms = db.prepare('SELECT term FROM reading_watches WHERE owner=? ORDER BY term').all(owner)
-    return terms.length ? '正在留意' + terms.map(row => '「' + row.term + '」').join('、') + '。' : '现在没有关注词。'
+export function listWatches(db: DatabaseSync, owner: string): string[] {
+  return db.prepare('SELECT term FROM reading_watches WHERE owner=? ORDER BY term').all(owner).map(row => String(row.term))
+}
+
+/** 只由本人主对话里的指示调用。收到的消息是待比较的内容，不能修改关注词。 */
+export function changeWatch(db: DatabaseSync, owner: string, action: 'add' | 'remove', name: string) {
+  const term = clean(name)
+  if (term.length < 2) return { ok: false, error: '名字太短，会对上太多消息。请说清楚要盯的名字。' }
+  if (detectL4OrSecretLeak(term).leaked) return { ok: false, error: '请使用不含敏感内容的名称。' }
+  if (action === 'add') db.prepare('INSERT OR IGNORE INTO reading_watches(owner,term) VALUES(?,?)').run(owner, term)
+  else if (!db.prepare('DELETE FROM reading_watches WHERE owner=? AND term=?').run(owner, term).changes) {
+    return { ok: false, error: '没有在留意这个名字。', names: listWatches(db, owner) }
   }
-  const match = /^(?:请)?(?:帮我|替我)?(不再盯|别再盯|取消关注|盯住|盯一下|盯着|留意|盯)\s*[「“"]?([^\n。！？!?]{1,80}?)[」”"]?[。！!]?$/u.exec(text)
-  if (!match) return
-  // 存的是要比对的名字。“一下”“的事”这类填充词留着就再也对不上任何消息。
-  const term = clean(match[2]!).replace(/^(?:一下|一点|点|着|下|住)+/u, '').replace(/(?:的)?(?:事情|事|消息|进展|情况|动态)+$/u, '')
-  if (term.length < 2) return '没有设置关注词。请说清楚要盯的名字。'
-  if (detectL4OrSecretLeak(term).leaked) return '没有设置关注词。请使用不含敏感内容的名称。'
-  if (['不再盯','别再盯','取消关注'].includes(match[1]!)) {
-    db.prepare('DELETE FROM reading_watches WHERE owner=? AND term=?').run(owner, term)
-    return '不再留意「' + term + '」。'
-  }
-  db.prepare('INSERT OR IGNORE INTO reading_watches(owner,term) VALUES(?,?)').run(owner, term)
-  return '会留意「' + term + '」。说“不再盯' + term + '”就能取消。'
+  return { ok: true, names: listWatches(db, owner) }
 }
 
 type Arrival = {

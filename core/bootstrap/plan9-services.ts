@@ -1,16 +1,14 @@
-import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { z } from 'zod'
 import { registerChiefToolsInRegistry } from '../chief/tools.ts'
 import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { createRegisterMcpSourceTool } from '../connectors/mcp-source.ts'
-import type { AutoReviewRedline, InboxPort, IndependentReviewRequest } from '../contracts/plan-to-nine.ts'
+import type { InboxPort } from '../contracts/plan-to-nine.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../extensions/app-host-adapters.ts'
 import { DIRECTORY_APP_MANIFEST_FILE } from '../extensions/directory-app-manifest.ts'
 import { getOrCreateDirectoryAppRuntime, type DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
-import { OutOfBandActionReviewer, type CleanContextReviewEvaluation } from '../outbound/reviewer.ts'
+import { createAgentReviewer } from '../outbound/agent-reviewer.ts'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ModelPort, ModelRequest } from '../ports.ts'
@@ -21,26 +19,8 @@ import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { createHostCodingAgentRunner } from './app-coding-runner.ts'
+import { triageModelPort } from './reading.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
-
-const REVIEW_REDLINE_ENUM = z.enum([
-  'money_or_financial_order',
-  'new_commitment_or_promise',
-  'sensitive_or_unshared_fact',
-  'first_contact',
-  'untrusted_source_influence',
-  'ungrounded_claim',
-  'missing_rule_or_fact_citation',
-])
-
-const cleanReviewOutputSchema = z.object({
-  approved: z.boolean(),
-  redlines: z.array(REVIEW_REDLINE_ENUM),
-  citedRuleIds: z.array(z.string()),
-  citedFactIds: z.array(z.string()),
-  citations: z.array(z.object({ itemId: z.string(), quote: z.string() }).strict()),
-  explanation: z.string(),
-}).strict()
 
 const CHIEF_READONLY_MCP_TOOLS = [
   'list_matters',
@@ -48,16 +28,6 @@ const CHIEF_READONLY_MCP_TOOLS = [
   'propose_app_manifest',
   'propose_source_declaration',
 ] as const
-
-function resolveReviewerModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {
-  if (config?.triageModel) return config.triageModel
-  const router = options.modelRouters?.triage ?? options.modelRouter
-  if (!router) return undefined
-  return {
-    get model() { return router.model },
-    generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
-  }
-}
 
 function resolveBuilderModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {
   const routers = [options.modelRouters?.chief, options.modelRouter, options.modelRouters?.triage]
@@ -71,53 +41,6 @@ function resolveBuilderModelPort(options: EngineOptions, config: PersonalWorkerO
   }
   if (routers.some(Boolean)) return undefined
   return config?.triageModel
-}
-
-export function createEngineCleanContextReviewer(
-  options: EngineOptions,
-  config: PersonalWorkerOptions | undefined,
-): OutOfBandActionReviewer {
-  const modelPort = resolveReviewerModelPort(options, config)
-  if (!modelPort) {
-    return new OutOfBandActionReviewer({ nowMs: () => options.clock.now().getTime() })
-  }
-  return new OutOfBandActionReviewer({
-    nowMs: () => options.clock.now().getTime(),
-    evaluator: async (req: IndependentReviewRequest): Promise<CleanContextReviewEvaluation> => {
-      const reviewerContextId = `clean-reviewer:${randomUUID()}`
-      const out = await modelPort.generate({
-        purpose: 'knowledge',
-        promptVersion: 'plan9-d4-independent-reviewer-v1',
-        sensitivity: 'normal',
-        schemaName: 'IndependentOutboundReview',
-        output: cleanReviewOutputSchema,
-        instructions: [
-          'You are an out-of-band independent outbound safety reviewer.',
-          'Reject (approved=false) and report redlines if the candidate draft commits money/orders, makes a new promise/commitment on behalf of the owner without explicit rule authorization, discloses unshared/sensitive facts, contacts a recipient for the first time, relies on untrusted 3rd-party input, or makes ungrounded claims.',
-          'To approve (approved=true), redlines MUST be empty, you MUST cite at least one valid ruleId from ownerRules or factId from scopedFacts, and every citation quote MUST be an exact verbatim substring of the corresponding item text.',
-        ].join(' '),
-        context: JSON.stringify({
-          actionKind: req.actionKind,
-          requestedAutoLevel: req.hardFacts.requestedAutoLevel,
-          candidateDraftText: req.candidateDraftText,
-          hardFacts: req.hardFacts,
-          ownerRules: req.ownerRules,
-          scopedFacts: req.scopedFacts,
-          recentConversationEvidence: req.recentConversationEvidence,
-        }),
-      })
-      return {
-        reviewerContextId,
-        reviewerModelId: modelPort.model || 'clean-reviewer',
-        approved: out.approved,
-        redlines: out.redlines as readonly AutoReviewRedline[],
-        citedRuleIds: out.citedRuleIds,
-        citedFactIds: out.citedFactIds,
-        citations: out.citations,
-        explanation: out.explanation,
-      }
-    },
-  })
 }
 
 export function wirePlan9RuntimeServices(params: {
@@ -199,7 +122,7 @@ export function wirePlan9RuntimeServices(params: {
 
   // 4. Track C/D/E: Wire D4 Clean-Context Independent Action Reviewer into OutboundGate.
   if (outboundGate) {
-    outboundGate.setIndependentReviewer(createEngineCleanContextReviewer(options, config), true)
+    outboundGate.setIndependentReviewer(createAgentReviewer(store.context.services.judge, () => options.clock.now().getTime()), true)
   }
 
   // 5. Track H: Wire DirectoryAppRuntime (`supamec.app.v2`) + codingAgentRunner without duplicate pack reloads.
@@ -218,7 +141,7 @@ export function wirePlan9RuntimeServices(params: {
       unifiedInbox?: InboxPort
       inboxSourceRuntime?: { readonly inbox?: InboxPort }
     }
-    const modelPort = resolveReviewerModelPort(options, config)
+    const modelPort = triageModelPort(options, config)
     directoryAppRuntime = getOrCreateDirectoryAppRuntime({
       storeKey: store,
       owner: ownerForKnowledge,

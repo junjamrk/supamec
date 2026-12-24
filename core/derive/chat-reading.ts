@@ -14,7 +14,7 @@ import { buildAutoScopedFacts, twinCards, twinPages, wakePages, wakeSources } fr
 import { verifyEvidenceQuotes } from '../reading/decision.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { isNativeMatterVisible } from '../personal/matters-projection.ts'
-import { formatOwnerRulesForPrompt, OwnerRulesStore } from '../policy/owner-rules.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import { readJudgment } from '../reading/rubric.ts'
@@ -325,10 +325,8 @@ export function createBatchReader(input: {
     const peer = line.own ? recent.findLast(m => !m.own)?.author : line.author
     const pages = () => twinPages(store, l.scope, peer ?? line.author, clock.now().getTime())
     const snapshot = pages()
-    const boundMatter = store.chats.atAnchor(l.key, access.version, line.id)?.signal.item
     const scopedFacts = buildAutoScopedFacts(store, l.scope, peer ?? line.author, clock.now().getTime(), {
-      cards,
-      ...(boundMatter ? { matterId: boundMatter } : {}),
+      cards, said: recent.filter(m => m.id !== line.id),
     })
     return {
       peer, claimRevisions: snapshot.claimRevisions, scopedFacts,
@@ -497,19 +495,8 @@ export function createBatchReader(input: {
           sourceId: l.scope.connector,
         })
       : []
-    const rulesNote = formatOwnerRulesForPrompt(scopedOwnerRules)
-    const request = rulesNote
-      ? {
-          ...baseRequest,
-          ownerRules: scopedOwnerRules.map(r => `[${r.ruleId}] ${r.text}`),
-          questions: Object.fromEntries(
-            Object.entries(baseRequest.questions).map(([k, q]) => [
-              k,
-              { ...q, instructions: `${q.instructions ? `${q.instructions} ` : ''}Owner rules:\n${rulesNote}` },
-            ]),
-          ),
-        }
-      : baseRequest
+    const request = scopedOwnerRules.length
+      ? { ...baseRequest, ownerRules: scopedOwnerRules.map(r => r.text) } : baseRequest
     const count = !model && models ? models.decisionCount(request, job.lane) : batch.size
     if (count < batch.size) {
       batch = new Map([...batch].slice(0, count))

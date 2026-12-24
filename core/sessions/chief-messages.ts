@@ -9,6 +9,13 @@ const publicAnswer = z.object({
 
 const completed = "owner=? AND scope='chief_ask' AND main_question IS NOT NULL AND status='completed'"
 
+/** What the owner asked in the main conversation turn this session is answering right now. */
+export function pendingChiefQuestion(db: DatabaseSync, owner: string, sessionId: string): string | undefined {
+  const row = db.prepare(`SELECT main_question FROM durable_requests
+    WHERE owner=? AND scope='chief_ask' AND session_id=? AND status='in_flight' ORDER BY rowid DESC LIMIT 1`).get(owner, sessionId)
+  return typeof row?.main_question === 'string' && row.main_question ? row.main_question : undefined
+}
+
 export function latestChiefMessage(db: DatabaseSync, owner: string) {
   const row = db.prepare(`SELECT rowid,updated_at FROM durable_requests WHERE ${completed} ORDER BY rowid DESC LIMIT 1`).get(owner)
   return { at: Number(row?.updated_at ?? 0), revision: Number(row?.rowid ?? 0) }

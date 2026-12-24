@@ -32,7 +32,8 @@
     "test": "npm run test:all",
     "test:all": "npm run typecheck && npm run core:test && npm run app:test",
     "core:model-compat": "node core/tools/eval/model-compat.ts",
-    "core:clue-eval": "node core/tools/eval/clue-eval.ts"
+    "core:clue-eval": "node core/tools/eval/clue-eval.ts",
+    "eval:judgement": "node core/tools/eval/rubric-eval.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.15.0",

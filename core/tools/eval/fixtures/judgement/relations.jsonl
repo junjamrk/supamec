@@ -1,0 +1,4 @@
+{"id":"wait-001","suite":"relation","inbound":["等蓝桥合同签完再走付款流程"],"open":["蓝桥合同签字"],"expected":"wait_A","source":"seed"}
+{"id":"after-001","suite":"relation","inbound":["评审会结束后把纪要发一下"],"open":["架构评审会"],"expected":"after_A","source":"seed"}
+{"id":"conflict-001","suite":"relation","inbound":["周四下午三点客户访谈和内部复盘撞期了"],"open":["周四三点内部复盘"],"expected":"conflict_A","source":"seed"}
+{"id":"none-001","suite":"relation","inbound":["今天食堂不错"],"open":["蓝桥合同签字"],"expected":"none","source":"seed"}

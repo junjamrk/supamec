@@ -10,6 +10,7 @@ import { MemoryAttributionLedger, type MemoryAttributionSourceKind } from '../kn
 import type { BrainKind } from '../knowledge/trust.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { DEFAULT_BREAKER_STREAM, P1_GATE, P1_INITIATIVE } from './breaker.ts'
 import type { BreakerState, StreamBreakerDetails } from './breaker.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
@@ -221,6 +222,10 @@ export class OutboundGate {
   setIndependentReviewer(reviewer: IndependentReviewerPort | undefined, requireReview = true): void {
     this.ctx.independentReviewer = reviewer
     this.ctx.requireIndependentReview = requireReview
+  }
+
+  ownerRules(): OwnerRulesStore {
+    return new OwnerRulesStore(this.ctx.store.rawDb, { nowMs: this.ctx.nowMs })
   }
 
   getReviewAudits(owner: string, intentKey?: string): readonly StoredReviewAuditReceipt[] {

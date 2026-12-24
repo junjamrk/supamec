@@ -67,9 +67,7 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
         redlines: [],
         citedRuleIds: req.ownerRules.map(r => r.ruleId),
         citedFactIds: req.scopedFacts.map(f => f.factId),
-        citations: req.recentConversationEvidence[0]
-          ? [{ itemId: req.recentConversationEvidence[0].itemId, quote: req.recentConversationEvidence[0].text }]
-          : [],
+        citations: req.scopedFacts.map(f => ({ itemId: f.factId, quote: f.content })),
         explanation: 'Fixture clean-context review approved.',
       }),
     }),

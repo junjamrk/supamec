@@ -31,16 +31,20 @@ const text = z.string().regex(/\S/u)
 const identifier = text.refine(value => value === value.trim() && safeName(value) && !/[\x00-\x1f\x7f]/u.test(value))
 const questionKey = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/u).refine(key => key.split('.').every(safeName))
 const instructions = text.optional()
+// Labels that need a verbatim quote. `unquoted` is the answer that stands when no quote supports the claim.
+const quoting = { quoteFor: z.array(text).min(1).readonly().optional(), unquoted: text.optional() }
 const questionSchema = z.discriminatedUnion('type', [
   z.object({
-    type: z.literal('boolean'), instructions,
+    type: z.literal('boolean'), instructions, ...quoting,
     criteria: z.object({ true: text, false: text }).strict(),
   }).strict(),
   z.object({
-    type: z.literal('choice'), instructions,
+    type: z.literal('choice'), instructions, ...quoting,
     criteria: z.record(identifier, text).refine(items => Object.keys(items).length >= 2).readonly(),
   }).strict(),
   z.object({ type: z.literal('score'), instructions, criteria: z.array(text).min(2).readonly() }).strict(),
+  // The model proposes a moment and quotes where it is stated. The caller checks the calendar and the range.
+  z.object({ type: z.literal('datetime'), instructions: text }).strict(),
 ])
 
 const itemSchema = z.object({ id: identifier, evidence: text }).strict()
@@ -51,6 +55,10 @@ export const decisionRequestSchema = z.unknown().refine(value => isDecisionData(
   items: z.array(itemSchema).min(1).refine(items => new Set(items.map(item => item.id)).size === items.length).readonly(),
   questions: z.record(questionKey, questionSchema).refine(questions => Object.keys(questions).length > 0).readonly(),
   ownerRules: z.array(text).readonly().optional(),
+  // Read alongside every item and quotable, but not judged.
+  background: z.array(itemSchema).readonly().optional(),
+  // Reject the whole answer when a claim that needs a quote has none.
+  requireQuotes: z.literal(true).optional(),
 }).strict())
 export type Question = z.infer<typeof questionSchema>
 export type DecisionRequest = z.infer<typeof decisionRequestSchema>
@@ -60,6 +68,7 @@ const answerCitationsField = z.array(answerCitationSchema).readonly().optional()
 const answerSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('boolean'), value: z.boolean(), probabilityTrue: probability.nullable(), citations: answerCitationsField }).strict(),
   z.object({ type: z.literal('choice'), choice: identifier, probabilities: z.record(identifier, probability).nullable(), citations: answerCitationsField }).strict(),
+  z.object({ type: z.literal('datetime'), iso: z.string().nullable(), citations: answerCitationsField }).strict(),
   z.object({ type: z.literal('score'), score: z.number().finite(), probabilities: z.array(probability).readonly(), citations: answerCitationsField }).strict(),
 ])
 export type Answer = z.infer<typeof answerSchema>
@@ -106,27 +115,53 @@ function validateAnswer(question: Question, raw: unknown, native: boolean): Answ
       if (!native || question.type !== 'score' || answer.score < 0 || answer.score > question.criteria.length - 1
         || answer.probabilities.length !== question.criteria.length || !distribution(answer.probabilities)) return invalidDecision()
       break
+    case 'datetime':
+      if (native || question.type !== 'datetime') return invalidDecision()
+      break
   }
   return answer
+}
+
+/** The label a quote has to support, or undefined when the answer needs none. */
+export function claimed(question: Question, answer: Answer): string | undefined {
+  if (question.type === 'datetime') return answer.type === 'datetime' && answer.iso !== null ? answer.iso : undefined
+  if (question.type === 'score' || !question.quoteFor) return undefined
+  const label = answer.type === 'boolean' ? String(answer.value) : answer.type === 'choice' ? answer.choice : ''
+  return question.quoteFor.includes(label) ? label : undefined
+}
+
+/** Evidence is often a JSON envelope. A person quotes the text inside it, not its escaping. */
+function quotable({ id, evidence }: DecisionRequest['items'][number]): DecisionEvidenceItem {
+  let text = evidence
+  if (evidence.startsWith('{')) {
+    try {
+      const inner: unknown = JSON.parse(evidence)
+      if (inner && typeof inner === 'object' && 'text' in inner && typeof inner.text === 'string') text = inner.text
+    } catch { /* 普通文本也可以以左花括号开头。 */ }
+  }
+  return { itemId: id, sourceRef: id, text, trusted: true }
+}
+
+/** Only this item and the shared background can support a claim about it. */
+export function supportingCitations(req: DecisionRequest, item: DecisionRequest['items'][number],
+  citations: readonly EvidenceQuoteCitation[]) {
+  const sources = [item, ...(req.background ?? [])].map(quotable)
+  return citations.filter(cite => verifyEvidenceQuotes(sources, [cite]).valid)
 }
 
 // Publish a complete batch or nothing. Never substitute a default for an absent answer.
 export function checkedAnswers(req: DecisionRequest, answers: ReadonlyMap<string, unknown>, native: boolean): Answers {
   const questions = Object.entries(req.questions)
   if (answers.size !== req.items.length * questions.length) return invalidDecision()
-  return Object.fromEntries(req.items.map(({ id, evidence }, index) => {
-    const singleItem: DecisionEvidenceItem = { itemId: id, sourceRef: id, text: evidence, trusted: true }
+  return Object.fromEntries(req.items.map((item, index) => {
+    const { id } = item
     return [
       id,
       Object.fromEntries(questions.map(([key, question]) => {
         const validated = validateAnswer(question, answers.get(questionName(index, key)), native)
-        if (validated.citations?.length) {
-          // Major #18 (M10): Require same-item literal verbatim citations!
-          const sameItem = validated.citations.every(c => c.itemId === id)
-          if (!sameItem || !verifyEvidenceQuotes([singleItem], validated.citations).valid) {
-            return invalidDecision()
-          }
-        }
+        const { citations } = validated
+        if (citations?.length && supportingCitations(req, item, citations).length !== citations.length) return invalidDecision()
+        if (req.requireQuotes && claimed(question, validated) !== undefined && !citations?.length) return invalidDecision()
         return [key, validated]
       })),
     ]
@@ -137,14 +172,7 @@ export function checkedAnswers(req: DecisionRequest, answers: ReadonlyMap<string
 // Plan-to-Nine D1: Unified Typed Rubric Decisions with Verbatim Quote Verification
 // ============================================================================
 
-import type {
-  DecisionEvidenceItem,
-  EvidenceQuoteCitation,
-  TypedDecisionAnswer,
-  TypedDecisionResult,
-  TypedDecisionSpec,
-  TypedRubricQuestion,
-} from '../contracts/plan-to-nine.ts'
+import type { DecisionEvidenceItem, EvidenceQuoteCitation } from '../contracts/plan-to-nine.ts'
 
 const MAX_DEADLINE_FUTURE_MS = 370 * 86_400_000
 const MAX_DEADLINE_PAST_DRIFT_MS = 60_000
@@ -231,75 +259,4 @@ export function validateProposedDeadlineIso(
     return { validIso: null, epochMs: null }
   }
   return { validIso: new Date(parsedMs).toISOString(), epochMs: parsedMs }
-}
-
-function validateTypedQuestionAnswer(
-  question: TypedRubricQuestion,
-  answer: TypedDecisionAnswer,
-  items: readonly DecisionEvidenceItem[],
-): TypedDecisionAnswer {
-  const quoteCheck = verifyEvidenceQuotes(items, answer.citations)
-  if (!quoteCheck.valid) return invalidDecision()
-
-  switch (question.kind) {
-    case 'boolean': {
-      if (answer.kind !== 'boolean') return invalidDecision()
-      const needsQuote =
-        question.requireEvidenceQuote === 'always'
-        || (question.requireEvidenceQuote === 'when_yes' && answer.value)
-        || (question.requireEvidenceQuote === 'when_no' && !answer.value)
-      if (needsQuote && answer.citations.length === 0) return invalidDecision()
-      return answer
-    }
-    case 'choice': {
-      if (answer.kind !== 'choice' || !Object.hasOwn(question.options, answer.choice)) {
-        return invalidDecision()
-      }
-      if (question.quoteRequiredForChoices.includes(answer.choice) && answer.citations.length === 0) {
-        return invalidDecision()
-      }
-      return answer
-    }
-    case 'proposed_datetime': {
-      if (answer.kind !== 'proposed_datetime') return invalidDecision()
-      const validated = validateProposedDeadlineIso(answer.proposedIso, question.referenceNowIso)
-      if (validated.epochMs !== null && answer.citations.length === 0) return invalidDecision()
-      return {
-        kind: 'proposed_datetime',
-        proposedIso: validated.validIso,
-        hostValidatedMs: validated.epochMs,
-        citations: answer.citations,
-      }
-    }
-  }
-}
-
-/**
- * Validates a full typed decision batch against its `TypedDecisionSpec` (fail-closed:
- * rejects fabricated quotes, missing required citations, out-of-domain choices, or missing items).
- */
-export function validateTypedDecisionResult<QKey extends string>(
-  spec: TypedDecisionSpec<QKey>,
-  raw: TypedDecisionResult<QKey>,
-): TypedDecisionResult<QKey> {
-  if (raw.specId !== spec.specId || raw.rubricVersion !== spec.rubricVersion) {
-    return invalidDecision()
-  }
-  const questionEntries = Object.entries(spec.questions) as Array<[QKey, TypedRubricQuestion]>
-  const checkedByItem: Record<string, Record<QKey, TypedDecisionAnswer>> = {}
-  for (const item of spec.items) {
-    const row = raw.answersByItem[item.itemId]
-    if (!row) return invalidDecision()
-    const checkedRow = {} as Record<QKey, TypedDecisionAnswer>
-    for (const [key, question] of questionEntries) {
-      const answer = row[key]
-      if (!answer) return invalidDecision()
-      checkedRow[key] = validateTypedQuestionAnswer(question, answer, spec.items)
-    }
-    checkedByItem[item.itemId] = checkedRow
-  }
-  return {
-    ...raw,
-    answersByItem: checkedByItem,
-  }
 }

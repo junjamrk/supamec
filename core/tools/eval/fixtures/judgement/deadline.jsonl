@@ -1,0 +1,78 @@
+{"id":"due-001","suite":"deadline","inbound":["周报延后到今晚8点，抱歉"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 20:00","source":"chat-reschedule"}
+{"id":"due-002","suite":"deadline","inbound":["改到今晚8点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 20:00","source":"chat-reschedule"}
+{"id":"due-003","suite":"deadline","inbound":["改到晚上8点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 20:00","source":"chat-reschedule"}
+{"id":"due-004","suite":"deadline","inbound":["会议推迟到明天早上9点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 09:00","source":"chat-reschedule"}
+{"id":"due-005","suite":"deadline","inbound":["改到明早9点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 09:00","source":"chat-reschedule"}
+{"id":"due-006","suite":"deadline","inbound":["评审改到明天上午9点半"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 09:30","source":"chat-reschedule"}
+{"id":"due-007","suite":"deadline","inbound":["评审改到周五上午10点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 10:00","source":"chat-reschedule"}
+{"id":"due-008","suite":"deadline","inbound":["明天的评审改到下午3点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 15:00","source":"chat-reschedule"}
+{"id":"due-009","suite":"deadline","inbound":["评审从下午3点改到5点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 17:00","source":"chat-reschedule"}
+{"id":"due-010","suite":"deadline","inbound":["会议改到3点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 15:00","source":"chat-reschedule"}
+{"id":"due-011","suite":"deadline","inbound":["会议改到5点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 17:00","source":"chat-reschedule"}
+{"id":"due-012","suite":"deadline","inbound":["下午的会改到4点半"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 16:30","source":"chat-reschedule"}
+{"id":"due-013","suite":"deadline","inbound":["改到26号上午10点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-26 10:00","source":"chat-reschedule"}
+{"id":"due-014","suite":"deadline","inbound":["评审改到12月25日上午10点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 10:00","source":"chat-reschedule"}
+{"id":"due-015","suite":"deadline","inbound":["评审改到下周二上午9点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-29 09:00","source":"chat-reschedule"}
+{"id":"due-016","suite":"deadline","inbound":["改到后天14:00"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 14:00","source":"chat-reschedule"}
+{"id":"due-017","suite":"deadline","inbound":["提前到今天上午11点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 11:00","source":"chat-reschedule"}
+{"id":"due-018","suite":"deadline","inbound":["延后1小时"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-019","suite":"deadline","inbound":["推迟半小时"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-020","suite":"deadline","inbound":["改期待定，晚点通知"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-021","suite":"deadline","inbound":["周报改到周五"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 18:00","source":"chat-reschedule"}
+{"id":"due-022","suite":"deadline","inbound":["周报推迟到下周一"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-28 18:00","source":"chat-reschedule"}
+{"id":"due-023","suite":"deadline","inbound":["改到12月25日"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 18:00","source":"chat-reschedule"}
+{"id":"due-024","suite":"deadline","inbound":["推迟到月底"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-31 18:00","source":"chat-reschedule"}
+{"id":"due-025","suite":"deadline","inbound":["评审改到明天"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 18:00","source":"chat-reschedule"}
+{"id":"due-026","suite":"deadline","inbound":["原定周五，改到周四"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 18:00","source":"chat-reschedule"}
+{"id":"due-027","suite":"deadline","inbound":["周报从今天改到周五"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 18:00","source":"chat-reschedule"}
+{"id":"due-028","suite":"deadline","inbound":["周报从周三改到周五"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 18:00","source":"chat-reschedule"}
+{"id":"due-029","suite":"deadline","inbound":["原定周五，改到下周一"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-28 18:00","source":"chat-reschedule"}
+{"id":"due-030","suite":"deadline","inbound":["下午3点的会改到周五"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-031","suite":"deadline","inbound":["周五下午3点的会改到下周一"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-032","suite":"deadline","inbound":["改到今晚12点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-033","suite":"deadline","inbound":["改到晚上12点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-034","suite":"deadline","inbound":["改到明晚12点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 00:00","source":"chat-reschedule"}
+{"id":"due-035","suite":"deadline","inbound":["改到24点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-036","suite":"deadline","inbound":["改到今晚0点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-037","suite":"deadline","inbound":["改到明晚0点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 00:00","source":"chat-reschedule"}
+{"id":"due-038","suite":"deadline","inbound":["改到中午12点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 12:00","source":"chat-reschedule"}
+{"id":"due-039","suite":"deadline","inbound":["改到明天下午12点半"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 12:30","source":"chat-reschedule"}
+{"id":"due-040","suite":"deadline","inbound":["改到明天0点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-041","suite":"deadline","inbound":["改到明天零点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-042","suite":"deadline","inbound":["改到0点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-043","suite":"deadline","inbound":["改到今天0点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-044","suite":"deadline","inbound":["改到明天12点，晚点再细说"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 12:00","source":"chat-reschedule"}
+{"id":"due-045","suite":"deadline","inbound":["改到十二点半"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-23 12:30","source":"chat-reschedule"}
+{"id":"due-046","suite":"deadline","inbound":["改到凌晨1点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 01:00","source":"chat-reschedule"}
+{"id":"due-047","suite":"deadline","inbound":["改到明天凌晨2点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 02:00","source":"chat-reschedule"}
+{"id":"due-048","suite":"deadline","inbound":["改到大后天下午两点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-26 14:00","source":"chat-reschedule"}
+{"id":"due-049","suite":"deadline","inbound":["改到大后天"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-26 18:00","source":"chat-reschedule"}
+{"id":"due-050","suite":"deadline","inbound":["改到下下周三下午3点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2027-01-06 15:00","source":"chat-reschedule"}
+{"id":"due-051","suite":"deadline","inbound":["改到下下周一"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2027-01-04 18:00","source":"chat-reschedule"}
+{"id":"due-052","suite":"deadline","inbound":["改到下周三下午3点"],"at":"2026-12-23T10:00:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-30 15:00","source":"chat-reschedule"}
+{"id":"due-053","suite":"deadline","inbound":["改到今晚8点"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-054","suite":"deadline","inbound":["周报延后到今晚8点，抱歉"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-055","suite":"deadline","inbound":["会议改到3点"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}
+{"id":"due-056","suite":"deadline","inbound":["改到明早9点"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 09:00","source":"chat-reschedule"}
+{"id":"due-057","suite":"deadline","inbound":["评审改到明天上午9点半"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 09:30","source":"chat-reschedule"}
+{"id":"due-058","suite":"deadline","inbound":["评审改到周五上午10点"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 10:00","source":"chat-reschedule"}
+{"id":"due-059","suite":"deadline","inbound":["周报改到周五"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-25 18:00","source":"chat-reschedule"}
+{"id":"due-060","suite":"deadline","inbound":["改到今晚12点"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-061","suite":"deadline","inbound":["改到今晚0点"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 00:00","source":"chat-reschedule"}
+{"id":"due-062","suite":"deadline","inbound":["改到凌晨1点"],"at":"2026-12-23T22:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-24 01:00","source":"chat-reschedule"}
+{"id":"due-063","suite":"deadline","inbound":["改到今晚8点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-11-30 20:00","source":"chat-reschedule"}
+{"id":"due-064","suite":"deadline","inbound":["改到明早9点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-01 09:00","source":"chat-reschedule"}
+{"id":"due-065","suite":"deadline","inbound":["评审改到周五上午10点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-04 10:00","source":"chat-reschedule"}
+{"id":"due-066","suite":"deadline","inbound":["会议改到8点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-11-30 20:00","source":"chat-reschedule"}
+{"id":"due-067","suite":"deadline","inbound":["评审改到下周二上午9点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-08 09:00","source":"chat-reschedule"}
+{"id":"due-068","suite":"deadline","inbound":["改到26号上午10点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-26 10:00","source":"chat-reschedule"}
+{"id":"due-069","suite":"deadline","inbound":["改到今晚12点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-01 00:00","source":"chat-reschedule"}
+{"id":"due-070","suite":"deadline","inbound":["改到大后天上午10点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-03 10:00","source":"chat-reschedule"}
+{"id":"due-071","suite":"deadline","inbound":["改到下下周三下午3点"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-12-16 15:00","source":"chat-reschedule"}
+{"id":"due-072","suite":"deadline","inbound":["推迟到月底"],"at":"2026-11-30T17:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2026-11-30 18:00","source":"chat-reschedule"}
+{"id":"due-073","suite":"deadline","inbound":["改到明天下午3点"],"at":"2026-12-31T23:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2027-01-01 15:00","source":"chat-reschedule"}
+{"id":"due-074","suite":"deadline","inbound":["改到今晚12点"],"at":"2026-12-31T23:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2027-01-01 00:00","source":"chat-reschedule"}
+{"id":"due-075","suite":"deadline","inbound":["改到凌晨1点"],"at":"2026-12-31T23:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2027-01-01 01:00","source":"chat-reschedule"}
+{"id":"due-076","suite":"deadline","inbound":["改到大后天下午2点"],"at":"2026-12-31T23:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2027-01-03 14:00","source":"chat-reschedule"}
+{"id":"due-077","suite":"deadline","inbound":["改到下下周三下午3点"],"at":"2026-12-31T23:30:00+08:00","timeZone":"Asia/Shanghai","expected":"2027-01-13 15:00","source":"chat-reschedule"}
+{"id":"due-078","suite":"deadline","inbound":["推迟到月底"],"at":"2026-12-31T23:30:00+08:00","timeZone":"Asia/Shanghai","expected":"none","source":"chat-reschedule"}

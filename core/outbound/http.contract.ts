@@ -113,6 +113,27 @@ export const updateOutboundMode = defineRoute({
   response: outboundModeSchema,
 })
 
+export const ownerRuleSchema = z.object({
+  ruleId: z.string(), text: z.string(), scope: z.enum(['global', 'session', 'source']),
+  targetId: z.string().optional().describe('Session or source the rule is limited to. Absent for a rule that applies everywhere.'),
+})
+
+export const listOwnerRules = defineRoute({
+  method: 'GET', path: '/api/outbound/rules', summary: 'The rules the owner has stated, as readable text.',
+  response: z.object({ rules: z.array(ownerRuleSchema) }),
+})
+
+export const addOwnerRule = defineRoute({
+  method: 'POST', path: '/api/outbound/rules', summary: 'Saves one rule in the owner\'s words. Read whenever a message is judged or reviewed.',
+  body: z.object({ text: z.string().trim().min(2).max(400), sessionId: z.string().trim().min(1).optional() }).strict(),
+  response: ownerRuleSchema,
+})
+
+export const removeOwnerRule = defineRoute({
+  method: 'DELETE', path: '/api/outbound/rules/:ruleId', summary: 'Removes a rule. Drafts that cited it are no longer sent automatically.',
+  response: z.object({ removed: z.boolean() }),
+})
+
 export const stopStateSchema = z.object({
   owner: z.string(), stopped: z.boolean(), stoppedAt: timestamp.nullable(), reason: z.string().nullable(), updatedAt: timestamp,
   on: z.boolean().describe('Same as stopped.'),
