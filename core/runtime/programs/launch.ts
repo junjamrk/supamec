@@ -1,8 +1,8 @@
-import { spawn, type SpawnOptions } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, sep } from 'node:path'
-import type { SpawnProcessFn } from '../acp-adapter.ts'
+import type { AgentSpawnOptions, SpawnProcessFn } from '../acp-adapter/types.ts'
 
 function resolved(path: string) {
   try { return realpathSync(path) } catch { return path }
@@ -91,6 +91,25 @@ function readIsolatedPaths(homeRoots: readonly string[], extraStateDirs: readonl
   return [...targets].map(([path, folder]) => ({ path, folder }))
 }
 
+function stateFolders(homeRoots: readonly string[], extraStateDirs: readonly string[]): string[] {
+  const roots = [...homeRoots.map(home => join(home, '.mec')), ...extraStateDirs.map(dir => dir.trim()).filter(Boolean)]
+  return [...new Set(roots.flatMap(dir => [dir, resolved(dir)]))]
+}
+
+/**
+ * Core's state folder, except the folders the launch may write to and the programs installed there.
+ * Metadata stays readable because resolving the working folder walks through its parents.
+ */
+function hiddenStateRule(stateRoots: readonly string[], writable: readonly string[], params: string[]): string {
+  const subpaths = (prefix: string, paths: readonly string[]) => paths.map((path, index) => {
+    params.push('-D', `${prefix}${index}=${path}`)
+    return `(subpath (param "${prefix}${index}"))`
+  }).join(' ')
+  const programs = subpaths('P', stateRoots.map(root => join(root, 'programs')))
+  const state = subpaths('S', stateRoots)
+  return `(deny file-read-data (require-all (require-any ${state}) (require-not (require-any ${writable.join(' ')} ${programs}))))`
+}
+
 export interface AcpSeatbeltSpec {
   params: readonly string[]
   profile: string
@@ -104,11 +123,13 @@ export interface AcpSeatbeltSpec {
  *   `~/.mec/vault.enc.json`, `~/.mec/vault.master.key`, and `~/.ssh`.
  *
  * `writableRoots` confines the launch: it writes nowhere else, and cannot ask another program to write for it.
+ * `hideState` also hides Core's state folder outside those roots, for a launch that works on a single app project.
  */
 export function buildAcpSeatbeltProfile(
   homes: string | readonly (string | undefined)[],
   extraStateDirs: readonly string[] = [],
   writableRoots?: readonly string[],
+  hideState = false,
 ): AcpSeatbeltSpec {
   const allHomes = uniqueHomes(homes)
   const writeProtected = settingsPaths(allHomes)
@@ -148,6 +169,7 @@ export function buildAcpSeatbeltProfile(
       '(deny lsopen)',
       '(deny job-creation)',
     ] : []),
+    ...(hideState ? [hiddenStateRule(stateFolders(allHomes, extraStateDirs), roots, params)] : []),
     ...(writeRules.length > 0 ? [`(deny file-write* ${writeRules.join(' ')})`] : []),
     ...(readRules.length > 0 ? [`(deny file-read* ${readRules.join(' ')})`] : []),
     '(deny file-read* (regex #"(/|^)\\.ssh(/|$)"))',
@@ -166,11 +188,12 @@ export function programLaunch(
   home = process.env.HOME,
   extraStateDirs: readonly string[] = process.env.MEC_STATE_DIR ? [process.env.MEC_STATE_DIR] : [],
   writableRoots?: readonly string[],
+  hideState = false,
 ) {
   if (process.platform !== 'darwin') return { command, args }
   const protectedHomes = uniqueHomes([process.env.HOME, homedir(), home])
   if (protectedHomes.length === 0) return { command, args }
-  const { params, profile } = buildAcpSeatbeltProfile(protectedHomes, extraStateDirs, writableRoots)
+  const { params, profile } = buildAcpSeatbeltProfile(protectedHomes, extraStateDirs, writableRoots, hideState)
   return {
     command: '/usr/bin/sandbox-exec',
     args: [...params, '-p', profile, command, ...args],
@@ -187,13 +210,15 @@ export function spawnConfinedTo(writableRoots: readonly string[]): SpawnProcessF
 }
 
 function spawnProtected(
-  command: string, args: readonly string[], options: SpawnOptions, writableRoots?: readonly string[],
+  command: string, args: readonly string[], options: AgentSpawnOptions, writableRoots?: readonly string[],
 ) {
   const extraStateDirs = [
     ...(options.env?.MEC_STATE_DIR ? [options.env.MEC_STATE_DIR] : []),
     ...(process.env.MEC_STATE_DIR ? [process.env.MEC_STATE_DIR] : []),
   ]
-  const launch = programLaunch(command, args, options.env?.HOME, extraStateDirs, writableRoots)
+  const { confineTo } = options
+  const roots = confineTo || writableRoots ? [...(writableRoots ?? []), ...(confineTo ?? [])] : undefined
+  const launch = programLaunch(command, args, options.env?.HOME, extraStateDirs, roots, Boolean(confineTo))
   return spawn(launch.command, launch.args, options)
 }
 

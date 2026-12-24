@@ -1,4 +1,4 @@
-// Isolated per-app background worker for Real-Time Stock Desk (`supamec.app.v2`).
+// Isolated per-app background worker for the Stock Desk demo; its prices are generated (`supamec.app.v2`).
 // Runs inside Seatbelt `(deny default)` child process; communicates strictly via Worker SDK RPC.
 
 const INSTRUMENTS = [
@@ -71,7 +71,7 @@ async function publishTick(sdk, step = 1) {
     sdk.data.publish('quotes', {
       quotes,
       isSyntheticFeed: true,
-      feedNotice: 'Synthetic simulated quote stream (no live brokerage feed bound)',
+      feedNotice: '演示数据：价格由程序生成，不是真实行情',
       updatedAt: Date.now(),
     })
 

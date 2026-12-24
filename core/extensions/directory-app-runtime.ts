@@ -14,6 +14,7 @@ import type {
   TypedDecisionResult,
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { UsageLedger } from '../model/usage.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
@@ -23,19 +24,19 @@ import { AppActionGate, type InvokeDirectoryAppActionResult } from './app-action
 import { AppAgentBridge, type AppScopedAgentRunner } from './app-agent-bridge.ts'
 import {
   AppBuilderService,
-  atomicReplaceDirectory,
-  type AppCodingAgentRunner,
   type AppInlinePreviewPayload,
+  type AppPreviewRef,
   type CreateAppInput,
   type ModifyAppInput,
 } from './app-builder.ts'
+import type { AppBuild, AppCodingAgentRunner } from './app-builds.ts'
 import {
   AppChiefBridge,
   registerMultiOwnerBuilderTools,
   unregisterMultiOwnerBuilderTools,
   type AppChiefInboxRecord,
 } from './app-chief-bridge.ts'
-import type { ExportAppBundleResult, VerifiedAppBundle } from './app-distribution.ts'
+import type { ExportAppBundleResult } from './app-distribution.ts'
 import { AppHotReloader, type AppHotReloadEvent } from './app-hot-reloader.ts'
 import {
   AppProcessHost,
@@ -44,14 +45,17 @@ import {
 } from './app-process-host.ts'
 import { inspectDiskSnapshotIntegrity } from './app-process-spawn.ts'
 import { summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
+import { forgetApp, publisherChange } from './app-publishers.ts'
 import { AppRegistryService } from './app-registry.ts'
 import {
   AppHostStorage,
   type AppActionLedgerEntry,
+  type AppNotice,
   type InstalledDirectoryAppRecord,
 } from './app-storage.ts'
 import { bundleDirectoryAppTab, type BundledDirectoryAppTab } from './app-ui-bundler.ts'
 import {
+  DEFAULT_DENY_PERMISSIONS,
   diffPermissions,
   mergePermissions,
   validateAppDirectory,
@@ -70,43 +74,8 @@ import {
   type DirectoryAppInstallDeps,
   type InspectedAppBundleSummary,
 } from './directory-app-installer.ts'
+import type { AppActionDecision, AppStreamEvent, DirectoryAppListEntry, DirectoryAppRuntimeOptions } from './directory-app-runtime-types.ts'
 import type { DirectoryAppLoaderPort } from './scenario-loader-ports.ts'
-
-export interface DirectoryAppRuntimeOptions {
-  readonly owner: string; readonly stateDir: string; readonly db: DatabaseSync
-  readonly outboundGate?: OutboundGate; readonly toolPlane?: UnifiedToolPlane
-  readonly inboxPort?: InboxPort; readonly perceptionBridge?: PerceptionBridge
-  readonly usageLedger?: UsageLedger; readonly egressBroker?: EgressBroker
-  readonly agentRunner?: AppScopedAgentRunner; readonly codingAgentRunner?: AppCodingAgentRunner
-  readonly readSource?: (input: { owner: string; appId: string; sourceId: string; limit?: number }) => Promise<unknown>
-  readonly onNotification?: (notice: AppProcessNotification) => void
-  readonly onError?: (context: string, error: unknown) => void
-  readonly sandboxMode?: 'seatbelt' | 'none'; readonly idleTimeoutMs?: number
-  readonly autoUndoWindowMs?: number; readonly hotReloadDebounceMs?: number
-  readonly crashBreakerThreshold?: number; readonly restartBaseDelayMs?: number
-  readonly defaultRegistryPath?: string; readonly defaultPublicKeyPath?: string
-  readonly repoRootDir?: string; readonly nowMs?: () => number; readonly timeZone?: string
-}
-
-export interface DirectoryAppListEntry {
-  readonly id: string; readonly name: string; readonly version: string
-  readonly author: string; readonly description: string
-  readonly provenance: DirectoryAppManifest['provenance']; readonly directoryPath: string
-  readonly snapshotSha256: string; readonly publisherKeyId: string | null
-  readonly enabled: boolean; readonly revision: number; readonly processState: AppProcessState
-  readonly pid: number | null; readonly crashCount: number; readonly disabledReason: string | null
-  readonly tabs: DirectoryAppManifest['tabs']; readonly actions: DirectoryAppManifest['actions']
-  readonly approvedPermissions: AppPermissionManifest; readonly pendingPermissionRequests: number
-  readonly hasWorker: boolean; readonly updatedAt: number
-}
-
-export type AppStreamEvent =
-  | { readonly type: 'data'; readonly frame: AppDataSseFrame }
-  | { readonly type: 'hot_reload'; readonly event: Extract<AppHotReloadEvent, { type: 'hot_reload' }> }
-  | { readonly type: 'permission_approval_required'; readonly event: Extract<AppHotReloadEvent, { type: 'permission_approval_required' }> }
-  | { readonly type: 'integrity_mismatch'; readonly event: Extract<AppHotReloadEvent, { type: 'integrity_mismatch' }> }
-  | { readonly type: 'reload_error'; readonly event: Extract<AppHotReloadEvent, { type: 'reload_error' }> }
-  | { readonly type: 'process_state'; readonly snapshot: AppProcessSnapshot }
 
 function tenantHash(owner: string): string {
   return createHash('sha256').update(owner).digest('hex').slice(0, 32)
@@ -129,16 +98,17 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   private readonly nowMs: () => number
   private readonly toolPlane?: UnifiedToolPlane
-  private readonly notifications: AppProcessNotification[] = []
+  private readonly ownerLevelFor?: DirectoryAppRuntimeOptions['ownerLevelFor']
   private readonly diagnostics: Array<{ context: string; error: string; atMs: number }> = []
   private readonly streamListeners = new Map<string, Set<(ev: AppStreamEvent) => void>>()
   private readonly activationQueues = new Map<string, Promise<unknown>>()
-  private readonly onNotificationHook?: (notice: AppProcessNotification) => void
+  private readonly onNotificationHook?: (notice: AppNotice) => void
   private readonly onErrorHook?: (context: string, error: unknown) => void
 
   constructor(opts: DirectoryAppRuntimeOptions) {
     this.owner = opts.owner
     this.toolPlane = opts.toolPlane
+    this.ownerLevelFor = opts.ownerLevelFor
     this.nowMs = opts.nowMs ?? (() => Date.now())
     this.onNotificationHook = opts.onNotification
     this.onErrorHook = opts.onError
@@ -171,23 +141,26 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       idleTimeoutMs: opts.idleTimeoutMs, crashBreakerThreshold: opts.crashBreakerThreshold,
       restartBaseDelayMs: opts.restartBaseDelayMs, sandboxMode: opts.sandboxMode,
       egressBroker: opts.egressBroker, onError: reportError,
-      onNotification: (notice) => {
-        this.notifications.unshift(notice)
-        if (this.notifications.length > 100) this.notifications.pop()
-        this.onNotificationHook?.(notice)
-      },
+      onNotification: (notice) => this.notify(notice),
       onIntegrityMismatch: (appId, expectedSha, actualSha) => {
         void this.suspendIntegrityMismatch(appId, expectedSha, actualSha)
       },
       onInboxEmit: (emission) => { this.chiefBridge.handleWorkerEmission(emission) },
       onReadSource: opts.readSource,
       onInvokeAction: (req) => this.invokeGatedAction(req),
+      onOutboundWrite: (appId, request) => this.actionGate.sendWrite(appId, request),
       onInvokeAgent: (req) => this.invokeScopedAgent(req),
       onRequestPermissions: (req) => this.requestPermissions(req),
     })
 
     this.actionGate = new AppActionGate({
       owner: opts.owner, storage: this.storage, processHost: this.processHost, outboundGate: opts.outboundGate,
+      sendWrite: opts.egressBroker ? (write) => opts.egressBroker!.sendApprovedAppWrite(write) : undefined,
+      onUnknownOutcome: (install, action) => this.notify({
+        owner: this.owner, appId: install.appId, kind: 'action_unknown', timestampMs: this.nowMs(),
+        title: `${install.manifest.name}: ${action.title}`,
+        body: 'The request was sent, but nobody knows whether it took effect. Check the account, then say so in the app.',
+      }),
       autoUndoWindowMs: opts.autoUndoWindowMs, onError: reportError,
       nowMs: this.nowMs, timeZone: opts.timeZone,
     })
@@ -196,6 +169,12 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       owner: opts.owner, storage: this.storage, actionGate: this.actionGate,
       toolPlane: opts.toolPlane, inboxPort: opts.inboxPort,
       perceptionBridge: opts.perceptionBridge, onError: reportError, nowMs: this.nowMs,
+      onAlert: ({ appId, summary, timestampMs }) => {
+        const install = this.storage.getInstall(this.owner, appId)
+        if (install?.approvedPermissions.notifications) {
+          this.notify({ owner: this.owner, appId, kind: 'app_notify', title: install.manifest.name, body: summary.slice(0, 512), timestampMs })
+        }
+      },
     })
 
     this.hotReloader = new AppHotReloader({
@@ -226,7 +205,13 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
     this.builder = new AppBuilderService({
       owner: opts.owner, installedRootDir: this.installedRootDir, storage: this.storage,
-      codingAgentRunner: opts.codingAgentRunner,
+      buildsRootDir: join(this.tenantDir, 'builds'), pendingRootDir: this.pendingRootDir, nowMs: this.nowMs, onError: reportError,
+      codingAgentRunner: opts.codingAgentRunner, onBuildFinished: opts.onAppBuildFinished,
+      holdForApproval: (sourceDir) => mountDirectoryAppForLoader({
+        sourceDir, owner: this.owner, enabled: true, storage: this.storage, nowMs: this.nowMs,
+        register: (args) => this.registerOrReloadUnlocked(args),
+        enableApp: (id, enableOpts) => this.enableApp(id, enableOpts), disableApp: (id, r) => this.disableApp(id, r),
+      }),
       withActivationLock: (appId, fn) => this.withAppActivationLock(appId, fn),
       verifyIntegrity: (install) => this.assertSignedPackageIntegrity(install),
       onRestoreAfterDiskRollback: (appId) => this.restoreWatchersAndTools(appId),
@@ -242,33 +227,10 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
           audit: res.audit,
         }
       },
-      onStagePendingPermissionGrowth: async ({ appId, stagedDir, manifest, diff }) => {
-        const validated = validateAppDirectory(stagedDir)
-        const grantId = randomUUID()
-        const pendingDest = join(this.pendingRootDir, appId, grantId)
-        atomicReplaceDirectory(stagedDir, pendingDest)
-        this.storage.createPermissionRequest({
-          grantId,
-          owner: this.owner,
-          appId,
-          requested: manifest.permissions,
-          reason: 'Modified app requested additional capabilities; staged pending owner approval',
-          stagedSnapshotSha256: validated.snapshotSha256,
-          stagedDir: pendingDest,
-          nowMs: this.nowMs(),
-        })
-        this.broadcastStreamEvent(appId, {
-          type: 'permission_approval_required',
-          event: {
-            type: 'permission_approval_required',
-            appId,
-            snapshotSha256: validated.snapshotSha256,
-            diff,
-            changedFiles: ['app.json'],
-            detectedAtMs: this.nowMs(),
-          },
-        })
-      },
+      onApprovalRequired: (appId, snapshotSha256, diff) => this.broadcastStreamEvent(appId, {
+        type: 'permission_approval_required',
+        event: { type: 'permission_approval_required', appId, snapshotSha256, diff, changedFiles: ['app.json'], detectedAtMs: this.nowMs() },
+      }),
       getLatestData: (appId) => this.processHost.getLatestData(appId),
       getProcessState: (appId) => this.processHost.getStatus(appId).state,
     })
@@ -291,6 +253,12 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
         this.processHost.syncSourcePollSchedules(install.appId)
       }
     }
+  }
+
+  now(): number { return this.nowMs() }
+
+  private notify(notice: AppProcessNotification): void {
+    this.onNotificationHook?.(this.storage.recordNotice(notice))
   }
 
   private assertOwner(owner: string): void {
@@ -354,17 +322,11 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     this.chiefBridge.unregisterAppTools(appId)
     this.storage.setInstallEnabled(this.owner, appId, false, 'integrity_mismatch', this.nowMs())
     await this.processHost.stopIdleAppProcess(appId)
-    const notice: AppProcessNotification = {
-      owner: this.owner,
-      appId,
-      kind: 'app_notify',
-      title: `Signed app '${appId}' suspended: integrity mismatch`,
-      body: `Expected snapshot ${expectedSha256.slice(0, 12)}, found ${actualSha256.slice(0, 12)}.`,
-      timestampMs: this.nowMs(),
-    }
-    this.notifications.unshift(notice)
-    if (this.notifications.length > 100) this.notifications.pop()
-    this.onNotificationHook?.(notice)
+    this.notify({
+      owner: this.owner, appId, kind: 'integrity_mismatch', timestampMs: this.nowMs(),
+      title: `${this.storage.getInstall(this.owner, appId)?.manifest.name ?? appId} was switched off`,
+      body: 'Its files are no longer the ones its publisher signed.',
+    })
     if (emitStream) {
       this.broadcastStreamEvent(appId, {
         type: 'integrity_mismatch',
@@ -411,6 +373,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
     readonly allowSignedPackageUpdate?: boolean
+    readonly ownerApprovedSnapshot?: boolean
     readonly skipWorkerRestart?: boolean
     readonly initialEnabled?: boolean
     readonly initialDisabledReason?: string | null
@@ -432,6 +395,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
     readonly allowSignedPackageUpdate?: boolean
+    readonly ownerApprovedSnapshot?: boolean
     readonly skipWorkerRestart?: boolean
     readonly expectedSnapshotSha256?: string
     readonly deferRollbackWatch?: boolean
@@ -520,18 +484,25 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     readonly caller: 'app_ui' | 'chief' | 'app_worker'
     readonly args: Readonly<Record<string, unknown>>
     readonly structuredAmount?: { readonly currency: string; readonly amount: number }
-    readonly sessionLevel?: 'observe' | 'draft' | 'ask' | 'auto_undo' | 'silent_auto' | null
+    readonly sessionLevel?: AutonomyLevel | null
   }): Promise<InvokeDirectoryAppActionResult> {
     this.assertOwner(input.owner)
-    return this.actionGate.invoke(input)
+    const install = this.storage.getInstall(input.owner, input.appId)
+    // The owner's level for the app holds for its page, its worker and the chief alike.
+    const sessionLevel = input.sessionLevel ?? (install && this.ownerLevelFor?.(install))
+    return this.actionGate.invoke({ ...input, sessionLevel })
   }
 
   decideAction(input: {
     readonly owner: string; readonly appId: string; readonly actionLogId: string
-    readonly decision: 'approve' | 'reject'; readonly acknowledgedRedLines?: boolean
+    readonly decision: AppActionDecision; readonly acknowledgedRedLines?: boolean
   }): Promise<InvokeDirectoryAppActionResult> {
     this.assertOwner(input.owner)
-    return this.actionGate.decidePendingAction(input)
+    const { decision } = input
+    if (decision === 'happened' || decision === 'did_not_happen') {
+      return Promise.resolve().then(() => this.actionGate.resolveUnknown({ ...input, happened: decision === 'happened' }))
+    }
+    return this.actionGate.decidePendingAction({ ...input, decision })
   }
 
   cancelScheduledUndo(owner: string, appId: string, actionLogId: string): Promise<InvokeDirectoryAppActionResult> {
@@ -571,11 +542,19 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     return { granted: false, grantId: created.grantId, effectivePermissions: install.approvedPermissions }
   }
 
-  decidePermissionRequest(input: {
+  async decidePermissionRequest(input: {
     readonly owner: string; readonly appId: string; readonly grantId?: string
     readonly approve: boolean; readonly permissions?: Partial<AppPermissionManifest>
   }): Promise<{ readonly approvedPermissions: AppPermissionManifest; readonly reloaded: boolean }> {
     this.assertOwner(input.owner)
+    const grant = input.grantId ? this.storage.getPermissionRequest(input.owner, input.grantId, input.appId) : null
+    // The first approval is for one exact snapshot, whichever way the owner gives it. A refused app does not stay.
+    if (grant?.status === 'pending' && grant.stagedSnapshotSha256 && this.getApp(input.appId)?.disabledReason === 'awaiting_owner_approval') {
+      if (input.approve) return { ...await this.enableApp(input.appId, { approvedDigest: grant.stagedSnapshotSha256 }), reloaded: false }
+      this.storage.decidePermissionRequest(input.owner, grant.grantId, 'denied', this.nowMs(), input.appId)
+      await this.uninstallApp(input.appId)
+      return { approvedPermissions: DEFAULT_DENY_PERMISSIONS, reloaded: false }
+    }
     return this.withAppActivationLock(input.appId, () => executePermissionDecision({
       ...input,
       storage: this.storage,
@@ -585,6 +564,17 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       restoreAfterRollback: (appId) => this.restoreWatchersAndTools(appId),
       notifyPermissionsUpdated: (appId, perms, forceRestart) => this.processHost.notifyPermissionsUpdated(appId, perms, forceRestart),
     }))
+  }
+
+  /** Replaces the owner's marks. What the app itself declares as moving money stays marked. */
+  setMoneyDomains(appId: string, domains: readonly string[]): InstalledDirectoryAppRecord {
+    const install = this.storage.getInstall(this.owner, appId)
+    if (!install) throw new Error(`App '${appId}' not installed`)
+    const unknown = domains.find((domain) => !install.approvedPermissions.egressDomains.includes(domain))
+    if (unknown) throw new Error(`'${unknown}' is not a domain approved for this app`)
+    return this.storage.updateInstallPermissions(this.owner, appId, {
+      ...install.approvedPermissions, moneyDomains: [...domains, ...(install.manifest.permissions.moneyDomains ?? [])],
+    }, this.nowMs())!
   }
 
   exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[] { this.assertOwner(owner); return this.chiefBridge.exportChiefActionTools(owner) }
@@ -630,9 +620,12 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   lintApp(appId: string): AppPublishLintDetails { return lintInstalledDirectoryApp(this.installDeps(), appId) }
   exportSignedApp(appId: string, privateKeyPemOrPath: string, outputPath?: string): ExportAppBundleResult { return exportInstalledDirectoryApp(this.installDeps(), appId, privateKeyPemOrPath, outputPath) }
-  inspectPackage(source: string | Buffer, trustedPublicKeyPemOrPath?: string, opts?: { allowLocalFile?: boolean }): Promise<InspectedAppBundleSummary> { return inspectSignedAppPackage(source, trustedPublicKeyPemOrPath, opts) }
-  installFromBundle(input: { readonly source: string | Buffer; readonly approvedDigest: string; readonly trustedPublicKeyPemOrPath?: string; readonly allowLocalFile?: boolean }): Promise<{ readonly install: InstalledDirectoryAppRecord; readonly verified: VerifiedAppBundle }> { return installDirectoryAppFromBundle(this.installDeps(), input) }
-  installFromRegistry(input: { readonly registryId?: string; readonly entryId: string; readonly approvedDigest: string; readonly trustedPublicKeyPemOrPath?: string }): Promise<InstalledDirectoryAppRecord> { return installDirectoryAppFromRegistry(this.installDeps(), input) }
+  async inspectPackage(source: string | Buffer, trustedPublicKeyPemOrPath?: string, opts?: { allowLocalFile?: boolean }): Promise<InspectedAppBundleSummary & { readonly publisherWarning: string | null }> {
+    const summary = await inspectSignedAppPackage(source, trustedPublicKeyPemOrPath, opts)
+    return { ...summary, publisherWarning: publisherChange(this.storage, this.owner, summary.id, summary.publisherKeyId)?.message ?? null }
+  }
+  installFromBundle(input: Parameters<typeof installDirectoryAppFromBundle>[1]) { return installDirectoryAppFromBundle(this.installDeps(), input) }
+  installFromRegistry(input: Parameters<typeof installDirectoryAppFromRegistry>[1]) { return installDirectoryAppFromRegistry(this.installDeps(), input) }
 
   async enableApp(appId: string, opts?: { readonly approvedDigest?: string }): Promise<InstalledDirectoryAppRecord> {
     const existing = this.storage.getInstall(this.owner, appId)
@@ -709,14 +702,16 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     return updated
   }
 
-  async uninstallApp(appId: string, purgeStorage = false): Promise<boolean> {
+  /** What the app stored goes with it unless the owner chose to keep it. The history of its actions stays. */
+  async uninstallApp(appId: string, keepData = false): Promise<boolean> {
     const existing = this.storage.getInstall(this.owner, appId)
     if (!existing) return false
     this.hotReloader.unwatchApp(appId)
     this.processHost.clearSourcePollSchedules(appId)
     await this.processHost.stopIdleAppProcess(appId)
     this.chiefBridge.unregisterAppTools(appId)
-    if (purgeStorage) this.storage.clearAppKv(this.owner, appId)
+    this.processHost.forgetApp(appId)
+    if (!keepData) forgetApp(this.storage, this.owner, appId)
     this.storage.deleteInstall(this.owner, appId)
     rmSync(join(this.pendingRootDir, appId), { recursive: true, force: true })
     if (existing.directoryPath.startsWith(this.installedRootDir + '/')) {
@@ -727,8 +722,8 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   createApp(input: CreateAppInput): Promise<AppInlinePreviewPayload> { return this.builder.createApp(input) }
   modifyApp(input: ModifyAppInput) { return this.builder.modifyApp(input) }
-  previewApp(appId: string, tabId?: string): AppInlinePreviewPayload { return this.builder.previewApp(appId, tabId) }
-  listNotifications(limit = 50): readonly AppProcessNotification[] { return this.notifications.slice(0, limit) }
+  previewApp(appId: string, tabId?: string, grantId?: string): AppInlinePreviewPayload { return this.builder.previewApp(appId, tabId, grantId) }
+  listNotifications(limit = 50, appId?: string): readonly AppNotice[] { return this.storage.listNotices(this.owner, { limit, appId }) }
   listDiagnostics(limit = 50): ReadonlyArray<{ context: string; error: string; atMs: number }> { return this.diagnostics.slice(0, limit) }
   listInboxEmissions(appId?: string, limit = 50): readonly AppChiefInboxRecord[] { return this.chiefBridge.listRecentEmissions(appId, limit) }
   listActionHistory(appId: string, limit = 100): AppActionLedgerEntry[] { return this.storage.listActions(this.owner, appId, limit) }
@@ -755,6 +750,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   async close(): Promise<void> {
     if (this.toolPlane) unregisterMultiOwnerBuilderTools(this.toolPlane, this.owner)
+    await this.builder.close()
     this.hotReloader.close()
     this.actionGate.close()
     await this.processHost.close()

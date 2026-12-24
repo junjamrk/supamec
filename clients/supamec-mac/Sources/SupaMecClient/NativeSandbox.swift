@@ -144,12 +144,13 @@ final class NativeHostConfirmationPrompt: Identifiable {
   let jsonPreview: String
   let confirmLabel: String
   let requiresAck: Bool
+  let money: NativeMoneyChoice?
   private let lock = NSLock()
   private nonisolated(unsafe) var continuation: CheckedContinuation<Bool, Never>?
 
   init(
     surfaceRevision: UUID, title: String, badgeText: String?, summary: String,
-    jsonPreview: String, confirmLabel: String, requiresAck: Bool,
+    jsonPreview: String, confirmLabel: String, requiresAck: Bool, money: NativeMoneyChoice?,
     continuation: CheckedContinuation<Bool, Never>
   ) {
     self.surfaceRevision = surfaceRevision
@@ -159,6 +160,7 @@ final class NativeHostConfirmationPrompt: Identifiable {
     self.jsonPreview = jsonPreview
     self.confirmLabel = confirmLabel
     self.requiresAck = requiresAck
+    self.money = money
     self.continuation = continuation
   }
 
@@ -177,7 +179,7 @@ final class NativeHostConfirmationPrompt: Identifiable {
 
 struct NativeSurfaceActionRow: Identifiable, Equatable {
   enum StateKind: Equatable {
-    case pendingApproval, scheduledAutoUndo, executing, approved, rejected
+    case pendingApproval, unknown, scheduledAutoUndo, executing, approved, rejected
   }
 
   let id: String
@@ -190,10 +192,16 @@ struct NativeSurfaceActionRow: Identifiable, Equatable {
   let amountLabel: String?
   let createdAt: Int
   let isV2: Bool
+  /// The request that left before the outcome was lost.
+  var sentWrite: String?
+
+  /// Only the owner can settle these. They open the drawer.
+  var waitsForOwner: Bool { state == .pendingApproval || state == .unknown }
 
   static func sort(_ a: NativeSurfaceActionRow, _ b: NativeSurfaceActionRow) -> Bool {
-    let aUrgent = a.state == .pendingApproval || a.state == .scheduledAutoUndo || a.state == .executing
-    let bUrgent = b.state == .pendingApproval || b.state == .scheduledAutoUndo || b.state == .executing
+    if a.waitsForOwner != b.waitsForOwner { return a.waitsForOwner }
+    let aUrgent = a.state == .scheduledAutoUndo || a.state == .executing
+    let bUrgent = b.state == .scheduledAutoUndo || b.state == .executing
     if aUrgent != bUrgent { return aUrgent }
     return a.createdAt > b.createdAt
   }
@@ -229,6 +237,8 @@ struct NativeSurfaceActionRow: Identifiable, Equatable {
       state = .scheduledAutoUndo; badge = "⏱ auto_undo"
     case "executing":
       state = .executing; badge = sessionText("package_executing")
+    case "unknown":
+      state = .unknown; badge = sessionText("package_unknown")
     case "executed", "approved":
       state = .approved; badge = sessionText("package_approved")
     default:
@@ -251,7 +261,10 @@ struct NativeSurfaceActionRow: Identifiable, Equatable {
     return NativeSurfaceActionRow(
       id: id, action: action, state: state, statusBadge: badge,
       argsJSON: NativeSurfacePayload.prettyJSON(raw["args"] ?? raw["input"] ?? .object([:])),
-      reason: reason, redLines: redLines, amountLabel: amountLabel, createdAt: createdAt, isV2: true
+      reason: reason, redLines: redLines, amountLabel: amountLabel, createdAt: createdAt, isV2: true,
+      sentWrite: raw["result"]?["_sentWrite"].map { sent in
+        "\(sent["method"]?.stringValue ?? "") \(sent["host"]?.stringValue ?? "")\(sent["path"]?.stringValue ?? "")"
+      }
     )
   }
 

@@ -2,6 +2,44 @@
 import Foundation
 
 extension SessionRecord {
+  public enum Kind: CoreStringEnum {
+    case superagent
+    case brain
+    case assistant
+    case person
+    case group
+    case connection
+    case worktree
+    case app
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.superagent, "superagent"),
+      (.brain, "brain"),
+      (.assistant, "assistant"),
+      (.person, "person"),
+      (.group, "group"),
+      (.connection, "connection"),
+      (.worktree, "worktree"),
+      (.app, "app"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension SessionRecord {
+  public struct Source: Codable, Hashable, Sendable {
+    public var id: String
+    public var label: String
+
+    public init(id: String, label: String) {
+      self.id = id
+      self.label = label
+    }
+  }
+}
+
+extension SessionRecord {
   public enum Attention: CoreStringEnum {
     case needs
     case undoable
@@ -116,5 +154,19 @@ extension SessionRecord.Avatar {
       self.kind = "image"
       self.asset = asset
     }
+  }
+}
+
+extension SessionRecord {
+  public enum Stopped: CoreStringEnum {
+    case repeatedCrash
+    case integrityMismatch
+    case undocumented(String)
+
+    public static let wireValues: [(Stopped, String)] = [
+      (.repeatedCrash, "repeated_crash"),
+      (.integrityMismatch, "integrity_mismatch"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }

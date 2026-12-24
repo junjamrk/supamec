@@ -65,6 +65,8 @@ export type InboxPayload =
   | {
       readonly kind: 'app_event'; readonly appId: string; readonly eventName: string; readonly summary: string
       readonly status?: SourceItemLifecycleStatus; readonly ref?: string; readonly stateDelta?: Readonly<Record<string, unknown>>
+      /** The app declared this event as an alert, so the chief reads it now. Other events are only stored. */
+      readonly alert?: true
     }
 
 export interface InboxEntry {
@@ -474,10 +476,11 @@ export type AppChiefToolName<AppId extends string = string, ActionId extends str
 export interface AppTabManifest { readonly id: string; readonly title: string; readonly entryPath: string; readonly icon?: string; readonly default?: boolean }
 
 export interface AppPermissionManifest {
-  readonly egressDomains: readonly string[]; readonly sourceIdsReadOnly: readonly string[]; readonly accountBindings: readonly string[]
-  readonly scopedFilesystemPaths: readonly string[]
+  readonly egressDomains: readonly string[]; readonly sourceIdsReadOnly: readonly string[]
   readonly agent: { readonly enabled: boolean; readonly maxTokensPerHour?: number; readonly maxCostUsdPerDay?: number }
   readonly notifications: boolean
+  /** Approved domains where the app reaches an account that moves money. The owner can add to what the app declares. */
+  readonly moneyDomains?: readonly string[]
 }
 
 export interface AppMonetaryGuard {
@@ -491,6 +494,8 @@ export interface AppActionManifest {
   readonly kind: 'read' | 'local_state' | 'outbound_send' | 'external_write' | 'financial_order'
   readonly defaultAutonomy: AutonomyLevel; readonly monetary: AppMonetaryGuard
   readonly inputJsonSchema: Readonly<Record<string, unknown>>; readonly exposeToChief: boolean
+  /** Domains this action may write to. Absent: every domain approved for the app. */
+  readonly egressDomains?: readonly string[]
 }
 
 export interface AppSourceManifest { readonly id: string; readonly declaration: SourceDeclaration; readonly exportName?: string }
@@ -500,6 +505,8 @@ export interface DirectoryAppManifest {
   readonly author: string; readonly description: string; readonly provenance: 'owner_authored' | 'signed_package' | 'builtin_sample'
   readonly zeroNpmInstall: true; readonly tabs: readonly AppTabManifest[]; readonly workerEntryPath?: string
   readonly sources: readonly AppSourceManifest[]; readonly actions: readonly AppActionManifest[]; readonly permissions: AppPermissionManifest
+  /** Events the chief is woken for, by the name the app reports them under. */
+  readonly alerts?: readonly { readonly eventName: string; readonly title: string; readonly description: string }[]
   readonly packageSignature?: { readonly snapshotSha256: string; readonly signatureBase64?: string; readonly publicKeyId?: string }
 }
 
@@ -521,7 +528,7 @@ export interface AppHostRpcContract {
   stopIdleAppProcess(appId: string): Promise<void>
   subscribeDataStream(input: { readonly owner: string; readonly appId: string; readonly topic: string; readonly params?: Readonly<Record<string, unknown>>; readonly onFrame: (frame: AppDataSseFrame) => void; readonly signal?: AbortSignal }): Promise<void>
   storage(input: { readonly owner: string; readonly appId: string; readonly op: 'get' | 'set' | 'delete' | 'list'; readonly key?: string; readonly prefix?: string; readonly value?: unknown }): Promise<unknown>
-  invokeGatedAction(input: { readonly owner: string; readonly appId: string; readonly actionId: string; readonly caller: 'app_ui' | 'chief' | 'app_worker'; readonly args: Readonly<Record<string, unknown>>; readonly structuredAmount?: { readonly currency: string; readonly amount: number } }): Promise<{ readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied'; readonly simulatedPaperExecution: boolean; readonly outboundIntentId?: string; readonly data?: unknown; readonly reason?: string }>
+  invokeGatedAction(input: { readonly owner: string; readonly appId: string; readonly actionId: string; readonly caller: 'app_ui' | 'chief' | 'app_worker'; readonly args: Readonly<Record<string, unknown>>; readonly structuredAmount?: { readonly currency: string; readonly amount: number } }): Promise<{ readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied' | 'unknown'; readonly simulatedPaperExecution: boolean; readonly outboundIntentId?: string; readonly data?: unknown; readonly reason?: string }>
   invokeScopedAgent(input: { readonly owner: string; readonly appId: string; readonly prompt?: string; readonly rubricSpec?: TypedDecisionSpec }): Promise<{ readonly text?: string; readonly decision?: TypedDecisionResult; readonly consumedTokens: number }>
   requestPermissions(input: { readonly owner: string; readonly appId: string; readonly requested: Partial<AppPermissionManifest>; readonly reason: string }): Promise<{ readonly granted: boolean; readonly effectivePermissions: AppPermissionManifest }>
   exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[]

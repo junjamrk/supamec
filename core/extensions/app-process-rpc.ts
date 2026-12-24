@@ -4,6 +4,8 @@ import type {
   SourceItemLifecycleStatus,
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
+import { APP_LIMITS, type AppAllowance } from './app-process-limits.ts'
+import { assertSourceApproved, readApprovedSource } from './app-source-read.ts'
 import type { AppProcessHostDeps } from './app-process-spawn.ts'
 
 export interface WorkerRpcDispatchContext {
@@ -13,6 +15,7 @@ export interface WorkerRpcDispatchContext {
   readonly workerTopicUnsubs: Map<string, () => void>
   readonly subscribeWorkerTopic: (topic: string | null, onFrame: (frame: AppDataSseFrame) => void) => () => void
   readonly publishDataFrame: (appId: string, topic: string, payload: unknown) => AppDataSseFrame
+  readonly allowance: AppAllowance
   readonly safeWrite: (payload: Record<string, unknown>) => void
 }
 
@@ -38,10 +41,13 @@ export async function dispatchWorkerRpcCall(
   const install = ctx.deps.storage.getInstall(ctx.deps.owner, ctx.appId)
   if (!install || !install.enabled) return replyErr(-32003, 'App grant inactive')
 
+  if (ctx.allowance.callsInFlight >= APP_LIMITS.callsInFlight) return replyErr(-32005, 'Too many calls at once')
+  ctx.allowance.callsInFlight += 1
   try {
     if (method === 'data.subscribe') {
       const topic = String(params.topic ?? params.channel ?? '*')
       if (!ctx.workerTopicUnsubs.has(topic)) {
+        if (ctx.workerTopicUnsubs.size >= APP_LIMITS.topics) return replyErr(-32005, 'Too many subscriptions')
         const unsub = ctx.subscribeWorkerTopic(topic === '*' ? null : topic, (frame) => {
           ctx.safeWrite({ method: 'data.frame', params: frame })
         })
@@ -63,6 +69,7 @@ export async function dispatchWorkerRpcCall(
         ref?: string; externalId?: string; revision?: string; stateDelta?: Record<string, unknown>
       } | undefined
       if (emit && typeof emit.summary === 'string' && emit.summary.trim()) {
+        if (!ctx.allowance.inboxEvents.take()) return replyErr(-32005, 'Too many reported changes; this one was not passed on')
         ctx.deps.onInboxEmit?.({
           owner: ctx.deps.owner, appId: ctx.appId,
           eventName: String(emit.eventName ?? 'state_change'),
@@ -87,15 +94,12 @@ export async function dispatchWorkerRpcCall(
     }
     if (method === 'sources.read') {
       const sourceId = String(params.sourceId ?? '')
-      if (!install.approvedPermissions.sourceIdsReadOnly.includes(sourceId)) {
-        return replyErr(-32001, `Permission denied: source '${sourceId}' is not in approved sourceIdsReadOnly`)
-      }
+      assertSourceApproved(install, sourceId)
       if (!ctx.deps.onReadSource) {
         return replyErr(-32004, 'Read-only source bridge is unavailable on this host')
       }
-      return replyOk(await ctx.deps.onReadSource({
-        owner: ctx.deps.owner, appId: ctx.appId, sourceId,
-        limit: typeof params.limit === 'number' ? params.limit : undefined,
+      return replyOk(await readApprovedSource(install, ctx.deps.onReadSource, {
+        sourceId, limit: typeof params.limit === 'number' ? params.limit : undefined,
       }))
     }
     if (method === 'actions.invoke') {
@@ -104,6 +108,12 @@ export async function dispatchWorkerRpcCall(
         owner: ctx.deps.owner, appId: ctx.appId, actionId: String(params.actionId ?? ''), caller: 'app_worker',
         args: (params.args && typeof params.args === 'object' ? params.args : {}) as Record<string, unknown>,
         structuredAmount: params.structuredAmount as { currency: string; amount: number } | undefined,
+      }))
+    }
+    if (method === 'net.write') {
+      if (!ctx.deps.onOutboundWrite) return replyErr(-32004, 'Network access is unavailable on this host')
+      return replyOk(await ctx.deps.onOutboundWrite(ctx.appId, {
+        grant: params.grant, url: params.url, method: params.method, headers: params.headers, bodyBase64: params.bodyBase64,
       }))
     }
     if (method === 'agent.invoke') {
@@ -127,6 +137,7 @@ export async function dispatchWorkerRpcCall(
     }
     if (method === 'notifications.send') {
       if (!install.approvedPermissions.notifications) return replyErr(-32001, 'Permission denied: notifications not granted for this app')
+      if (!ctx.allowance.notices.take()) return replyErr(-32005, 'Too many notifications; this one was not shown')
       ctx.deps.onNotification?.({
         owner: ctx.deps.owner, appId: ctx.appId, kind: 'app_notify',
         title: String(params.title ?? install.manifest.name).slice(0, 120),
@@ -137,5 +148,7 @@ export async function dispatchWorkerRpcCall(
     return replyErr(-32601, `Unknown Core RPC method: ${method}`)
   } catch (err) {
     return replyErr(-32000, err instanceof Error ? err.message : String(err))
+  } finally {
+    ctx.allowance.callsInFlight -= 1
   }
 }

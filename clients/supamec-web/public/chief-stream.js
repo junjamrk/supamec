@@ -3,7 +3,7 @@ import { t } from './i18n.js'
 /**
  * Warm Streaming Chief client & live stream card renderer (A2, A4, H5, Q113):
  * - Strictly complies with `askChief.spec.body` (`.strict()` — never sends unrecognized keys;
- *   embeds `chiefFocus` (`stateSummary` / `activeTabId`) cleanly into `question`).
+ *   sends the app the owner is changing as `chiefFocus`, never inside their own words).
  * - Streams live text deltas, tool-call cards (`tool_call` `argumentsJson` + `tool_result` `callId`/`isError`),
  *   progress heartbeats, self-check retries, and inline live App Preview cards (`H5`).
  * - Distinguishes `application/json` vs `text/event-stream` responses, rejects truncated streams lacking
@@ -24,6 +24,7 @@ function ensureChiefPreviewBridgeInstalled() {
       : []
     const matched = frames.find(f => f.contentWindow === ev.source)
     if (!matched) return
+    // The frame is sandboxed, so its origin is opaque and only '*' reaches it. The check above already picked the frame.
     const appId = matched.dataset.previewAppId
     const html = inlinePreviewHtmlByApp.get(appId)
     if (msg.method === 'ui/notifications/sandbox-proxy-ready' && typeof html === 'string' && html) {
@@ -31,7 +32,7 @@ function ensureChiefPreviewBridgeInstalled() {
         jsonrpc: '2.0',
         method: 'ui/notifications/sandbox-resource-ready',
         params: { html, reload: true },
-      }, window.location?.origin || '*')
+      }, '*')
     } else if (msg.method === 'ui/initialize' && msg.id !== undefined) {
       ev.source.postMessage({
         jsonrpc: '2.0',
@@ -42,7 +43,7 @@ function ensureChiefPreviewBridgeInstalled() {
           hostCapabilities: {},
           hostContext: { displayMode: 'inline', locale: document.documentElement?.lang === 'en' ? 'en' : 'zh-CN', theme: 'light' },
         },
-      }, window.location?.origin || '*')
+      }, '*')
     }
   })
 }
@@ -90,28 +91,10 @@ export function resetChiefStreamOnScopeChange(state) {
   state.verifiedEvidenceRefs = []
 }
 
-export function formatChiefFocusContext(focus) {
-  if (!focus || typeof focus !== 'object') return ''
-  const summary = String(focus.stateSummary ?? focus.note ?? '').trim().slice(0, 300)
-  const parts = [
-    `kind=${focus.kind || 'app'}`,
-    focus.targetId ? `id=${focus.targetId}` : '',
-    focus.title ? `title=${JSON.stringify(String(focus.title).slice(0, 120))}` : '',
-    focus.activeTabId ? `tab=${focus.activeTabId}` : '',
-    focus.editAppRequested ? 'intent=modify_app' : '',
-    summary ? `stateSummary=${JSON.stringify(summary)}` : '',
-  ].filter(Boolean)
-  return `[Focus Surface: ${parts.join(' ')}]\n`
-}
-
 export async function streamChiefAsk(core, state, { question, chiefFocus, scope = null, onUpdate }) {
   const trimmed = String(question ?? '').trim()
   if (!trimmed) throw new Error(t('conv_empty_text'))
   if (trimmed.length > 4000) throw new Error(t('mac_room_replyLimit'))
-  const focusPrefix = formatChiefFocusContext(chiefFocus)
-  const effectiveQuestion = focusPrefix
-    ? (focusPrefix + trimmed).slice(0, 4000)
-    : trimmed
 
   cancelChiefStream(state)
   const ctrl = new AbortController()
@@ -133,7 +116,8 @@ export async function streamChiefAsk(core, state, { question, chiefFocus, scope 
   onUpdate?.()
 
   const body = {
-    question: effectiveQuestion,
+    question: trimmed,
+    ...(chiefFocus ? { chiefFocus } : {}),
     requestId,
     mainConversation: true,
     stream: true,
@@ -349,35 +333,40 @@ export function renderChiefFocusBarHtml(state, esc) {
   </div>`
 }
 
+/** One app in the chief conversation: its page, and whatever the caller puts in the corner and below. */
+export function renderAppPreviewCardHtml({ appId, title, summary, tabs, previewHtml }, esc, { corner = '', below = '' } = {}) {
+  ensureChiefPreviewBridgeInstalled()
+  if (previewHtml) inlinePreviewHtmlByApp.set(appId, previewHtml)
+  const tabsHtml = tabs.map(tab => `<span class="badge badge-neutral">${esc(tab.title ?? tab.id)}</span>`).join('')
+  const inlineFrame = previewHtml
+    ? `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" data-chief-inline-preview-frame data-preview-app-id="${esc(appId)}" title="${esc(title)}" src="/app-sandbox.html" style="width:100%;height:260px;border:1px solid var(--pc-line,#E9E2D8);border-radius:10px;background:#FFFDF9;margin-top:8px"></iframe>`
+    : ''
+  return `<article class="mec-focus-card" data-chief-app-preview="${esc(appId)}" style="border:1.5px solid var(--pc-ink,#18181B);background:var(--sm-surface,#FFF8F0)">
+    <div class="between">
+      <div class="row" style="gap:8px">
+        <span class="badge badge-green">${esc(t('chief_app_preview_title'))}</span>
+        <strong>${esc(title)}</strong>
+      </div>
+      ${corner}
+    </div>
+    ${summary ? `<div class="text-xs muted">${esc(summary)}</div>` : ''}
+    ${tabsHtml ? `<div class="row-wrap" style="gap:5px">${tabsHtml}</div>` : ''}
+    ${inlineFrame}
+    ${below}
+  </article>`
+}
+
 export function renderChiefLiveStreamHtml(state, esc, { ownerAv, assistantAv, ownerName, agentName, sessions = [] }) {
   if (!state) return ''
   const blocks = []
 
-  if (state.appPreviews.length > 0) {
-    ensureChiefPreviewBridgeInstalled()
-    for (const prev of state.appPreviews) {
-      if (prev.previewHtml) inlinePreviewHtmlByApp.set(prev.appId, prev.previewHtml)
-      const appSess = sessions.find(s => s.id === prev.sessionId || (s.kind === 'app' && s.packId === prev.appId))
-      const tabsHtml = prev.tabs.map(tab => `<span class="badge badge-neutral">${esc(tab.title ?? tab.id)}</span>`).join('')
-      const openBtn = appSess
+  for (const prev of state.appPreviews) {
+    const appSess = sessions.find(s => s.id === prev.sessionId || (s.kind === 'app' && s.packId === prev.appId))
+    blocks.push(renderAppPreviewCardHtml(prev, esc, {
+      corner: appSess
         ? `<button type="button" class="btn-ink-sm" data-sx-session="${esc(appSess.id)}">${esc(t('chief_app_preview_open'))} →</button>`
-        : `<button type="button" class="btn-ink-sm" data-open-v2-app="${esc(prev.appId)}" data-app-name="${esc(prev.title)}">${esc(t('chief_app_preview_open'))} →</button>`
-      const inlineFrame = prev.previewHtml
-        ? `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" data-chief-inline-preview-frame data-preview-app-id="${esc(prev.appId)}" title="${esc(prev.title)}" src="/app-sandbox.html" style="width:100%;height:260px;border:1px solid var(--pc-line,#E9E2D8);border-radius:10px;background:#FFFDF9;margin-top:8px"></iframe>`
-        : ''
-      blocks.push(`<article class="mec-focus-card" data-chief-app-preview="${esc(prev.appId)}" style="border:1.5px solid var(--pc-ink,#18181B);background:var(--sm-surface,#FFF8F0)">
-        <div class="between">
-          <div class="row" style="gap:8px">
-            <span class="badge badge-green">${esc(t('chief_app_preview_title'))}</span>
-            <strong>${esc(prev.title)}</strong>
-          </div>
-          ${openBtn}
-        </div>
-        ${prev.summary ? `<div class="text-xs muted">${esc(prev.summary)}</div>` : ''}
-        ${tabsHtml ? `<div class="row-wrap" style="gap:5px">${tabsHtml}</div>` : ''}
-        ${inlineFrame}
-      </article>`)
-    }
+        : `<button type="button" class="btn-ink-sm" data-open-v2-app="${esc(prev.appId)}">${esc(t('chief_app_preview_open'))} →</button>`,
+    }))
   }
 
   if (!state.active) return blocks.join('')

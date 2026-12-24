@@ -94,6 +94,7 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
         }))
         return { status: 'answered', answers } as unknown as DecisionResult
       },
+      close() {},
     } as unknown as ReadingModels
   }
   const request = await loopbackClient(t)

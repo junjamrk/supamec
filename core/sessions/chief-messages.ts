@@ -1,10 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import type { SessionMessage, SessionRecord } from './model.ts'
+import { appPreviewSchema, type SessionMessage, type SessionRecord } from './model.ts'
 
 const publicAnswer = z.object({
   answer: z.string(), citations: z.array(z.string()).optional(),
   verificationBadge: z.string().optional(), slowSourceLabel: z.string().optional(),
+  appPreview: appPreviewSchema.optional().catch(undefined),
 })
 
 const completed = "owner=? AND scope='chief_ask' AND main_question IS NOT NULL AND status='completed'"
@@ -32,7 +33,7 @@ export function chiefMessages(db: DatabaseSync, room: SessionRecord): SessionMes
     try { result = JSON.parse(row.response_json) } catch { continue }
     const parsed = publicAnswer.safeParse(result)
     if (!parsed.success) continue
-    const { answer, citations, verificationBadge, slowSourceLabel } = parsed.data
+    const { answer, citations, verificationBadge, slowSourceLabel, appPreview } = parsed.data
     const stream = room.id
     if (row.main_question) messages.push({
       id: row.request_id + ':user', stream, author: room.owner, name: room.owner,
@@ -42,7 +43,7 @@ export function chiefMessages(db: DatabaseSync, room: SessionRecord): SessionMes
       id: row.request_id + ':assistant', stream, author: room.specId ?? room.id, name: room.title,
       isSelf: false, text: answer, at: Number(row.updated_at),
       ...(citations?.[0] && { reference: citations[0] }), ...(verificationBadge && { verificationBadge }),
-      ...(slowSourceLabel && { slowSourceLabel }),
+      ...(slowSourceLabel && { slowSourceLabel }), ...(appPreview && { appPreview }),
     })
   }
   return messages

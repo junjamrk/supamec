@@ -118,7 +118,7 @@ final class CoreHostWorkspace {
             !row.muted, row.level != .observe else { return }
       let content = UNMutableNotificationContent()
       content.title = "SupaMec"
-      content.body = sessionText(alert.kind == .waiting ? "session_alert_waiting" : "session_alert_deadline")
+      content.body = alert.text ?? sessionText(alert.kind == .waiting ? "session_alert_waiting" : "session_alert_deadline")
       content.threadIdentifier = domain
       content.userInfo = ["workspace": domain, "alert": alert.id, "target": routeHash(for: row, alert: alert.id)]
       if prefs.sound { content.sound = .default }

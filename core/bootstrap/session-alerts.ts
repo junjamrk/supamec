@@ -6,6 +6,7 @@ import { DEADLINE_ALERT_MS } from '../proactivity/attention-math.ts'
 import { judgeProactiveTrigger } from '../proactivity/engine.ts'
 import { deadlineAtRisk } from '../proactivity/routine-scans.ts'
 import type { SlaEscalationResult } from '../proactivity/routines.ts'
+import type { AppNotice } from '../extensions/app-storage.ts'
 import { currentDelivery, pendingCards } from '../sessions/cards.ts'
 import { sessionId } from '../sessions/model.ts'
 import { SessionPreferences } from '../sessions/state.ts'
@@ -30,6 +31,7 @@ export type AlertCandidate =
   | { type: 'chat'; id: string; due: number }
   | { type: 'loop'; escalation: SlaEscalationResult }
   | { type: 'matter'; id: string }
+  | { type: 'app'; room: string; notice: string; about: AppNotice['kind']; text: string }
 
 export type AlertOutcome =
   | { state: 'shown' }
@@ -169,6 +171,20 @@ async function deliverMatter(host: AlertHost, id: string, nowMs: number): Promis
   return notify(host, { kind:'deadline', source:'loop', ref:matter.matterId, due:matter.dueAtMs, room }, nowMs)
 }
 
+/** The app's own words. The app decided to say them, under a host limit, so nobody judges whether they are worth it. */
+function deliverAppNotice(host: AlertHost, { room, notice, text }: Extract<AlertCandidate, { type: 'app' }>, nowMs: number): AlertOutcome {
+  const { store, ownerForKnowledge: owner, config, refs } = host
+  const choice = new SessionPreferences(store.rawDb).list(owner).get(room)
+  if (choice?.muted || choice?.level === 'observe') return notCurrent
+  config?.onProactiveDecision?.({ action: 'notify_now', level: 2, burstCount: 1, mergedRefs: [notice], reason: 'app_notice' },
+    { kind: 'candidate', ref: notice, title: text, tier: 'L1', alert: 'app' })
+  if (config?.proactivity?.alertDelivery !== 'native') return { state: 'shown' }
+  // It is as true after a locked screen as before, so its age counts from now.
+  const id = createHash('sha256').update(notice).digest('hex')
+  return refs.api?.sessionAlert(owner, { kind: 'app', id, at: nowMs, sessionId: room, text })
+    ? { state: 'shown' } : { state: 'held', reason: 'no_open_client' }
+}
+
 /** Everything is checked against what is true now, because the candidate may have waited for hours behind a locked screen. */
 export async function deliverAlert(host: AlertHost, candidate: AlertCandidate, nowMs: number): Promise<AlertOutcome> {
   if (!enabled(host)) return notCurrent
@@ -177,6 +193,7 @@ export async function deliverAlert(host: AlertHost, candidate: AlertCandidate, n
   if (candidate.type === 'waiting') return deliverWaiting(host, candidate, nowMs)
   if (candidate.type === 'loop') return deliverLoop(host, candidate.escalation, nowMs)
   if (candidate.type === 'matter') return deliverMatter(host, candidate.id, nowMs)
+  if (candidate.type === 'app') return deliverAppNotice(host, candidate, nowMs)
   return deliverChatDeadline(host, candidate, nowMs)
 }
 

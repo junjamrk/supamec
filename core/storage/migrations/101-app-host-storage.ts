@@ -32,6 +32,23 @@ CREATE TABLE IF NOT EXISTS app_directory_installs (
   PRIMARY KEY(owner, app_id)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS app_notices (
+  notice_id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS app_publisher_pins (
+  owner TEXT NOT NULL,
+  app_id TEXT NOT NULL,
+  publisher_key_id TEXT NOT NULL,
+  PRIMARY KEY(owner, app_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS app_permission_grants (
   grant_id TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
@@ -51,7 +68,7 @@ CREATE TABLE IF NOT EXISTS app_action_ledger (
   app_id TEXT NOT NULL,
   action_id TEXT NOT NULL,
   caller TEXT NOT NULL CHECK(caller IN ('app_ui', 'chief', 'app_worker')),
-  outcome TEXT NOT NULL CHECK(outcome IN ('executed', 'scheduled_auto_undo', 'pending_owner_approval', 'executing', 'denied')),
+  outcome TEXT NOT NULL CHECK(outcome IN ('executed', 'scheduled_auto_undo', 'pending_owner_approval', 'executing', 'denied', 'unknown')),
   simulated_paper INTEGER NOT NULL DEFAULT 1,
   involves_money INTEGER NOT NULL DEFAULT 0,
   currency TEXT,
@@ -144,6 +161,7 @@ function upgradeLegacyAppHostTables(db: DatabaseSync): void {
   const ledgerSql = getTableSql(db, 'app_action_ledger')
   const needsLedgerRebuild =
     !ledgerSql.includes("'executing'")
+    || !ledgerSql.includes("'unknown'")
     || !ledgerCols.has('undo_deadline_ms')
     || !ledgerCols.has('installation_id')
     || !ledgerCols.has('snapshot_sha256')
@@ -160,7 +178,7 @@ function upgradeLegacyAppHostTables(db: DatabaseSync): void {
           app_id TEXT NOT NULL,
           action_id TEXT NOT NULL,
           caller TEXT NOT NULL CHECK(caller IN ('app_ui', 'chief', 'app_worker')),
-          outcome TEXT NOT NULL CHECK(outcome IN ('executed', 'scheduled_auto_undo', 'pending_owner_approval', 'executing', 'denied')),
+          outcome TEXT NOT NULL CHECK(outcome IN ('executed', 'scheduled_auto_undo', 'pending_owner_approval', 'executing', 'denied', 'unknown')),
           simulated_paper INTEGER NOT NULL DEFAULT 1,
           involves_money INTEGER NOT NULL DEFAULT 0,
           currency TEXT,

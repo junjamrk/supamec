@@ -287,9 +287,10 @@ export type ApiEvent = {
   type: "session.alert"
   data: {
     id: string
-    kind: "waiting" | "deadline"
+    kind: "waiting" | "deadline" | "app"
     at: number
     sessionId?: string
+    text?: string
   }
 } | {
   type: "session.removed"
@@ -5780,6 +5781,19 @@ export type SessionMessage = {
   reference?: string
   verificationBadge?: string
   slowSourceLabel?: string
+  appPreview?: {
+    appId: string
+    buildId?: string
+    name: string
+    description: string
+    tabs: {
+      id: string
+      title: string
+    }[]
+    snapshotSha256: string
+    previewUrl: string
+    grantId?: string
+  }
 }
 
 export type SessionPatch = {
@@ -5825,6 +5839,7 @@ export type SessionRecord = {
     asset: string
   }
   memberCount?: number
+  stopped?: "repeated_crash" | "integrity_mismatch"
   specId?: string
   packId?: string
   foregroundSpecId?: string

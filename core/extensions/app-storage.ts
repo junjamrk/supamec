@@ -1,12 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppProcessNotification } from './app-process-spawn.ts'
+import { AppActionLedger } from './app-action-ledger.ts'
 import { ensureAppHostStorageSchema } from '../storage/migrations/101-app-host-storage.ts'
-import { normalizePermissions, parseDirectoryAppManifest } from './directory-app-manifest.ts'
+import { normalizePermissions, parseInstalledManifest } from './directory-app-manifest.ts'
+
+export type { AppActionLedgerEntry, AppActionLedgerOutcome } from './app-action-ledger.ts'
 
 export const MAX_KV_VALUE_BYTES = 64 * 1024
 export const MAX_KV_APP_TOTAL_BYTES = 4 * 1024 * 1024
 export const MAX_KV_KEY_LENGTH = 256
+
+export type AppNotice = AppProcessNotification & { readonly noticeId: string }
 
 export interface InstalledDirectoryAppRecord {
   readonly owner: string
@@ -40,34 +46,6 @@ export interface AppPermissionRequestRecord {
   readonly createdAt: number
 }
 
-export type AppActionLedgerOutcome =
-  | 'executed'
-  | 'scheduled_auto_undo'
-  | 'pending_owner_approval'
-  | 'executing'
-  | 'denied'
-
-export interface AppActionLedgerEntry {
-  readonly actionLogId: string
-  readonly owner: string
-  readonly appId: string
-  readonly actionId: string
-  readonly caller: 'app_ui' | 'chief' | 'app_worker'
-  readonly outcome: AppActionLedgerOutcome
-  readonly simulatedPaper: boolean
-  readonly involvesMoney: boolean
-  readonly currency: string | null
-  readonly amount: number | null
-  readonly day: string
-  readonly outboundIntentId: string | null
-  readonly undoDeadlineMs: number | null
-  readonly installationId: string | null
-  readonly snapshotSha256: string | null
-  readonly args: Record<string, unknown>
-  readonly result: unknown
-  readonly createdAt: number
-}
-
 export interface AppRegistrySourceRecord {
   readonly registryId: string
   readonly owner: string
@@ -92,12 +70,10 @@ function escapeLikePrefix(prefix: string): string {
   return prefix.replace(/[\\%_]/g, (c) => '\\' + c) + '%'
 }
 
-export class AppHostStorage {
-  private readonly db: DatabaseSync
-
+export class AppHostStorage extends AppActionLedger {
   constructor(db: DatabaseSync) {
-    this.db = db
     ensureAppHostStorageSchema(db)
+    super(db)
   }
 
   get rawDb(): DatabaseSync {
@@ -207,7 +183,7 @@ export class AppHostStorage {
       version: String(row.version),
       snapshotSha256: String(row.snapshot_sha256),
       approvedPermissions: normalizePermissions(JSON.parse(String(row.approved_permissions_json))),
-      manifest: parseDirectoryAppManifest(JSON.parse(String(row.manifest_json))),
+      manifest: parseInstalledManifest(JSON.parse(String(row.manifest_json))),
       enabled: Number(row.enabled) === 1,
       publisherKeyId: row.publisher_key_id == null ? null : String(row.publisher_key_id),
       revision: Number(row.revision),
@@ -237,7 +213,9 @@ export class AppHostStorage {
     const revision = existing ? existing.revision + 1 : 1
     const enabled = input.enabled ?? existing?.enabled ?? true
     const createdAt = existing?.createdAt ?? now
-    const approvedJson = JSON.stringify(normalizePermissions(input.approvedPermissions))
+    // Only the owner takes back a money mark, so an update that no longer mentions a domain cannot drop it.
+    const moneyDomains = [...(existing?.approvedPermissions.moneyDomains ?? []), ...(input.approvedPermissions.moneyDomains ?? [])]
+    const approvedJson = JSON.stringify(normalizePermissions({ ...input.approvedPermissions, moneyDomains }))
     const manifestJson = JSON.stringify(input.manifest)
 
     this.db
@@ -467,202 +445,30 @@ export class AppHostStorage {
     return row ? this.mapPermissionRow(row) : null
   }
 
-  // ---- Action ledger & spend limit tracking (H8) ----
+  // ---- Notices for the owner ----
 
-  recordAction(input: {
-    actionLogId?: string
-    owner: string
-    appId: string
-    actionId: string
-    caller: 'app_ui' | 'chief' | 'app_worker'
-    outcome: AppActionLedgerOutcome
-    simulatedPaper: boolean
-    involvesMoney: boolean
-    currency?: string | null
-    amount?: number | null
-    day: string
-    outboundIntentId?: string | null
-    undoDeadlineMs?: number | null
-    installationId?: string | null
-    snapshotSha256?: string | null
-    args: Record<string, unknown>
-    result?: unknown
-    nowMs?: number
-  }): AppActionLedgerEntry {
-    const actionLogId = input.actionLogId ?? randomUUID()
-    const createdAt = Math.trunc(input.nowMs ?? Date.now())
-    const argsJson = JSON.stringify(input.args)
-    const resultJson = input.result === undefined ? null : JSON.stringify(input.result)
-    const undoDeadlineMs = input.undoDeadlineMs == null ? null : Math.trunc(input.undoDeadlineMs)
-    this.db
-      .prepare(`
-        INSERT INTO app_action_ledger (
-          action_log_id, owner, app_id, action_id, caller, outcome,
-          simulated_paper, involves_money, currency, amount, day,
-          outbound_intent_id, undo_deadline_ms, installation_id, snapshot_sha256,
-          args_json, result_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        actionLogId,
-        input.owner,
-        input.appId,
-        input.actionId,
-        input.caller,
-        input.outcome,
-        input.simulatedPaper ? 1 : 0,
-        input.involvesMoney ? 1 : 0,
-        input.currency ?? null,
-        input.amount ?? null,
-        input.day,
-        input.outboundIntentId ?? null,
-        undoDeadlineMs,
-        input.installationId ?? null,
-        input.snapshotSha256 ?? null,
-        argsJson,
-        resultJson,
-        createdAt,
+  /** Keeps the newest hundred. */
+  recordNotice(notice: AppProcessNotification): AppNotice {
+    const noticeId = randomUUID()
+    const at = Math.trunc(notice.timestampMs)
+    this.db.prepare('INSERT INTO app_notices (notice_id, owner, app_id, kind, title, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(noticeId, notice.owner, notice.appId, notice.kind, notice.title, notice.body, at)
+    this.db.prepare(`
+      DELETE FROM app_notices WHERE owner = ?1 AND notice_id NOT IN (
+        SELECT notice_id FROM app_notices WHERE owner = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 100
       )
-    return this.getAction(input.owner, actionLogId)!
+    `).run(notice.owner)
+    return { ...notice, noticeId }
   }
 
-  /** Atomically claims an action transition (e.g. `scheduled_auto_undo -> executing` or `pending_owner_approval -> executing`). */
-  claimActionOutcome(
-    owner: string,
-    appId: string,
-    actionLogId: string,
-    expectedOutcome: AppActionLedgerOutcome,
-    nextOutcome: AppActionLedgerOutcome,
-    opts: { day?: string; result?: unknown } = {},
-  ): boolean {
-    const resultJson = opts.result === undefined ? null : JSON.stringify(opts.result)
-    const res = this.db
-      .prepare(`
-        UPDATE app_action_ledger
-        SET outcome = ?,
-            day = COALESCE(?, day),
-            result_json = COALESCE(?, result_json)
-        WHERE owner = ? AND app_id = ? AND action_log_id = ? AND outcome = ?
-      `)
-      .run(nextOutcome, opts.day ?? null, resultJson, owner, appId, actionLogId, expectedOutcome)
-    return Number(res.changes) === 1
-  }
-
-  updateActionOutcome(
-    owner: string,
-    actionLogId: string,
-    outcome: AppActionLedgerOutcome,
-    result?: unknown,
-    opts: { day?: string; amount?: number | null; expectedOutcome?: AppActionLedgerOutcome } = {},
-  ): AppActionLedgerEntry | null {
-    const resultJson = result === undefined ? null : JSON.stringify(result)
-    const amountVal = opts.amount === undefined ? null : opts.amount
-    if (opts.expectedOutcome) {
-      this.db
-        .prepare('UPDATE app_action_ledger SET outcome = ?, day = COALESCE(?, day), amount = COALESCE(?, amount), result_json = COALESCE(?, result_json) WHERE owner = ? AND action_log_id = ? AND outcome = ?')
-        .run(outcome, opts.day ?? null, amountVal, resultJson, owner, actionLogId, opts.expectedOutcome)
-    } else {
-      this.db
-        .prepare('UPDATE app_action_ledger SET outcome = ?, day = COALESCE(?, day), amount = COALESCE(?, amount), result_json = COALESCE(?, result_json) WHERE owner = ? AND action_log_id = ?')
-        .run(outcome, opts.day ?? null, amountVal, resultJson, owner, actionLogId)
-    }
-    return this.getAction(owner, actionLogId)
-  }
-
-  listExecutingActions(owner?: string): AppActionLedgerEntry[] {
-    const rows = owner
-      ? (this.db.prepare("SELECT * FROM app_action_ledger WHERE owner = ? AND outcome = 'executing'").all(owner) as Array<Record<string, unknown>>)
-      : (this.db.prepare("SELECT * FROM app_action_ledger WHERE outcome = 'executing'").all() as Array<Record<string, unknown>>)
-    return rows.map((r) => this.mapActionRow(r))
-  }
-
-  /** Marks orphaned `executing` rows left behind by a dead process (or explicit boot recovery) as `denied`. */
-  failInterruptedExecutingActions(
-    owner?: string,
-    shouldFailRow?: (entry: AppActionLedgerEntry) => boolean,
-  ): number {
-    const rows = this.listExecutingActions(owner)
-    let count = 0
-    for (const entry of rows) {
-      if (shouldFailRow && !shouldFailRow(entry)) continue
-      const res = this.db
-        .prepare("UPDATE app_action_ledger SET outcome = 'denied', result_json = '{\"error\":\"interrupted_during_execution\"}' WHERE owner = ? AND action_log_id = ? AND outcome = 'executing'")
-        .run(entry.owner, entry.actionLogId)
-      count += Number(res.changes)
-    }
-    return count
-  }
-
-  listScheduledAutoUndoActions(owner?: string): AppActionLedgerEntry[] {
-    const rows = owner
-      ? (this.db
-          .prepare("SELECT * FROM app_action_ledger WHERE owner = ? AND outcome = 'scheduled_auto_undo' ORDER BY undo_deadline_ms ASC")
-          .all(owner) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare("SELECT * FROM app_action_ledger WHERE outcome = 'scheduled_auto_undo' ORDER BY undo_deadline_ms ASC")
-          .all() as Array<Record<string, unknown>>)
-    return rows.map((r) => this.mapActionRow(r))
-  }
-
-  getAction(owner: string, actionLogId: string): AppActionLedgerEntry | null {
-    const row = this.db
-      .prepare('SELECT * FROM app_action_ledger WHERE owner = ? AND action_log_id = ?')
-      .get(owner, actionLogId) as Record<string, unknown> | undefined
-    return row ? this.mapActionRow(row) : null
-  }
-
-  listActions(owner: string, appId: string, limit = 100): AppActionLedgerEntry[] {
-    const rows = this.db
-      .prepare('SELECT * FROM app_action_ledger WHERE owner = ? AND app_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(owner, appId, Math.max(1, Math.min(limit, 500))) as Array<Record<string, unknown>>
-    return rows.map((r) => this.mapActionRow(r))
-  }
-
-  /** Sums daily spend separately for live money (`mode='live'`) vs paper trading (`mode='paper'`). */
-  getDailyMonetarySpend(
-    owner: string,
-    appId: string,
-    day: string,
-    opts: { mode?: 'live' | 'paper'; includePaper?: boolean; includePending?: boolean } = {},
-  ): number {
-    const mode = opts.mode ?? (opts.includePaper ? 'paper' : 'live')
-    const outcomes = opts.includePending
-      ? "('executed', 'executing', 'scheduled_auto_undo', 'pending_owner_approval')"
-      : "('executed', 'executing', 'scheduled_auto_undo')"
-    const modeClause = mode === 'paper'
-      ? 'simulated_paper = 1 AND amount IS NOT NULL'
-      : 'simulated_paper = 0 AND amount IS NOT NULL'
-    const row = this.db
-      .prepare(`
-        SELECT COALESCE(SUM(amount), 0) AS total
-        FROM app_action_ledger
-        WHERE owner = ? AND app_id = ? AND day = ? AND ${modeClause} AND outcome IN ${outcomes}
-      `)
-      .get(owner, appId, day) as { total: number }
-    return Number(row.total ?? 0)
-  }
-
-  private mapActionRow(r: Record<string, unknown>): AppActionLedgerEntry {
-    return {
-      actionLogId: String(r.action_log_id),
-      owner: String(r.owner),
-      appId: String(r.app_id),
-      actionId: String(r.action_id),
-      caller: String(r.caller) as AppActionLedgerEntry['caller'],
-      outcome: String(r.outcome) as AppActionLedgerOutcome,
-      simulatedPaper: Number(r.simulated_paper) === 1,
-      involvesMoney: Number(r.involves_money) === 1,
-      currency: r.currency == null ? null : String(r.currency),
-      amount: r.amount == null ? null : Number(r.amount),
-      day: String(r.day),
-      outboundIntentId: r.outbound_intent_id == null ? null : String(r.outbound_intent_id),
-      undoDeadlineMs: r.undo_deadline_ms == null ? null : Number(r.undo_deadline_ms),
-      installationId: r.installation_id == null ? null : String(r.installation_id),
-      snapshotSha256: r.snapshot_sha256 == null ? null : String(r.snapshot_sha256),
-      args: JSON.parse(String(r.args_json)) as Record<string, unknown>,
-      result: r.result_json == null ? null : JSON.parse(String(r.result_json)),
-      createdAt: Number(r.created_at),
-    }
+  listNotices(owner: string, opts: { readonly appId?: string; readonly limit?: number } = {}): AppNotice[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM app_notices WHERE owner = ? AND (? IS NULL OR app_id = ?) ORDER BY created_at DESC, rowid DESC LIMIT ?
+    `).all(owner, opts.appId ?? null, opts.appId ?? null, Math.max(1, Math.min(opts.limit ?? 50, 100))) as Array<Record<string, unknown>>
+    return rows.map((row) => ({
+      noticeId: String(row.notice_id), owner: String(row.owner), appId: String(row.app_id), kind: row.kind as AppNotice['kind'],
+      title: String(row.title), body: String(row.body), timestampMs: Number(row.created_at),
+    }))
   }
 
   // ---- Per-app Agent quota tracking (H9) ----

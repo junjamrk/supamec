@@ -64,8 +64,6 @@ const relativeEntrySchema = z
 export const DEFAULT_DENY_PERMISSIONS: AppPermissionManifest = Object.freeze({
   egressDomains: Object.freeze([]),
   sourceIdsReadOnly: Object.freeze([]),
-  accountBindings: Object.freeze([]),
-  scopedFilesystemPaths: Object.freeze([]),
   agent: Object.freeze({ enabled: false }),
   notifications: false,
 })
@@ -76,21 +74,28 @@ const agentPermissionSchema = z.object({
   maxCostUsdPerDay: z.number().finite().positive().max(100).optional(),
 }).strict()
 
-export const appPermissionManifestSchema = z.object({
+/** Older manifests list two permissions the host never implemented. Empty lists are ignored; asking for one is an error. */
+const RETIRED_PERMISSIONS = ['accountBindings', 'scopedFilesystemPaths'] as const
+
+function dropRetiredPermissions(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return raw
+  const rest: Record<string, unknown> = { ...raw }
+  for (const key of RETIRED_PERMISSIONS) if (Array.isArray(rest[key]) && rest[key].length === 0) delete rest[key]
+  return rest
+}
+
+export const appPermissionManifestSchema = z.preprocess(dropRetiredPermissions, z.object({
   egressDomains: z.array(domainPatternSchema).max(32).default([]),
   sourceIdsReadOnly: z.array(identifierSchema).max(32).default([]),
-  accountBindings: z.array(identifierSchema).max(16).default([]),
-  scopedFilesystemPaths: z.array(relativeEntrySchema).max(16).default([]),
   agent: agentPermissionSchema.default({ enabled: false }),
   notifications: z.boolean().default(false),
+  moneyDomains: z.array(domainPatternSchema).max(32).optional(),
 }).strict().default({
   egressDomains: [],
   sourceIdsReadOnly: [],
-  accountBindings: [],
-  scopedFilesystemPaths: [],
   agent: { enabled: false },
   notifications: false,
-})
+}))
 
 export const appTabManifestSchema = z.object({
   id: identifierSchema,
@@ -127,6 +132,7 @@ const rawActionSchema = z.object({
   }).strict().optional(),
   inputJsonSchema: z.record(z.unknown()).default({ type: 'object', properties: {} }),
   exposeToChief: z.boolean().default(true),
+  egressDomains: z.array(domainPatternSchema).max(32).optional(),
 }).strict()
 
 export const appActionManifestSchema: z.ZodType<AppActionManifest, z.ZodTypeDef, unknown> = rawActionSchema.superRefine((raw, ctx) => {
@@ -221,6 +227,7 @@ export const appActionManifestSchema: z.ZodType<AppActionManifest, z.ZodTypeDef,
     monetary,
     inputJsonSchema: raw.inputJsonSchema,
     exposeToChief: raw.exposeToChief,
+    ...(raw.egressDomains ? { egressDomains: raw.egressDomains } : {}),
   }
 }).superRefine((action, ctx) => {
   const isLiveMoney =
@@ -306,6 +313,7 @@ export const directoryAppManifestSchema: z.ZodType<DirectoryAppManifest, z.ZodTy
   sources: z.array(appSourceManifestSchema).max(16).default([]),
   actions: z.array(appActionManifestSchema).max(32).default([]),
   permissions: appPermissionManifestSchema,
+  alerts: z.array(z.object({ eventName: identifierSchema, title: labelSchema, description: descriptionSchema }).strict()).max(16).optional(),
   packageSignature: packageSignatureSchema.optional(),
 }).strict().superRefine((m, ctx) => {
   const unique = (values: readonly string[]) => new Set(values).size === values.length
@@ -322,6 +330,16 @@ export const directoryAppManifestSchema: z.ZodType<DirectoryAppManifest, z.ZodTy
   if (!unique(m.sources.map((s) => s.id))) {
     ctx.addIssue({ code: 'custom', path: ['sources'], message: 'Duplicate source id' })
   }
+  for (const [path, domains] of [
+    ['actions', m.actions.flatMap((a) => a.egressDomains ?? [])],
+    ['permissions', m.permissions.moneyDomains ?? []],
+  ] as const) {
+    for (const domain of domains) {
+      if (!isDomainAllowed(domain, m.permissions.egressDomains)) {
+        ctx.addIssue({ code: 'custom', path: [path], message: `Domain '${domain}' is not declared in permissions.egressDomains` })
+      }
+    }
+  }
   // Every source allowed domain must also be declared in top-level permissions.egressDomains.
   for (const src of m.sources) {
     for (const domain of src.declaration.risk.allowedDomains) {
@@ -336,6 +354,13 @@ export const directoryAppManifestSchema: z.ZodType<DirectoryAppManifest, z.ZodTy
   }
 })
 
+/** Reads back a manifest that was valid when it was installed, so one old app cannot hide all the others. */
+export function parseInstalledManifest(raw: unknown): DirectoryAppManifest {
+  const { permissions, ...rest } = raw as { permissions?: Record<string, unknown> }
+  const known = Object.entries(permissions ?? {}).filter(([key]) => !(RETIRED_PERMISSIONS as readonly string[]).includes(key))
+  return directoryAppManifestSchema.parse({ ...rest, permissions: Object.fromEntries(known) })
+}
+
 export function parseDirectoryAppManifest(raw: unknown): DirectoryAppManifest {
   return directoryAppManifestSchema.parse(raw)
 }
@@ -345,8 +370,6 @@ export function normalizePermissions(input?: Partial<AppPermissionManifest>): Ap
   return {
     egressDomains: dedupeSorted(input?.egressDomains?.map((d) => d.toLowerCase())),
     sourceIdsReadOnly: dedupeSorted(input?.sourceIdsReadOnly),
-    accountBindings: dedupeSorted(input?.accountBindings),
-    scopedFilesystemPaths: dedupeSorted(input?.scopedFilesystemPaths),
     agent: input?.agent?.enabled
       ? {
           enabled: true,
@@ -355,6 +378,7 @@ export function normalizePermissions(input?: Partial<AppPermissionManifest>): Ap
         }
       : { enabled: false },
     notifications: Boolean(input?.notifications),
+    ...(input?.moneyDomains?.length ? { moneyDomains: dedupeSorted(input.moneyDomains.map((d) => d.toLowerCase())) } : {}),
   }
 }
 
@@ -379,24 +403,23 @@ export interface PermissionGrowthDiff {
   readonly grew: boolean
   readonly addedEgressDomains: readonly string[]
   readonly addedSourceIdsReadOnly: readonly string[]
-  readonly addedAccountBindings: readonly string[]
-  readonly addedScopedFilesystemPaths: readonly string[]
   readonly agentEnabledChanged: boolean
   readonly agentQuotaIncreased: boolean
   readonly notificationsEnabledChanged: boolean
+  /** Limits, autonomy and reach of actions that went beyond the approved version, in words for the owner. */
+  readonly actionChanges: readonly string[]
 }
 
 export function diffPermissions(
   approved: AppPermissionManifest,
   next: AppPermissionManifest,
+  actionChanges: readonly string[] = [],
 ): PermissionGrowthDiff {
   const a = normalizePermissions(approved)
   const b = normalizePermissions(next)
 
   const addedEgressDomains = b.egressDomains.filter((d) => !isDomainAllowed(d, a.egressDomains))
   const addedSourceIdsReadOnly = b.sourceIdsReadOnly.filter((s) => !a.sourceIdsReadOnly.includes(s))
-  const addedAccountBindings = b.accountBindings.filter((s) => !a.accountBindings.includes(s))
-  const addedScopedFilesystemPaths = b.scopedFilesystemPaths.filter((p) => !a.scopedFilesystemPaths.includes(p))
   const agentEnabledChanged = !a.agent.enabled && b.agent.enabled
   const prevTok = a.agent.maxTokensPerHour ?? 50_000
   const nextTok = b.agent.maxTokensPerHour ?? 50_000
@@ -409,21 +432,19 @@ export function diffPermissions(
   const grew =
     addedEgressDomains.length > 0
     || addedSourceIdsReadOnly.length > 0
-    || addedAccountBindings.length > 0
-    || addedScopedFilesystemPaths.length > 0
     || agentEnabledChanged
     || agentQuotaIncreased
     || notificationsEnabledChanged
+    || actionChanges.length > 0
 
   return {
     grew,
     addedEgressDomains,
     addedSourceIdsReadOnly,
-    addedAccountBindings,
-    addedScopedFilesystemPaths,
     agentEnabledChanged,
     agentQuotaIncreased,
     notificationsEnabledChanged,
+    actionChanges,
   }
 }
 
@@ -439,8 +460,6 @@ export function mergePermissions(
   return normalizePermissions({
     egressDomains: [...a.egressDomains, ...(patch.egressDomains ?? [])],
     sourceIdsReadOnly: [...a.sourceIdsReadOnly, ...(patch.sourceIdsReadOnly ?? [])],
-    accountBindings: [...a.accountBindings, ...(patch.accountBindings ?? [])],
-    scopedFilesystemPaths: [...a.scopedFilesystemPaths, ...(patch.scopedFilesystemPaths ?? [])],
     agent: patch.agent
       ? {
           enabled: a.agent.enabled || Boolean(patch.agent.enabled),
@@ -449,6 +468,7 @@ export function mergePermissions(
         }
       : a.agent,
     notifications: a.notifications || Boolean(patch.notifications),
+    moneyDomains: [...(a.moneyDomains ?? []), ...(patch.moneyDomains ?? [])],
   })
 }
 

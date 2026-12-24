@@ -6,20 +6,21 @@ import type {
   InboxPort,
   TypedDecisionSpec,
 } from '../../contracts/plan-to-nine.ts'
-import type { AppCodingAgentRunner } from '../../extensions/app-builder.ts'
+import { CodingAgentUnavailable, type AppCodingAgentRunner } from '../../extensions/app-builds.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../../extensions/app-host-adapters.ts'
 import { appAction } from '../../extensions/app-market.ts'
+import { AppSourceDenied, readApprovedSource } from '../../extensions/app-source-read.ts'
 import { eventProtocol, eventReceipt } from '../../extensions/app-events.ts'
 import { AppAgentQuotaError } from '../../extensions/app-agent-bridge.ts'
 import {
   getOrCreateDirectoryAppRuntime,
   type DirectoryAppRuntime,
 } from '../../extensions/directory-app-runtime.ts'
-import { ExtensionRegistry, type UnifiedExtensionKind } from '../../extensions/extension-registry.ts'
 import { getBrowserGuestSdkEsm, resolveSafeAppAsset } from '../../extensions/app-ui-bundler.ts'
 import { isLoopbackAddress } from '../../mcp/server/http-handler.ts'
 import { OutboundError } from '../../outbound/intents.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../../security/http-csrf.ts'
+import { PublisherChangedError } from '../../extensions/app-publishers.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
 import { ObservationConflict } from '../../storage/observations.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
@@ -120,7 +121,7 @@ const invokeActionBodySchema = z.object({
 }).strict()
 
 const actionDecisionBodySchema = z.object({
-  decision: z.enum(['approve', 'reject']),
+  decision: z.enum(['approve', 'reject', 'happened', 'did_not_happen']),
   acknowledgedRedLines: z.boolean().optional(),
 }).strict()
 
@@ -130,10 +131,19 @@ const agentInvokeBodySchema = z.object({
   rubricSpec: z.record(z.unknown()).optional(),
 }).strict()
 
+const sourceReadQuerySchema = z.object({
+  sourceId: z.string().trim().min(1).max(120),
+  limit: z.coerce.number().int().positive().optional(),
+}).strict()
+
 const permissionRequestBodySchema = z.object({
   requested: z.record(z.unknown()),
   reason: z.string().trim().min(1).max(512),
 }).strict()
+
+// Domains where the app reaches an account that moves money, as marked by the owner.
+const moneyDomainsSchema = z.array(z.string().trim().toLowerCase().min(1).max(253)).max(32)
+const moneyDomainsBodySchema = z.object({ domains: moneyDomainsSchema }).strict()
 
 const permissionDecideBodySchema = z.object({
   grantId: z.string().min(1).max(128).optional(),
@@ -143,7 +153,8 @@ const permissionDecideBodySchema = z.object({
 
 const lifecycleBodySchema = z.object({
   action: z.enum(['wake', 'stop', 'restart', 'enable', 'disable', 'uninstall', 'reset_breaker']),
-  purgeStorage: z.boolean().optional(),
+  keepData: z.boolean().optional(),
+  moneyDomains: moneyDomainsSchema.optional(),
   approvedDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 }).strict()
 
@@ -172,6 +183,9 @@ const registryInstallBodySchema = z.object({
   bundleBase64: z.string().min(1).optional(),
   approvedDigest: z.string().regex(/^[a-f0-9]{64}$/u),
   trustedPublicKeyPem: z.string().trim().startsWith('-----BEGIN PUBLIC KEY-----').max(4096).optional(),
+  // Answers a `publisher_changed` refusal, naming the key the owner was shown.
+  acceptedPublisher: z.object({ publisherKeyId: z.string().regex(/^[a-f0-9]{64}$/u), keepData: z.boolean() }).strict().optional(),
+  moneyDomains: moneyDomainsSchema.optional(),
 }).strict()
 
 function openAppEventsSse(
@@ -227,6 +241,20 @@ function openAppEventsSse(
   res.once('close', cleanup)
 }
 
+function builderError(err: unknown): ApiError {
+  return new ApiError(err instanceof CodingAgentUnavailable ? 503 : 400, err instanceof Error ? err.message : String(err))
+}
+
+function handleAppBuilds({ req, res, path }: ApiRouteContext, runtime: DirectoryAppRuntime): boolean {
+  const { builds } = runtime.builder
+  if (req.method !== 'GET' || path.length > 5) throw new ApiError(404, 'Unknown app build route')
+  if (path.length === 4) { respond(res, 200, { items: builds.list() }); return true }
+  const build = builds.get(path[4]!)
+  if (!build) throw new ApiError(404, 'App build not found')
+  respond(res, 200, build)
+  return true
+}
+
 async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryAppRuntime): Promise<boolean> {
   const { req, res, path, url, owner } = ctx
 
@@ -244,11 +272,11 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
     const body = createAppBodySchema.safeParse(await readJson(req, 1024 * 1024))
     if (!body.success) throw new ApiError(400, body.error.issues[0]?.message ?? 'Invalid create_app payload')
     try {
-      const preview = await runtime.createApp(body.data)
-      respond(res, 201, preview)
+      const { files, ...request } = body.data
+      if (files) respond(res, 201, await runtime.createApp(body.data))
+      else respond(res, 202, await runtime.builder.startCreate(request))
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      throw new ApiError(msg.includes('not configured') ? 503 : 400, msg)
+      throw builderError(err)
     }
     return true
   }
@@ -275,17 +303,18 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
     const body = modifyAppBodySchema.safeParse(await readJson(req, 1024 * 1024))
     if (!body.success) throw new ApiError(400, body.error.issues[0]?.message ?? 'Invalid modify_app payload')
     try {
-      respond(res, 200, await runtime.modifyApp({ appId, ...body.data }))
+      const { files, prompt } = body.data
+      if (files) respond(res, 200, await runtime.modifyApp({ appId, prompt, files }))
+      else respond(res, 202, await runtime.builder.startModify({ appId, prompt }))
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      throw new ApiError(msg.includes('not configured') ? 503 : 400, msg)
+      throw builderError(err)
     }
     return true
   }
 
   if (req.method === 'GET' && path.length === 6 && sub === 'preview') {
     try {
-      respond(res, 200, runtime.previewApp(appId, url.searchParams.get('tab') ?? undefined))
+      respond(res, 200, runtime.previewApp(appId, url.searchParams.get('tab') ?? undefined, url.searchParams.get('grant') ?? undefined))
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       throw new ApiError(msg.includes('not found') ? 404 : 409, msg)
@@ -354,6 +383,20 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
     return true
   }
 
+  if (req.method === 'GET' && path.length === 7 && sub === 'sources' && path[6] === 'read') {
+    const query = sourceReadQuerySchema.safeParse(Object.fromEntries(url.searchParams))
+    if (!query.success) throw new ApiError(400, query.error.issues[0]?.message ?? 'Invalid source read')
+    const install = runtime.getApp(appId)
+    if (!install) throw new ApiError(404, `Application '${appId}' not found`)
+    try {
+      respond(res, 200, await readApprovedSource(install, buildHostReadSourceBridge(ctx.deps), query.data))
+    } catch (err) {
+      if (err instanceof AppSourceDenied) throw new ApiError(403, err.message)
+      throw new ApiError(503, err instanceof Error ? err.message : String(err))
+    }
+    return true
+  }
+
   if (path.length === 6 && sub === 'storage') {
     if (req.method === 'GET') {
       const key = url.searchParams.get('key')
@@ -380,7 +423,7 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
   if (req.method === 'POST' && path.length === 7 && sub === 'actions' && path[6] === 'invoke') {
     const body = invokeActionBodySchema.safeParse(await readJson(req))
     if (!body.success) throw new ApiError(400, 'Invalid action invoke payload')
-    // Caller is ALWAYS server-derived ('app_ui'); sessionLevel is resolved server-side (never client-supplied).
+    // Caller is ALWAYS server-derived ('app_ui'); the runtime applies the level the owner set for the app.
     const result = await runtime.invokeGatedAction({
       owner, appId, actionId: body.data.actionId, caller: 'app_ui', args: body.data.args,
       structuredAmount: body.data.structuredAmount,
@@ -449,6 +492,16 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       }))
       return true
     }
+    if (req.method === 'POST' && path.length === 7 && path[6] === 'money-domains') {
+      const body = moneyDomainsBodySchema.safeParse(await readJson(req))
+      if (!body.success) throw new ApiError(400, 'Invalid list of domains')
+      try {
+        respond(res, 200, { ok: true, install: runtime.setMoneyDomains(appId, body.data.domains) })
+      } catch (err) {
+        throw new ApiError(409, err instanceof Error ? err.message : String(err))
+      }
+      return true
+    }
     if (req.method === 'POST' && path.length === 7 && path[6] === 'decide') {
       const body = permissionDecideBodySchema.safeParse(await readJson(req))
       if (!body.success) throw new ApiError(400, 'Invalid permission decision')
@@ -468,10 +521,13 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       if (act === 'wake') respond(res, 200, await runtime.wakeAppProcess(appId, 'open_ui'))
       else if (act === 'stop') { await runtime.stopIdleAppProcess(appId); respond(res, 200, { ok: true, state: 'idle_stopped' }) }
       else if (act === 'restart') respond(res, 200, await runtime.processHost.restartAppProcess(appId))
-      else if (act === 'enable') respond(res, 200, { ok: true, app: await runtime.enableApp(appId, body.data.approvedDigest ? { approvedDigest: body.data.approvedDigest } : undefined) })
+      else if (act === 'enable') {
+        const app = await runtime.enableApp(appId, body.data.approvedDigest ? { approvedDigest: body.data.approvedDigest } : undefined)
+        respond(res, 200, { ok: true, app: body.data.moneyDomains ? runtime.setMoneyDomains(appId, body.data.moneyDomains) : app })
+      }
       else if (act === 'disable') respond(res, 200, { ok: true, app: await runtime.disableApp(appId) })
       else if (act === 'reset_breaker') respond(res, 200, runtime.resetCircuitBreaker(appId))
-      else if (act === 'uninstall') respond(res, 200, { ok: await runtime.uninstallApp(appId, body.data.purgeStorage === true) })
+      else if (act === 'uninstall') respond(res, 200, { ok: await runtime.uninstallApp(appId, body.data.keepData === true) })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       throw new ApiError(msg.includes('not found') || msg.includes('not installed') ? 404 : 409, msg)
@@ -557,25 +613,29 @@ async function handleRegistryRoutes(ctx: ApiRouteContext, runtime: DirectoryAppR
   if (req.method === 'POST' && path.length === 5 && path[4] === 'install') {
     const body = registryInstallBodySchema.safeParse(await readJson(req, 2 * 1024 * 1024))
     if (!body.success) throw new ApiError(400, 'Invalid registry install payload')
-    if (body.data.entryId) {
-      const install = await runtime.installFromRegistry({
-        registryId: body.data.registryId, entryId: body.data.entryId,
-        approvedDigest: body.data.approvedDigest, trustedPublicKeyPemOrPath: body.data.trustedPublicKeyPem,
-      })
-      respond(res, 201, { ok: true, install })
-      return true
+    const { registryId, entryId, sourceUrl, bundleBase64, trustedPublicKeyPem, approvedDigest, acceptedPublisher, moneyDomains } = body.data
+    const approval = { approvedDigest, trustedPublicKeyPemOrPath: trustedPublicKeyPem, acceptedPublisher, moneyDomains }
+    if (!entryId && sourceUrl) {
+      try { assertPublicHttps(new URL(sourceUrl)) } catch (err) { throw new ApiError(400, err instanceof Error ? err.message : 'Expected public HTTPS URL') }
     }
-    if (body.data.sourceUrl || body.data.bundleBase64) {
-      if (body.data.sourceUrl) {
-        try { assertPublicHttps(new URL(body.data.sourceUrl)) } catch (err) { throw new ApiError(400, err instanceof Error ? err.message : 'Expected public HTTPS URL') }
+    const source = bundleBase64 ? Buffer.from(bundleBase64, 'base64') : sourceUrl
+    try {
+      if (entryId) {
+        respond(res, 201, { ok: true, install: await runtime.installFromRegistry({ registryId, entryId, ...approval }) })
+        return true
       }
-      const source = body.data.bundleBase64 ? Buffer.from(body.data.bundleBase64, 'base64') : body.data.sourceUrl!
-      const { install } = await runtime.installFromBundle({
-        source, approvedDigest: body.data.approvedDigest,
-        trustedPublicKeyPemOrPath: body.data.trustedPublicKeyPem, allowLocalFile: false,
-      })
-      respond(res, 201, { ok: true, install })
-      return true
+      if (source) {
+        const { install } = await runtime.installFromBundle({ source, ...approval, allowLocalFile: false })
+        respond(res, 201, { ok: true, install })
+        return true
+      }
+    } catch (err) {
+      if (err instanceof PublisherChangedError) {
+        const { message, code, knownKeyId, publisherKeyId } = err
+        respond(res, 409, { error: message, code, knownKeyId, publisherKeyId })
+        return true
+      }
+      throw new ApiError(409, err instanceof Error ? err.message : String(err))
     }
     throw new ApiError(400, 'Specify entryId, public https:// sourceUrl, or bundleBase64')
   }
@@ -594,33 +654,17 @@ export async function handleApps(ctx: ApiRouteContext) {
     return true
   }
 
-  if (path[3] === 'extensions') {
-    const runtime = resolveDirectoryAppRuntime(deps, owner)
-    const extRegistry = new ExtensionRegistry({ directoryApps: runtime, appMarket: deps.appMarket, packRegistry: deps.packRegistry })
-    if (req.method === 'GET' && path.length === 4) {
-      const kindParam = url.searchParams.get('kind') as UnifiedExtensionKind | null
-      respond(res, 200, { items: extRegistry.listAll(kindParam ? { kind: kindParam } : undefined) })
-      return true
-    }
-    if (req.method === 'POST' && path.length === 6 && path[4] && path[5]) {
-      const body = (await readJsonOptional(req)) as { enabled?: boolean; digest?: string }
-      await extRegistry.setEnabled(path[4] as UnifiedExtensionKind, path[5], body.enabled !== false, body.digest)
-      respond(res, 200, { ok: true, items: extRegistry.listAll() })
-      return true
-    }
-    respond(res, 404, { error: 'Unknown extension operation' })
-    return true
-  }
-
   if (path[3] === 'v2') return handleDirectoryAppsV2(ctx, resolveDirectoryAppRuntime(deps, owner))
+  if (path[3] === 'builds') return handleAppBuilds(ctx, resolveDirectoryAppRuntime(deps, owner))
   if (path[3] === 'registry') return handleRegistryRoutes(ctx, resolveDirectoryAppRuntime(deps, owner))
 
-  // Existing v1 AppMarket endpoints (100% preserved)
+  // Version 1 apps: the ones already installed keep working. A bundled one that also exists as a directory app is no longer offered.
   const market = deps.appMarket
   if (!market || market.owner !== owner) {
     respond(res, 503, { error: 'Application catalog unavailable' })
   } else if (req.method === 'GET' && path.length === 3) {
-    reply(res, listApps, { items: market.list(), catalogDir: market.catalogDir })
+    const replaced = new Set(market.getDirectoryRuntime()?.registry.browse({ kind: 'app' }).map(found => found.entry.id))
+    reply(res, listApps, { items: market.list().filter(app => app.installed || !replaced.has(app.id)), catalogDir: market.catalogDir })
   } else if (req.method === 'GET' && path.length === 5 && path[3] && path[4] === 'activity') {
     try { reply(res, getAppActivity, market.activity(path[3])) }
     catch { respond(res, 404, { error: 'Application is inactive' }) }

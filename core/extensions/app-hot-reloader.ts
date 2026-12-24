@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, watch, type FSWatcher } from 'node:fs'
 import { resolve } from 'node:path'
 import type { PermissionGrowthDiff } from './directory-app-manifest.ts'
-import { diffPermissions, validateAppDirectory } from './directory-app-manifest.ts'
+import { diffGrant, requestSnapshotApproval } from './app-grants.ts'
+import { validateAppDirectory } from './directory-app-manifest.ts'
 import type { AppHostStorage } from './app-storage.ts'
 
 export type AppHotReloadEvent =
@@ -199,8 +200,11 @@ export class AppHotReloader {
       }
 
       // Owner-authored / sample apps hot-reload freely ONLY when permissions do not grow!
-      const diff = diffPermissions(install.approvedPermissions, validated.manifest.permissions)
+      const diff = diffGrant(install, validated.manifest)
       if (diff.grew) {
+        requestSnapshotApproval(this.deps.storage, {
+          owner: this.deps.owner, appId, manifest: validated.manifest, snapshotSha256: validated.snapshotSha256, diff, nowMs,
+        })
         const ev: AppHotReloadEvent = {
           type: 'permission_approval_required',
           appId,

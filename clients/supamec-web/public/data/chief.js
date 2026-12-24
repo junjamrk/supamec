@@ -5,24 +5,23 @@ export async function chiefMessages(core, room) {
   try {
     const { session, messages } = await core.get('/api/sessions/' + encodeURIComponent(room.id))
     if (session.kind !== 'superagent' || session.id !== room.id || session.owner !== room.owner ||
-        session.specId !== room.specId || !Array.isArray(messages) || messages.length % 2) return null
+        session.specId !== room.specId || !Array.isArray(messages)) return null
     const seen = new Set()
     const result = []
-    for (let i = 0; i < messages.length; i += 2) {
-      const user = messages[i]
-      const reply = messages[i + 1]
-      if (!user.id.endsWith(':user') || reply.id !== user.id.slice(0, -5) + ':assistant' ||
-          user.isSelf !== true || reply.isSelf !== false || user.author !== room.owner ||
-          reply.author !== (room.specId ?? room.id)) return null
-      if (seen.has(user.id)) continue
-      seen.add(user.id)
-      for (const message of [user, reply]) {
-        const { id, stream, author, at, text, isSelf, reference, verificationBadge, slowSourceLabel } = message
-        if (stream !== room.id || typeof text !== 'string' || !Number.isFinite(at)) return null
-        result.push({ id, stream, author, at, text, isSelf, reference, verificationBadge, slowSourceLabel })
-      }
+    // The chief also speaks on its own, for example when an app is built, so an answer may have no question.
+    let asked = null
+    for (const message of messages) {
+      const { id, stream, author, at, text, isSelf, reference, verificationBadge, slowSourceLabel, appPreview } = message
+      const request = id.replace(/:(?:user|assistant)$/u, '')
+      if (id !== request + (isSelf ? ':user' : ':assistant') || author !== (isSelf ? room.owner : room.specId ?? room.id) ||
+          (isSelf ? asked !== null : asked !== null && asked !== request)) return null
+      asked = isSelf ? request : null
+      if (stream !== room.id || typeof text !== 'string' || !Number.isFinite(at)) return null
+      if (seen.has(id)) continue
+      seen.add(id)
+      result.push({ id, stream, author, at, text, isSelf, reference, verificationBadge, slowSourceLabel, ...(appPreview && { appPreview }) })
     }
-    return result
+    return asked === null ? result : null
   } catch { return null }
 }
 

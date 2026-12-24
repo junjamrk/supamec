@@ -241,6 +241,32 @@ func makeM4TempDir() throws -> URL {
 }
 
 @MainActor
+@Test func chiefHistoryKeepsMessagesTheChiefSentWithoutAQuestion() async throws {
+  let port = 29497
+  let row = { (id: String, text: String, own: Bool) -> [String: Any] in
+    ["id": id, "stream": "chief", "author": own ? "fixture" : "chief-spec", "name": "x", "text": text, "isSelf": own, "at": 1]
+  }
+  var built = row("app_build:b1:assistant", "Stock Watch is ready", false)
+  built["appPreview"] = [
+    "appId": "stock-watch", "name": "Stock Watch", "description": "Quotes", "tabs": [["id": "watch", "title": "Watchlist"]],
+    "snapshotSha256": String(repeating: "a", count: 64), "previewUrl": "/api/apps/v2/stock-watch/preview?tab=watch",
+  ]
+  let messages = [row("q1:user", "Build a stock app", true), row("q1:assistant", "On it", false), built]
+  M4MockCoreProtocol.install(port: port) { _, path, _, _ in
+    path == "/api/sessions"
+      ? M4MockCoreProtocol.json(200, ["sessions": [SessionFixtures.chief]])
+      : M4MockCoreProtocol.json(200, ["session": SessionFixtures.chief, "messages": messages, "results": [], "related": []])
+  }
+  let context = try SessionFixtures.context(port: port, using: M4MockCoreProtocol.self)
+  await context.refresh()
+  let input = context.navigation.chiefDraft(context, session: try #require(context.navigation.current))
+  await context.desk.reloadChiefMessages(input, in: context)
+  #expect(input.loadFailure == nil)
+  #expect(input.messages.map(\.text) == ["Build a stock app", "On it", "Stock Watch is ready"])
+  #expect(input.messages.last?.appPreview?.appId == "stock-watch")
+}
+
+@MainActor
 @Test func chiefRejectsMismatchedResponsesAndClearsDraftOnForeignHistory() async throws {
   let port = 29498
   M4MockCoreProtocol.install(port: port) { method, path, _, _ in

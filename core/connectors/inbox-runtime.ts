@@ -28,6 +28,8 @@ interface InboxHandlers {
   readonly onPackWebhook?: (entry: InboxEntry) => Promise<ArrivalOutcome>
   /** An item of a declared source. */
   readonly onItem?: (entry: InboxEntry) => ArrivalOutcome
+  /** Something an installed app reported. */
+  readonly onAppEvent?: (entry: InboxEntry) => ArrivalOutcome
   readonly onTimerDue?: (entry: InboxEntry) => Promise<ArrivalOutcome> | ArrivalOutcome
   /** A batch is done and what the clients show may have changed. */
   readonly onSettled?: () => void
@@ -200,6 +202,7 @@ export class InboxSourceRuntime {
     }
     if (payload.kind === 'timer_due') return this.handlers.onTimerDue?.(entry) ?? { state: 'later', reason: 'no_handler' }
     if (payload.kind === 'observation_v1') return this.handlers.onObservation?.(entry) ?? { state: 'later', reason: 'no_handler' }
+    if (payload.kind === 'app_event') return this.handlers.onAppEvent?.(entry) ?? { state: 'later', reason: 'no_handler' }
     if (payload.kind === 'webhook' && entry.sourceId.startsWith(PACK_WEBHOOK)) {
       return this.handlers.onPackWebhook?.(entry) ?? { state: 'later', reason: 'no_handler' }
     }

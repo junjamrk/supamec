@@ -24,11 +24,11 @@ import { UsageLedger } from '../model/usage.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { canonicalAppToolName, parseDirectoryAppManifest, validateAppDirectory } from '../extensions/directory-app-manifest.ts'
 import { lintAppForPublish } from '../extensions/app-publish-linter.ts'
-import { buildStarterAppFiles, withTransactionalDirectoryReplace } from '../extensions/app-builder.ts'
+import { withTransactionalDirectoryReplace } from '../extensions/app-builder.ts'
+import { buildStarterAppFiles } from '../extensions/app-scaffold.ts'
 import { exportAppBundle, loadAndVerifyAppBundle, verifyAppBundleBuffer } from '../extensions/app-distribution.ts'
 import { signRegistryIndex, verifySignedRegistryIndex } from '../extensions/app-registry.ts'
 import { attachDirectoryAppRuntime, DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
-import { ExtensionRegistry } from '../extensions/extension-registry.ts'
 import { AppActionGate } from '../extensions/app-action-gate.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../extensions/app-host-adapters.ts'
 import { AppMarket } from '../extensions/app-market.ts'
@@ -87,6 +87,13 @@ function makeCoreFixture(rootDir: string, owner = 'alice') {
   const usageLedger = new UsageLedger({ db, owner, now: () => clock.now().getTime() })
   store.context.services.usage = usageLedger
   return { store, clock, outboundGate, usageLedger, toolPlane: new UnifiedToolPlane(), inbox: makeFakeInboxPort() }
+}
+
+/** The owner reads the preview and approves exactly that snapshot. */
+async function createApproved(runtime: DirectoryAppRuntime, input: Parameters<DirectoryAppRuntime['createApp']>[0]) {
+  const { appId, approval } = await runtime.createApp(input)
+  assert.equal(runtime.getApp(appId)?.enabled, false, 'an app that asks for something waits for the owner')
+  await runtime.enableApp(appId, { approvedDigest: approval!.snapshotSha256 })
 }
 
 async function callAppsRoute(
@@ -181,7 +188,7 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
         description: 'Violations', zeroNpmInstall: true,
         tabs: [{ id: 'main', title: 'Main', entryPath: 'ui/index.html', default: true }],
         workerEntryPath: 'worker/index.mjs', sources: [], actions: [],
-        permissions: { egressDomains: [], sourceIdsReadOnly: [], accountBindings: [], scopedFilesystemPaths: [], agent: { enabled: false }, notifications: false },
+        permissions: { egressDomains: [], sourceIdsReadOnly: [], agent: { enabled: false }, notifications: false },
       }))
       writeFileSync(join(tmp, 'ui/index.html'), '<!doctype html><html><body>Hi</body></html>')
       writeFileSync(join(tmp, 'worker/index.mjs'), [
@@ -490,7 +497,7 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
           { id: 'ask_drift', title: 'Ask Drift', description: 'Snapshot drift test', kind: 'external_write', defaultAutonomy: 'ask', monetary: { risk: 'normal', involvesMoney: false, tradingMode: 'none' }, inputJsonSchema: { type: 'object', properties: {} }, exposeToChief: true },
         ],
       })
-      await runtime.createApp({ id: 'spend-race', name: 'Spend Race', prompt: 'Init', files: spendAppFiles })
+      await createApproved(runtime, { id: 'spend-race', name: 'Spend Race', prompt: 'Init', files: spendAppFiles })
       const [s1, s2] = await Promise.all([
         runtime.invokeGatedAction({ owner: 'alice', appId: 'spend-race', actionId: 'paper_fast', caller: 'app_ui', args: { notional: 10, totalAmount: 60 } }),
         runtime.invokeGatedAction({ owner: 'alice', appId: 'spend-race', actionId: 'paper_fast', caller: 'app_ui', args: { notional: 10, totalAmount: 60 } }),
@@ -632,9 +639,9 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
           inputJsonSchema: { type: 'object', properties: { symbol: { type: 'string' } } }, exposeToChief: true,
         }],
       })
-      await runtimeA.createApp({ id: 'my-tracker', name: 'My Tracker', prompt: 'Track', files: trackerFiles })
+      await createApproved(runtimeA, { id: 'my-tracker', name: 'My Tracker', prompt: 'Track', files: trackerFiles })
       const bobFiles = { ...trackerFiles, 'app.json': trackerFiles['app.json']!.replace('"My Tracker"', '"Bob Tracker"') }
-      await runtimeB.createApp({ id: 'my-tracker', name: 'Bob Tracker', prompt: 'Track', files: bobFiles })
+      await createApproved(runtimeB, { id: 'my-tracker', name: 'Bob Tracker', prompt: 'Track', files: bobFiles })
 
       // B6 & #8: Multi-owner UnifiedToolPlane routes BOTH app actions AND builder tools (`preview_app`) strictly by ctx.owner!
       const toolName = canonicalAppToolName('my-tracker', 'sell_paper')
@@ -729,8 +736,6 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
       const loaderB = new ScenarioLoader({ pluginsDir: pluginsDirB, directoryAppRuntime: runtimeB, owner: 'bob' })
       assert.equal((await loaderB.loadPack(mountedStock)).enabled, false)
       await assert.rejects(() => runtimeB.enableApp('stock-desk'), /awaits initial owner approval/i)
-      const unified = new ExtensionRegistry({ directoryApps: runtimeB, appMarket: new AppMarket({ owner: 'bob', stateDir: join(tmp, 'state-b'), onInvalid: () => {} }), scenarioLoader: loaderB })
-      await assert.rejects(() => unified.setEnabled('directory_app_v2', 'stock-desk', true), /awaits initial owner approval/i)
       const loaderB2 = new ScenarioLoader({ pluginsDir: pluginsDirB, directoryAppRuntime: runtimeB, owner: 'bob' })
       assert.equal((await loaderB2.loadPack(mountedStock)).enabled, false)
       assert.equal(runtimeB.storage.listPermissionRequests('bob', 'stock-desk', 'pending').length, 1)
@@ -742,8 +747,7 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
       assert.equal((await loaderB3.loadPack(mountedStock)).enabled, true)
       assert.equal(runtimeB.getApp('stock-desk')?.snapshotSha256, updatedStockSha)
       assert.ok(toolPlane.get(canonicalAppToolName('stock-desk', 'place_paper_order')), 'Remount must preserve Chief tools')
-      assert.equal(unified.listAll().filter((e) => e.id === 'stock-desk').length, 1)
-      await unified.setEnabled('directory_app_v2', 'stock-desk', false)
+      await runtimeB.disableApp('stock-desk')
       await loaderB3.loadPack(mountedStock)
       assert.equal(runtimeB.getApp('stock-desk')?.enabled, false)
       const m = JSON.parse(readFileSync(join(mountedStock, 'app.json'), 'utf8'))

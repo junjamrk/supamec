@@ -43,8 +43,6 @@
   "permissions": {
     "egressDomains": [],
     "sourceIdsReadOnly": [],
-    "accountBindings": [],
-    "scopedFilesystemPaths": [],
     "agent": { "enabled": false },
     "notifications": false
   }

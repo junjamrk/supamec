@@ -2,16 +2,12 @@ import Foundation
 import SupaMecAPI
 import SwiftUI
 
-struct NativeSourcePermissionError: LocalizedError {
-  let message: String
-  var errorDescription: String? { message }
-}
-
 enum NativeAppSseDisposition: Equatable {
   case ignore
   case reconcileReady(digest: String, revisionTag: String)
   case hotReload(revisionKey: String)
   case permissionApprovalRequired
+  case stopped
   case guestData(String)
 }
 
@@ -58,7 +54,8 @@ extension NativePackageSurface {
     summary: String,
     jsonPreview: String,
     confirmLabel: String,
-    requiresAck: Bool
+    requiresAck: Bool,
+    money: NativeMoneyChoice? = nil
   ) async -> Bool {
     guard active, revision == expectedRevision else { return false }
     return await withCheckedContinuation { continuation in
@@ -70,6 +67,7 @@ extension NativePackageSurface {
         jsonPreview: jsonPreview,
         confirmLabel: confirmLabel,
         requiresAck: requiresAck,
+        money: money,
         continuation: continuation
       )
       guard active, revision == expectedRevision else {
@@ -122,6 +120,10 @@ extension NativePackageSurface {
       return .hotReload(revisionKey: payloadKey)
     case "permission_approval_required":
       return .permissionApprovalRequired
+    case "integrity_mismatch":
+      return .stopped
+    case "process_state":
+      return (parsed?["data"] ?? parsed)?["state"]?.stringValue == "disabled_repeated_crash" ? .stopped : .ignore
     case "data":
       return data.isEmpty ? .ignore : .guestData(data)
     default:
@@ -191,6 +193,9 @@ extension NativePackageSurface {
               }
             case .permissionApprovalRequired:
               await refreshPendingPermissionGrowth(appId: appId, expectedRevision: revision)
+            case .stopped:
+              // The refreshed session row carries the reason, and the pane shows it.
+              await context.refresh()
             case .guestData(let jsonPayload):
               pushSeq += 1
               dataPushEvent = (seq: pushSeq, json: jsonPayload)
@@ -215,6 +220,7 @@ extension NativePackageSurface {
         CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", appId, "permissions"])
       )
       guard active, revision == expectedRevision else { return }
+      approvedPermissions = perms["approved"]
       if case .array(let reqArr) = perms["requests"] {
         pendingPermissionRequests = reqArr.filter { item in
           let st = item["status"]?.stringValue ?? "pending"
@@ -231,13 +237,13 @@ extension NativePackageSurface {
   func reviewPendingPermissionGrowth() async {
     let callerRevision = revision
     let appId = resolvedAppId
-    guard active, let pending = pendingPermissionRequests.first else { return }
-    let grantId = pending["grantId"]?.stringValue
+    guard active, let pending = pendingPermissionRequests.first, let grantId = pending["grantId"]?.stringValue else { return }
     let reason = pending["reason"]?.stringValue ?? ""
     let requested = pending["requested"] ?? pending["permissions"] ?? .object([:])
     let stagedDigest = pending["stagedSnapshotSha256"]?.stringValue
+    let money = NativeMoneyChoice(requested: requested, approved: approvedPermissions)
     let summary = [
-      grantId.map { "grantId: \($0)" },
+      "grantId: \(grantId)",
       stagedDigest.map { "digest: \($0.prefix(16))…" },
       reason.isEmpty ? nil : reason,
     ].compactMap { $0 }.joined(separator: " · ")
@@ -249,16 +255,17 @@ extension NativePackageSurface {
       summary: summary,
       jsonPreview: NativeSurfacePayload.prettyJSON(requested),
       confirmLabel: sessionText("appsurf_perm_approve"),
-      requiresAck: false
+      requiresAck: false,
+      money: money
     )
     guard active, revision == callerRevision else { return }
     do {
-      var body: [String: JSONValue] = ["approve": .bool(approved), "permissions": requested]
-      if let grantId, !grantId.isEmpty { body["grantId"] = .string(grantId) }
+      let body: [String: JSONValue] = ["grantId": .string(grantId), "approve": .bool(approved), "permissions": requested]
       let decided = try await context.client.send(
         CoreRequest<JSONValue>(method: .post, path: ["api", "apps", "v2", appId, "permissions", "decide"], body: JSONValue.object(body)),
         serverMessages: true
       )
+      if approved { try await money.save(context.client, appId: appId, approved: decided["approvedPermissions"]) }
       await refreshPendingPermissionGrowth(appId: appId, expectedRevision: callerRevision)
       if approved || decided["reloaded"] == .bool(true) {
         await load(tab: activeTabId)
@@ -278,10 +285,10 @@ extension NativePackageSurface {
 
     if toolName == "data.subscribe" {
       ensureLiveEventStream(appId: appId, topic: topic)
-      let latest = try? await client.send(CoreRequest<JSONValue>(
+      let latest = try await client.send(CoreRequest<JSONValue>(
         method: .get, path: ["api", "apps", "v2", appId, "data"], query: topicQueryItems(for: topic)
       ))
-      let dataVal = latest?["data"] ?? latest?["payload"] ?? .null
+      let dataVal = latest["data"] ?? latest["payload"] ?? .null
       var out: [String: JSONValue] = [
         "subscribed": .bool(true), "topic": .string(topic), "channel": .string(topic), "data": dataVal,
       ]
@@ -322,7 +329,17 @@ extension NativePackageSurface {
       ), timeout: 60, serverMessages: true)
     }
     if toolName == "sources.read" {
-      return try await handleSourcesReadRpc(appId: appId, args: args)
+      let sourceId = args["sourceId"]?.stringValue ?? ""
+      var query = [URLQueryItem(name: "sourceId", value: sourceId)]
+      if case .number(let n) = args["limit"] { query.append(URLQueryItem(name: "limit", value: String(format: "%.0f", n))) }
+      do {
+        return try await client.send(CoreRequest<JSONValue>(
+          method: .get, path: ["api", "apps", "v2", appId, "sources", "read"], query: query
+        ), serverMessages: true)
+      } catch CoreError.forbidden {
+        // The client's own text for 403 is about the launcher's token. Tell the page what was refused.
+        throw CoreError.server(status: 403, message: "Permission denied: source '\(sourceId)' is not approved for this app", code: nil)
+      }
     }
     if toolName == "permissions.get" {
       let res = try await client.send(CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", appId, "permissions"]))
@@ -348,7 +365,9 @@ extension NativePackageSurface {
           "effectivePermissions": pending["effectivePermissions"] ?? .object([:]),
         ])
       }
-      let summary = [resolvedGrantId.map { "grantId: \($0)" }, reason.isEmpty ? nil : reason].compactMap { $0 }.joined(separator: " · ")
+      guard let grantId = resolvedGrantId else { throw CoreError.badResponse }
+      let money = NativeMoneyChoice(requested: requested, approved: pending["effectivePermissions"])
+      let summary = ["grantId: \(grantId)", reason.isEmpty ? nil : reason].compactMap { $0 }.joined(separator: " · ")
       let approved = await requestHostConfirmation(
         expectedRevision: callerRevision,
         title: sessionText("appsurf_perm_req_title"),
@@ -356,7 +375,8 @@ extension NativePackageSurface {
         summary: summary,
         jsonPreview: NativeSurfacePayload.prettyJSON(requested),
         confirmLabel: sessionText("appsurf_perm_approve"),
-        requiresAck: false
+        requiresAck: false,
+        money: money
       )
       guard active, revision == callerRevision else {
         return .object([
@@ -364,11 +384,11 @@ extension NativePackageSurface {
           "effectivePermissions": pending["effectivePermissions"] ?? .object([:]),
         ])
       }
-      var decideBody: [String: JSONValue] = ["approve": .bool(approved), "permissions": requested]
-      if let gid = resolvedGrantId, !gid.isEmpty { decideBody["grantId"] = .string(gid) }
+      let decideBody: [String: JSONValue] = ["grantId": .string(grantId), "approve": .bool(approved), "permissions": requested]
       let decided = try await client.send(CoreRequest<JSONValue>(
         method: .post, path: ["api", "apps", "v2", appId, "permissions", "decide"], body: JSONValue.object(decideBody)
       ), serverMessages: true)
+      if approved { try await money.save(client, appId: appId, approved: decided["approvedPermissions"]) }
       await refreshPendingPermissionGrowth(appId: appId, expectedRevision: callerRevision)
       let effective = decided["approvedPermissions"] ?? decided["effectivePermissions"] ?? pending["effectivePermissions"] ?? .object([:])
       return .object([
@@ -377,66 +397,5 @@ extension NativePackageSurface {
       ])
     }
     throw CoreError.badResponse
-  }
-
-  private func handleSourcesReadRpc(appId: String, args: [String: JSONValue]) async throws -> JSONValue {
-    let sourceId = (args["sourceId"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !sourceId.isEmpty else {
-      throw NativeSourcePermissionError(message: "Missing sourceId")
-    }
-    let perms = try await context.client.send(
-      CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", appId, "permissions"])
-    )
-    let allowedSources: [String] = {
-      if case .array(let arr) = perms["approved"]?["sourceIdsReadOnly"] {
-        return arr.compactMap(\.stringValue)
-      }
-      return []
-    }()
-    guard allowedSources.contains(sourceId) else {
-      throw NativeSourcePermissionError(message: "Source '\(sourceId)' is not approved in sourceIdsReadOnly")
-    }
-    let limit: Int = {
-      if case .number(let n) = args["limit"], n.isFinite {
-        return Int(min(200.0, max(1.0, n.rounded(.towardZero))))
-      }
-      return 50
-    }()
-
-    var items: [JSONValue] = []
-    for ep in context.desk.episodes where ep.systemOfRecord == sourceId || ep.room?.source?.id == sourceId {
-      items.append(.object([
-        "id": .string(ep.id),
-        "title": .string(ep.title),
-        "status": .string(ep.status.rawValue),
-        "summary": .string(ep.wiki.first?.text ?? ep.title),
-      ]))
-      if items.count >= limit { break }
-    }
-
-    if items.count < limit {
-      let matchingRooms = context.navigation.rows.filter {
-        $0.owner == session.owner && ($0.source?.id == sourceId || $0.id == "source:\(sourceId)")
-      }
-      for room in matchingRooms where items.count < limit {
-        guard let detail = try? await context.client.send(
-          CoreRequest<JSONValue>(method: .get, path: ["api", "sessions", room.id])
-        ), case .array(let msgs) = detail["messages"] else { continue }
-        for msg in msgs where items.count < limit {
-          guard let mid = msg["id"]?.stringValue else { continue }
-          let text = msg["text"]?.stringValue ?? ""
-          let derived = NativeBuiltinSurfacesView.deriveLaneAndCleanTitle(
-            from: text, explicitStatus: msg["status"]?.stringValue, fallbackId: mid
-          )
-          items.append(.object([
-            "id": .string(mid),
-            "title": .string(derived.title),
-            "status": .string(derived.lane.rawValue),
-            "summary": .string(text),
-          ]))
-        }
-      }
-    }
-    return .object(["sourceId": .string(sourceId), "items": .array(items)])
   }
 }

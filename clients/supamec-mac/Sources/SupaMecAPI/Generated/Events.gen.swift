@@ -41,12 +41,14 @@ extension ApiEvent {
     public var kind: Kind
     public var at: Int
     public var sessionId: String?
+    public var text: String?
 
-    public init(id: String, kind: Kind, at: Int, sessionId: String? = nil) {
+    public init(id: String, kind: Kind, at: Int, sessionId: String? = nil, text: String? = nil) {
       self.id = id
       self.kind = kind
       self.at = at
       self.sessionId = sessionId
+      self.text = text
     }
   }
 }
@@ -55,11 +57,13 @@ extension ApiEvent.SessionAlert {
   public enum Kind: CoreStringEnum {
     case waiting
     case deadline
+    case app
     case undocumented(String)
 
     public static let wireValues: [(Kind, String)] = [
       (.waiting, "waiting"),
       (.deadline, "deadline"),
+      (.app, "app"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }

@@ -4,11 +4,13 @@ import SupaMecAPI
 import SwiftUI
 
 public struct NativeSessionAlert: Decodable, Sendable {
-  public enum Kind: String, Decodable, Sendable { case waiting, deadline }
+  public enum Kind: String, Decodable, Sendable { case waiting, deadline, app }
   public let id: String
   public let at: Int
   public let kind: Kind
   public let sessionId: String?
+  /// Only an app's own notice carries words.
+  public let text: String?
 
   public func isCurrent(at now: Date) -> Bool {
     let age = now.timeIntervalSince1970 - Double(at) / 1000

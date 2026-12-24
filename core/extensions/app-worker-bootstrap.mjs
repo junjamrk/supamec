@@ -18,8 +18,6 @@ let activeAppId = ''
 let approvedPermissions = {
   egressDomains: [],
   sourceIdsReadOnly: [],
-  accountBindings: [],
-  scopedFilesystemPaths: [],
   agent: { enabled: false },
   notifications: false,
 }
@@ -33,7 +31,7 @@ function sendMessage(msg) {
   process.stdout.write(line + '\n')
 }
 
-function callCore(method, params) {
+function callCore(method, params, timeoutMs = 30_000) {
   if (pending.size >= MAX_PENDING_RPCS) {
     return Promise.reject(new Error('Too many concurrent host RPC calls'))
   }
@@ -42,7 +40,7 @@ function callCore(method, params) {
     const timer = setTimeout(() => {
       pending.delete(id)
       rejectPromise(new Error(`Core RPC timeout: ${method}`))
-    }, 30_000)
+    }, timeoutMs)
     timer.unref?.()
     pending.set(id, {
       resolve(val) { clearTimeout(timer); resolvePromise(val) },
@@ -155,16 +153,40 @@ function createWorkerSdk(initParams) {
       request(requested, reason) { return callCore('permissions.request', { requested, reason }) },
     }),
     notify(title, body) { return callCore('notifications.send', { title, body }) },
-    async fetch(url, init) {
-      const parsed = new URL(String(url))
-      if (!['https:', 'http:'].includes(parsed.protocol) || !isDomainApproved(parsed.hostname)) {
-        throw new Error(`Egress denied for host '${parsed.hostname}' (not declared in approved permissions.egressDomains)`)
-      }
-      // Node 24 is launched with --use-env-proxy when EgressBroker proxy env is present;
-      // this ensures Seatbelt's (deny network*) routes approved HTTPS strictly through the proxy.
-      return globalThis.fetch(parsed, init)
-    },
+    fetch(url, init) { return appFetch(url, init) },
   })
+}
+
+/**
+ * Reads go through the proxy, which accepts only GET and HEAD to the approved domains.
+ * Anything else is sent by Core, once per approved action, with the grant that action was given.
+ * These checks only give a clear error early; the proxy and Core enforce the rule.
+ */
+async function appFetch(url, init, writeGrant) {
+  const request = new Request(url, init)
+  const parsed = new URL(request.url)
+  if (!['https:', 'http:'].includes(parsed.protocol) || !isDomainApproved(parsed.hostname)) {
+    throw new Error(`Egress denied for host '${parsed.hostname}' (not declared in approved permissions.egressDomains)`)
+  }
+  if (request.method === 'GET' || request.method === 'HEAD') return globalThis.fetch(request)
+  if (!writeGrant) {
+    throw new Error(`${request.method} is only possible inside onAction, once, with the sdk passed to it, for an approved action that writes outside the app`)
+  }
+  const body = Buffer.from(await request.arrayBuffer())
+  const answer = await callCore('net.write', {
+    grant: writeGrant, url: request.url, method: request.method,
+    headers: Object.fromEntries(request.headers), bodyBase64: body.toString('base64'),
+  }, 40_000)
+  const empty = [204, 205, 304].includes(answer.status)
+  const headers = new Headers(answer.headers)
+  headers.delete('content-encoding')
+  headers.delete('content-length')
+  headers.delete('transfer-encoding')
+  return new Response(empty ? null : Buffer.from(answer.bodyBase64, 'base64'), { status: answer.status, headers })
+}
+
+function sdkForAction(writeGrant) {
+  return writeGrant ? Object.freeze({ ...workerSdk, fetch: (url, init) => appFetch(url, init, writeGrant) }) : workerSdk
 }
 
 async function handleRequest(msg) {
@@ -218,7 +240,7 @@ async function handleRequest(msg) {
     if (method === 'worker/action') {
       const handler = workerMod.onAction || workerMod.actions?.[params.actionId]
       if (typeof handler !== 'function') return respond({ handled: false, actionId: params.actionId })
-      const data = await handler(params.actionId, params.args ?? {}, workerSdk, params.meta ?? {})
+      const data = await handler(params.actionId, params.args ?? {}, sdkForAction(params.writeGrant), params.meta ?? {})
       return respond({ handled: true, data })
     }
 

@@ -431,8 +431,6 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
       "approvedPermissions": {
         "egressDomains": ["api.market.example"],
         "sourceIdsReadOnly": ["src.quotes"],
-        "accountBindings": ["broker:paper"],
-        "scopedFilesystemPaths": ["exports/"],
         "notifications": true,
         "agent": { "enabled": true, "maxTokensPerHour": 12000, "maxCostUsdPerDay": 1.5 }
       }
@@ -471,8 +469,6 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
   #expect(items.count == 2)
   let installed = try #require(items.first { $0.id == "local-portfolio" })
   #expect(installed.digest == shaInstalled)
-  #expect(installed.permissions.contains("account:broker:paper"))
-  #expect(installed.permissions.contains("fs:exports/"))
   #expect(installed.permissions.contains("notifications:allow"))
   #expect(installed.agentQuotaLine?.contains("maxTokensPerHour=12000") == true)
   #expect(installed.agentQuotaLine?.contains("maxCostUsdPerDay=$1.50") == true)
@@ -710,6 +706,8 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
   var conn1Seen = Set<String>()
   #expect(NativePackageSurface.classifySseFrame(eventName: "ready", eventId: nil, data: #"{"revision":5,"snapshotSha256":"abc"}"#, seenIds: &conn1Seen) == .reconcileReady(digest: "abc", revisionTag: "5"))
   #expect(NativePackageSurface.classifySseFrame(eventName: "process_state", eventId: "1", data: #"{"state":"running"}"#, seenIds: &conn1Seen) == .ignore)
+  #expect(NativePackageSurface.classifySseFrame(eventName: "process_state", eventId: nil, data: #"{"state":"disabled_repeated_crash"}"#, seenIds: &conn1Seen) == .stopped)
+  #expect(NativePackageSurface.classifySseFrame(eventName: "integrity_mismatch", eventId: nil, data: #"{"appId":"stock-desk"}"#, seenIds: &conn1Seen) == .stopped)
   #expect(NativePackageSurface.classifySseFrame(eventName: "data", eventId: "2", data: #"{"quote":101}"#, seenIds: &conn1Seen) == .guestData(#"{"quote":101}"#))
   #expect(NativePackageSurface.classifySseFrame(eventName: "data", eventId: "2", data: #"{"quote":101}"#, seenIds: &conn1Seen) == .ignore)
   var conn2Seen = Set<String>() // Reconnect resets event.id dedupe set

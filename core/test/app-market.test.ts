@@ -166,7 +166,7 @@ test('owner can discover and install local apps through the daemon without IM or
     assert.equal(res.status,200)
     const catalog = await res.json() as {items:ReturnType<AppMarket['list']>}
     const item = catalog.items.find(i=>i.id==='kiln')!
-    assert.ok(catalog.items.some(i=>i.id==='build-watch'))
+    assert.ok(!catalog.items.some(i=>i.id==='build-watch'),'offered as a directory app instead')
     const post = (body:object)=>request(url+'/kiln/install',{method:'POST',headers,body:JSON.stringify(body)})
     assert.equal((await post({digest:'a'.repeat(64)})).status,409)
     assert.equal((await post({digest:item.digest,path:'/tmp'})).status,400)

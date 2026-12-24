@@ -12,7 +12,7 @@ document.getElementById('jump-trading')?.addEventListener('click', () => {
 function renderQuotes(payload) {
   const quotes = Array.isArray(payload?.quotes) ? payload.quotes : []
   if (meta) {
-    meta.textContent = `最新推送 ${new Date(payload?.updatedAt || Date.now()).toLocaleTimeString()} · ${quotes.length} 只标的`
+    meta.textContent = `演示数据 · 最新推送 ${new Date(payload?.updatedAt || Date.now()).toLocaleTimeString()} · ${quotes.length} 只标的`
   }
   if (!grid) return
   grid.innerHTML = quotes

@@ -251,6 +251,9 @@ struct PersonalAgentChatView: View {
             }
             ForEach(input.messages) { msg in
               chatBubble(msg).id(msg.id)
+              if let preview = msg.appPreview, input.messages.last(where: { $0.appPreview?.appId == preview.appId })?.id == msg.id {
+                ChiefBuiltAppCard(preview: preview, session: session, context: context)
+              }
               if let progress = input.progress, progress.id == msg.id {
                 Text(verbatim: progress.text).font(.caption).foregroundStyle(.secondary)
               }

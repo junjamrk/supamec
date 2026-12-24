@@ -12575,7 +12575,8 @@
                     "type": "string",
                     "enum": [
                       "waiting",
-                      "deadline"
+                      "deadline",
+                      "app"
                     ]
                   },
                   "at": {
@@ -12583,6 +12584,10 @@
                   },
                   "sessionId": {
                     "type": "string"
+                  },
+                  "text": {
+                    "type": "string",
+                    "maxLength": 240
                   }
                 },
                 "required": [
@@ -39515,6 +39520,60 @@
           },
           "slowSourceLabel": {
             "type": "string"
+          },
+          "appPreview": {
+            "type": "object",
+            "properties": {
+              "appId": {
+                "type": "string"
+              },
+              "buildId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "tabs": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "title": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "title"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "snapshotSha256": {
+                "type": "string"
+              },
+              "previewUrl": {
+                "type": "string"
+              },
+              "grantId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "appId",
+              "name",
+              "description",
+              "tabs",
+              "snapshotSha256",
+              "previewUrl"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [
@@ -39749,6 +39808,13 @@
           "memberCount": {
             "type": "integer",
             "minimum": 0
+          },
+          "stopped": {
+            "type": "string",
+            "enum": [
+              "repeated_crash",
+              "integrity_mismatch"
+            ]
           },
           "specId": {
             "type": "string"

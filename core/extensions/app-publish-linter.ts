@@ -1,4 +1,5 @@
 import type { AppPublishAuditReport, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import { isLiveMonetaryAction } from './app-action-helpers.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { isDomainAllowed, validateAppDirectory, type ValidatedAppDirectory } from './directory-app-manifest.ts'
 
@@ -210,9 +211,6 @@ export function lintValidatedAppDirectory(validated: ValidatedAppDirectory): App
       regex.lastIndex = 0
       const hit = regex.exec(code)
       if (hit) {
-        if (label === 'node:fs' && manifest.permissions.scopedFilesystemPaths.length > 0 && file.relativePath.startsWith('worker/')) {
-          continue
-        }
         const line = lineNumberAt(code, hit.index)
         undeclaredPermissionFindings.push(
           `${file.relativePath}:${line}: forbidden primitive '${label}' detected in app code`,
@@ -221,10 +219,13 @@ export function lintValidatedAppDirectory(validated: ValidatedAppDirectory): App
     }
   }
 
-  // Informational warnings (do not fail audit)
-  if (manifest.actions.some((a) => a.monetary.involvesMoney && a.monetary.maxAmountPerAction === undefined)) {
-    warnings.push('Monetary action declares no maxAmountPerAction cap; recommend setting an explicit per-action limit')
+  for (const action of manifest.actions) {
+    if (isLiveMonetaryAction(action) && (action.monetary.maxAmountPerAction === undefined || action.monetary.currency === undefined)) {
+      undeclaredPermissionFindings.push(`app.json: action '${action.id}' moves money and needs a currency and maxAmountPerAction; without them it never runs`)
+    }
   }
+
+  // Informational warnings (do not fail audit)
   if (manifest.permissions.agent.enabled && manifest.permissions.agent.maxTokensPerHour === undefined) {
     warnings.push('Agent permission enabled without explicit maxTokensPerHour; host default cap will apply')
   }
@@ -255,10 +256,9 @@ export function summarizeManifestPermissions(manifest: DirectoryAppManifest): re
   const out: string[] = []
   for (const d of manifest.permissions.egressDomains) out.push(`network:${d}`)
   for (const s of manifest.permissions.sourceIdsReadOnly) out.push(`source:read:${s}`)
-  for (const a of manifest.permissions.accountBindings) out.push(`account:${a}`)
-  for (const p of manifest.permissions.scopedFilesystemPaths) out.push(`fs:${p}`)
   if (manifest.permissions.agent.enabled) out.push('agent:scoped')
   if (manifest.permissions.notifications) out.push('notifications')
+  for (const alert of manifest.alerts ?? []) out.push(`alert:${alert.eventName}`)
   for (const act of manifest.actions) {
     const risk = act.monetary.involvesMoney
       ? 'money'

@@ -1,28 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
 import { it } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { formatRef } from '../domain.ts'
 import { Store } from '../storage/store.ts'
 import { TaskLines } from '../storage/task-lines.ts'
 import { bootAcpDaemon, OWNER, script } from './acp-daemon-fixture.ts'
 
 type Daemon = Awaited<ReturnType<typeof bootAcpDaemon>>
-
-function appFiles(dir: string) {
-  const files: Record<string, string> = {}
-  const walk = (at: string) => {
-    for (const name of readdirSync(at)) {
-      const path = join(at, name)
-      if (statSync(path).isDirectory()) walk(path)
-      else files[relative(dir, path)] = readFileSync(path, 'utf8')
-    }
-  }
-  walk(dir)
-  return files
-}
 
 const lastTools = (d: Daemon) => new Set(d.log().filter(e => e.tools).at(-1)?.tools)
 
@@ -36,9 +20,7 @@ async function approve(d: Daemon, toolName: string, decision = 'approve_once') {
   throw new Error(`no approval for ${toolName}`)
 }
 
-const stockDesk = appFiles(fileURLToPath(new URL('../../apps/stock-desk', import.meta.url)))
-
-it('a chief on a new install can build an app and then use its actions', async t => {
+it('a chief on a new install is offered the app builder, and then the actions of an app the owner approved', async t => {
   const d = await bootAcpDaemon(t)
   assert.equal((await d.ask(script({ op: 'tools' }))).status, 200)
   const before = lastTools(d)
@@ -53,11 +35,11 @@ it('a chief on a new install can build an app and then use its actions', async t
   }
   assert.ok(!before.has('propose_app_manifest'), 'no tool that only pretends to save')
 
-  const argsFile = join(d.root, 'create-app.json')
-  writeFileSync(argsFile, JSON.stringify({ id: 'stock-desk', name: 'Stock desk', prompt: 'a stock desk', files: stockDesk }))
-  const asking = d.ask(script({ op: 'call', name: 'create_app', argsFile }))
-  assert.equal((await approve(d, 'create_app')).status, 200)
-  assert.equal((await asking).status, 200)
+  // app-builds.test.ts covers a build the chief starts. The owner approves the finished app, not the tool call.
+  const { items } = (await d.api('GET', '/api/apps/registry')).body
+  const { entry, registryId } = items.find((found: { entry: { id: string } }) => found.entry.id === 'stock-desk')
+  const installed = await d.api('POST', '/api/apps/registry/install', { registryId, entryId: entry.id, approvedDigest: entry.snapshotSha256 })
+  assert.equal(installed.status, 201, JSON.stringify(installed.body))
   const apps = (await d.api('GET', '/api/apps/v2')).body
   assert.deepEqual(apps.items.map((a: { id: string }) => a.id), ['stock-desk'])
 

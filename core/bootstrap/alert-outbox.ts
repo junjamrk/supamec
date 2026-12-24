@@ -6,6 +6,7 @@ const runtimeOf = ({ store }: AlertHost) => store.context.services.inboxSourceRu
 const keyOf = (candidate: AlertCandidate) => candidate.type === 'waiting' ? `waiting:${candidate.room}`
   : candidate.type === 'chat' ? `deadline:${candidate.id}:${candidate.due}`
     : candidate.type === 'matter' ? `matter:${candidate.id}`
+    : candidate.type === 'app' ? `app:${candidate.room}:${candidate.about}`
       : `deadline:${candidate.escalation.itemId}:${candidate.escalation.dueAtIso}`
 
 /**
@@ -20,10 +21,11 @@ export function queueAlert(host: AlertHost, candidate: AlertCandidate, nowMs: nu
     kind: candidate.type === 'matter' ? 'reminder' : 'alert',
     // Quiet hours, the daily budget and what is worth an interruption are weighed on delivery, by one rule. The outbox only
     // holds and spaces; its own quiet hours and daily cap would keep a due deadline from ever reaching that rule.
-    urgent: true,
+    // An app's notice is no deadline, so the outbox's quiet hours and cap do hold it, except when an order's fate is unknown.
+    urgent: candidate.type !== 'app' || candidate.about === 'action_unknown',
     coalesceKey,
     // The newest message of a room replaces the one queued before it. A deadline is the same fact every time.
-    onQueued: candidate.type === 'waiting' ? 'replace' : 'keep',
+    onQueued: candidate.type === 'waiting' || candidate.type === 'app' ? 'replace' : 'keep',
     payload: { alert: candidate },
     nowMs,
   } satisfies EnqueueOutboxInput)

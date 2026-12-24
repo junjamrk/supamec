@@ -7,6 +7,8 @@ import type {
   AppProcessState,
 } from '../contracts/plan-to-nine.ts'
 import type { InstalledDirectoryAppRecord } from './app-storage.ts'
+import { AppDataTopics } from './app-data-topics.ts'
+import { APP_LIMITS, AppAllowance } from './app-process-limits.ts'
 import { dispatchWorkerRpcCall } from './app-process-rpc.ts'
 import {
   buildAppWorkerSpawnSpec,
@@ -23,6 +25,8 @@ export type { AppInboxEmission, AppProcessHostDeps, AppProcessNotification, AppP
 const MAX_IPC_LINE_BYTES = 128 * 1024
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000
 const DEFAULT_RPC_TIMEOUT_MS = 15_000
+/** Longer than the proxy waits for a server, so a slow answer is seen before the action is given up. */
+const ACTION_TIMEOUT_MS = 45_000
 const DEFAULT_CRASH_WINDOW_MS = 5 * 60_000
 const DEFAULT_CRASH_BREAKER_THRESHOLD = 3
 const DEFAULT_RESTART_BASE_DELAY_MS = 1_000
@@ -31,12 +35,6 @@ interface PendingRpc {
   resolve: (value: unknown) => void
   reject: (err: Error) => void
   timer: NodeJS.Timeout
-}
-
-interface DataSubscriber {
-  readonly source: 'external' | 'worker'
-  readonly topic: string | null
-  readonly onFrame: (frame: AppDataSseFrame) => void
 }
 
 interface ManagedProcess {
@@ -62,14 +60,14 @@ interface ManagedProcess {
   bootPromise: Promise<{ state: AppProcessState; pid: number | null }> | null
   lifecycleQueue: Promise<unknown>
   stderrTail: string[]
+  readonly allowance: AppAllowance
+  heartbeat: NodeJS.Timeout | null
 }
 
 export class AppProcessHost {
   private readonly deps: AppProcessHostDeps
   private readonly procs = new Map<string, ManagedProcess>()
-  private readonly subscribers = new Map<string, Set<DataSubscriber>>()
-  private readonly latestData = new Map<string, Map<string, AppDataSseFrame>>()
-  private readonly topicSeq = new Map<string, number>()
+  private readonly topics: AppDataTopics
   private readonly stateListeners = new Set<(snapshot: AppProcessSnapshot) => void>()
   /** Independent host-level source polling timers that survive worker idle stops and wake workers on demand (H2, Q114). */
   private readonly sourcePollTimers = new Map<string, NodeJS.Timeout[]>()
@@ -79,6 +77,7 @@ export class AppProcessHost {
 
   constructor(deps: AppProcessHostDeps) {
     this.deps = deps
+    this.topics = new AppDataTopics(() => this.now(), (context, err) => this.reportError(context, err))
   }
 
   private now(): number {
@@ -87,6 +86,10 @@ export class AppProcessHost {
 
   private reportError(context: string, err: unknown): void {
     this.deps.onError?.(context, err)
+  }
+
+  private nameOf(appId: string): string {
+    return this.deps.storage.getInstall(this.deps.owner, appId)?.manifest.name ?? appId
   }
 
   private getOrCreate(appId: string): ManagedProcess {
@@ -99,6 +102,7 @@ export class AppProcessHost {
         idleTimer: null, restartTimer: null, crashTimestamps: [],
         intentionalStop: false, lastError: null, lastActivityMs: this.now(),
         bootPromise: null, lifecycleQueue: Promise.resolve(), stderrTail: [],
+        allowance: new AppAllowance(), heartbeat: null,
       }
       this.procs.set(appId, proc)
     }
@@ -112,11 +116,7 @@ export class AppProcessHost {
   }
 
   private externalSubscriberCount(appId: string): number {
-    const set = this.subscribers.get(appId)
-    if (!set) return 0
-    let count = 0
-    for (const sub of set) if (sub.source === 'external') count++
-    return count
+    return this.topics.externalSubscribers(appId)
   }
 
   onStateChange(listener: (snapshot: AppProcessSnapshot) => void): () => void {
@@ -165,32 +165,11 @@ export class AppProcessHost {
   }
 
   getLatestData(appId: string, topic?: string): unknown {
-    const byTopic = this.latestData.get(appId)
-    if (!byTopic) return topic ? null : {}
-    if (topic) return byTopic.get(topic) ?? null
-    return Object.fromEntries([...byTopic.entries()])
+    return this.topics.read(appId, topic)
   }
 
   publishDataFrame(appId: string, topic: string, payload: unknown): AppDataSseFrame {
-    const key = `${appId}:${topic}`
-    const seq = (this.topicSeq.get(key) ?? 0) + 1
-    this.topicSeq.set(key, seq)
-    const frame: AppDataSseFrame = { appId, topic, seq, payload, pushedAtMs: this.now() }
-    let map = this.latestData.get(appId)
-    if (!map) {
-      map = new Map()
-      this.latestData.set(appId, map)
-    }
-    map.set(topic, frame)
-    const subs = this.subscribers.get(appId)
-    if (subs) {
-      for (const sub of [...subs]) {
-        if (sub.topic === null || sub.topic === '*' || sub.topic === topic) {
-          try { sub.onFrame(frame) } catch (err) { this.reportError(`subscriber:${appId}:${topic}`, err) }
-        }
-      }
-    }
-    return frame
+    return this.topics.publish(appId, topic, payload)
   }
 
   subscribeData(
@@ -199,36 +178,18 @@ export class AppProcessHost {
     onFrame: (frame: AppDataSseFrame) => void,
     source: 'external' | 'worker' = 'external',
   ): () => void {
-    let set = this.subscribers.get(appId)
-    if (!set) {
-      set = new Set()
-      this.subscribers.set(appId, set)
-    }
-    const sub: DataSubscriber = { source, topic, onFrame }
-    set.add(sub)
-    if (source === 'external') {
+    const unsubscribe = this.topics.subscribe(appId, topic, onFrame, source)
+    const idleChanged = () => {
       const proc = this.procs.get(appId)
-      if (proc) this.resetIdleTimer(proc)
+      if (source === 'external' && proc) this.resetIdleTimer(proc)
     }
+    idleChanged()
+    return () => { unsubscribe(); idleChanged() }
+  }
 
-    const cached = this.latestData.get(appId)
-    if (cached) {
-      if (topic && topic !== '*') {
-        const frame = cached.get(topic)
-        if (frame) try { onFrame(frame) } catch (err) { this.reportError(`replay:${appId}:${topic}`, err) }
-      } else {
-        for (const frame of cached.values()) try { onFrame(frame) } catch (err) { this.reportError(`replay:${appId}`, err) }
-      }
-    }
-
-    return () => {
-      set?.delete(sub)
-      if (set && set.size === 0) this.subscribers.delete(appId)
-      if (source === 'external') {
-        const p = this.procs.get(appId)
-        if (p) this.resetIdleTimer(p)
-      }
-    }
+  /** Drops the live data of an uninstalled app. */
+  forgetApp(appId: string): void {
+    this.topics.forget(appId)
   }
 
   /**
@@ -300,6 +261,7 @@ export class AppProcessHost {
           owner: this.deps.owner, appId, sourceId, items,
           itemSchema: srcSpec?.declaration.itemSchema, timestampMs: ts,
         })) {
+          if (!proc.allowance.sourceItems.take()) break
           this.deps.onInboxEmit?.(emission)
         }
       }
@@ -377,6 +339,7 @@ export class AppProcessHost {
       egressBroker: this.deps.egressBroker,
     })
     proc.cleanupDirs.push(...spec.cleanupDirs)
+    const workerToken = spec.egressSessionToken
 
     const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe'] })
     proc.child = child
@@ -397,6 +360,14 @@ export class AppProcessHost {
         const line = stdoutBuf.slice(0, idx).trim()
         stdoutBuf = stdoutBuf.slice(idx + 1)
         if (!line || Buffer.byteLength(line, 'utf8') > MAX_IPC_LINE_BYTES) continue
+        // Before parsing: what an app sends too much of must not cost Core the work of reading it.
+        const verdict = proc.allowance.admitMessage()
+        if (verdict === 'stop') {
+          proc.stderrTail.push('It flooded Core with messages and was stopped')
+          child.kill('SIGKILL')
+          return
+        }
+        if (verdict === 'drop') continue
         let msg: Record<string, unknown>
         try { msg = JSON.parse(line) as Record<string, unknown> } catch (err) { this.reportError(`ipcParse:${proc.appId}`, err); continue }
         if (!msg || msg.jsonrpc !== '2.0') continue
@@ -435,7 +406,10 @@ export class AppProcessHost {
     })
     child.stdin?.on('error', (err) => { this.reportError(`stdinError:${proc.appId}`, err) })
     child.once('error', (err) => { proc.lastError = err.message; this.reportError(`childError:${proc.appId}`, err) })
-    child.once('exit', (code, signal) => { this.handleProcessExit(proc, child, gen, code, signal) })
+    child.once('exit', (code, signal) => {
+      if (workerToken) this.deps.egressBroker?.revokeSessionTokens({ token: workerToken, reason: 'app_process_ended' })
+      this.handleProcessExit(proc, child, gen, code, signal)
+    })
 
     try {
       const entryPath = join(realpathSync(resolve(install.directoryPath)), install.manifest.workerEntryPath!)
@@ -451,6 +425,7 @@ export class AppProcessHost {
       proc.lastError = null
       proc.lastActivityMs = this.now()
       this.resetIdleTimer(proc)
+      this.startHeartbeat(proc, child)
       this.emitState(proc)
       return { state: 'running', pid: proc.pid }
     } catch (err) {
@@ -503,9 +478,9 @@ export class AppProcessHost {
       this.emitState(proc)
       this.deps.onNotification?.({
         owner: this.deps.owner, appId: proc.appId, kind: 'circuit_breaker_tripped',
-        title: `App '${proc.appId}' disabled after repeated crashes`,
-        body: `Process crashed ${crashCount} times and was disabled to protect SupaMec Core. Last error: ${proc.lastError}`,
-        crashCount, timestampMs: now,
+        title: `${this.nameOf(proc.appId)} stopped working and was switched off`,
+        body: `It failed ${crashCount} times in a row. ${proc.lastError}`,
+        timestampMs: now,
       })
       return
     }
@@ -516,9 +491,9 @@ export class AppProcessHost {
     const delayMs = (this.deps.restartBaseDelayMs ?? DEFAULT_RESTART_BASE_DELAY_MS) * crashCount
     this.deps.onNotification?.({
       owner: this.deps.owner, appId: proc.appId, kind: 'crash_restart',
-      title: `App '${proc.appId}' crashed and will restart`,
-      body: `Crash ${crashCount}/${threshold}; restarting in ${delayMs}ms.`,
-      crashCount, timestampMs: now,
+      title: `${this.nameOf(proc.appId)} stopped and is restarting`,
+      body: `Failure ${crashCount} of ${threshold}. ${proc.lastError}`,
+      timestampMs: now,
     })
 
     proc.restartTimer = setTimeout(() => {
@@ -539,6 +514,7 @@ export class AppProcessHost {
       workerTopicUnsubs: proc.workerTopicUnsubs,
       subscribeWorkerTopic: (topic, onFrame) => this.subscribeData(proc.appId, topic, onFrame, 'worker'),
       publishDataFrame: (id, topic, payload) => this.publishDataFrame(id, topic, payload),
+      allowance: proc.allowance,
       safeWrite: (payload) => {
         if (proc.child === originChild && proc.generation === originGen && originChild.stdin?.writable && !originChild.killed) {
           originChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...payload }) + '\n', (err) => {
@@ -553,7 +529,7 @@ export class AppProcessHost {
     proc: ManagedProcess,
     method: string,
     params: Record<string, unknown>,
-    opts?: { readonly pollKey?: string },
+    opts?: { readonly pollKey?: string; readonly timeoutMs?: number },
   ): Promise<T> {
     if (!proc.child || !proc.child.stdin?.writable) {
       return Promise.reject(new Error(`Worker process for '${proc.appId}' is not running`))
@@ -565,7 +541,7 @@ export class AppProcessHost {
     }
     if (opts?.pollKey) proc.pendingPollRpcKeys.set(id, opts.pollKey)
     return new Promise<T>((resolvePromise, rejectPromise) => {
-      const timeoutMs = this.deps.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
+      const timeoutMs = this.deps.rpcTimeoutMs ?? opts?.timeoutMs ?? DEFAULT_RPC_TIMEOUT_MS
       const timer = setTimeout(() => {
         proc.pendingRpcs.delete(id)
         rejectPromise(new Error(`Worker '${proc.appId}' RPC '${method}' timed out after ${timeoutMs}ms`))
@@ -588,6 +564,7 @@ export class AppProcessHost {
 
   async invokeWorkerAction(
     appId: string, actionId: string, args: Readonly<Record<string, unknown>>, meta: Readonly<Record<string, unknown>> = {},
+    writeGrant?: string,
   ): Promise<{ handled: boolean; data?: unknown }> {
     const install = this.deps.storage.getInstall(this.deps.owner, appId)
     if (!install?.manifest.workerEntryPath) return { handled: false }
@@ -596,7 +573,9 @@ export class AppProcessHost {
     const proc = this.procs.get(appId)!
     proc.lastActivityMs = this.now()
     this.resetIdleTimer(proc)
-    return this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(proc, 'worker/action', { actionId, args, meta })
+    return this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(
+      proc, 'worker/action', { actionId, args, meta, ...(writeGrant ? { writeGrant } : {}) }, { timeoutMs: ACTION_TIMEOUT_MS },
+    )
   }
 
   async sendWorkerEvent(appId: string, event: Record<string, unknown>): Promise<unknown> {
@@ -733,8 +712,7 @@ export class AppProcessHost {
     for (const id of [...this.sourcePollTimers.keys()]) this.clearSourcePollSchedules(id)
     await Promise.all([...this.procs.keys()].map((id) => this.stopIdleAppProcess(id)))
     this.procs.clear()
-    this.subscribers.clear()
-    this.latestData.clear()
+    this.topics.clear()
   }
 
   private resetIdleTimer(proc: ManagedProcess): void {
@@ -750,7 +728,26 @@ export class AppProcessHost {
     proc.idleTimer.unref?.()
   }
 
+  /** Stops a worker that no longer answers. An open page keeps its worker alive, so nothing else would. */
+  private startHeartbeat(proc: ManagedProcess, child: ChildProcess): void {
+    let missed = 0, asking = false
+    proc.heartbeat = setInterval(() => {
+      if (asking || proc.child !== child) return
+      asking = true
+      this.sendRpcToWorker(proc, 'lifecycle/ping', {}, { timeoutMs: APP_LIMITS.heartbeatTimeoutMs })
+        .then(() => { missed = 0 }, () => {
+          missed += 1
+          if (missed < APP_LIMITS.heartbeatMisses || proc.child !== child) return
+          proc.stderrTail.push('It stopped answering and was stopped')
+          child.kill('SIGKILL')
+        })
+        .finally(() => { asking = false })
+    }, this.deps.heartbeatMs ?? APP_LIMITS.heartbeatMs)
+    proc.heartbeat.unref?.()
+  }
+
   private clearProcessTimers(proc: ManagedProcess): void {
+    if (proc.heartbeat) { clearInterval(proc.heartbeat); proc.heartbeat = null }
     if (proc.idleTimer) { clearTimeout(proc.idleTimer); proc.idleTimer = null }
     if (proc.restartTimer) { clearTimeout(proc.restartTimer); proc.restartTimer = null }
   }

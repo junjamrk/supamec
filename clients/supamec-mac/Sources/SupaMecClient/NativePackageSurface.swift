@@ -10,13 +10,13 @@ import SwiftUI
 public struct NativePackageSurface: View {
   let context: SessionContext
   let session: SessionRecord
-  let forceV2AppId: String?
   @Environment(\.colorScheme) private var appearance
 
   @State var content: NativeSurfacePayload?
   @State var activeTabId: String?
   @State var rows: [NativeSurfaceActionRow] = []
   @State var pendingPermissionRequests: [JSONValue] = []
+  @State var approvedPermissions: JSONValue?
   @State var showActionsDrawer = false
   @State var hotReloadedBanner = false
   @State var failure = false
@@ -37,24 +37,19 @@ public struct NativePackageSurface: View {
   @State var promptAckChecked = false
   @State var disappeared = false
 
-  public init(context: SessionContext, session: SessionRecord, forceV2AppId: String? = nil) {
+  public init(context: SessionContext, session: SessionRecord) {
     self.context = context
     self.session = session
-    self.forceV2AppId = forceV2AppId
   }
 
   var active: Bool {
     guard !disappeared, !context.desk.privacyMasked else { return false }
-    if forceV2AppId != nil {
-      return context.navigation.chief?.owner == session.owner
-    }
     guard let current = context.navigation.current else { return false }
     return current.id == session.id && current.owner == session.owner
       && current.kind == .app && current.surface == session.surface
   }
 
   var resolvedAppId: String {
-    if let forceV2AppId, !forceV2AppId.isEmpty { return forceV2AppId }
     if let id = content?.appId, !id.isEmpty { return id }
     if let pack = session.packId, !pack.isEmpty { return pack }
     if session.surface.hasPrefix("ui://") {
@@ -78,7 +73,9 @@ public struct NativePackageSurface: View {
       }
       HStack(spacing: 0) {
         ZStack {
-          if failure {
+          if let stopped = session.stopped {
+            stoppedNotice(stopped)
+          } else if failure {
             VStack(spacing: 12) {
               Text(sessionText("package_surface_failed"))
               Button(sessionText("tree_retry")) { Task { await load() } }.buttonStyle(.bordered)
@@ -122,9 +119,14 @@ public struct NativePackageSurface: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .task(id: "\(session.id):\(forceV2AppId ?? "")") {
+    .task(id: "\(session.id):\(session.stopped?.rawValue ?? "")") {
       disappeared = false
-      await load()
+      if session.stopped == nil {
+        await load()
+      } else {
+        cancelAllStreams()
+        content = nil
+      }
     }
     .onDisappear {
       disappeared = true
@@ -153,6 +155,7 @@ public struct NativePackageSurface: View {
         if prompt.requiresAck {
           Toggle(sessionText("package_acknowledge"), isOn: $promptAckChecked).toggleStyle(.checkbox)
         }
+        if let money = prompt.money { NativeMoneyDomainToggles(choice: money) }
         HStack {
           Spacer()
           Button(sessionText("appsurf_perm_deny")) {
@@ -171,6 +174,35 @@ public struct NativePackageSurface: View {
       }
       .padding(20)
       .frame(width: 460)
+    }
+  }
+
+  /// Core stopped the app. After a crash the owner can start it again; changed files need a reinstall from the market.
+  private func stoppedNotice(_ reason: SessionRecord.Stopped) -> some View {
+    VStack(spacing: 12) {
+      Text(sessionText("app_stopped_" + reason.rawValue)).multilineTextAlignment(.center)
+      if let notice { Text(verbatim: notice).foregroundStyle(.red).font(.callout) }
+      if reason == .repeatedCrash {
+        Button(sessionText("package_enable")) { Task { await enable() } }.buttonStyle(.bordered).disabled(updating)
+      } else {
+        Button(sessionText("settings_market")) { context.navigation.showSettings(.market) }.buttonStyle(.bordered)
+      }
+    }
+    .padding(20)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  private func enable() async {
+    updating = true
+    defer { updating = false }
+    do {
+      _ = try await context.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", resolvedAppId, "lifecycle"], body: JSONValue.object(["action": .string("enable")])
+      ), serverMessages: true)
+      notice = nil
+      await context.refresh()
+    } catch {
+      notice = error.localizedDescription
     }
   }
 
@@ -223,7 +255,7 @@ public struct NativePackageSurface: View {
 
       if content != nil && hasActionHistoryOrDeclarations {
         let actionableCount = rows.filter {
-          $0.state == .pendingApproval || $0.state == .scheduledAutoUndo || $0.state == .executing
+          $0.waitsForOwner || $0.state == .scheduledAutoUndo || $0.state == .executing
         }.count
         Button(sessionText("appsurf_actions_drawer", ["n": String(actionableCount > 0 ? actionableCount : rows.count)])) {
           showActionsDrawer.toggle()
@@ -252,7 +284,7 @@ public struct NativePackageSurface: View {
     context.navigation.modifyWithChief(
       ChiefSurfaceFocusTarget(
         kind: "app", targetId: resolvedAppId, title: sessionCatalogLabel(session.title),
-        activeTabId: activeTabId, note: note, editAppRequested: true
+        activeTabId: activeTabId, stateSummary: note, editAppRequested: true
       )
     )
   }
@@ -292,7 +324,7 @@ public struct NativePackageSurface: View {
       switch row.state {
       case .approved: return .green
       case .executing: return Theme.agent
-      case .pendingApproval, .scheduledAutoUndo: return .orange
+      case .pendingApproval, .unknown, .scheduledAutoUndo: return .orange
       case .rejected: return .secondary
       }
     }()
@@ -306,6 +338,13 @@ public struct NativePackageSurface: View {
       Text(verbatim: row.argsJSON).font(.caption2.monospaced()).textSelection(.enabled)
       if let reason = row.reason, !reason.isEmpty {
         Text(verbatim: reason).font(.caption).foregroundStyle(.secondary)
+      }
+      if row.state == .unknown {
+        Text(sessionText("package_unknown_note")).font(.caption.bold())
+        if let sent = row.sentWrite {
+          Text(verbatim: "\(sessionText("package_sent_write")) · \(sent)").font(.caption2.monospaced()).textSelection(.enabled)
+          Text(sessionText("package_unknown_blocks")).font(.caption)
+        }
       }
       if !row.redLines.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
@@ -336,6 +375,14 @@ public struct NativePackageSurface: View {
         }
         .controlSize(.small)
         .disabled(deciding != nil)
+      } else if row.state == .unknown {
+        HStack {
+          Button(sessionText("package_did_not_happen")) { Task { await settle(row, happened: false) } }
+          Spacer()
+          Button(sessionText("package_happened")) { Task { await settle(row, happened: true) } }
+        }
+        .controlSize(.small)
+        .disabled(deciding != nil)
       } else if row.state == .scheduledAutoUndo, row.isV2 {
         HStack {
           Spacer()
@@ -362,26 +409,11 @@ public struct NativePackageSurface: View {
     let query = tab.map { [URLQueryItem(name: "tab", value: $0)] } ?? []
     let candidateAppId = resolvedAppId
     do {
-      let data: Data
-      var forcedV2 = forceV2AppId != nil
-      if let v2Id = forceV2AppId, !v2Id.isEmpty {
-        (data, _) = try await context.client.data(
-          CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", v2Id, "surface"], query: query)
-        )
-      } else {
-        do {
-          (data, _) = try await context.client.data(
-            CoreRequest<JSONValue>(method: .get, path: ["api", "sessions", session.id, "surface"], query: query)
-          )
-        } catch CoreError.missing where !candidateAppId.isEmpty {
-          forcedV2 = true
-          (data, _) = try await context.client.data(
-            CoreRequest<JSONValue>(method: .get, path: ["api", "apps", "v2", candidateAppId, "surface"], query: query)
-          )
-        }
-      }
+      let (data, _) = try await context.client.data(
+        CoreRequest<JSONValue>(method: .get, path: ["api", "sessions", session.id, "surface"], query: query)
+      )
       let parsed = try NativeSurfacePayload.parse(
-        from: data, expectedSurface: session.surface, expectedAppId: candidateAppId, forceV2: forcedV2
+        from: data, expectedSurface: session.surface, expectedAppId: candidateAppId, forceV2: false
       )
       guard active, revision == token, !Task.isCancelled else { return }
       content = parsed
@@ -397,7 +429,10 @@ public struct NativePackageSurface: View {
         pendingPermissionRequests = []
       }
     } catch {
-      if revision == token && !Task.isCancelled { failure = true }
+      guard revision == token, !Task.isCancelled else { return }
+      failure = true
+      // Opening an app whose files changed stops it. The refreshed row then carries the reason.
+      await context.refresh()
     }
   }
 
@@ -425,7 +460,7 @@ public struct NativePackageSurface: View {
         method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", "invoke"], body: JSONValue.object(v2Invoke)
       ), serverMessages: true)
 
-      let outcome = v2Res["outcome"]?.stringValue ?? "denied"
+      guard let outcome = v2Res["outcome"]?.stringValue else { throw CoreError.badResponse }
       if outcome == "pending_owner_approval", let logId = v2Res["actionLogId"]?.stringValue {
         let redLines: [String] = {
           if case .array(let arr) = v2Res["redLines"] ?? v2Res["result"]?["redLines"] { return arr.compactMap(\.stringValue) }
@@ -504,7 +539,7 @@ public struct NativePackageSurface: View {
         guard active else { return }
         rows = result.items.map(NativeSurfaceActionRow.fromV1).sorted(by: NativeSurfaceActionRow.sort)
       }
-      if rows.contains(where: { $0.state == .pendingApproval }) { showActionsDrawer = true }
+      if rows.contains(where: \.waitsForOwner) { showActionsDrawer = true }
       notice = message
     } catch {
       notice = message ?? sessionText("package_history_failed")
@@ -531,6 +566,21 @@ public struct NativePackageSurface: View {
         let body = DecideSessionActionBody(decision: approve ? .approve : .reject, acknowledgedRedLines: approve && checked)
         _ = try await context.client.send(CoreAPI.decideSessionAction(sessionId: session.id, actionId: row.id, body))
       }
+      await history()
+    } catch {
+      await history(message: error.localizedDescription)
+    }
+  }
+
+  private func settle(_ row: NativeSurfaceActionRow, happened: Bool) async {
+    guard active, row.state == .unknown, deciding == nil else { return }
+    deciding = row.id
+    defer { deciding = nil }
+    do {
+      _ = try await context.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", row.id, "decision"],
+        body: JSONValue.object(["decision": .string(happened ? "happened" : "did_not_happen")])
+      ), serverMessages: true)
       await history()
     } catch {
       await history(message: error.localizedDescription)

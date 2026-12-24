@@ -97,12 +97,6 @@ final class NativeMarketResource<Value>: ObservableObject {
 
 @MainActor
 private struct NativeMarketStage: View {
-  private struct OpenedDirectoryApp: Equatable {
-    let id: String
-    let name: String
-    let description: String
-  }
-
   let scope: NativeMarketScope
   @ObservedObject private var navigation: SessionNavigation
   @StateObject private var market: AppMarketModel
@@ -116,7 +110,6 @@ private struct NativeMarketStage: View {
   @State private var restartNotice: String?
   @State private var storeSearch = ""
   @State private var storeFilterTab: NativeUnifiedStoreHeaderAndRegistryView.FilterTab = .all
-  @State private var openedDirectoryApp: OpenedDirectoryApp?
 
   init(scope: NativeMarketScope) {
     self.scope = scope
@@ -142,85 +135,42 @@ private struct NativeMarketStage: View {
   }
 
   var body: some View {
-    if let app = openedDirectoryApp, navigation.settingsTab == .market, let chief = navigation.chief {
-      let syntheticSession = SessionRecord(
-        id: "v2app:\(app.id)",
-        owner: chief.owner,
-        scenario: app.id,
-        kind: .app,
-        title: app.name,
-        subtitle: app.description.isEmpty ? nil : app.description,
-        surface: "ui://\(app.id)",
-        attention: .quiet,
-        attentionCount: 0,
-        muted: false,
-        pinned: false,
-        updatedAt: Int(Date().timeIntervalSince1970 * 1000),
-        avatar: chief.avatar,
-        packId: app.id
-      )
-      VStack(spacing: 0) {
-        HStack(spacing: 12) {
-          Button {
-            openedDirectoryApp = nil
-          } label: {
-            Label(sessionText("macBack"), systemImage: "chevron.left")
+    VStack(spacing: 0) {
+      header
+      Divider()
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          counts
+          if navigation.failed {
+            NativeMarketFailure(message: sessionText("mac_settings_identity")) { await scope.context.refresh() }
           }
-          .buttonStyle(.bordered)
-          .controlSize(.small)
-          Text(verbatim: app.name).font(.headline)
-          NativeMarketPill(text: "v2", color: Theme.agent)
-          Spacer()
+          content.disabled(navigation.failed)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .background(.bar)
-        Divider()
-        NativePackageSurface(context: scope.context, session: syntheticSession, forceV2AppId: app.id)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(maxWidth: 950, alignment: .topLeading)
+        .padding(22)
+        .frame(maxWidth: .infinity)
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-    } else {
-      VStack(spacing: 0) {
-        header
-        Divider()
-        ScrollView {
-          VStack(alignment: .leading, spacing: 18) {
-            counts
-            if navigation.failed {
-              NativeMarketFailure(message: sessionText("mac_settings_identity")) { await scope.context.refresh() }
-            }
-            content.disabled(navigation.failed)
-          }
-          .frame(maxWidth: 950, alignment: .topLeading)
-          .padding(22)
-          .frame(maxWidth: .infinity)
-        }
-        .id(navigation.settingsTab.rawValue)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(Color(nsColor: .windowBackgroundColor))
-      .foregroundStyle(.primary)
-      .buttonStyle(.bordered)
-      .textFieldStyle(.roundedBorder)
-      .task {
-        async let loadApps: Void = market.refresh()
-        async let loadPacks: Void = reloadPacks()
-        async let loadSources: Void = reloadSources()
-        async let loadSpecs: Void = reloadSpecs()
-        _ = await (loadApps, loadPacks, loadSources, loadSpecs)
-      }
-      .onChange(of: navigation.settingsTab) { _ in
-        openedDirectoryApp = nil
-      }
-      .onChange(of: navigation.sheet) { sheet in
-        if sheet == nil { Task { await reloadSpecs() } }
-      }
-      .alert(Text(verbatim: restartNotice ?? ""), isPresented: Binding(get: { restartNotice != nil }, set: { if !$0 { restartNotice = nil } })) {
-        Button(sessionText("settings_close")) { restartNotice = nil }
-      } message: {
-        Text(sessionText("package_restart"))
-      }
+      .id(navigation.settingsTab.rawValue)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .background(Color(nsColor: .windowBackgroundColor))
+    .foregroundStyle(.primary)
+    .buttonStyle(.bordered)
+    .textFieldStyle(.roundedBorder)
+    .task {
+      async let loadApps: Void = market.refresh()
+      async let loadPacks: Void = reloadPacks()
+      async let loadSources: Void = reloadSources()
+      async let loadSpecs: Void = reloadSpecs()
+      _ = await (loadApps, loadPacks, loadSources, loadSpecs)
+    }
+    .onChange(of: navigation.sheet) { sheet in
+      if sheet == nil { Task { await reloadSpecs() } }
+    }
+    .alert(Text(verbatim: restartNotice ?? ""), isPresented: Binding(get: { restartNotice != nil }, set: { if !$0 { restartNotice = nil } })) {
+      Button(sessionText("settings_close")) { restartNotice = nil }
+    } message: {
+      Text(sessionText("package_restart"))
     }
   }
 
@@ -292,10 +242,7 @@ private struct NativeMarketStage: View {
       NativeUnifiedStoreHeaderAndRegistryView(
         scope: scope,
         searchQuery: $storeSearch,
-        filterTab: $storeFilterTab,
-        onOpenDirectoryApp: { id, name, desc in
-          openedDirectoryApp = OpenedDirectoryApp(id: id, name: name, description: desc)
-        }
+        filterTab: $storeFilterTab
       ) {
         await market.refresh()
         await reloadPacks()

@@ -1,10 +1,12 @@
 import { isEn, t } from './i18n.js'
 import { AppBridge, boundedJson, projectSurface } from './app-bridge.js'
+import { localized } from './session-view.js'
+import { moneyChoice, moneyDomainsHtml, readMoneyDomains, saveMoneyDomains } from './app-approval.js'
 
 /**
  * Full-Bleed Multi-Tab Hot-Reload Custom App Surface (`H3`, `H4`, `H5`, `H7`, `H8`, `Q107`, `Q113`):
  * - Fills 100% of the right-hand stage (no cramped 320px box, NO chat box inside the app per Q107!).
- * - Supports both session-backed apps (`/core/sessions/:id/surface`) and direct V2 directory apps (`/core/apps/v2/:id/surface`).
+ * - Mounts the app of one session row. An app a fault stopped (`session.stopped`) shows the reason instead of its page.
  * - Multi-tab switcher bar (`ui://<appId>/<tabId>`) + `<2s` live hot-reload on SSE app file changes.
  * - Top-bar `"改这个" (Modify with Chief)` button jumping to Chief carrying `chiefFocus`.
  * - Serialized FIFO `confirmHostModal` queue with deterministic dismiss/teardown resolution.
@@ -22,6 +24,7 @@ const statusTone = {
   approved: 'badge-green mint',
   rejected: 'badge-neutral gray',
   blocked: 'badge-warn warn',
+  unknown: 'badge-warn warn',
   executed: 'badge-green mint',
 }
 
@@ -46,6 +49,7 @@ export function normalizeActionHistoryRow(raw) {
     rejected: 'rejected',
     cancelled_by_undo: 'rejected',
     blocked: 'blocked',
+    unknown: 'unknown',
   }
   const baseStatus = statusMap[rawOutcome] ?? 'pending'
   const redLines = Array.isArray(resObj?.redLines) ? resObj.redLines
@@ -58,7 +62,8 @@ export function normalizeActionHistoryRow(raw) {
     status: handoffPending && (baseStatus === 'executed' || baseStatus === 'approved') ? 'handoff' : baseStatus,
     input: raw?.args ?? raw?.input ?? {},
     redLines,
-    reason: resObj?.reason ?? raw?.reason ?? raw?.denialReason ?? dataObj?.message ?? dataObj?.note ?? resObj?.message ?? resObj?.note ?? '',
+    reason: resObj?.reason ?? raw?.reason ?? raw?.denialReason ?? dataObj?.message ?? dataObj?.note ?? resObj?.message ?? resObj?.note ?? resObj?.error ?? '',
+    sentWrite: resObj?._sentWrite ?? null,
     receipt: resObj?.outboundIntentId ?? raw?.outboundIntentId ?? raw?.receipt ?? '',
     createdAt: raw?.createdAtMs ?? raw?.createdAt ?? Date.now(),
     undoDeadlineMs: resObj?.undoDeadlineMs ?? raw?.undoDeadlineMs ?? null,
@@ -68,8 +73,11 @@ export function normalizeActionHistoryRow(raw) {
   }
 }
 
+/** Rows only the owner can settle. They come first and open the drawer. */
+const waitsForOwner = row => row.status === 'pending' || row.status === 'unknown'
+
 export function actionCardHtml(esc, row, declaration) {
-  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount, simulatedPaper, handoffPending } = row
+  const { action, status, rawOutcome, input, redLines = [], reason, receipt, createdAt, structuredAmount, simulatedPaper, handoffPending, sentWrite } = row
   const review = status === 'pending'
   const undeclared = !declaration
   const canCancelUndo = rawOutcome === 'scheduled_auto_undo'
@@ -93,6 +101,9 @@ export function actionCardHtml(esc, row, declaration) {
     ${structuredAmount ? `<div class="text-xs bold">${esc(structuredAmount.currency ?? 'USD')} ${esc(structuredAmount.amount)}</div>` : ''}
     <pre class="mec-draft-box text-xs mono" style="margin:6px 0;overflow-x:auto">${esc(payload)}</pre>
     ${noteText ? `<div class="text-xs ${handoffPending ? 'bold' : 'muted'}">${esc(noteText)}</div>` : ''}
+    ${status === 'unknown' ? `<div class="text-xs bold">${esc(t('package_unknown_note'))}</div>
+      ${sentWrite ? `<div class="text-xs">${esc(t('package_sent_write'))} · <code>${esc(sentWrite.method)} ${esc(sentWrite.host)}${esc(sentWrite.path)}</code></div>
+        <div class="text-xs">${esc(t('package_unknown_blocks'))}</div>` : ''}` : ''}
     ${redLines.length ? `<div class="sx-action-warnings">
       <strong>${esc(t('package_red_lines'))}</strong>
       <ul>${redLines.map(code => `<li><code>${esc(code)}</code></li>`).join('')}</ul>
@@ -103,6 +114,10 @@ export function actionCardHtml(esc, row, declaration) {
       <button type="button" class="btn-pill" data-reject>${esc(t('conv_reject'))}</button>
       <button type="button" class="btn-ink" data-approve ${(undeclared || redLines.length || isMoney) ? 'disabled' : ''}>${esc(t(redLines.length ? 'package_approve_red_lines' : 'package_approve'))}</button>
     </div>` : ''}
+    ${status === 'unknown' ? `<div class="between sx-decisions" style="margin-top:8px">
+      <button type="button" class="btn-pill" data-settle="did_not_happen">${esc(t('package_did_not_happen'))}</button>
+      <button type="button" class="btn-pill" data-settle="happened">${esc(t('package_happened'))}</button>
+    </div>` : ''}
     ${review && !undeclared && isMoney && !redLines.length ? `<label class="row text-xs" style="gap:6px;margin-top:6px"><input type="checkbox" data-ack> ${esc(t('package_acknowledge'))}</label>` : ''}
     ${canCancelUndo ? `<div class="row" style="margin-top:8px"><button type="button" class="btn-pill" data-cancel-undo>${esc(t('conv_undo'))}</button></div>` : ''}
   </article>`
@@ -110,9 +125,8 @@ export function actionCardHtml(esc, row, declaration) {
 
 export function mountSessionSurface(root, session, ctx) {
   const { ui, apiGet, apiPost, esc, mobile = false } = ctx
-  const { id, owner, surface: resource } = session
-  const isDirectV2 = Boolean(session.isV2Direct)
-  let isV2 = Boolean(isDirectV2 || session.isV2)
+  const { id, owner, surface: resource, stopped } = session
+  let isV2 = false
   const sessionPath = '/core/sessions/' + encodeURIComponent(id)
   const lang = isEn()
   let bridge = null
@@ -129,13 +143,13 @@ export function mountSessionSurface(root, session, ctx) {
   const deciding = new Set()
 
   const resolvedAppId = () =>
-    surface?.appId || session.appId || session.packId ||
+    surface?.appId || session.packId ||
     (typeof resource === 'string' && resource.startsWith('ui://') ? resource.slice(5).split('/')[0] : id)
 
   const current = () => !closed && root.isConnected && ui.data?.connection?.mode === 'local' &&
-    (mobile || ui.route === 'view:' + id || (isDirectV2 && ui.route === id)) &&
+    (mobile || ui.route === 'view:' + id) &&
     ui.data.can?.sessions === true &&
-    (isDirectV2 || ui.data.workspace.sessions.some(s => s.id === id && s.owner === owner && s.surface === resource))
+    ui.data.workspace.sessions.some(s => s.id === id && s.owner === owner && s.surface === resource && s.stopped === stopped)
 
   function stopDataStreams() {
     for (const ctrl of dataStreams.values()) ctrl.abort()
@@ -171,7 +185,7 @@ export function mountSessionSurface(root, session, ctx) {
         <span class="badge badge-green" data-hotreload-pill hidden>⚡ ${esc(t('appsurf_hot_reloaded'))}</span>
         <button type="button" class="btn-pill" data-perm-growth-banner hidden style="border-color:#E04F33;color:#E04F33">⚠ ${esc(t('package_perm_review_btn'))}</button>
         <button type="button" class="btn-pill" data-toggle-actions hidden>${esc(t('appsurf_actions_drawer', { n: 0 }))}</button>
-        ${mobile ? '' : `<button type="button" class="btn-ink-sm" data-modify-chief>✎ ${esc(t('appsurf_modify_chief'))}</button>`}
+        <button type="button" class="btn-ink-sm" data-modify-chief>✎ ${esc(t('appsurf_modify_chief'))}</button>
       </div>
     </div>
     <div style="flex:1;position:relative;display:flex;min-height:0;width:100%" data-surface-stage>
@@ -198,16 +212,19 @@ export function mountSessionSurface(root, session, ctx) {
   const refreshBtn = root.querySelector('[data-refresh]')
   const confirmDialog = root.querySelector('[data-host-confirm-dialog]')
 
-  root.querySelector('[data-modify-chief]')?.addEventListener('click', () => {
+  // The top-bar button and the page's `sdk.ui.requestEdit` both land here.
+  function changeWithChief(note) {
     const appId = resolvedAppId()
-    ctx.modifyWithChief?.({
+    ctx.modifyWithChief({
       kind: 'app',
       targetId: appId,
-      title: String(Array.isArray(session.name) ? session.name[0] : (session.name || session.title || appId)),
+      title: String(localized(session.name) || session.title || appId),
       ...(activeTabId ? { activeTabId } : {}),
+      ...(note ? { stateSummary: note } : {}),
       editAppRequested: true,
     })
-  })
+  }
+  root.querySelector('[data-modify-chief]').onclick = () => changeWithChief()
 
   toggleDrawerBtn?.addEventListener('click', () => {
     drawerOpen = !drawerOpen
@@ -216,7 +233,7 @@ export function mountSessionSurface(root, session, ctx) {
 
   async function fetchSurfaceResponse(tabOverride = activeTabId) {
     const qs = tabOverride ? `?tab=${encodeURIComponent(tabOverride)}` : ''
-    if (isDirectV2 || isV2) {
+    if (isV2) {
       return apiGet(`/core/apps/v2/${encodeURIComponent(resolvedAppId())}/surface${qs}`)
     }
     const res = await apiGet(`${sessionPath}/surface${qs}`)
@@ -252,7 +269,8 @@ export function mountSessionSurface(root, session, ctx) {
     })
   }
 
-  function confirmHostModal(title, bodyHtml, confirmLabel, requiresAck = false, expectedGen = surfaceGeneration) {
+  /** `onAccept` reads the dialog before it closes. */
+  function confirmHostModal(title, bodyHtml, confirmLabel, requiresAck = false, expectedGen = surfaceGeneration, onAccept = () => {}) {
     const task = confirmQueue.then(() => new Promise(resolve => {
       if (closed || expectedGen !== surfaceGeneration || !current() || !confirmDialog?.isConnected) {
         resolve(false)
@@ -302,7 +320,7 @@ export function mountSessionSurface(root, session, ctx) {
       if (ackBox) ackBox.onchange = () => { okBtn.disabled = !ackBox.checked }
       confirmDialog.querySelector('[data-dlg-cancel]').onclick = () => finish(false)
       confirmDialog.querySelector('[data-dlg-deny]').onclick = () => finish(false)
-      okBtn.onclick = () => finish(true)
+      okBtn.onclick = () => { onAccept(confirmDialog); finish(true) }
       confirmDialog.oncancel = ev => {
         if (activePromptToken !== promptToken) return
         ev.preventDefault()
@@ -334,18 +352,21 @@ export function mountSessionSurface(root, session, ctx) {
         permBannerBtn.onclick = async () => {
           const req = pendingList[0]
           const startGen = surfaceGeneration
+          const money = moneyChoice(req.requested, res.approved)
           const ok = await confirmHostModal(
             t('appsurf_perm_req_title'),
-            `<p>${esc(req.reason || t('package_perm_growth_banner'))}</p><pre class="mec-draft-box text-xs mono">${esc(JSON.stringify(req.requested ?? {}, null, 2))}</pre>`,
+            `<p>${esc(req.reason || t('package_perm_growth_banner'))}</p><pre class="mec-draft-box text-xs mono">${esc(JSON.stringify(req.requested ?? {}, null, 2))}</pre>${moneyDomainsHtml(esc, money)}`,
             t('appsurf_perm_approve'),
             false,
             startGen,
+            dialog => readMoneyDomains(dialog, money),
           )
           const dec = await apiPost(`/core/apps/v2/${encApp}/permissions/decide`, {
-            ...(req.grantId ? { grantId: req.grantId } : {}),
+            grantId: req.grantId,
             approve: ok,
             ...(req.requested ? { permissions: req.requested } : {}),
           })
+          if (ok) await saveMoneyDomains(apiPost, resolvedAppId(), money, dec.approvedPermissions)
           await refreshPendingPermissionBanner()
           if (dec?.reloaded || ok) await reloadActiveSurface()
         }
@@ -364,9 +385,9 @@ export function mountSessionSurface(root, session, ctx) {
       if (!current()) return
       errorEl.hidden = true
       const normalized = items.map(normalizeActionHistoryRow)
-      const sorted = [...normalized].sort((a, b) => Number(b.status === 'pending') - Number(a.status === 'pending') || (b.createdAt ?? 0) - (a.createdAt ?? 0))
+      const sorted = [...normalized].sort((a, b) => Number(waitsForOwner(b)) - Number(waitsForOwner(a)) || (b.createdAt ?? 0) - (a.createdAt ?? 0))
       toggleDrawerBtn.hidden = !surface?.actions?.length && !sorted.length
-      const pendingCount = sorted.filter(r => r.status === 'pending').length
+      const pendingCount = sorted.filter(waitsForOwner).length
       toggleDrawerBtn.textContent = t('appsurf_actions_drawer', { n: pendingCount || sorted.length })
       if (pendingCount > 0 && !drawerOpen) {
         drawerOpen = true
@@ -398,6 +419,20 @@ export function mountSessionSurface(root, session, ctx) {
               errorEl.hidden = false
               errorEl.textContent = err?.message || t('package_history_failed')
               cancelUndo.disabled = false
+            }
+          }
+        }
+        const settle = [...card.querySelectorAll('[data-settle]')]
+        for (const button of settle) {
+          button.onclick = async () => {
+            for (const b of settle) b.disabled = true
+            try {
+              await apiPost(`/core/apps/v2/${encApp}/actions/${encodeURIComponent(row.id)}/decision`, { decision: button.dataset.settle })
+              await loadHistory()
+            } catch (err) {
+              errorEl.hidden = false
+              errorEl.textContent = err?.message || t('package_history_failed')
+              for (const b of settle) b.disabled = false
             }
           }
         }
@@ -449,12 +484,17 @@ export function mountSessionSurface(root, session, ctx) {
       if (!current() || data === undefined) return
       const kind = type || data?.type
       if (kind === 'hot_reload') {
-        void reloadActiveSurface()
+        void hotReload()
         return
       }
       if (kind === 'permission_approval_required') {
         if (permBannerBtn) permBannerBtn.hidden = false
         void refreshPendingPermissionBanner()
+        return
+      }
+      // Core stopped the app. The refreshed session row carries the reason, and the pane remounts with it.
+      if (kind === 'integrity_mismatch' || (kind === 'process_state' && data?.state === 'disabled_repeated_crash')) {
+        void ctx.refresh()
         return
       }
       if (kind === 'ready' || kind === 'process_state' || kind === 'reload_error') {
@@ -499,6 +539,10 @@ export function mountSessionSurface(root, session, ctx) {
     renderTabs()
     bridge?.hotReloadSurface(surface, activeTabId)
     void refreshPendingPermissionBanner()
+  }
+
+  async function hotReload() {
+    await reloadActiveSurface()
     hotPill.hidden = false
     setTimeout(() => { if (hotPill.isConnected) hotPill.hidden = true }, 2400)
   }
@@ -513,7 +557,7 @@ export function mountSessionSurface(root, session, ctx) {
     if (toolName === 'data.subscribe') {
       ensureDataSubscription(appId, rawTopic)
       const dataUrl = specificTopic ? `${v2Base}/data?topic=${encodeURIComponent(specificTopic)}` : `${v2Base}/data`
-      const latestRes = await apiGet(dataUrl).catch(() => null)
+      const latestRes = await apiGet(dataUrl)
       const val = latestRes && 'data' in latestRes ? latestRes.data : (latestRes?.payload ?? null)
       return { subscribed: true, appId, topic: rawTopic, channel: rawTopic, data: val, latest: val }
     }
@@ -574,12 +618,14 @@ export function mountSessionSurface(root, session, ctx) {
           reloaded: false,
         }
       }
+      const money = moneyChoice(args.requested, pendingReq?.effectivePermissions)
       const approved = await confirmHostModal(
         t('appsurf_perm_req_title'),
-        `<p>${esc(args.reason || '')}</p><pre class="mec-draft-box text-xs mono">${esc(reqJson)}</pre>`,
+        `<p>${esc(args.reason || '')}</p><pre class="mec-draft-box text-xs mono">${esc(reqJson)}</pre>${moneyDomainsHtml(esc, money)}`,
         t('appsurf_perm_approve'),
         false,
         startGen,
+        dialog => readMoneyDomains(dialog, money),
       )
       let grantId = pendingReq?.grantId
       if (!grantId) {
@@ -599,29 +645,19 @@ export function mountSessionSurface(root, session, ctx) {
         return { granted: false, effectivePermissions: eff, approvedPermissions: eff, reloaded: Boolean(dec?.reloaded) }
       }
       const dec = await apiPost(`${v2Base}/permissions/decide`, {
-        ...(grantId ? { grantId } : {}),
+        grantId,
         approve: true,
         permissions: args.requested,
       })
+      await saveMoneyDomains(apiPost, appId, money, dec?.approvedPermissions)
       const eff = dec?.approvedPermissions ?? pendingReq?.effectivePermissions
       await refreshPendingPermissionBanner()
       if (dec?.reloaded) void reloadActiveSurface()
       return { granted: true, effectivePermissions: eff, approvedPermissions: eff, reloaded: Boolean(dec?.reloaded) }
     }
     if (toolName === 'sources.read') {
-      const sourceId = String(args.sourceId ?? '').trim()
-      if (!sourceId) throw new Error('Missing sourceId')
-      const perms = await apiGet(`${v2Base}/permissions`)
-      const allowed = perms?.approved?.sourceIdsReadOnly ?? []
-      if (!Array.isArray(allowed) || !allowed.includes(sourceId)) {
-        throw new Error(`Source '${sourceId}' is not approved in sourceIdsReadOnly`)
-      }
-      const limit = Math.max(1, Math.min(200, Number(args.limit) || 50))
-      const matching = (ui.data?.episodes ?? [])
-        .filter(ep => ep.systemOfRecord === sourceId || ep.source === sourceId)
-        .slice(0, limit)
-        .map(ep => ({ id: ep.id, title: ep.title, status: ep.status, summary: ep.summary }))
-      return { items: matching }
+      const query = new URLSearchParams({ sourceId: String(args.sourceId ?? ''), ...(args.limit === undefined ? {} : { limit: String(args.limit) }) })
+      return apiGet(`${v2Base}/sources/read?${query}`)
     }
     throw new Error('Unsupported RPC method')
   }
@@ -643,6 +679,7 @@ export function mountSessionSurface(root, session, ctx) {
       ...(structuredAmount ? { structuredAmount } : {}),
     }
     const v2Res = await apiPost(`/core/apps/v2/${encApp}/actions/invoke`, v2Body)
+    if (!v2Res?.outcome) throw new Error(t('package_action_failed'))
     const v2RedLines = Array.isArray(v2Res?.redLines) ? v2Res.redLines
       : (Array.isArray(v2Res?.result?.redLines) ? v2Res.result.redLines : [])
     if (v2Res?.outcome === 'pending_owner_approval' && v2Res.actionLogId) {
@@ -691,8 +728,8 @@ export function mountSessionSurface(root, session, ctx) {
     return {
       actionLogId: v2Res?.actionLogId,
       id: v2Res?.actionLogId ?? v2Res?.outboundIntentId ?? requestId,
-      outcome: v2Res?.outcome ?? 'approved',
-      status: v2Res?.outcome ?? 'approved',
+      outcome: v2Res.outcome,
+      status: v2Res.outcome,
       data: v2Res?.data,
       simulatedPaperExecution: Boolean(v2Res?.simulatedPaperExecution),
       ...(v2Res?.reason ? { reason: v2Res.reason } : {}),
@@ -713,11 +750,30 @@ export function mountSessionSurface(root, session, ctx) {
     const isReload = ['app.reloaded', 'app.updated', 'app.changed', 'app.file_changed', 'surface.updated'].includes(type)
     if (isReload && (!data?.appId || data.appId === surface.appId || data.sessionId === id)) {
       try {
-        await reloadActiveSurface()
+        await hotReload()
       } catch {}
     }
   }
   window.addEventListener('supamec:core-event', onCoreEvent)
+
+  function showStopped() {
+    const crashed = stopped === 'repeated_crash'
+    const market = !crashed && ctx.settings
+    view.innerHTML = `<div style="padding:20px" role="alert">${esc(t('app_stopped_' + stopped))}
+      ${crashed || market ? `<button type="button" class="btn-link">${esc(t(crashed ? 'package_enable' : 'settings_market'))}</button>` : ''}</div>`
+    const button = view.querySelector('button')
+    if (!button) return
+    button.onclick = async () => {
+      if (!crashed) return ctx.settings('market')
+      button.disabled = true
+      try {
+        await apiPost(`/core/apps/v2/${encodeURIComponent(resolvedAppId())}/lifecycle`, { action: 'enable' })
+        await ctx.refresh()
+      } catch (err) {
+        view.querySelector('[role="alert"]').textContent = err?.message || t('package_grant_failed')
+      }
+    }
+  }
 
   async function load() {
     view.innerHTML = `<div class="text-xs muted" style="padding:20px" role="status">${esc(t('package_surface_loading'))}</div>`
@@ -772,25 +828,18 @@ export function mountSessionSurface(root, session, ctx) {
           }
           return false
         },
-        oneditrequest(note) {
-          const appId = resolvedAppId()
-          ctx.modifyWithChief?.({
-            kind: 'app',
-            targetId: appId,
-            title: String(Array.isArray(session.name) ? session.name[0] : (session.name || session.title || appId)),
-            ...(activeTabId ? { activeTabId } : {}),
-            ...(note ? { stateSummary: note } : {}),
-            editAppRequested: true,
-          })
-        },
+        oneditrequest: changeWithChief,
       })
     } catch {
       if (!current()) return
       view.innerHTML = `<div style="padding:20px" role="alert">${esc(t('package_surface_failed'))} <button class="btn-link">${esc(t('tree_retry'))}</button></div>`
       view.querySelector('button').onclick = load
+      // Opening an app whose files changed stops it. The refreshed row then carries the reason.
+      void ctx.refresh()
     }
   }
 
-  void load()
+  if (stopped) showStopped()
+  else void load()
   return { close, current: () => current() && isEn() === lang }
 }
