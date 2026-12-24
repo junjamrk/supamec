@@ -44,7 +44,9 @@ export function readingSource(text: string, kind: 'dm' | 'group') {
     async probe() { return { live: 'none', history: 'range', actions: {} } },
     async status() { return { link: 'online' } },
     async *watch() {},
-    async backfill() { return { items: [...rows], gaps: [] } },
+    async backfill(_stream, from, to) {
+      return { items: rows.filter(row => row.occurredAt >= from && row.occurredAt <= to), gaps: [] }
+    },
     async historyHead() { return rows.length },
     async verifyHistoryWindow() { return true },
     async confirmMessages(_owner, rows) { return new Set(rows.map(r => r.id)) },

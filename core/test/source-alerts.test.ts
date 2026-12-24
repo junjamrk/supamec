@@ -8,7 +8,7 @@ const MINUTE = 60_000
 async function waiting(t: Parameters<typeof sourceEngine>[0], locked: boolean) {
   const source = readingSource('早', 'dm')
   const engine = await sourceEngine(t, source.adapter, { reply: '稍后回复你', alerts: true, answers: id => id.endsWith('om_2') ? { needs_owner: true, urgency: 'high' } : {} })
-  assert.equal((await engine.call('POST', '/api/sources/feishu.test/install', {})).status, 200)
+  await engine.connect('feishu.test', 'approved')
   await engine.settle(2 * MINUTE)
   await engine.askIn('person')
   // Whether someone is worth an interruption is not what these tests are about, so everyone always is.

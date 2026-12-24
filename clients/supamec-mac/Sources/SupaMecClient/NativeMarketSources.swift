@@ -86,6 +86,8 @@ struct NativeMarketSources: View {
   @State private var showMcpWizard = false
   @State private var sourceFlags: [String: (enabled: Bool, trusted: Bool, localOnly: Bool)] = [:]
   @State private var registeredSources: [RegisteredDeclarativeSource] = []
+  /// Sources whose recent history the owner already agreed to.
+  @State private var historyAnswered: Set<String> = []
   @State private var oauthSourceIDs: Set<String> = []
   @State private var oauthStatuses: [String: String] = [:]
   @State private var policyError: String?
@@ -170,7 +172,8 @@ struct NativeMarketSources: View {
     .sheet(item: $intent, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { selected in
       NativeMarketSourceSheet(
         scope: scope, intent: selected, forecast: forecast(selected.source),
-        hasOAuth2: oauthSourceIDs.contains(selected.source.id)
+        hasOAuth2: oauthSourceIDs.contains(selected.source.id),
+        asksHistory: asksHistory(selected.source.id, selected.source.capabilities.history)
       ) { intent = nil }
     }
     .sheet(item: $oauthConsentTarget) { target in
@@ -184,13 +187,13 @@ struct NativeMarketSources: View {
           await reload()
           await loadDeclarationsAndReading()
         },
-        onInputRequired: { continuation in
+        onInputRequired: { continuation, readHistory in
           oauthStatuses[target.sourceId] = nil
           oauthConsentTarget = nil
           await reload()
           let directory = (try? await Self.directory(scope)) ?? items
           if let found = directory.first(where: { $0.id == target.sourceId }) {
-            intent = NativeMarketSourceIntent(source: found, disconnect: false, initialStep: continuation)
+            intent = NativeMarketSourceIntent(source: found, disconnect: false, initialStep: continuation, readHistory: readHistory)
           }
         },
         onClose: { oauthConsentTarget = nil }
@@ -200,6 +203,8 @@ struct NativeMarketSources: View {
       NativeMcpSourceWizardSheet(scope: scope) { showMcpWizard = false }
     }
   }
+
+  private func asksHistory(_ id: String, _ canRead: Bool) -> Bool { canRead && !historyAnswered.contains(id) }
 
   private func loadDeclarationsAndReading() async {
     guard (try? scope.check()) != nil else { return }
@@ -231,6 +236,7 @@ struct NativeMarketSources: View {
       var oauthSet = Set<String>()
       var nextFlags: [String: (enabled: Bool, trusted: Bool, localOnly: Bool)] = [:]
       var nextRegistered: [RegisteredDeclarativeSource] = []
+      var answered = Set<String>()
 
       if case .array(let builtins) = decls["builtin"] {
         for raw in builtins {
@@ -247,6 +253,7 @@ struct NativeMarketSources: View {
           let lo = Self.boolVal(raw["localOnly"], default: false)
           let en = Self.boolVal(raw["enabled"], default: true)
           let note = raw["risk"]?["note"]?.stringValue ?? ""
+          if ["approved", "completed"].contains(raw["historyConsentStatus"]?.stringValue) { answered.insert(id) }
           nextFlags[id] = (enabled: en, trusted: tr, localOnly: lo)
           nextRegistered.append(RegisteredDeclarativeSource(
             id: id, name: raw["name"]?.stringValue ?? id, platform: raw["platform"]?.stringValue ?? "custom",
@@ -258,6 +265,7 @@ struct NativeMarketSources: View {
       oauthSourceIDs = oauthSet
       sourceFlags = nextFlags
       registeredSources = nextRegistered
+      historyAnswered = answered
     }
   }
 
@@ -287,7 +295,8 @@ struct NativeMarketSources: View {
       if decl.hasOAuth2 {
         Button(sessionText("source_oauth_btn")) {
           oauthConsentTarget = NativeOAuthConsentTarget(
-            sourceId: decl.id, displayName: decl.name, warning: decl.riskNote, readsMessages: true
+            sourceId: decl.id, displayName: decl.name, warning: decl.riskNote, readsMessages: true,
+            asksHistory: asksHistory(decl.id, true)
           )
         }
         .buttonStyle(.bordered)
@@ -410,7 +419,8 @@ struct NativeMarketSources: View {
               sourceId: item.id,
               displayName: item.displayName,
               warning: item.warning,
-              readsMessages: item.readsMessages
+              readsMessages: item.readsMessages,
+              asksHistory: asksHistory(item.id, item.capabilities.history)
             )
           }
           .buttonStyle(.bordered)

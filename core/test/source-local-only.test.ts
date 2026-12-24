@@ -9,7 +9,7 @@ describe('the "this Mac only" switch', () => {
   it('is off by default and, once on, marks chat from that source as never leaving this Mac', async t => {
     const { adapter, deliver } = readingSource('请帮我看下发布单', 'dm')
     const engine = await sourceEngine(t, adapter)
-    assert.equal((await engine.call('POST', '/api/sources/feishu.test/install', {})).status, 200)
+    await engine.connect('feishu.test', 'approved')
     await engine.settle(125 * SECOND)
     assert.ok(engine.asked.length > 0)
     assert.ok(engine.asked.every(r => r.sensitivity !== 'l4'), 'a private chat archive is readable by the owner\'s own agent by default')
@@ -27,7 +27,7 @@ describe('the "this Mac only" switch', () => {
     const connect = adapter.connect
     adapter.connect = host => Object.assign(connect(host) as object, { projectPerception: () => null, readsConversation: true }) as never
     const engine = await sourceEngine(t, adapter)
-    assert.equal((await engine.call('POST', '/api/sources/feishu.test/install', {})).status, 200)
+    await engine.connect('feishu.test', 'approved')
     await engine.settle(125 * SECOND)
     assert.ok(engine.asked.length > 0)
     assert.ok(engine.asked.every(r => r.sensitivity !== 'l4'))

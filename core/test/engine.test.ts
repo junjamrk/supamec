@@ -750,6 +750,8 @@ it('Wave3 M7a: POST /mcp, v4 HTTP routes, AmbientEngagement + triageModel, and d
 
     const installed = await request(`${url}/api/sources/${adapter.id}/install`, { method: 'POST', headers, body: '{}' })
     assert.equal(installed.status, 200, await installed.text())
+    const consented = await request(`${url}/api/sources/${adapter.id}/history-consent`, { method: 'POST', headers, body: JSON.stringify({ decision: 'approved' }) })
+    assert.equal(consented.status, 200)
     ambient.setGroupPolicy('owner_v4', room, { groupPolicy: 'every_message' })
     const recorded = ambient.observeMessage({
       owner: 'owner_v4', stream: room, eventId: msgRef, senderId: peer, text,

@@ -355,7 +355,9 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
 
     if (path.length === 5 && path[3] && path[4] === 'history-budget' && req.method === 'GET') {
       const limits = deps.store.context.services.usage?.limits
-      const estimatedItemCount = Math.max(0, Number(url.searchParams.get('estimatedItems') ?? 100) || 100)
+      const declared = buildSourceServices(ctx).registry.get(owner, path[3])?.historyBudget
+        ?? service?.getDeclaration(path[3])?.initialHistoryBudget
+      const estimatedItemCount = Math.max(0, Number(url.searchParams.get('estimatedItems') ?? declared?.maxItems ?? 100) || 100)
       const requestedLookbackDays = Number(url.searchParams.get('lookbackDays') ?? 14) || 14
       const preview = limits
         ? limits.estimateHistoryBackfill({

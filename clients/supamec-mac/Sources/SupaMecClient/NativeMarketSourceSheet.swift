@@ -40,11 +40,15 @@ struct NativeMarketSourceIntent: Identifiable {
   let source: SourceListing
   let disconnect: Bool
   let initialStep: ConnectorSetupResult.InputRequired?
+  /// The answer already given in the sign-in sheet this setup continues from.
+  let readHistory: Bool
 
-  init(source: SourceListing, disconnect: Bool, initialStep: ConnectorSetupResult.InputRequired? = nil) {
+  init(source: SourceListing, disconnect: Bool, initialStep: ConnectorSetupResult.InputRequired? = nil,
+       readHistory: Bool = false) {
     self.source = source
     self.disconnect = disconnect
     self.initialStep = initialStep
+    self.readHistory = readHistory
   }
 
   var id: String {
@@ -57,6 +61,7 @@ struct NativeOAuthConsentTarget: Identifiable {
   let displayName: String
   let warning: String
   let readsMessages: Bool
+  let asksHistory: Bool
   var id: String { sourceId }
 }
 
@@ -85,6 +90,46 @@ struct NativeSourceHistoryBudgetSummary: Equatable {
       boundedItems: Int(rawItems),
       estimatedEventCost: Int(rawCost)
     )
+  }
+}
+
+extension NativeSourceHistoryBudgetSummary {
+  /// Core records the answer on the connected source, so this is sent after connecting. Reading starts on approval.
+  static func answer(using client: CoreClient, sourceId: String, budget: Self?, approved: Bool) async throws {
+    var body: [String: JSONValue] = ["decision": .string(approved ? "approved" : "declined")]
+    if approved, let budget {
+      body["maxLookbackDays"] = .number(Double(budget.lookbackDays))
+      body["maxItems"] = .number(Double(budget.boundedItems))
+    }
+    _ = try await client.send(CoreRequest<JSONValue>(
+      method: .post, path: ["api", "sources", sourceId, "history-consent"], body: JSONValue.object(body)
+    ))
+  }
+}
+
+/// What reading recent history covers, and the one question about it.
+struct NativeSourceHistoryQuestion: View {
+  let sourceId: String
+  let budget: NativeSourceHistoryBudgetSummary?
+  let loaded: Bool
+  @Binding var approved: Bool
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(sessionText("source_history_budget_title")).font(.subheadline.bold())
+      if let budget {
+        Text(sessionText("source_history_budget_desc", [
+          "days": String(budget.lookbackDays),
+          "items": String(budget.boundedItems),
+          "cost": String(budget.estimatedEventCost),
+        ]))
+        .font(.caption).foregroundStyle(.secondary)
+        Toggle(sessionText("source_history_budget_ack"), isOn: $approved)
+          .accessibilityIdentifier("settings.sourceHistory." + sourceId)
+      } else if loaded {
+        NativeMarketFailure(message: sessionText("source_budget_unavailable"))
+      }
+    }
   }
 }
 
@@ -166,7 +211,7 @@ struct NativeSourceOAuthConsentSheet: View {
   let scope: NativeMarketScope
   let target: NativeOAuthConsentTarget
   let onConnected: () async -> Void
-  let onInputRequired: (ConnectorSetupResult.InputRequired?) async -> Void
+  let onInputRequired: (ConnectorSetupResult.InputRequired?, _ readHistory: Bool) async -> Void
   let onClose: () -> Void
 
   @State private var consentChecked = false
@@ -174,6 +219,7 @@ struct NativeSourceOAuthConsentSheet: View {
   @State private var appToken = ""
   @State private var budgetPreview: NativeSourceHistoryBudgetSummary?
   @State private var budgetLoaded = false
+  @State private var readHistory = false
   @State private var waiting = false
   @State private var errorMessage: String?
   @State private var oauthTask: Task<Void, Never>?
@@ -190,19 +236,8 @@ struct NativeSourceOAuthConsentSheet: View {
       if !target.warning.isEmpty {
         Text(verbatim: target.warning).font(.callout).foregroundStyle(.secondary)
       }
-      if target.readsMessages {
-        Text(sessionText("source_history_budget_title")).font(.subheadline.bold())
-        if let budget = budgetPreview {
-          Text(sessionText("source_history_budget_desc", [
-            "days": String(budget.lookbackDays),
-            "items": String(budget.boundedItems),
-            "cost": String(budget.estimatedEventCost),
-          ]))
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        } else if budgetLoaded {
-          NativeMarketFailure(message: sessionText("source_budget_unavailable"))
-        }
+      if target.asksHistory {
+        NativeSourceHistoryQuestion(sourceId: target.sourceId, budget: budgetPreview, loaded: budgetLoaded, approved: $readHistory)
       }
       DisclosureGroup("OAuth Client Options") {
         VStack(alignment: .leading, spacing: 8) {
@@ -234,7 +269,7 @@ struct NativeSourceOAuthConsentSheet: View {
       .accessibilityIdentifier("settings.oauthStart." + target.sourceId)
     }
     .task {
-      if target.readsMessages {
+      if target.asksHistory {
         budgetPreview = await NativeSourceHistoryBudgetSummary.fetch(using: scope.client, sourceId: target.sourceId)
         budgetLoaded = true
       }
@@ -264,9 +299,18 @@ struct NativeSourceOAuthConsentSheet: View {
       waiting = false
       switch outcome {
       case .connected:
+        if target.asksHistory {
+          do {
+            try await NativeSourceHistoryBudgetSummary.answer(
+              using: scope.client, sourceId: target.sourceId, budget: budgetPreview, approved: readHistory)
+          } catch {
+            errorMessage = scope.failure(error, "source_submit_failed")
+            return
+          }
+        }
         await onConnected()
       case .inputRequired(let continuation):
-        await onInputRequired(continuation)
+        await onInputRequired(continuation, readHistory)
       case .failed(let detail):
         errorMessage = detail ?? sessionText("source_oauth_failed")
       }
@@ -281,6 +325,8 @@ struct NativeMarketSourceSheet: View {
   let intent: NativeMarketSourceIntent
   let forecast: String
   let hasOAuth2: Bool
+  /// Asked at the first connection only. Core remembers the answer until the source is disconnected.
+  let asksHistory: Bool
   let finished: () -> Void
 
   @State private var step: Step?
@@ -294,16 +340,18 @@ struct NativeMarketSourceSheet: View {
   @State private var oauthTask: Task<Void, Never>?
   @State private var budgetPreview: NativeSourceHistoryBudgetSummary?
   @State private var budgetLoaded = false
+  @State private var readHistory = false
   @State private var error: String?
   @State private var changed = false
   @State private var started = false
 
   private var source: SourceListing { intent.source }
   private var needsConsent: Bool { !intent.disconnect && source.riskLevel != .low && step == nil }
+  private var showsHistory: Bool { !intent.disconnect && asksHistory }
   private var submitLabel: String {
     if intent.disconnect { return sessionText("source_confirm_erase") }
     if step != nil { return sessionText("source_continue") }
-    return sessionText(needsConsent ? "settings_install" : "tree_retry")
+    return sessionText(needsConsent || showsHistory ? "settings_install" : "tree_retry")
   }
 
   var body: some View {
@@ -360,21 +408,11 @@ struct NativeMarketSourceSheet: View {
       } else if needsConsent {
         Text(verbatim: source.riskLabel).font(.headline)
         Text(verbatim: source.warning)
-        if source.readsMessages {
-          Text(sessionText("source_history_budget_title")).font(.subheadline.bold())
-          if let budget = budgetPreview {
-            Text(sessionText("source_history_budget_desc", [
-              "days": String(budget.lookbackDays),
-              "items": String(budget.boundedItems),
-              "cost": String(budget.estimatedEventCost),
-            ]))
-            .font(.caption).foregroundStyle(.secondary)
-          } else if budgetLoaded {
-            NativeMarketFailure(message: sessionText("source_budget_unavailable"))
-          }
-        }
         Toggle(sessionText("source_ack"), isOn: $acknowledged)
           .accessibilityIdentifier("settings.sourceConsent")
+      }
+      if showsHistory {
+        NativeSourceHistoryQuestion(sourceId: source.id, budget: budgetPreview, loaded: budgetLoaded, approved: $readHistory)
       }
     } footer: {
       if let error { NativeMarketFailure(message: error) }
@@ -394,12 +432,13 @@ struct NativeMarketSourceSheet: View {
         awaitingInput = source
         oauthConsentChecked = true
         started = true
+        readHistory = intent.readHistory
       }
-      if !intent.disconnect && source.readsMessages {
+      if showsHistory {
         budgetPreview = await NativeSourceHistoryBudgetSummary.fetch(using: scope.client, sourceId: source.id)
         budgetLoaded = true
       }
-      if !started && !intent.disconnect && !needsConsent {
+      if !started && !intent.disconnect && !needsConsent && !showsHistory {
         started = true
         await submit()
       }
@@ -430,6 +469,12 @@ struct NativeMarketSourceSheet: View {
       oauthWaiting = false
       switch outcome {
       case .connected:
+        do {
+          try await answerHistory()
+        } catch {
+          self.error = scope.failure(error, "source_submit_failed")
+          return
+        }
         await scope.context.refresh()
         finished()
       case .inputRequired(let nextStep):
@@ -448,6 +493,12 @@ struct NativeMarketSourceSheet: View {
         self.error = detail ?? sessionText("source_oauth_failed")
       }
     }
+  }
+
+  private func answerHistory() async throws {
+    guard showsHistory else { return }
+    try await NativeSourceHistoryBudgetSummary.answer(
+      using: scope.client, sourceId: source.id, budget: budgetPreview, approved: readHistory)
   }
 
   private func binding(_ key: String) -> Binding<String> {
@@ -562,6 +613,7 @@ struct NativeMarketSourceSheet: View {
           guard next.phase == .connected else { throw CoreError.badResponse }
         case .undocumented: throw CoreError.badResponse
         }
+        try await answerHistory()
       }
       await scope.context.refresh()
       try scope.check()

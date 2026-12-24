@@ -3,6 +3,7 @@ import { parseRef, type Ref } from '../domain.ts'
 import type { Clock, Link as ConnectionLink, UserSessionConnector } from '../ports.ts'
 import type { SecretVault } from '../security/vault.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
+import { DEFAULT_HISTORY_SCAN_BUDGET } from './declarative-source.ts'
 import { ConnectorSetupError, type ConnectorAccount } from './manifest.ts'
 import { defineSource, transitionSource, type SourceAdapter, type SourceEvent, type SourceState, type SourceTriage } from './source-adapter.ts'
 import { SourceDelivery, type Link } from './source-delivery.ts'
@@ -90,7 +91,13 @@ function listing(entry: Entry, triage?: SourceTriage) {
 }
 
 function synthesizeDeclaration(adapter: SourceAdapter): SourceDeclaration {
-  if (adapter.declaration) return adapter.declaration
+  const declaration = adapter.declaration ?? describeAdapter(adapter)
+  // Whatever can read history says how much of it, so the owner can be asked before any of it is read.
+  return adapter.capabilities.history && !declaration.initialHistoryBudget
+    ? { ...declaration, initialHistoryBudget: DEFAULT_HISTORY_SCAN_BUDGET } : declaration
+}
+
+function describeAdapter(adapter: SourceAdapter): SourceDeclaration {
   return {
     id: adapter.id,
     platform: adapter.platform,

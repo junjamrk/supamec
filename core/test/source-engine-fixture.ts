@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -85,6 +86,11 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
   return {
     clock, db, owner, asked,
     call,
+    /** What both clients do: connect, then send the owner's one answer about recent history. */
+    async connect(id: string, history: 'approved' | 'declined') {
+      assert.equal((await call('POST', `/api/sources/${id}/install`, {})).status, 200)
+      assert.equal((await call('POST', `/api/sources/${id}/history-consent`, { decision: history })).status, 200)
+    },
     /** The owner allows asking in the installed source's only conversation. */
     async askIn(kind: 'person' | 'group') {
       const { sessions } = (await call('GET', '/api/sessions')).body as { sessions: Array<{ id: string; kind: string }> }

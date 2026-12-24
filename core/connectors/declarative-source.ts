@@ -250,7 +250,7 @@ export class DeclarativeSourceRegistry {
   ensureBuiltinRegistered(
     owner: string,
     declaration: SourceDeclaration,
-    opts: { trusted?: boolean; localOnly?: boolean; nowMs?: number } = {},
+    opts: { trusted?: boolean; localOnly?: boolean; enabled?: boolean; nowMs?: number } = {},
   ): RegisteredDeclaredSource {
     const existing = this.get(owner, declaration.id)
     const now = opts.nowMs ?? this.nowMs()
@@ -271,13 +271,14 @@ export class DeclarativeSourceRegistry {
           owner, source_id, origin, transport, declaration_json, mcp_mapping_json,
           config_json, trusted, local_only, enabled, history_consent_status,
           history_budget_json, sample_verification_json, schedule_updated_at_ms, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, 'builtin', 'builtin_connector', ?, NULL, '{}', ?, ?, 1, 'pending', ?, NULL, ?, ?, ?)
+        ) VALUES (?, ?, 'builtin', 'builtin_connector', ?, NULL, '{}', ?, ?, ?, 'pending', ?, NULL, ?, ?, ?)
       `).run(
         owner,
         declaration.id,
         JSON.stringify({ ...declaration, origin: 'builtin', trusted, localOnly }),
         trusted ? 1 : 0,
         localOnly ? 1 : 0,
+        opts.enabled === false ? 0 : 1,
         declaration.initialHistoryBudget ? JSON.stringify(declaration.initialHistoryBudget) : null,
         now,
         now,
