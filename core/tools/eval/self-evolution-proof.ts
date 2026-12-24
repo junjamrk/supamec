@@ -222,7 +222,6 @@ export async function runContinualLearningAbBenchmark(): Promise<ContinualBenchm
       const router = new MemoryRouter({
         store,
         dualBrain,
-        enableMacOsNlEmbedding: false,
       })
       const evo = new EvolutionService({
         db: store.rawDb,

@@ -62,7 +62,7 @@ export {
 
 export {
   isNonSemanticPatternId,
-  normalizePatternSlugWithModel,
+  nameWorkflowWithModel,
   normalizeTrajectoryPatternSlug,
 } from './curator/pattern-slug.ts'
 

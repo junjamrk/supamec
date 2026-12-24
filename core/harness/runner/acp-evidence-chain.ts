@@ -1,5 +1,6 @@
 import { evidenceId, evidenceTier, judgeEvidence, outcomeEvidenceSchema, type OutcomeEvidence, type Verdict } from '../../evidence/outcome.ts'
 import { collectWorktreeEvidence } from '../coding-evidence.ts'
+import { branchStartSha } from '../host-checks.ts'
 import type { HarnessSession } from '../schema.ts'
 import type { HarnessCoreState } from '../types.ts'
 
@@ -20,6 +21,7 @@ export interface TurnEvidenceSummary {
   diffIdentity: string | null
   commitSha: string | null
   testExitCode: number | null
+  testCommand: string | null
 }
 
 /**
@@ -40,13 +42,18 @@ export async function recordAgentTurnEvidence(core: HarnessCoreState, turn: Agen
     claim: claim.slice(0, 2048),
   }]
   if (session.worktreePath && turn.baseSha) {
+    core.codingExecutor.cleanWorkspace?.(session.worktreePath, core.store.getRun(session.runId)?.owner ?? '')
     evidence.push(...await collectWorktreeEvidence({
       worktreePath: session.worktreePath,
       baseSha: turn.baseSha,
       subject,
       commitMessage: `supamec: ${session.role} turn in ${session.runId}/${session.sessionId}`,
-      testCommand: () => core.codingExecutor.testCommand?.(session.worktreePath!, turn.baseSha!) ?? null,
+      testCommand: () => core.codingExecutor.testCommand?.(session.worktreePath!, branchStartSha(session.worktreePath!) ?? turn.baseSha!) ?? null,
       nowMs: core.nowMs,
+      onUnusableCheck: check => core.emitAndRecordEvent({
+        runId: session.runId, sessionId: session.sessionId, kind: 'evidence.check_unusable',
+        payload: check, nowMs: core.nowMs(),
+      }),
       onProbeError: (probe, error) => core.emitAndRecordEvent({
         runId: session.runId,
         sessionId: session.sessionId,
@@ -94,5 +101,6 @@ export async function recordAgentTurnEvidence(core: HarnessCoreState, turn: Agen
     diffIdentity: find('diff')?.diffIdentity ?? null,
     commitSha: find('commit')?.sha ?? null,
     testExitCode: find('test_run')?.exitCode ?? null,
+    testCommand: find('test_run')?.command ?? null,
   }
 }

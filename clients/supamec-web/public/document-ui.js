@@ -2,7 +2,7 @@ import { t } from './i18n.js'
 import { whenRevealed } from './session-view.js'
 import { droppedItems, uploadFiles } from './document-files.js'
 
-const reasons = new Set(['secret', 'unsafe_path', 'binary', 'unsupported', 'malformed', 'empty', 'too_large', 'too_many'])
+const reasons = new Set(['secret', 'unsafe_path', 'binary', 'unsupported', 'malformed', 'empty', 'too_large', 'needs_developer_tools', 'too_many'])
 const reasonText = reason => t('docs_' + (reasons.has(reason) ? reason : 'unavailable'))
 const describe = row => t('docs_line', { first: row.startLine, last: row.endLine })
 

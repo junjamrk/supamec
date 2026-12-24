@@ -21,7 +21,7 @@ import { learningArtifactId } from './artifacts.ts'
 import type { GenerationLedger, GenerationRecord } from './generations.ts'
 import { decisionSkill, proposeRecordedRule, RecordedDecision, recordedCounterfactualRunner } from './recorded-replay.ts'
 import type { LearningService } from './service.ts'
-import type { SkillPromotionGateResult } from './skill-gate.ts'
+import { checkRepeatedSuccess, type SkillPromotionGateResult } from './skill-gate.ts'
 
 export { runRecordedSkillEpisode, recordedCounterfactualRunner } from './recorded-replay.ts'
 
@@ -144,6 +144,7 @@ export class ReplayCoordinator implements EvolutionReplay {
       db,
       nowMs: at,
       evolutionService: evolution,
+      namedOnly: true,
     })
     const drafts = vetSkillDrafts(
       { claims, owner, brain: 'work', db, nowMs: at, evolutionService: evolution },
@@ -156,11 +157,14 @@ export class ReplayCoordinator implements EvolutionReplay {
     for (const candidate of drafts) {
       const scopeKey = `skill:${candidate.slug}`
       try {
-        const episodesMeta = candidate.episodes ?? []
+        const { runIds, ...gate } = checkRepeatedSuccess({
+          slug: candidate.slug, runs: candidate.runs ?? [], ...(candidate.lastFailedAt ? { lastFailedAt: candidate.lastFailedAt } : {}),
+        })
+        const checkedRuns = (candidate.runs ?? []).filter(run => runIds.includes(run.episode.episodeId))
         if (
           !isSafeContainedSkillSlug(candidate.slug)
           || !candidate.skillMarkdown
-          || episodesMeta.length === 0
+          || !gate.passed
           || evolution.isSkillTombstoned(owner, candidate.slug, at).tombstoned
           || !validateDistilledSkillTools(candidate.skillMarkdown).allowed
           || PRIVILEGE_ESCALATION_RE.test(candidate.skillMarkdown)
@@ -171,8 +175,11 @@ export class ReplayCoordinator implements EvolutionReplay {
           continue
         }
 
-        const activeMarkdown = candidate.skillMarkdown.replace(/^status:\s*candidate$/mu, 'status: active')
-        const sourceTasks = episodesMeta.map(e => e.episode.episodeId).sort()
+        const activeMarkdown = [
+          candidate.skillMarkdown.replace(/^status:\s*candidate$/mu, 'status: active\npublished_on: repeated_success').trimEnd(),
+          '', '## Why This Was Published', `- ${gate.reason}`, '',
+        ].join('\n')
+        const sourceTasks = [...runIds].sort()
         const ruleText = `${TRAJECTORY_RULE_PREFIX}${candidate.slug}`
         const common = {
           owner,
@@ -196,50 +203,24 @@ export class ReplayCoordinator implements EvolutionReplay {
           continue
         }
 
-        // Persist recorded trajectory episodes & host machine evidence into LearningLedger before replay
         const evidenceIds: string[] = []
         withStoreSavepoint(db, () => {
-          for (const meta of episodesMeta) {
-            if (!meta.machineEvidence) continue
-            if (!learning.ledger.getTask(owner, meta.episode.episodeId)) {
+          for (const { episode, machineEvidence } of checkedRuns) {
+            if (!machineEvidence) continue
+            if (!learning.ledger.getTask(owner, episode.episodeId)) {
               learning.ledger.recordTask({
                 owner,
-                taskId: meta.episode.episodeId,
+                taskId: episode.episodeId,
                 taskKind: `trajectory:${candidate.slug}`,
                 audience: scopeKey,
-                input: {
-                  goal: meta.episode.goal ?? '',
-                  steps: [...(meta.episode.steps ?? [])],
-                  toolsUsed: [...(meta.episode.toolsUsed ?? [])],
-                },
-                nowMs: meta.machineEvidence.observedAt,
+                input: { goal: episode.goal ?? '', steps: [...(episode.steps ?? [])], toolsUsed: [...(episode.toolsUsed ?? [])] },
+                nowMs: machineEvidence.observedAt,
               })
             }
-            learning.recordEvidence(owner, meta.episode.episodeId, [meta.machineEvidence])
-            evidenceIds.push(evidenceId(meta.machineEvidence))
+            learning.recordEvidence(owner, episode.episodeId, [machineEvidence])
+            evidenceIds.push(evidenceId(machineEvidence))
           }
         })
-        if (evidenceIds.length === 0) {
-          report.skipped += 1
-          continue
-        }
-
-        // Real counterfactual replay over held-out recorded trajectory episodes (fails closed if no runner or SPRT doesn't accept)
-        const heldOutEpisodes = episodesMeta.map(m => m.episode)
-        const gate = await evolution.replaySkill(candidate.slug, activeMarkdown, heldOutEpisodes)
-        if (!gate.passed) {
-          for (const art of [rule, skill]) {
-            learning.ledger.recordGateResult(owner, art.artifactId, {
-              promoted: false,
-              reason: gate.reason,
-              replay: gate,
-              sprt: gate.sprt,
-              checkedAt: at,
-            }, at)
-          }
-          report.skipped += 1
-          continue
-        }
 
         const regression = await evolution.runZeroRegressionCheck({
           owner,
@@ -370,7 +351,7 @@ export class ReplayCoordinator implements EvolutionReplay {
       if (skill.artifactId !== learningArtifactId(skill) || rule.artifactId !== learningArtifactId(rule) ||
           skill.gate?.promoted !== true || rule.gate?.promoted !== true ||
           replay.gate.episodesChecked < 1 || !isDeepStrictEqual(rule.sourceTasks, skill.sourceTasks)) {
-        throw new Error('Invalid trajectory replay candidate or missing episodes')
+        throw new Error('Invalid workflow candidate or missing runs')
       }
       const evidence = new Set(generation.evidenceIds)
       for (const taskId of skill.sourceTasks) {

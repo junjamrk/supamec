@@ -8,6 +8,7 @@ import {
   type HarnessSession,
 } from '../harness/schema.ts'
 import { isChiefSpec } from '../harness/chief-spec.ts'
+import { grantedSkills, SKILL_READING_TOOLS } from '../harness/skill-access.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../harness/types.ts'
 import { createCoreExtendedMcpTools } from '../mcp/server/extended-tools.ts'
 import {
@@ -62,14 +63,12 @@ export function resolveChiefExternalTools(
     for (const tool of core.toolRegistry.list()) {
       // The worker-side harness protocol repeats the chief's own delegation tools.
       if (tool.source === 'harness' && !spec.tools.includes(tool.name)) continue
-      if (SKILL_TOOL_NAMES.includes(tool.name) && !(spec.skills?.length)) continue
       candidates.add(tool.name)
     }
   }
-  const allowed = [...core.resolveSessionAllowedTools(session, [...candidates])]
-  return spec.skills?.length
-    ? allowed
-    : allowed.filter(name => !SKILL_TOOL_NAMES.includes(name))
+  const readable = Boolean(core.skillLoader && grantedSkills(core.store, core.skillLoader, session.sessionId, spec.owner).length)
+  return [...core.resolveSessionAllowedTools(session, [...candidates])].filter(name =>
+    !SKILL_TOOL_NAMES.includes(name) || Boolean(spec.skills?.length) || (readable && SKILL_READING_TOOLS.includes(name)))
 }
 
 export function shouldKeepAcpSessionWarm(

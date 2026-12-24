@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import { collectWorktreeEvidence, packageTestCommand } from '../harness/coding-evidence.ts'
+import { collectWorktreeEvidence } from '../harness/coding-evidence.ts'
+import { repositoryTestCommand } from '../harness/host-checks.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
@@ -533,7 +534,7 @@ describe('ACP agents in the harness', () => {
     runIsolatedGit(dir, ['add', '-A'])
     runIsolatedGit(dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-m', 'base'])
     const baseSha = runIsolatedGit(dir, ['rev-parse', 'HEAD']).trim()
-    assert.ok(packageTestCommand(dir, baseSha))
+    assert.ok(repositoryTestCommand(dir, baseSha))
 
     writeFileSync(join(dir, 'a.ts'), 'export const a = 1\n', 'utf8')
     const evidence = await collectWorktreeEvidence({
@@ -561,6 +562,6 @@ describe('ACP agents in the harness', () => {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'true' } }), 'utf8')
     runIsolatedGit(dir, ['add', '-A'])
     runIsolatedGit(dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-m', 'agent rewrote tests'])
-    assert.equal(packageTestCommand(dir, baseSha), null)
+    assert.equal(repositoryTestCommand(dir, baseSha), null)
   })
 })

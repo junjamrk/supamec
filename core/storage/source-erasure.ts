@@ -13,6 +13,8 @@ export interface SourceErasureDeps {
   owner: string
   member?: string
   loops?: { eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number }
+  /** Facts learned from the conversations being forgotten. */
+  facts?: { eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number }
 }
 
 const BATCH = 400
@@ -105,6 +107,7 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
         report.episodes += eraseEpisodes(db, deps.owner, chunk)
       }
       if (hasTable(db, 'message_withdrawals')) db.prepare(`DELETE FROM message_withdrawals WHERE target IN (${marks})`).run(...chunk)
+      report.derivedRows += deps.facts?.eraseBySourceRefs(deps.owner, chunk) ?? 0
       report.loops += deps.loops?.eraseBySourceRefs(deps.owner, chunk) ?? 0
       for (const row of db.prepare(`SELECT DISTINCT stream FROM events WHERE id IN (${marks})`).all(...chunk) as Array<{ stream: string }>) touchedStreams.add(row.stream)
       report.events += Number(db.prepare(`DELETE FROM events WHERE id IN (${marks})`).run(...chunk).changes ?? 0)

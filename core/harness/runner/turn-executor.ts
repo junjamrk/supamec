@@ -7,7 +7,7 @@ import {
 } from '../finish-contract.ts'
 import { LcmContextManager } from '../lcm.ts'
 import type { MailboxRouter } from '../mailbox.ts'
-import { computeRunCosts, sessionEffectiveCostUsd } from '../run-cockpit.ts'
+import { computeRunCosts } from '../run-controls.ts'
 import type { HarnessRun, HarnessSession } from '../schema.ts'
 import { shouldAutoRetryAssistantTurn } from '../task-completion.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
@@ -45,8 +45,7 @@ export function prepareSessionBudget(
   const specMaxCostUsd = sessionSpec?.budget?.maxCostUsd
   const latestRun = core.store.getRun(run.runId) ?? run
   const runCosts = computeRunCosts(core, latestRun)
-  const selfEffectiveCost = sessionEffectiveCostUsd(activeSession)
-  const otherSessionsCost = Math.max(0, runCosts.actualCostUsd - selfEffectiveCost)
+  const otherSessionsCost = Math.max(0, (runCosts.actualCostUsd ?? 0) - (activeSession.costUsd ?? 0))
   const runAllowedForSession = runCosts.budgetCeilingUsd !== null && runCosts.budgetCeilingUsd > 0
     ? Math.max(0, runCosts.budgetCeilingUsd - otherSessionsCost)
     : undefined
@@ -73,7 +72,7 @@ export function prepareSessionBudget(
     && activeSession.budgetTokens > 0 && effectiveUsedTokens >= effectiveSessionCap
   const costBudgetHit =
     (runCosts.budgetCeilingUsd !== null && runCosts.budgetExceeded)
-    || (maxCostUsd !== undefined && maxCostUsd >= 0 && selfEffectiveCost >= maxCostUsd && (maxCostUsd === 0 || selfEffectiveCost > 0))
+    || (maxCostUsd !== undefined && (maxCostUsd === 0 || (activeSession.costUsd ?? 0) >= maxCostUsd))
   if (tokenBudgetHit || costBudgetHit) {
     const note = limitNotice('budget_exceeded', 0, costBudgetHit)
     if (opts.prompt) core.store.appendTranscriptMessage(session.sessionId, { role: 'user', content: opts.prompt }, now)

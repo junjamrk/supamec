@@ -227,7 +227,8 @@ export async function executeAutomation(
       if (!brain) throw Error('Brain is unavailable')
       publication.sessionId = brain.id
     }
-    const text = builtin === 'dream' ? await consolidate(deps, owner, options.clock.now().getTime(), routineRun)
+    const text = builtin === 'dream' ? await consolidate(deps, owner, options.clock.now().getTime(), routineRun,
+      routine.lastOccurrenceKey?.startsWith('manual:') === true)
       : publication.lines.map(line => line.title + ' · ' + line.text).join('\n')
     check()
     output = await customize(deps, routine, builtin, publication, text, directory, routineRun, check)

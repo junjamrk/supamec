@@ -11,6 +11,7 @@ import { parseRef } from '../domain.ts'
 import { mountedArtifacts } from '../reading/artifacts.ts'
 import { SourceService } from '../connectors/source-service.ts'
 import { SourceStore } from '../connectors/source-store.ts'
+import { restartPeopleProjection } from './people.ts'
 import { eraseSourceEvents } from '../storage/source-erasure.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
 import type { ModelPort, ModelRequest } from '../ports.ts'
@@ -173,8 +174,9 @@ export function bindSourceService(
         }
       },
       erase(name, member) {
-        eraseSourceEvents(store.rawDb, name, { owner: ownerForKnowledge, member, loops: store.openLoops })
+        eraseSourceEvents(store.rawDb, name, { owner: ownerForKnowledge, member, loops: store.openLoops, facts: store.claims })
         store.preferences.rebuild(ownerForKnowledge)
+        restartPeopleProjection(store, ownerForKnowledge)
       },
     })
   }

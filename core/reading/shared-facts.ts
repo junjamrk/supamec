@@ -16,3 +16,20 @@ export function sharedInConversation(
   if (!row || row.stream !== conversation) return false
   return !participants || Number(row.own) === 1 || participants.includes(String(row.author))
 }
+
+function speaker(db: DatabaseSync, claim: Pick<KbClaimRecord, 'sourceRef'>) {
+  return claim.sourceRef ? db.prepare(`SELECT e.data->>'author' AS author,
+      EXISTS(SELECT 1 FROM message_receipts r WHERE r.event = e.id AND r.own = 1) AS own
+    FROM events e WHERE e.id = ? LIMIT 1`).get(claim.sourceRef) : undefined
+}
+
+/** People know what they said themselves, wherever they said it. */
+export function saidBy(db: DatabaseSync, claim: Pick<KbClaimRecord, 'sourceRef'>, person: string): boolean {
+  return speaker(db, claim)?.author === person
+}
+
+/** Learned from a message by someone other than the owner or the person it is about. Never repeated to them, even in a draft the owner reviews. */
+export function isHearsay(db: DatabaseSync, claim: Pick<KbClaimRecord, 'sourceRef' | 'trustTag'>, about: string): boolean {
+  const source = claim.trustTag === 'agent_consolidated' ? speaker(db, claim) : undefined
+  return source !== undefined && Number(source.own) !== 1 && source.author !== about
+}

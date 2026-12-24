@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { harnessApprovalResolveRequest } from '../../api/schemas.ts'
 import { orchestrationMessageKindSchema, type OrchestrationMessage, type OrchestrationMessageKind } from '../schema.ts'
+import { ensureBrainMemoryControlsSchema } from '../../storage/migrations/100-brain-memory-controls.ts'
 import { rowToApproval } from './approvals.ts'
 import { mapBoardMessage } from './board-and-wakeups.ts'
 
@@ -75,6 +76,12 @@ export class OrchestrationStore {
     } catch {
       // harness_dispatches optional in minimal unit mocks
     }
+  }
+
+  /** A launch is queued or waiting for an earlier task, so the session has no transcript yet but is not dead. */
+  hasPendingLaunch(sessionId: string): boolean {
+    ensureBrainMemoryControlsSchema(this.db)
+    return Boolean(this.db.prepare('SELECT 1 FROM harness_pending_launches WHERE session_id = ?').get(sessionId))
   }
 
   listDispatches(input: TaskScope & { activeOnly?: boolean }): TaskDispatch[] {

@@ -7,10 +7,9 @@ import { recordZeroCopyLcmForkAnchor } from './lcm-fork.ts'
 import {
   cancelQueuedSessionLaunch,
   enqueueSessionForConcurrency,
-  isHarnessRunPaused,
-  setDeferredTaskLaunch,
   tryAcquireConcurrencySlot,
-} from './run-cockpit.ts'
+} from './launch-queue.ts'
+import { isHarnessRunPaused } from './run-controls.ts'
 import {
   extractStylePlaybookBody,
   readEffectiveStylePlaybook,
@@ -493,7 +492,7 @@ export class SessionSpawner {
             explicitPrompt,
             resolvedPlaybook,
           })
-          setDeferredTaskLaunch(this.core, sess.sessionId, launchInput)
+          this.core.launchQueue.defer(run.runId, sess.sessionId, launchInput, now)
         } else if (shouldLaunch && !taskHasUnmetDeps) {
           if (queueForSlotOrPause) {
             const { launchInput } = buildChildLaunchRequest({

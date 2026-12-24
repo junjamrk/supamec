@@ -21,7 +21,7 @@ import {
   type MemoryConflictGroup,
   type RetrievedClaimHit,
 } from './conflicts.ts'
-import type { NLEmbeddingReranker, PageCandidateAcc, RetrievedSectionHit, RetrievalStage, SourcesInspectResult } from './types.ts'
+import type { PageCandidateAcc, RetrievedSectionHit, RetrievalStage, SourcesInspectResult } from './types.ts'
 
 export type { PageCandidateAcc, RetrievalStage, SourcesInspectResult }
 
@@ -759,33 +759,4 @@ export async function applyWeKnoraSidecarLane(params: {
       })
     }
   })
-}
-
-export async function applyNlEmbeddingRerank(params: {
-  reranker: NLEmbeddingReranker
-  query: string
-  accumulators: readonly PageCandidateAcc[]
-}): Promise<void> {
-  const { reranker, query, accumulators } = params
-  if (accumulators.length <= 1 || !reranker.isAvailable() || !reranker.rerank) return
-  try {
-    const topForRerank = [...accumulators].sort((a, b) => b.rrfScore - a.rrfScore).slice(0, 28)
-    const scores = await reranker.rerank(
-      query,
-      topForRerank.map(a => ({ brain: a.brain, slug: a.slug, title: a.title, sectionContent: a.sectionContent, baseScore: a.rrfScore })),
-      { timeoutMs: 900 },
-    )
-    const getScore = (k: string): number | undefined =>
-      scores instanceof Map ? scores.get(k) : (scores as Record<string, number>)[k]
-    const scored = topForRerank
-      .map(acc => ({ acc, sim: getScore(`${acc.brain}:${acc.slug}`) ?? 0 }))
-      .filter(item => Number.isFinite(item.sim) && item.sim >= 0.47)
-      .sort((a, b) => b.sim - a.sim)
-    scored.forEach(({ acc, sim }, idx) => {
-      acc.rrfScore += (0.85 * sim) / (WRRF_K + idx + 1)
-      acc.stages.add('nl_rerank')
-    })
-  } catch {
-    // Graceful fallback to 256-dim bilingual projection on Linux/headless or helper failure
-  }
 }

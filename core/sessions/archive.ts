@@ -115,6 +115,8 @@ const newest = `e.occurred_at DESC,
   CASE WHEN json_valid(e.data->>'cursor') THEN CAST(json_extract(e.data->>'cursor','$[1]') AS INTEGER) END DESC, e.id DESC`
 export function* recent<R extends Room>(
   store: Store, owner: string, rooms: readonly R[], mode: 'preview' | 'peer' | 'timeline' | 'batch', limit = 1, unansweredSince?: string,
+  /** Leaves out messages sent before this time, from both sides. */
+  from?: string,
 ) {
   if (!rooms.length) return
   const requests = rooms.map(({ conversation: { ref, kind }, connector, account, legacy }) => ({
@@ -160,7 +162,7 @@ export function* recent<R extends Room>(
     WHERE instr(a.alias, (q.value->>'prefix') || 'conversation/')=1
     ORDER BY ${newest} LIMIT $total`).iterate({
       owner, requests: JSON.stringify(requests), inbound: Number(mode === 'peer' || unansweredSince !== undefined), limit, total: mode === 'timeline' ? limit : -1,
-      since: unansweredSince ?? null,
+      since: unansweredSince ?? from ?? null,
     })
   for (const row of rows) {
     const room = rooms[Number(row.idx)]

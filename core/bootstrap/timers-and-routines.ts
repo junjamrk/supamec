@@ -19,6 +19,8 @@ import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
 import { drainAlerts, queueAlert } from './alert-outbox.ts'
 import { scanSessionAlerts, type AlertHost } from './session-alerts.ts'
 import { timerDue } from './timer-due.ts'
+import { nightlyModels } from './automation-builtins.ts'
+import { keepPagesCurrent } from './brain-upkeep.ts'
 import type {
   DelegationCoordinator,
   RoutineDelegationTriggerOptions,
@@ -248,9 +250,14 @@ export function startEngineBackgroundTimers(params: {
     dreamCatchUpBusy = true
     lastDreamCatchUpCheckAt = nowAtMs
     try {
+      const models = nightlyModels({ options, config, store }, ownerForKnowledge)
+      await keepPagesCurrent({
+        store, dualBrain, owner: ownerForKnowledge, nowMs: nowAtMs,
+        stillAllowed: models.stillAllowed, streamSensitivity: config?.chief?.streamSensitivity,
+      })
       await dreamEngine.runWakeOrOverdueCatchUp({
         owner: ownerForKnowledge,
-        ...(config?.chief?.model ? { workModelPort: config.chief.model } : {}),
+        ...models,
         nowMs: nowAtMs,
       })
     } catch (err) {
@@ -268,6 +275,7 @@ export function startEngineBackgroundTimers(params: {
         for (const r of runningRuns) {
           refs.harness?.detectStalls(r.runId)
         }
+        refs.harness?.resumeQueuedLaunches()
       } catch {
         // Stall poll must never terminate the daemon.
       }
@@ -337,7 +345,8 @@ export function startEngineBackgroundTimers(params: {
           const ran = await routineScheduler.runCronTick(ownerForKnowledge, tickNow, { onTrigger })
           if (ran.some(result => result.skippedReason === 'previous_round_active')) schedulesDue = true
         }
-        await maybeRunDreamWakeCatchUp(tickNow, wokeFromSleep)
+        // Reading takes minutes and guards itself, so it must not hold up the other timers.
+        void maybeRunDreamWakeCatchUp(tickNow, wokeFromSleep)
         const escalations = await routineScheduler.runSlaDueScan(ownerForKnowledge, tickNow, {
           onTrigger,
           timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
@@ -382,7 +391,7 @@ export function startEngineBackgroundTimers(params: {
       lastMaintAt = mNow
       const outboundGate = getOutboundGate()
       void (async () => {
-        await maybeRunDreamWakeCatchUp(mNow, maintWoke)
+        void maybeRunDreamWakeCatchUp(mNow, maintWoke)
         if (outboundGate && mNow - lastExpireAt >= 5 * 60_000) {
           lastExpireAt = mNow
           outboundGate.expireUnattended(ownerForKnowledge)

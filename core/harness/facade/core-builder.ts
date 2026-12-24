@@ -12,11 +12,15 @@ import {
 import { canonicalizePath } from '../../runtime/sandbox/env.ts'
 import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
+import { isChiefSpec } from '../chief-spec.ts'
+import { SKILL_READING_TOOLS } from '../skill-access.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
-import { packageTestCommand } from '../coding-evidence.ts'
 import { isDefaultChiefTool, usesDefaultChiefTools } from '../chief-spec.ts'
+import { repositoryTestCommand } from '../host-checks.ts'
 import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
+import { LaunchQueue } from '../launch-queue.ts'
 import { createLcmTools, LcmContextManager } from '../lcm.ts'
+import { getStoreDb } from '../run-controls.ts'
 import {
   EXTERNAL_CLI_RUNTIMES,
   extractCanonicalRuntimeId,
@@ -288,6 +292,7 @@ export function createHarnessCoreState(
           // A workspace change can remove a skill, but cannot lift its tool restrictions.
           const active = loader.namesForWorkspace(grants, node.cwd)
           for (const tool of allowed) {
+            if (SKILL_READING_TOOLS.includes(tool)) continue
             if (!loader.isToolAllowed(tool, grants) || !loader.isToolAllowed(tool, active)) allowed.delete(tool)
           }
         }
@@ -337,7 +342,7 @@ export function createHarnessCoreState(
     },
     worktreePreparer,
     remoteWorkspacePreparer,
-    codingExecutor: { testCommand: packageTestCommand, ...options.codingExecutor },
+    codingExecutor: { testCommand: repositoryTestCommand, ...options.codingExecutor },
     terminateProcess: options.terminateProcess ?? ((pid, pgid) => terminateProcessGroup(pid, pgid)),
     runCanaryProbeOnSpawn: options.runCanaryProbeOnSpawn ?? true,
     memoryRouter: options.memoryRouter,
@@ -374,8 +379,7 @@ export function createHarnessCoreState(
     sessionToolsDeny,
     inflightSpawns,
     inflightHandoffs,
-    queuedLaunches: [],
-    deferredTaskLaunches: new Map(),
+    launchQueue: new LaunchQueue({ db: getStoreDb(options), sessionToolsDeny }),
     sessionRetryCounts: new Map(),
     activeToolCalls: new Map(),
     finishContracts: new Map(),

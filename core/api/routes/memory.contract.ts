@@ -189,7 +189,7 @@ const memorySearchResponse = z.object({
     updatedAtIso: z.string(),
     score: z.number(),
     stages: z.array(z.enum([
-      'entity_anchor', 'page_index', 'cjk_fts', 'sparse_sketch', 'wikilink_1hop', 'wikilink_ppr', 'query_expansion', 'nl_rerank', 'weknora',
+      'entity_anchor', 'page_index', 'cjk_fts', 'sparse_sketch', 'wikilink_1hop', 'wikilink_ppr', 'query_expansion', 'weknora',
     ])),
     wikilinks: z.array(z.string()),
   })),

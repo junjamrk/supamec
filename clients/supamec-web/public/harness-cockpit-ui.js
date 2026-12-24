@@ -3,7 +3,7 @@ import { t } from './i18n.js'
 /**
  * Harness Run Cockpit (`G6`, `G3`, `A4`) & graduated `checks.js` `HOST_FACTS` verification receipts.
  * Reads Core's authoritative `GET /api/harness/runs/:id/cockpit` (`paused`, `stage`, `activeHelpers`,
- * `queuedHelpers`, `maxConcurrency`, `tasks`, `cost.{estimatedCostUsd,actualCostUsd,budgetCeilingUsd,budgetTokens,usedTokens}`)
+ * `queuedHelpers`, `maxConcurrency`, `tasks`, `cost.{actualCostUsd,projectedCostUsd,unpricedTokens,unpricedTokenLimit,budgetCeilingUsd,budgetTokens,usedTokens}`)
  * and `verificationReceipt.commandOutputs` without fabricated pass/exitCode defaults.
  */
 
@@ -82,8 +82,14 @@ export function renderHarnessCockpitHtml(ctx, { runs = [], sessions = [], tasks 
     const cost = ck?.cost ?? {}
     const usedTokens = Number(cost.usedTokens ?? run.usedTokens ?? 0)
     const budgetLimit = Number(cost.budgetTokens ?? run.budgetTokens ?? 0)
-    const actualCost = Number(cost.actualCostUsd ?? run.actualCostUsd ?? 0).toFixed(4)
-    const estCost = Number(cost.estimatedCostUsd ?? run.estimatedCostUsd ?? 0).toFixed(4)
+    // A missing price is shown as missing. It is never filled in from the token count.
+    const costLabels = [
+      typeof cost.actualCostUsd === 'number'
+        ? t('cockpit_cost_spent', { actual: `$${cost.actualCostUsd.toFixed(4)}` }) : t('cockpit_cost_unknown'),
+      ...(typeof cost.projectedCostUsd === 'number' ? [t('cockpit_cost_projected', { projected: `$${cost.projectedCostUsd.toFixed(4)}` })] : []),
+      ...(cost.unpricedTokens > 0 ? [t('cockpit_unpriced_tokens', { n: cost.unpricedTokens })] : []),
+    ]
+    const quietSince = new Map((ck?.activeHelpers ?? []).filter(h => h.quietSinceMs).map(h => [h.sessionId, h.quietSinceMs]))
     const ceilingUsd = cost.budgetCeilingUsd ?? run.budgetCeilingUsd ?? null
     const isPaused = typeof ck?.paused === 'boolean' ? ck.paused : Boolean(run.paused)
     const isStopped = run.state === 'stopped' || ck?.state === 'stopped'
@@ -108,8 +114,9 @@ export function renderHarnessCockpitHtml(ctx, { runs = [], sessions = [], tasks 
         <span class="badge badge-purple">${esc(t('cockpit_stage_active', { n: activeCount }))}</span>
         <span class="badge badge-neutral">${esc(t('cockpit_stage_queued', { n: queuedCount }))}</span>
         ${runTasks.length ? `<span class="badge badge-green">DAG ${doneTasks}/${runTasks.length}</span>` : ''}
-        <span class="mono muted">${esc(t('cockpit_cost_label', { actual: actualCost, estimated: estCost }))}</span>
+        <span class="mono muted">${esc(costLabels.join(' · '))}</span>
         ${ceilingUsd != null ? `<span class="mono muted">${esc(t('cockpit_budget_usd_label', { limit: Number(ceilingUsd).toFixed(2) }))}</span>` : ''}
+        ${cost.unpricedTokenLimit != null ? `<span class="mono muted">${esc(t('cockpit_unpriced_limit', { limit: cost.unpricedTokenLimit }))}</span>` : ''}
         ${budgetLimit > 0 ? `<span class="mono muted">${esc(t('cockpit_budget_label', { used: usedTokens, limit: budgetLimit }))}</span>` : ''}
       </div>
 
@@ -123,7 +130,7 @@ export function renderHarnessCockpitHtml(ctx, { runs = [], sessions = [], tasks 
           const sid = s.sessionId ?? s.id
           return `<button type="button" class="btn-chip" data-open-sess="${esc(sid)}">
             <span>${esc(assistantName(s.agentSpecId ?? s.specId ?? s.runtimeId))}</span>
-            <span class="mono muted">· ${esc(s.status ?? s.state)}</span>
+            <span class="mono muted">· ${esc(quietSince.has(sid) ? t('cockpit_quiet', { n: Math.round((Date.now() - quietSince.get(sid)) / 60_000) }) : s.status ?? s.state)}</span>
           </button>`
         }).join('')}
       </div>` : ''}

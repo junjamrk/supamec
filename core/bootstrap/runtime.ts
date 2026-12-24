@@ -686,6 +686,7 @@ export function createEngine(configured: EngineOptions) {
       const address = await api.listen(options.apiPort)
       refs.coreMcpServerUrl = `${address}/mcp`
       harness.recoverWakeups()
+      harness.resumeQueuedLaunches()
       await proactivity.delegationCoordinator.recoverRetryableDelegations(ownerForKnowledge)
       refs.chats?.start()
       // Private history scans may be long. SupaMec and the private inbox must already be reachable.

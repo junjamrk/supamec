@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Harness Run Cockpit controls & `HOST_FACTS` verification receipts (`G6`, `G3`, `A4`):
 /// - Real `/api/harness/runs/:id/cockpit` stage, `paused`, active vs queued (`X/maxConcurrency`) helper counts,
-///   DAG task progress, `cost` (`actualCostUsd`, `estimatedCostUsd`, `budgetCeilingUsd`, `usedTokens`, `budgetTokens`).
+///   DAG task progress, `cost` (`actualCostUsd`, `projectedCostUsd`, `unpricedTokens`, `unpricedTokenLimit`, `budgetCeilingUsd`, `usedTokens`, `budgetTokens`).
 /// - Real Pause / Resume / Stop / USD Budget ceiling controls.
 /// - `HOST_FACTS` Verification Receipt cards showing `commandOutputs` without defaulting missing `passed` or `exitCode`.
 @MainActor
@@ -68,18 +68,34 @@ struct NativeHarnessRunCockpitCard: View {
     return nil
   }
 
-  private var actualCostString: String {
+  /// A missing price is shown as missing. It is never filled in from the token count.
+  private var costText: String {
+    var parts: [String] = []
     if case .number(let c) = costObj?["actualCostUsd"] {
-      return String(format: "%.4f", c)
+      parts.append(sessionText("cockpit_cost_spent", ["actual": String(format: "$%.4f", c)]))
+    } else {
+      parts.append(sessionText("cockpit_cost_unknown"))
     }
-    return "0.0000"
+    if case .number(let c) = costObj?["projectedCostUsd"] {
+      parts.append(sessionText("cockpit_cost_projected", ["projected": String(format: "$%.4f", c)]))
+    }
+    if case .number(let n) = costObj?["unpricedTokens"], n > 0 {
+      parts.append(sessionText("cockpit_unpriced_tokens", ["n": String(Int(n))]))
+    }
+    return parts.joined(separator: " · ")
   }
 
-  private var estimatedCostString: String {
-    if case .number(let c) = costObj?["estimatedCostUsd"] {
-      return String(format: "%.4f", c)
-    }
-    return "0.0000"
+  private var unpricedTokenLimit: Int? {
+    if case .number(let n) = costObj?["unpricedTokenLimit"] { return Int(n) }
+    return nil
+  }
+
+  /// Minutes since a live helper last produced output, once Core has marked it quiet.
+  private func quietMinutes(_ sessionId: String) -> Int? {
+    guard case .array(let helpers) = rawCockpit?["activeHelpers"],
+          let helper = helpers.first(where: { $0["sessionId"]?.stringValue == sessionId }),
+          case .number(let since) = helper["quietSinceMs"] else { return nil }
+    return max(1, Int((Date().timeIntervalSince1970 * 1000 - since) / 60_000))
   }
 
   private var queuedLabel: String {
@@ -109,11 +125,16 @@ struct NativeHarnessRunCockpitCard: View {
       HStack(spacing: 8) {
         NativeMarketPill(text: sessionText("cockpit_stage_active", ["n": String(activeCount)]), color: Theme.agent)
         NativeMarketPill(text: queuedLabel, color: .secondary)
-        Text(sessionText("cockpit_cost_label", ["actual": actualCostString, "estimated": estimatedCostString]))
+        Text(verbatim: costText)
           .font(.system(size: 11.5, design: .monospaced))
           .foregroundStyle(.secondary)
         if let ceiling = budgetCeilingUsd {
           Text(sessionText("cockpit_budget_usd_label", ["limit": String(format: "%.2f", ceiling)]))
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(.secondary)
+        }
+        if let limit = unpricedTokenLimit {
+          Text(sessionText("cockpit_unpriced_limit", ["limit": String(limit)]))
             .font(.system(size: 11.5, design: .monospaced))
             .foregroundStyle(.secondary)
         }
@@ -140,6 +161,9 @@ struct NativeHarnessRunCockpitCard: View {
           HStack {
             Text(verbatim: assistantName(item)).fontWeight(.medium)
             HarnessStateBadge(sessionState: item.state)
+            if let minutes = quietMinutes(item.sessionId) {
+              Text(sessionText("cockpit_quiet", ["n": String(minutes)])).font(.caption).foregroundStyle(.secondary)
+            }
             Text(item.worktreePath ?? item.cwd)
               .font(.system(.caption, design: .monospaced))
               .foregroundStyle(.secondary)

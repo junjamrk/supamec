@@ -4,6 +4,7 @@ import { parse as parseYaml } from 'yaml'
 import type { OutcomeEvidence } from '../../evidence/outcome.ts'
 import type { SkillReplayEpisode } from '../../learning/skill-gate.ts'
 import type { ChatModelPort } from '../../ports.ts'
+import { isExternalCliRuntime } from '../../harness/runtime-ids.ts'
 import { matchesAllowedToolPattern } from '../../skills/loader.ts'
 import type { SkillCandidateReplayEpisode } from '../../tools/eval/eval-harness-v3.ts'
 import { isVerifiedTrajectory } from '../signals.ts'
@@ -11,7 +12,7 @@ import type { ClaimsStore, LearningSignalRecord } from '../claims-store.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind } from '../trust.ts'
 import { PRIVILEGE_ESCALATION_RE, SKILL_CANDIDATE_MIN_RUNS, type SkillCandidateResult } from './schemas.ts'
-import { slugifySkillName, isNonSemanticPatternId, normalizeTrajectoryPatternSlug, normalizePatternSlugWithModel } from './pattern-slug.ts'
+import { slugifySkillName, isNonSemanticPatternId, normalizeTrajectoryPatternSlug, nameWorkflowWithModel } from './pattern-slug.ts'
 import { refineDistilledCandidatesWithHarness2 } from './harness2-distiller.ts'
 
 // ---- `SKILL.md` Candidate Distillation (Strictly Candidate-Producing; Promotion via ReplayCoordinator) ----
@@ -46,6 +47,16 @@ export type SkillDraft = SkillCandidateResult & {
   trainingRunKeys?: string[]
   trainEpisodes?: readonly SkillCandidateReplayEpisode[]
   episodes?: DistilledTrajectoryEpisodeMeta[]
+  /** Every run behind the draft, oldest first. The publication gate counts these. */
+  runs?: CheckedRun[]
+  /** When the host's check last failed on this kind of work. */
+  lastFailedAt?: string
+}
+
+export interface CheckedRun extends DistilledTrajectoryEpisodeMeta {
+  readonly at: string
+  /** The draft was written from this run. */
+  readonly training: boolean
 }
 
 interface TrajectoryEntry {
@@ -58,6 +69,7 @@ interface TrajectoryEntry {
   description: string
   steps: string[]
   toolsUsed: string[]
+  result: string
   citations: string[]
   failedCallsAndFixes: Array<{ tool?: string; error?: string; fix?: string }>
   latencyMs: number
@@ -145,6 +157,8 @@ export interface DistillSkillCandidatesOptions {
   nowMs?: number
   evolutionService?: SkillEvolutionGatePort
   includeMarkdown?: boolean
+  /** Leave out runs whose kind of work nobody has named yet. Grouping them by their first words is only a guess. */
+  namedOnly?: boolean
 }
 
 function deriveDistinctRunKey(sig: LearningSignalRecord, payload: Record<string, unknown>): string {
@@ -168,9 +182,12 @@ export function buildDistilledSkillCandidates(
   })
 
   const grouped = new Map<string, Map<string, TrajectoryEntry>>()
+  const lastFailedAt = new Map<string, string>()
+  const names = opts.resolvedSlugBySignalId ?? loadWorkflowNames(opts.db, opts.owner)
   for (const sig of signals) {
     const p = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
-    if (!isVerifiedTrajectory(p)) continue
+    const failed = p.verdict === 'failed'
+    if (!isVerifiedTrajectory(p) && !failed) continue
 
     const rawSteps = Array.isArray(p.steps)
       ? p.steps.map(s => (typeof s === 'string' ? s.trim() : JSON.stringify(s))).filter(Boolean)
@@ -180,7 +197,8 @@ export function buildDistilledSkillCandidates(
     const stepCount = typeof p.stepCount === 'number' ? p.stepCount : rawSteps.length
     if (rawSteps.length < 2 && stepCount < 2) continue
 
-    const slug = opts.resolvedSlugBySignalId?.get(sig.signalId)
+    if (opts.namedOnly && p.patternSource === 'goal_words' && !names.has(sig.signalId)) continue
+    const slug = names.get(sig.signalId)
       ?? normalizeTrajectoryPatternSlug({
         patternSlug: p.patternSlug,
         taskPattern: p.taskPattern,
@@ -192,8 +210,13 @@ export function buildDistilledSkillCandidates(
         toolsUsed: Array.isArray(p.toolsUsed) ? p.toolsUsed.map(String) : undefined,
       })
     if (!slug || !isSafeContainedSkillSlug(slug)) continue
+    if (failed) {
+      if (sig.createdAt > (lastFailedAt.get(slug) ?? '')) lastFailedAt.set(slug, sig.createdAt)
+      continue
+    }
 
-    const combinedText = `${slug}\n${String(p.description ?? p.goal ?? '')}\n${rawSteps.join('\n')}`
+    const result = typeof p.summary === 'string' ? p.summary.replace(/\s+/gu, ' ').trim().slice(0, 300) : ''
+    const combinedText = `${slug}\n${String(p.description ?? p.goal ?? '')}\n${rawSteps.join('\n')}\n${result}`
     if (sig.brain === 'work' && detectL4OrSecretLeak(combinedText).leaked) {
       continue
     }
@@ -210,7 +233,10 @@ export function buildDistilledSkillCandidates(
     const explicitGuardrails = Array.isArray(p.guardrails) ? p.guardrails.map(g => String(g).trim()).filter(Boolean) : []
     const failedGuardrails = formatFailedCallsGuardrails(p.failedCallsAndFixes)
     const titleRaw = String(p.title ?? p.taskPattern ?? (typeof p.patternSlug === 'string' && !isNonSemanticPatternId(p.patternSlug) ? p.patternSlug : '') ?? p.goal ?? slug).trim()
-    const toolsUsed = Array.isArray(p.toolsUsed) ? p.toolsUsed.map(t => String(t).trim()).filter(Boolean) : []
+    // `allowed-tools` limits what an agent may call while it follows the skill. An external agent's own tools
+    // (its editor, its shell) are not Core's to list, so its runs set no limit.
+    const external = typeof p.runtimeId === 'string' && isExternalCliRuntime(p.runtimeId)
+    const toolsUsed = Array.isArray(p.toolsUsed) && !external ? p.toolsUsed.map(t => String(t).trim()).filter(Boolean) : []
     const steps = rawSteps.length >= 2 ? rawSteps : [`Execute ${stepCount} verified steps for ${slug}`]
     const description = String(p.description ?? p.goal ?? `Repeatable multi-step workflow for ${slug}`).trim()
 
@@ -230,6 +256,7 @@ export function buildDistilledSkillCandidates(
       description,
       steps,
       toolsUsed,
+      result,
       citations,
       failedCallsAndFixes,
       latencyMs,
@@ -294,6 +321,13 @@ export function buildDistilledSkillCandidates(
       '## Verified Steps',
       ...mergedSteps.map((s, idx) => `${idx + 1}. ${s}`),
       '',
+      '## What Worked',
+      ...trainRuns.slice(0, 3).flatMap(r => [
+        `- Task: ${r.description.replace(/\s+/gu, ' ').slice(0, 300)}`,
+        ...(r.result ? [`  Result: ${r.result}`] : []),
+        ...(r.machineEvidence?.kind === 'test_run' ? [`  Checked with: \`${r.machineEvidence.command}\``] : []),
+      ]),
+      '',
       '## Guardrails & Invariants',
       ...(guardrails.length > 0
         ? guardrails.map(g => `- ${g}`)
@@ -319,7 +353,9 @@ export function buildDistilledSkillCandidates(
         scopeKey: r.scopeKey ?? undefined,
         patternSlug: slug,
       }))
-    const episodes: DistilledTrajectoryEpisodeMeta[] = heldOutRuns.map(r => ({
+    const checkedRuns: CheckedRun[] = runs.map(r => ({
+      at: r.createdAt,
+      training: trainRuns.includes(r),
       runKey: r.runKey,
       signalId: r.signalId,
       ...(r.machineEvidence ? { machineEvidence: r.machineEvidence } : {}),
@@ -330,9 +366,9 @@ export function buildDistilledSkillCandidates(
         toolsUsed: r.toolsUsed,
         scopeKey: r.scopeKey,
         patternSlug: slug,
-        ...(r.machineEvidence ? { trajectoryReceipt: r.machineEvidence } : {}),
       },
     }))
+    const episodes = checkedRuns.filter(run => !run.training)
 
     results.push({
       slug,
@@ -343,6 +379,8 @@ export function buildDistilledSkillCandidates(
       trainingRunKeys,
       trainEpisodes,
       episodes,
+      runs: checkedRuns,
+      ...(lastFailedAt.has(slug) ? { lastFailedAt: lastFailedAt.get(slug)! } : {}),
       runCount: runs.length,
       brain,
       title: primary.title,
@@ -375,6 +413,24 @@ export function vetSkillDrafts(opts: DistillSkillCandidatesOptions, drafts: read
 }
 
 const DISTILLER_KV_PACK = 'skill-distiller'
+const WORKFLOW_NAMES_KEY = 'workflow-names'
+
+/** What the model called each recorded run's kind of work. Kept, so a run is named once and drafts group the same way later. */
+function loadWorkflowNames(db: DatabaseSync | undefined, owner: string): Map<string, string> {
+  const table = db && resolveDistillerKvTable(db)
+  if (!table) return new Map()
+  const row = db.prepare(`SELECT value_json FROM ${table} WHERE owner = ? AND pack_id = ? AND scope_key = ?`)
+    .get(owner, DISTILLER_KV_PACK, WORKFLOW_NAMES_KEY)
+  return new Map(row ? Object.entries(JSON.parse(String(row.value_json)) as Record<string, string>) : [])
+}
+
+function saveWorkflowNames(db: DatabaseSync | undefined, owner: string, names: ReadonlyMap<string, string>, nowMs: number): void {
+  const table = db && resolveDistillerKvTable(db)
+  if (!table) return
+  db.prepare(`INSERT INTO ${table}(owner, pack_id, scope_key, value_json, updated_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(owner, pack_id, scope_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
+    .run(owner, DISTILLER_KV_PACK, WORKFLOW_NAMES_KEY, JSON.stringify(Object.fromEntries(names)), nowMs)
+}
 
 function resolveDistillerKvTable(db: DatabaseSync): 'pack_kv_state' | 'pack_kv' | null {
   if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pack_kv_state'").get()) return 'pack_kv_state'
@@ -456,7 +512,7 @@ function summarizeDrafts(opts: DistillSkillCandidatesOptions, drafts: readonly S
   const vetted = vetSkillDrafts(opts, drafts)
   const keepMd = opts.includeMarkdown === true
   return vetted.map((draft) => {
-    const { skillMarkdown, contentSha256: _sha, sourceRunKeys: _rk, trainingRunKeys: _trk, trainEpisodes: _tep, episodes: _ep, ...summary } = draft
+    const { skillMarkdown, contentSha256: _sha, sourceRunKeys: _rk, trainingRunKeys: _trk, trainEpisodes: _tep, episodes: _ep, runs: _runs, lastFailedAt: _failed, ...summary } = draft
     return keepMd ? { ...summary, skillMarkdown } : summary
   })
 }
@@ -487,23 +543,29 @@ export async function distillSkillCandidatesAsync(opts: DistillSkillCandidatesOp
       kind: 'harness_trajectory',
       limit: 500,
     })
+    const saved = loadWorkflowNames(opts.db, opts.owner)
     resolvedSlugBySignalId = new Map<string, string>()
-    for (const sig of signals) {
+    for (const sig of [...signals].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const p = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
-      const rawExplicit = typeof p.patternSlug === 'string' ? p.patternSlug.trim() : ''
+      const rawExplicit = typeof p.patternSlug === 'string' && p.patternSource !== 'goal_words' ? p.patternSlug.trim() : ''
       if (rawExplicit && !isNonSemanticPatternId(rawExplicit)) {
         resolvedSlugBySignalId.set(sig.signalId, slugifySkillName(rawExplicit))
         continue
       }
-      const steps = Array.isArray(p.steps) ? p.steps.map(String) : []
-      const normalized = await normalizePatternSlugWithModel(opts.triageModel, {
+      const input = {
         goal: typeof p.goal === 'string' ? p.goal : undefined,
         taskCategory: typeof p.taskCategory === 'string' ? p.taskCategory : undefined,
-        steps,
+        steps: Array.isArray(p.steps) ? p.steps.map(String) : [],
         summary: typeof p.summary === 'string' ? p.summary : undefined,
-      })
-      resolvedSlugBySignalId.set(sig.signalId, normalized)
+      }
+      const name = saved.get(sig.signalId)
+        ?? await nameWorkflowWithModel(opts.triageModel, { ...input, known: [...new Set(resolvedSlugBySignalId.values())] })
+      if (name) saved.set(sig.signalId, name)
+      resolvedSlugBySignalId.set(sig.signalId, name ?? normalizeTrajectoryPatternSlug(input))
     }
+    const current = new Set(signals.map(sig => sig.signalId))
+    for (const id of saved.keys()) if (!current.has(id)) saved.delete(id)
+    saveWorkflowNames(opts.db, opts.owner, saved, opts.nowMs ?? Date.now())
     candidates = buildDistilledSkillCandidates({
       ...opts,
       resolvedSlugBySignalId,

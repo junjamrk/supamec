@@ -12,7 +12,7 @@ import type { MemoryAttributionLedger } from './attribution.ts'
 import type { BrainCsrGraphSlot } from './csr-brain-slot.ts'
 import { applyWeKnoraSidecarLane, formatRelativeDateFrame, gentlePageDecayFactor, runFtsSignal, tryRunFtsSignalSync, WRRF_K, WRRF_WEIGHTS } from './signals.ts'
 import type { ParsedPageCache } from './sketch-and-cache.ts'
-import type { NLEmbeddingReranker, PageCandidateAcc, RetrievedAnchorHit, RetrievedClaimHit, RetrievedSectionHit } from './types.ts'
+import type { PageCandidateAcc, RetrievedAnchorHit, RetrievedClaimHit, RetrievedSectionHit } from './types.ts'
 
 export interface BrainRetrievalLaneState {
   brain: BrainKind
@@ -227,7 +227,6 @@ export async function runBrainSlowExpansionAndSidecar(params: {
   pageIndexFor: (brain: BrainKind) => PageIndex
   csrSlot: BrainCsrGraphSlot
   weknora?: WeKnoraSidecarPlugin
-  nlEmbeddingReranker?: NLEmbeddingReranker
   matchedPeople: readonly IndexedPersonEntry[]
   claimHits: readonly RetrievedClaimHit[]
 }): Promise<number> {
@@ -250,7 +249,6 @@ export async function runBrainSlowExpansionAndSidecar(params: {
     pageIndexFor,
     csrSlot,
     weknora,
-    nlEmbeddingReranker,
     matchedPeople,
     claimHits,
   } = params
@@ -304,58 +302,6 @@ export async function runBrainSlowExpansionAndSidecar(params: {
         pprExpandedSeeds,
         ensurePageAcc,
       })
-    }
-  }
-
-  if (needsSlowPath && nlEmbeddingReranker?.isAvailable() && adapterDb) {
-    try {
-      const sensClause = isExternal || maxSensitivity === 'normal'
-        ? "sensitivity = 'normal'"
-        : maxSensitivity === 'unknown'
-          ? "sensitivity != 'l4'"
-          : '1=1'
-      const ownerDocGlob = `documents/${scopeKey(owner)}-b-*`
-      const candidateRows = adapterDb.prepare(`
-        SELECT slug, title, compiled_truth FROM kb_docs
-        WHERE slug NOT GLOB 'scoped/*'
-          AND (NOT (slug GLOB 'documents/*') OR slug GLOB ?)
-          AND ${sensClause}
-        ORDER BY (slug GLOB 'documents/*') ASC, updated_at DESC LIMIT 64
-      `).all(ownerDocGlob) as Array<{ slug: string; title: string; compiled_truth: string }>
-      const unseen = candidateRows
-        .filter(r => !pageAccMap.has(String(r.slug)))
-        .map(r => ({
-          brain,
-          slug: String(r.slug),
-          title: String(r.title),
-          sectionContent: String(r.compiled_truth ?? ''),
-          baseScore: 0.5,
-        }))
-      if (unseen.length > 0 && typeof nlEmbeddingReranker.rerank === 'function') {
-        const scores = await nlEmbeddingReranker.rerank(query, unseen, { timeoutMs: 2_500 })
-        const entries: Array<[string, number]> = scores instanceof Map ? [...scores.entries()] : Object.entries(scores)
-        const rankedNl = entries
-          .filter(([, sc]) => sc >= 0.44)
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 3)
-        const nlDiscovered: PageCandidateAcc[] = []
-        rankedNl.forEach(([key, sc], idx) => {
-          const slug = key.startsWith(`${brain}:`) ? key.slice(brain.length + 1) : key
-          const acc = ensurePageAcc(slug)
-          if (!acc) return
-          acc.rrfScore += (WRRF_WEIGHTS.cjk_fts * Math.min(1, sc * 2.1)) / (WRRF_K + idx + 1)
-          acc.stages.add('nl_rerank')
-          if (!pprExpandedSeeds.has(acc.slug)) nlDiscovered.push(acc)
-        })
-        if (nlDiscovered.length > 0) {
-          extraPprMs += csrSlot.syncAndRun({
-            owner, coreDb, adapterDb, pageEpoch: pageCache.getMutationEpoch(brain),
-            seeds: nlDiscovered.slice(0, 4), matchedPeople, claimHits, pprExpandedSeeds, ensurePageAcc,
-          })
-        }
-      }
-    } catch {
-      // Non-fatal NLEmbedding candidate recall fallback
     }
   }
 

@@ -10,9 +10,7 @@ import {
   buildBilingual256Projection,
   buildBilingualSparseSketch,
   cosineDense256,
-  createMacOsNlEmbeddingReranker,
 } from '../knowledge/memory/sketch-and-cache.ts'
-import type { NLEmbeddingReranker } from '../knowledge/memory/types.ts'
 import { Store } from '../storage/store.ts'
 
 const OWNER = 'owner'
@@ -214,7 +212,7 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
     assert.ok(resAfterMut.sections.some(s => s.slug === 'runbooks/apollo-rollback'))
   })
 
-  it('2. supports 256-dim bilingual projection fallback and optional NLEmbedding reranker (no-op on Linux/unavailable & fast_path)', async (t) => {
+  it('2. supports 256-dim bilingual projection fallback with no vector table', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'p3-nl-fallback-'))
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
@@ -229,34 +227,9 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
     assert.ok(cosineDense256(projEn, projZh) > cosineDense256(projEn, projUnrelated) + 0.15)
     assert.ok(buildBilingualSparseSketch('rate limit').size > 0)
 
-    // Disabled macOS NLEmbedding hook gracefully reports unavailable
-    const disabledHook = createMacOsNlEmbeddingReranker({ enabled: false })
-    assert.equal(disabledHook.isAvailable(), false)
-
-    // Injectable NLEmbedding reranker runs in deep mode, skips fast_path, and falls back gracefully on error
-    let expandCalls = 0
-    let rerankCalls = 0
-    const mockNlReranker: NLEmbeddingReranker = {
-      name: 'mock_nl_embedding',
-      isAvailable: () => true,
-      expandSynonyms() {
-        expandCalls += 1
-        return ['token bucket', 'quota']
-      },
-      rerank(_q, candidates) {
-        rerankCalls += 1
-        const map = new Map<string, number>()
-        for (const c of candidates) {
-          if (c.slug === 'arch/rate-limit') map.set(`${c.brain}:${c.slug}`, 0.95)
-        }
-        return map
-      },
-    }
-
     const router = new MemoryRouter({
       store,
       dualBrainOptions: { baseDir: join(dir, 'brains') },
-      nlEmbeddingReranker: mockNlReranker,
     })
     t.after(() => router.dualBrain.close())
     // after 钩子按注册顺序执行。先关库，再删目录，否则负载高时删除会 ENOTEMPTY。
@@ -287,7 +260,6 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       sensitivity: 'normal',
     })
 
-    // fast_path skips NLEmbedding hook completely
     const fastRes = await router.retrieve({
       owner: OWNER,
       query: '限流配额',
@@ -296,11 +268,8 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       mode: 'fast',
       disableQueryExpansion: true,
     })
-    assert.equal(expandCalls, 0)
-    assert.equal(rerankCalls, 0)
     assert.equal(fastRes.sections[0]?.slug, 'arch/rate-limit')
 
-    // deep mode invokes NLEmbedding reranker hook
     const deepRes = await router.retrieve({
       owner: OWNER,
       query: '限流配额',
@@ -308,29 +277,7 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       brains: ['work'],
       mode: 'deep',
     })
-    assert.ok(expandCalls >= 1)
-    assert.ok(rerankCalls >= 1)
     assert.equal(deepRes.sections[0]?.slug, 'arch/rate-limit')
-    assert.ok(deepRes.sections[0]?.stages.includes('nl_rerank'))
-
-    // Throwing NLEmbedding hook degrades cleanly to 256-dim bilingual projection fallback
-    const failingRouter = new MemoryRouter({
-      store,
-      dualBrain: router.dualBrain,
-      nlEmbeddingReranker: {
-        isAvailable: () => true,
-        expandSynonyms() { throw new Error('NLEmbedding unavailable on Linux') },
-        rerank() { throw new Error('NLEmbedding unavailable on Linux') },
-      },
-    })
-    const fallbackRes = await failingRouter.retrieve({
-      owner: OWNER,
-      query: 'rate limit quota',
-      caller: 'owner',
-      brains: ['work'],
-      mode: 'deep',
-    })
-    assert.equal(fallbackRes.sections[0]?.slug, 'arch/rate-limit')
   })
 
   it('3. enforces 3-tier claim formatting: active-only primary truth + 1-line [历史演进] footnote and [CONFLICTING_CLAIMS] side-by-side', async (t) => {
@@ -442,7 +389,6 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
     t.after(() => store.close())
 
     let llmCallCount = 0
-    let nlHookCalls = 0
     const countingModel = {
       model: 'mock-triage',
       firstParty: true,
@@ -462,11 +408,6 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
       store,
       dualBrainOptions: { baseDir: join(dir, 'brains') },
       triageModel: countingModel,
-      nlEmbeddingReranker: {
-        isAvailable: () => true,
-        expandSynonyms() { nlHookCalls += 1; return ['x'] },
-        rerank() { nlHookCalls += 1; return {} },
-      },
     })
     t.after(() => router.dualBrain.close())
     // after 钩子按注册顺序执行。先关库，再删目录，否则负载高时删除会 ENOTEMPTY。
@@ -590,7 +531,6 @@ describe('Phase 3 M3.2: CSR-PPR Direct Integration, 3-Tier Claims & fast_path P9
     const pprP95 = percentile(sortedPpr, 95)
 
     assert.equal(llmCallCount, 0, 'fast_path must make 0 LLM calls')
-    assert.equal(nlHookCalls, 0, 'fast_path must make 0 NLEmbedding subprocess calls')
     t.diagnostic(`fast_path benchmark (N=100): p50=${p50.toFixed(2)}ms p95=${p95.toFixed(2)}ms p99=${p99.toFixed(2)}ms max=${sortedLat[sortedLat.length - 1]!.toFixed(2)}ms | CsrPprGraph p95=${pprP95.toFixed(3)}ms`)
     assert.ok(p95 <= 15, `fast_path P95 ${p95.toFixed(2)}ms exceeded 15ms budget (p50=${p50.toFixed(2)}ms, p99=${p99.toFixed(2)}ms)`)
     assert.ok(pprP95 < 2, `CsrPprGraph P95 ${pprP95.toFixed(3)}ms exceeded 2ms budget`)

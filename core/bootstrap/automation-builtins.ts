@@ -2,6 +2,7 @@ import { resolveChiefDispatch } from '../chief/dispatch.ts'
 import { hostTimeZone } from '../clock.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
+import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { isFirstPartyDreamModel, type DreamEngine, type DreamEvalRunner } from '../knowledge/dream.ts'
 import { captureBriefing, type UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -11,6 +12,7 @@ import type { ScheduledAutomation } from '../proactivity/routines.ts'
 import { readingBriefLines } from '../reading/brief.ts'
 import type { SessionDirectory } from '../sessions/directory.ts'
 import type { Store } from '../storage/store.ts'
+import { keepPagesCurrent } from './brain-upkeep.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 export interface BuiltinDependencies {
@@ -19,6 +21,7 @@ export interface BuiltinDependencies {
   config?: PersonalWorkerOptions
   refs: MutableBootRefs
   dreamEngine: DreamEngine
+  dualBrain: DualBrainKB
   defaultDreamEvalRunner?: DreamEvalRunner
   briefingService: UnifiedBriefingService
   attentionEngine: AttentionEngine
@@ -75,14 +78,16 @@ export function suggestions(store: Store, directory: SessionDirectory, owner: st
     }))
 }
 
-export async function consolidate(
-  { options, config, store, dreamEngine, defaultDreamEvalRunner }: BuiltinDependencies,
-  owner: string, nowMs: number, routineRun?: string,
-) {
+/**
+ * The models tonight's consolidation may use under the Chief's own memory permissions. An agent Chief has
+ * no model port of its own. Leaving `workModelPort` out hands the work to the designated reader, which runs
+ * on the owner's agents; passing `undefined` would mean "no model" and record an empty night.
+ */
+export function nightlyModels({ options, config, store }: Pick<BuiltinDependencies, 'options' | 'config' | 'store'>, owner: string) {
   if (config?.owner !== owner) throw Error('Automation owner unavailable')
   const spec = store.harness.getAgentSpec(chiefSpecId(owner))
   if (!spec?.enabled || spec.owner !== owner) throw Error('Chief unavailable')
-  const selected = config.chief && spec.model.trim() && (spec.memoryScope === 'owner' || spec.memoryScope === 'work')
+  const selected = config.chief && (spec.model.trim() || spec.runtimeId.startsWith('acp:')) && (spec.memoryScope === 'owner' || spec.memoryScope === 'work')
     ? resolveChiefDispatch({
       store: store.harness, owner, configuredOwner: config.owner, session: null,
       port: config.chief.model, router: options.modelRouters?.chief ?? options.modelRouter,
@@ -99,22 +104,36 @@ export async function consolidate(
     && spec.memoryScope === 'owner' && spec.maxSensitivity === 'l4'
     && isFirstPartyDreamModel(workModelPort, store.context.packRegistry.allFirstPartyModelPrefixes())
     ? workModelPort : undefined
+  const readsMemory = spec.memoryScope === 'owner' || spec.memoryScope === 'work'
+  const stillAllowed = () => {
+    const current = store.harness.getAgentSpec(spec.specId)
+    return readsMemory && !!current && specDefinition(current) === specDefinition(spec)
+  }
+  return selected?.kind === 'acp' ? { stillAllowed } : { workModelPort, privateModelPort, stillAllowed }
+}
+
+export async function consolidate(
+  { options, config, store, dreamEngine, dualBrain, defaultDreamEvalRunner }: BuiltinDependencies,
+  owner: string, nowMs: number, routineRun?: string, startedByOwner = false,
+) {
+  const models = nightlyModels({ options, config, store }, owner)
+  await keepPagesCurrent({
+    store, dualBrain, owner, nowMs, stillAllowed: models.stillAllowed, streamSensitivity: config?.chief?.streamSensitivity,
+  })
   const replay = await store.context.services.evolutionService?.replay?.run()
-  for (const error of replay?.errors ?? []) config.onError?.(new Error(error.reason))
+  for (const error of replay?.errors ?? []) config?.onError?.(new Error(error.reason))
   const shared = { owner, nowMs, evalRunner: defaultDreamEvalRunner }
   const nightly = await dreamEngine.runNightlyDualBrain({
-    ...shared, minIntervalMs: 8 * 3_600_000, workModelPort, privateModelPort,
-    routineRun, stillAllowed: () => {
-      const current = store.harness.getAgentSpec(spec.specId)
-      return !!current && specDefinition(current) === specDefinition(spec)
-    },
+    ...shared, ...models, routineRun,
+    // The owner pressing Run is at the Mac and wants it now, so neither idleness nor last night's run stops it.
+    ...(startedByOwner ? { minIntervalMs: 0, deviceState: { isIdle: true, isCharging: true } } : { minIntervalMs: 8 * 3_600_000 }),
   })
   if (nightly.skipped) return ''
   const last = store.ops.getLastDreamRunAt(owner, 'L3_weekly')
   if (last === null || nowMs - last >= 7 * 86_400_000) {
     const weekly = { ...shared, triggerKind: 'manual', layer: 'L3_weekly' } as const
     await dreamEngine.runDream({ ...weekly, brain: 'work' })
-    if (privateModelPort) await dreamEngine.runDream({ ...weekly, brain: 'private' })
+    if (models.privateModelPort) await dreamEngine.runDream({ ...weekly, brain: 'private' })
   }
   const changed = [nightly.work, nightly.private].some(result => !result.skipped && (result.run?.pagesUpdated !== 0 || Boolean(result.promotedClaimIds?.length)))
   return changed ? nightly.morningNote : ''

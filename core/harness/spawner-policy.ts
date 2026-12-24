@@ -6,7 +6,7 @@ import type { SandboxTier } from '../runtime/adapter.ts'
 import { isAcpAdapterId, type RuntimeSensitivity } from '../runtime/types.ts'
 import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
 import { findHelperSpec, isHelperSpec, isWritableWorkspacePermission, listHelperSpecs } from './helper-spec.ts'
-import { computeRunCosts } from './run-cockpit.ts'
+import { computeRunCosts } from './run-controls.ts'
 import { enforcesTokenCap, setSessionStylePlaybookState } from './runner/shared.ts'
 import {
   clampChildAutonomy,
@@ -124,7 +124,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
     throw new HarnessPolicyError(
       'budget_exceeded',
       'I4',
-      `Run '${run.runId}' reached hard budget ceiling ($${costs.actualCostUsd.toFixed(4)} / $${costs.budgetCeilingUsd.toFixed(4)})`,
+      `Run '${run.runId}' reached its budget of $${costs.budgetCeilingUsd} (reported cost: ${costs.actualCostUsd === null ? 'unknown' : `$${costs.actualCostUsd}`}, tokens without a price: ${costs.unpricedTokens})`,
     )
   }
 

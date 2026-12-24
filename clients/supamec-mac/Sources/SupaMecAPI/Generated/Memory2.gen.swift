@@ -565,7 +565,6 @@ extension SearchMemoryResponse.Section {
     case wikilink1hop
     case wikilinkPpr
     case queryExpansion
-    case nlRerank
     case weknora
     case undocumented(String)
 
@@ -577,7 +576,6 @@ extension SearchMemoryResponse.Section {
       (.wikilink1hop, "wikilink_1hop"),
       (.wikilinkPpr, "wikilink_ppr"),
       (.queryExpansion, "query_expansion"),
-      (.nlRerank, "nl_rerank"),
       (.weknora, "weknora"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }

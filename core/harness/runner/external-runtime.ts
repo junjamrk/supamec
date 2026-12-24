@@ -23,8 +23,8 @@ import {
 } from '../../runtime/warm-acp-bridge.ts'
 import { isWarmCapableAdapter } from '../../runtime/warm-acp-pool.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
-import { worktreeHead } from '../coding-evidence.ts'
-import { recordAgentTurnEvidence } from './acp-evidence-chain.ts'
+import { worktreeHead } from '../host-checks.ts'
+import { recordAgentTurnEvidence, type TurnEvidenceSummary } from './acp-evidence-chain.ts'
 import { createAcpPermissionBridge } from './acp-permissions.ts'
 import {
   computeExternalAllowedTools, emitTrajectoryLearningSignal, enforcesTokenCap, isClosedSqliteError, recordRunningSessionFailure,
@@ -377,7 +377,7 @@ export function attachExternalRuntimeExecution(
       }
     }, 15_000)
     heartbeatTimer.unref?.()
-    const emitExtTrajectory = (outcome: 'success' | 'failed' | 'stopped', summaryText: string, evidence?: { verdict: string, evidenceIds?: readonly string[] } | null): void => {
+    const emitExtTrajectory = (outcome: 'success' | 'failed' | 'stopped', summaryText: string, evidence?: TurnEvidenceSummary | null): void => {
       emitTrajectoryLearningSignal(core, {
         session,
         run,
@@ -386,11 +386,13 @@ export function attachExternalRuntimeExecution(
         summaryText,
         steps: extSteps,
         toolsUsed: extToolsUsed,
-        stepCount: Math.max(extSteps.length, 1),
+        stepCount: Math.max(extToolsUsed.length, 1),
         failedByTool: extFailedByTool,
         failedCallsAndFixes: extFailedCallsAndFixes,
         outcome,
         ...(evidence ? { verdict: evidence.verdict } : {}),
+        ...(evidence?.testCommand && evidence.testExitCode !== null
+          ? { hostCheck: { command: evidence.testCommand, exitCode: evidence.testExitCode } } : {}),
       })
     }
     const applyAbortedOutcome = (sess: HarnessSession, reason: string, evNow: number): void => {
@@ -442,7 +444,9 @@ export function attachExternalRuntimeExecution(
           )
         } else if (ev.type === 'tool_call') {
           extToolsUsed.push(ev.toolName)
-          extSteps.push(ev.toolName)
+          // A title such as "Read src/a.ts" belongs to one run. The kind of step is what repeats.
+          const step = ev.kind ?? ev.toolName
+          if (extSteps.at(-1) !== step) extSteps.push(step)
           if (ev.callId) toolCallIds.push(ev.callId)
           core.recordProgress(session.sessionId, `tool_call:${ev.toolName}:${ev.callId ?? ''}`)
           core.emitAndRecordEvent({

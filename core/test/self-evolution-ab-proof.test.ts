@@ -96,7 +96,6 @@ describe('Stage 3 Continual Learning ("越用越聪明") 4-Group Empirical Proof
     const router = new MemoryRouter({
       store,
       dualBrain,
-      enableMacOsNlEmbedding: false,
     })
 
     await distillSemanticStyleFromCorrectionAsync({

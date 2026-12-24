@@ -141,7 +141,7 @@ export class ChiefAgent {
     const prompt = ['后台协作子任务触发了唤醒事件（Wakeup），请结合会话上下文继续处理并给出简要汇报：', wrapUntrustedData(wakeupLines.join('\n'), {
       nonce: ctx.store.harness.contextNonce(sessionId), source: 'wakeup',
     }).wrapped].join('\n')
-    const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked')
+    const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked' || w.kind === 'child_quiet')
     const result = await this.ask({ question: prompt, sessionId, requestId: `wakeup_${batch}`, runId: durableSession.runId, limits: { maxTurns: 6 } }, { ...ctx, summarizingWakeup })
     if (!result.deduplicated) notify?.({ sessionId, runId: result.runId ?? durableSession.runId, owner: ctx.owner, answer: result.answer, wakeups: wakeups.length })
   }

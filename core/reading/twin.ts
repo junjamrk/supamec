@@ -5,15 +5,17 @@ import { TaskLines } from '../storage/task-lines.ts'
 import { candidateAt } from './rubric.ts'
 import { artifactEpisodeId, chatEpisodeId } from '../perception/episode-ids.ts'
 import type { ChatLane, ChatAccess } from '../derive/chat-cross-room.ts'
-import { refSchema } from '../domain.ts'
+import { parseRef, refSchema } from '../domain.ts'
 import { artifactSensitivity } from './artifacts.ts'
-import { sharedInConversation } from './shared-facts.ts'
+import { isHearsay, saidBy, sharedInConversation } from './shared-facts.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
 import type { DispatchEvidence } from './evidence.ts'
 import { ReadingWork, type WorkItem } from './work.ts'
 import type { ChatItem, ChatLine, ChatScope } from '../derive/chat-intake-types.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { Ref } from '../domain.ts'
+import type { ConversationDocument } from '../knowledge/conversation-documents.ts'
+import { PERSON_NOTE } from '../knowledge/about-you.ts'
 import type { KbClaimRecord } from '../knowledge/claims-schema.ts'
 import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
 import type { Store } from '../storage/store.ts'
@@ -21,10 +23,16 @@ import type { Store } from '../storage/store.ts'
 const strictness = { normal: 0, unknown: 1, l4: 2 }
 
 function usableFact(c: KbClaimRecord) {
-  return c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
+  return c.predicate !== PERSON_NOTE && c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
     (c.trustTag === 'owner_verified' || c.trustTag === 'agent_consolidated') &&
     !c.holderId && typeof c.value === 'string' &&
     !referencesScopedPage(JSON.stringify(c)) && !hasSensitiveText(c.qualifier + ' ' + c.value)
+}
+
+/** The subjects that hold facts about one participant: their directory page, and their address from before it existed. */
+function personSubjects(store: Store, scope: ChatScope, author: Ref): string[] {
+  const slug = store.context.services.twinDirectory?.pageSlug(scope.owner, { accountId: scope.sessionOwner, participantRef: author })
+  return slug ? [slug, author] : [author]
 }
 
 /**
@@ -58,10 +66,12 @@ export function buildAutoScopedFacts(
   })
 
   if (!store.knowledgeJournal.isMemoryPaused(scope.owner).paused) {
+    const identity = store.context.services.twinDirectory?.identity(scope.owner)
+    if (identity) push({ factId: 'owner_identity', scope: 'about_owner', content: identity.slice(0, 1_000), revision: 'live' })
     for (const c of claims(['global', scope.owner]).slice(0, 12)) claimFact(c, 'about_owner')
     // A missing `direct` never counts as a direct conversation.
-    const subject = scope.direct === true ? author : scope.stream
-    for (const c of claims([subject]).filter(c => shared(store, scope, author, c)).slice(0, 12)) claimFact(c, 'shared_with_counterpart')
+    const subjects = scope.direct === true ? personSubjects(store, scope, author) : [scope.stream]
+    for (const c of claims(subjects).filter(c => knownToThem(store, scope, author, c)).slice(0, 12)) claimFact(c, 'shared_with_counterpart')
   }
   for (const line of (opts.said ?? []).slice(-12)) {
     push({ factId: `said:${line.id}`, scope: 'current_session',
@@ -78,8 +88,10 @@ export function buildAutoScopedFacts(
   return out
 }
 
-function shared(store: Store, scope: ChatScope, author: Ref, claim: KbClaimRecord) {
+/** Said in this conversation, or said by this person themselves anywhere. */
+function knownToThem(store: Store, scope: ChatScope, author: Ref, claim: KbClaimRecord) {
   return sharedInConversation(store.rawDb, claim, scope.stream, scope.direct === true ? [author] : undefined)
+    || (scope.direct === true && saidBy(store.rawDb, claim, author))
 }
 
 /** 只重取这份拟稿引用的事实。计时中跨过有效期、停止记忆或撤权，原稿就失效。 */
@@ -114,14 +126,19 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
   return {
     claimRevisions,
     aboutYou: () => ({
+      identity: paused ? '' : directory?.identity(owner) ?? '',
       facts: facts(unattended ? ['global', owner] : ['global', owner, scope.project]),
-      style: paused ? '' : directory?.style(owner) ?? '',
+      style: paused ? '' : directory?.style(owner, {
+        scopes: [scope.session, scope.stream, `contact:${scope.stream}`, ...(scope.direct ? [author, `contact:${author}`] : [])].filter(id => id !== undefined),
+        channels: [parseRef(scope.stream).platform, scope.connector],
+      }) ?? '',
       level,
     }),
     person: {
       displayName: profile?.displayName ?? store.archive.accountName(scope, author), title: profile?.title, organization: profile?.organization,
       summary: unattended ? undefined : profile?.summary,
-      facts: scope.direct === true ? facts([author], c => !unattended || shared(store, scope, author, c)) : [],
+      facts: scope.direct === true ? facts(personSubjects(store, scope, author), c => !isHearsay(store.rawDb, c, author)
+        && (!unattended || knownToThem(store, scope, author, c))) : [],
     },
   }
 }
@@ -134,6 +151,8 @@ export function twinPages(store: Store, scope: ChatScope, author: Ref, at: numbe
 export type TwinContext = Omit<ReturnType<typeof twinPages>, 'claimRevisions'> & {
   recent: Pick<ChatLine, 'at' | 'text' | 'own'>[]
   cards: { title: string; state: string; dueAt?: string; current: boolean }[]
+  /** Passages from files attached to this conversation. */
+  documents?: ConversationDocument[]
 }
 
 type Sources = {

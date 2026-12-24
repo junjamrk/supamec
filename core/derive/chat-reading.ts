@@ -334,13 +334,18 @@ export function createBatchReader(input: {
     const peer = line.own ? recent.findLast(m => !m.own)?.author : line.author
     const pages = () => twinPages(store, l.scope, peer ?? line.author, clock.now().getTime())
     const snapshot = pages()
+    const attached = () => l.scope.session && !store.knowledgeJournal.isMemoryPaused(l.scope.owner).paused
+      ? store.context.services.twinDirectory?.documents(l.scope.owner, l.scope.session, line.text) ?? [] : []
+    const documents = attached()
     const scopedFacts = buildAutoScopedFacts(store, l.scope, peer ?? line.author, clock.now().getTime(), {
       cards, said: recent.filter(m => m.id !== line.id),
     })
     return {
       peer, claimRevisions: snapshot.claimRevisions, scopedFacts,
-      twin: { aboutYou: snapshot.aboutYou, person: snapshot.person, cards, recent: recent.map(({ at, own, text }) => ({ at, own, text: text.slice(0, 1200) })) },
-      untrusted, current: () => frameCurrent() && isDeepStrictEqual(snapshot, pages()),
+      twin: { aboutYou: snapshot.aboutYou, person: snapshot.person, cards, recent: recent.map(({ at, own, text }) => ({ at, own, text: text.slice(0, 1200) })), ...(documents.length && { documents }) },
+      // A file can hold more than the other person has seen, so the owner looks at a reply that drew on one.
+      untrusted: untrusted || documents.length > 0,
+      current: () => frameCurrent() && isDeepStrictEqual(snapshot, pages()) && isDeepStrictEqual(documents, attached()),
     }
   }
 

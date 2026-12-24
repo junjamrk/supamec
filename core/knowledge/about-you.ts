@@ -6,9 +6,17 @@ import type { DreamPageConsolidation } from './dream-types.ts'
 import { type DualBrainKB, normalizePageSlug } from './dual-brain.ts'
 import { containsSecret } from './ingest/document.ts'
 import { detectL4OrSecretLeak } from './memfs-guards.ts'
-import { getPeopleProjectionWatermark, savePeopleProjectionWatermark } from './memory-controls.ts'
+import { ownerIdentity } from './owner-profile.ts'
 
 export const ABOUT_YOU_SLUG = 'system/about-you'
+/** A learned fact about a person. The claim's qualifier says what it is about, for example "job title". */
+export const PERSON_FACT = 'custom:person.fact'
+/** Something the owner said about a person that must not be mentioned to them. The twin never reads it. */
+export const PERSON_NOTE = 'custom:person.note'
+const EMPTY_PAGE = '_No compiled truth yet._'
+const FACTS_HEADING = '## Current Profile & Working Context'
+/** A night that changes more than 50 pages is reverted, so person pages are spread over several passes. */
+const MAX_PERSON_PAGES = 30
 
 const PUBLIC_PROFILE_SAFE_KEY_RE =
   /^(?:display[_-]?name|name|role|title|timezone|tz|language|locale|working[_-]?hours|response[_-]?style|comm[_-]?style|tone|format|preference|team|organization|department|focus|bio|public[_-])/iu
@@ -29,9 +37,26 @@ function isConsolidatedOrVerifiedActiveClaim(c: KbClaimRecord): boolean {
 }
 
 function formatClaimText(c: KbClaimRecord): string {
-  const val = typeof c.value === 'string' ? c.value.trim() : c.valueJson
-  const qual = c.qualifier ? ` (${c.qualifier})` : ''
-  return `${c.predicate}${qual}: ${val}`
+  return `${claimLabel(c)}: ${claimValue(c)}`
+}
+
+function claimValue(c: KbClaimRecord): string {
+  return typeof c.value === 'string' ? c.value.trim() : c.valueJson
+}
+
+function claimLabel(c: KbClaimRecord): string {
+  if (c.predicate === PERSON_FACT) return c.qualifier
+  if (c.predicate === PERSON_NOTE) return `${c.qualifier} (owner's note, do not mention to them)`
+  return `${c.predicate}${c.qualifier ? ` (${c.qualifier})` : ''}`
+}
+
+/** The directory writes the top of a person page and this section belongs to consolidation. Neither may drop the other's part. */
+export function splitPersonFacts(compiledTruth: string): { summary: string, facts: string } {
+  const sections = compiledTruth.trim().split('\n\n')
+  return {
+    summary: sections.filter(section => !section.startsWith(FACTS_HEADING)).join('\n\n'),
+    facts: sections.find(section => section.startsWith(FACTS_HEADING)) ?? '',
+  }
 }
 
 function personSlugOf(subjectId: string): string | null {
@@ -47,22 +72,9 @@ function personSlugOf(subjectId: string): string | null {
   return null
 }
 
-export interface ConsolidatedFindingInput {
-  subjectId: string
-  predicate: string
-  qualifier?: string
-  value: string
-  occurredAtIso?: string
-  sourceRef: string
-  cardinality?: 'single' | 'multi'
-}
-
 export interface AboutYouConsolidationResult {
   aboutYouWritten: boolean
   personSlugsWritten: string[]
-  promotedClaimIds: string[]
-  supersededClaimIds: string[]
-  commitWatermark?: () => void
 }
 
 function listPublicRawOwnerMemoryRows(
@@ -100,7 +112,7 @@ function listPublicRawOwnerMemoryRows(
 
 /**
  * Zero-confirmation "About You" & Person Page synthesis (`I1`, `I3`):
- * 1. Promotes verified findings into `agent_consolidated` temporal claims, closing `t_valid_to` on superseded conflicting facts.
+ * 1. Reads the dated facts `learnFacts` keeps current (`agent_consolidated`), and what the owner verified.
  * 2. Projects public non-L4 identity, role, timezone, preferences, and speaking style into `work-brain/system/about-you.md`
  *    so cloud-LLM Chief and Twin both receive owner identity (`A3`) while `L4` secrets remain strictly locked in `private-brain`.
  * 3. Synthesizes clean `work-brain/people/<slug>.md` pages for active counterparties without confirmation spam.
@@ -110,39 +122,11 @@ export function consolidateAboutYouAndPeople(params: {
   store: Store
   claims: ClaimsStore
   dualBrain: DualBrainKB
-  findings?: readonly ConsolidatedFindingInput[]
   writePage: (page: DreamPageConsolidation) => void
-  deferWatermarkCommit?: boolean
   nowMs?: number
 }): AboutYouConsolidationResult {
-  const now = params.nowMs ?? Date.now()
-  const nowIso = new Date(now).toISOString()
   if (params.store.knowledgeJournal.isMemoryPaused(params.owner).paused) {
-    return { aboutYouWritten: false, personSlugsWritten: [], promotedClaimIds: [], supersededClaimIds: [] }
-  }
-
-  const promotedClaimIds: string[] = []
-  const supersededClaimIds: string[] = []
-
-  for (const finding of params.findings ?? []) {
-    if (!isShareablePublicLine(finding.value)) continue
-    const rec = params.claims.reconcileClaim({
-      owner: params.owner,
-      brain: 'work',
-      subjectId: finding.subjectId,
-      predicate: finding.predicate,
-      qualifier: finding.qualifier ?? '',
-      value: finding.value,
-      cardinality: finding.cardinality,
-      trustTag: 'agent_consolidated',
-      consolidationScope: 'agent_consolidated',
-      sensitivity: 'normal',
-      occurredAt: finding.occurredAtIso ?? nowIso,
-      recordedAt: nowIso,
-      sourceRef: finding.sourceRef,
-    })
-    if (rec.claim) promotedClaimIds.push(rec.claim.claimId)
-    supersededClaimIds.push(...rec.supersededIds)
+    return { aboutYouWritten: false, personSlugsWritten: [] }
   }
 
   // Gather shareable non-L4 public identity & preferences
@@ -207,123 +191,62 @@ export function consolidateAboutYouAndPeople(params: {
     // optional
   }
 
-  let aboutYouWritten = false
-  if (identityLines.length > 0 || preferenceLines.length > 0 || styleLines.length > 0) {
-    const sections: string[] = []
-    if (identityLines.length > 0) {
-      sections.push(`## Identity & Role\n${[...new Set(identityLines)].slice(0, 20).join('\n')}`)
-    }
-    if (preferenceLines.length > 0) {
-      sections.push(`## Working Preferences & Decisions\n${[...new Set(preferenceLines)].slice(0, 30).join('\n')}`)
-    }
-    if (styleLines.length > 0) {
-      sections.push(`## Communication Style\n${[...new Set(styleLines)].slice(0, 20).join('\n')}`)
-    }
-    const compiledTruth = sections.join('\n\n').trim()
-    if (compiledTruth && isShareablePublicLine(compiledTruth.replace(/\n+/gu, ' '))) {
-      params.writePage({
-        slug: ABOUT_YOU_SLUG,
-        title: 'About You',
-        compiledTruth,
-        trustTag: 'agent_consolidated',
-        sensitivity: 'normal',
-        sourceRef: 'consolidation:about-you',
-        extraFrontmatter: { consolidation_scope: 'agent_consolidated' },
-      })
-      aboutYouWritten = true
-    }
-  }
-
-  // 5. Incremental Person Pages (`work-brain/people/<slug>.md`) from verified + agent_consolidated work claims (`I6` watermarked)
-  const activeWorkClaims = params.claims.queryClaims({
-    owner: params.owner,
-    brain: 'work',
-    status: 'active',
-    maxSensitivity: 'normal',
-    isExternalCaller: true,
-    limit: 1000,
-  })
-  const byPersonSlug = new Map<string, KbClaimRecord[]>()
-  for (const c of activeWorkClaims) {
-    if (!isConsolidatedOrVerifiedActiveClaim(c)) continue
-    const pSlug = personSlugOf(c.subjectId)
-    if (!pSlug) continue
-    let list = byPersonSlug.get(pSlug)
-    if (!list) {
-      list = []
-      byPersonSlug.set(pSlug, list)
-    }
-    list.push(c)
-  }
-
-  const prevWatermark = getPeopleProjectionWatermark(params.store.rawDb, params.owner)
-  let prevDigests: Record<string, string> = {}
-  if (prevWatermark?.snapshotJson) {
-    try {
-      const parsed = JSON.parse(prevWatermark.snapshotJson) as unknown
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        prevDigests = parsed as Record<string, string>
-      }
-    } catch { /* ignore */ }
-  }
-  const nextDigests: Record<string, string> = { ...prevDigests }
-
-  const personSlugsWritten: string[] = []
-  for (const [slug, personClaims] of byPersonSlug.entries()) {
-    const facts: string[] = []
-    for (const c of personClaims) {
-      const line = formatClaimText(c)
-      if (!isShareablePublicLine(line)) continue
-      const provenanceNote = c.provenance?.footnote ? ` ${c.provenance.footnote}` : ''
-      facts.push(`- **${c.predicate}**${c.qualifier ? ` (${c.qualifier})` : ''}: ${typeof c.value === 'string' ? c.value : c.valueJson}${provenanceNote}`)
-    }
-    if (facts.length === 0) continue
-    const rawName = slug.slice('people/'.length).replace(/[-_]+/gu, ' ').trim()
-    const title = rawName ? rawName.replace(/\b\w/gu, ch => ch.toUpperCase()) : slug
-    const compiledTruth = `## Current Profile & Working Context\n${[...new Set(facts)].slice(0, 24).join('\n')}`
-    const pageExists = Boolean(params.dualBrain.readPage('work', slug, 'owner'))
-    if (pageExists && prevDigests[slug] === compiledTruth) {
-      continue
-    }
+  const list = (heading: string, lines: readonly string[], limit: number) =>
+    lines.length ? [`${heading}\n${[...new Set(lines)].slice(0, limit).join('\n')}`] : []
+  const identity = ownerIdentity(params.dualBrain.memfs, params.owner)
+  const compiledTruth = [
+    ...(identity ? [`## In Your Own Words\n${identity}`] : []),
+    ...list('## Identity & Role', identityLines, 20),
+    ...list('## Working Preferences & Decisions', preferenceLines, 30),
+    ...list('## Communication Style', styleLines, 20),
+  ].join('\n\n') || EMPTY_PAGE
+  const page = params.dualBrain.readPage('work', ABOUT_YOU_SLUG, 'owner')
+  const aboutYouWritten = compiledTruth !== (page?.compiledTruth.trim() ?? EMPTY_PAGE)
+    && isShareablePublicLine(compiledTruth.replace(/\n+/gu, ' '))
+  if (aboutYouWritten) {
     params.writePage({
-      slug,
-      title,
+      slug: ABOUT_YOU_SLUG,
+      title: 'About You',
       compiledTruth,
       trustTag: 'agent_consolidated',
       sensitivity: 'normal',
-      sourceRef: `consolidation:${slug}`,
-      wikilinks: [ABOUT_YOU_SLUG],
+      sourceRef: 'consolidation:about-you',
       extraFrontmatter: { consolidation_scope: 'agent_consolidated' },
     })
-    nextDigests[slug] = compiledTruth
-    personSlugsWritten.push(slug)
   }
 
-  let commitWatermark: (() => void) | undefined
-  if (personSlugsWritten.length > 0) {
-    const maxEventRow = params.store.rawDb.prepare('SELECT COALESCE(MAX(rowid), 0) AS id FROM events').get() as { id?: number } | undefined
-    const snapshotJson = JSON.stringify(nextDigests)
-    const lastEventRowid = Number(maxEventRow?.id ?? prevWatermark?.lastEventRowid ?? 0)
-    commitWatermark = () => {
-      savePeopleProjectionWatermark(params.store.rawDb, params.owner, {
-        lastEventRowid,
-        lastOutboundUpdatedAt: now,
-        snapshotJson,
-        nowMs: now,
-      })
-    }
-    if (!params.deferWatermarkCommit) {
-      commitWatermark()
-    }
-  }
+  return { aboutYouWritten, personSlugsWritten: writePersonPages(params) }
+}
 
-  return {
-    aboutYouWritten,
-    personSlugsWritten,
-    promotedClaimIds,
-    supersededClaimIds,
-    ...(commitWatermark ? { commitWatermark } : {}),
+/** Rewrites the facts section of each person page whose facts changed, and removes it when none are left. */
+function writePersonPages(params: Pick<Parameters<typeof consolidateAboutYouAndPeople>[0], 'owner' | 'claims' | 'dualBrain' | 'writePage'>): string[] {
+  const { owner, claims, dualBrain } = params
+  const subjects = claims.personSubjects(owner)
+  const written: string[] = []
+  for (const [slug, ids] of Map.groupBy(subjects, personSlugOf)) {
+    if (written.length >= MAX_PERSON_PAGES) break
+    if (!slug) continue
+    const facts = claims.queryClaims({
+      owner, brain: 'work', subjectIds: ids, status: 'active', maxSensitivity: 'normal', isExternalCaller: true, limit: 24,
+    }).filter(claim => isConsolidatedOrVerifiedActiveClaim(claim) && isShareablePublicLine(formatClaimText(claim)))
+      .map(claim => `- **${claimLabel(claim)}**: ${claimValue(claim)}${claim.provenance?.footnote ? ` ${claim.provenance.footnote}` : ''}`)
+    const page = dualBrain.readPage('work', slug, 'owner')
+    const existing = page ? splitPersonFacts(page.compiledTruth) : { summary: '', facts: '' }
+    const next = facts.length ? `${FACTS_HEADING}\n${[...new Set(facts)].join('\n')}` : ''
+    if (existing.facts === next) continue
+    const name = slug.slice('people/'.length).replace(/[-_]+/gu, ' ').trim()
+    params.writePage({
+      slug,
+      title: page?.title ?? name.replace(/\b\w/gu, letter => letter.toUpperCase()),
+      compiledTruth: [existing.summary, next].filter(Boolean).join('\n\n'),
+      trustTag: page?.trustTag ?? 'agent_consolidated',
+      sensitivity: 'normal',
+      sourceRef: page?.sourceRef ?? `consolidation:${slug}`,
+      extraFrontmatter: { consolidation_scope: 'agent_consolidated' },
+    })
+    written.push(slug)
   }
+  return written
 }
 
 /**
@@ -335,13 +258,11 @@ export async function syncShareableAboutYouToWorkBrain(params: {
   store: Store
   claims: ClaimsStore
   dualBrain: DualBrainKB
-  findings?: readonly ConsolidatedFindingInput[]
   nowMs?: number
 }): Promise<AboutYouConsolidationResult> {
   const pendingPages: DreamPageConsolidation[] = []
   const res = consolidateAboutYouAndPeople({
     ...params,
-    deferWatermarkCommit: true,
     writePage: p => pendingPages.push(p),
   })
   for (const page of pendingPages) {
@@ -365,7 +286,6 @@ export async function syncShareableAboutYouToWorkBrain(params: {
     })
   }
   await params.dualBrain.flushBrainWrites('work')
-  res.commitWatermark?.()
   return res
 }
 
@@ -381,7 +301,7 @@ export function readShareableAboutYouMarkdown(params: {
   if (params.store?.knowledgeJournal.isMemoryPaused(params.owner).paused) return ''
   if (params.dualBrain) {
     const page = params.dualBrain.readPage('work', ABOUT_YOU_SLUG, 'external')
-    if (page?.compiledTruth && page.compiledTruth !== '_No compiled truth yet._') {
+    if (page?.compiledTruth && page.compiledTruth !== EMPTY_PAGE) {
       return page.compiledTruth.trim()
     }
   }
@@ -431,7 +351,7 @@ export function readCounterpartyMarkdown(params: {
   const parts: string[] = []
   if (params.dualBrain && candidateSlug) {
     const page = params.dualBrain.readPage('work', candidateSlug, 'external')
-    if (page?.compiledTruth && page.compiledTruth !== '_No compiled truth yet._') {
+    if (page?.compiledTruth && page.compiledTruth !== EMPTY_PAGE) {
       parts.push(`### ${page.title}\n${page.compiledTruth.trim()}`)
     }
   }

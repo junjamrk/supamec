@@ -51,33 +51,27 @@ await demo(async({api,incoming,configure,work,db,receipts,command})=>{
   const [first,second,third]=result.tasks
   const item=(run,pair)=>run.tasks.find(t=>t.taskId===pair.taskId)
   const session=(run,pair)=>run.sessions.find(s=>s.sessionId===pair.sessionId)
-  const current=await until(async()=>{const run=await get();return run.board_messages.some(m=>m.body.includes('Fixture completed'))&&run},'前两项的真实 ACP 作业')
-  console.log('前两项与待启动项',current.tasks.map(t=>[t.title,t.status,t.dependsOn,t.claimedBySessionId]),current.board_messages.map(m=>m.body).slice(-4))
-  assert.equal(current.tasks.length,3)
-  assert.equal(current.sessions.length,3)
-  const events=async()=>(await api(path+'/events?format=json')).events
-  const launched=log=>log.filter(e=>e.kind==='runtime.launched').map(e=>e.sessionId)
-  assert.deepEqual(launched(await events()),[first.sessionId,second.sessionId])
-  for(const t of [first,second]){
-    assert.equal(item(current,t).claimedBySessionId,t.sessionId)
-    assert.deepEqual(item(current,t).dependsOn,[])
-  }
-  assert(current.sessions.every(s=>s.desiredPermission==='read_only'))
-  assert.equal(session(current,third).state,'waiting')
-  assert(!item(current,third).claimedBySessionId)
-  assert.deepEqual(item(current,third).dependsOn,[second.taskId])
-  assert(!session(current,third).hasLiveExec)
-  assert(current.board_messages.every(m=>!m.body.includes('核对路线中的地名')))
-  await api('harness/tasks/'+second.taskId,'PATCH',{status:'done',resultSummary:'路线清单已列好',expectedVersion:item(current,second).version})
+  // 先后线和等待线在派出时都排定顺序：前一项办完，后一项才启动。只有拟回复时才单看等待线。
   const after=await until(async()=>{
     const run=await get()
-    return item(run,third)?.claimedBySessionId===third.sessionId&&run.board_messages.some(m=>m.body.includes('核对路线中的地名'))&&run
-  },'等待依赖完成后第三项真实启动')
-  console.log('完成后的任务',after.tasks.map(t=>[t.title,t.status]),'结果',after.board_messages.map(m=>m.body).slice(-4))
-  const log=await events()
+    return result.tasks.every(t=>item(run,t)?.status==='done')&&run
+  },'三项依次完成的真实 ACP 作业')
+  console.log('完成后的任务',after.tasks.map(t=>[t.title,t.status,t.dependsOn]),after.board_messages.map(m=>m.body).slice(-4))
+  assert.equal(after.tasks.length,3)
+  assert.equal(after.sessions.length,3)
+  assert(after.sessions.every(s=>s.desiredPermission==='read_only'))
+  assert.deepEqual(item(after,first).dependsOn,[])
+  assert.deepEqual(item(after,second).dependsOn,[first.taskId],'先后线')
+  assert.deepEqual(item(after,third).dependsOn,[second.taskId],'等待线')
+  for(const t of result.tasks)assert.equal(session(after,t)?.sessionId,item(after,t).claimedBySessionId)
+  const log=(await api(path+'/events?format=json')).events
   console.log('实际启动和释放',log.filter(e=>e.kind==='runtime.launched'||e.kind.startsWith('task.')).map(e=>[e.seq,e.kind,e.sessionId]))
-  assert.deepEqual(launched(log),[first.sessionId,second.sessionId,third.sessionId])
-  assert(log.find(e=>e.kind==='task.unlocked').seq<log.find(e=>e.kind==='runtime.launched'&&e.sessionId===third.sessionId).seq)
+  assert.deepEqual(log.filter(e=>e.kind==='runtime.launched').map(e=>e.sessionId),result.tasks.map(t=>t.sessionId))
+  for(const [earlier,later] of [[first,second],[second,third]]){
+    const finished=log.find(e=>e.kind==='runtime.completed'&&e.sessionId===earlier.sessionId)
+    const started=log.find(e=>e.kind==='runtime.launched'&&e.sessionId===later.sessionId)
+    assert(finished.seq<started.seq,'前一项完成后才启动后一项')
+  }
   assert.equal((await board()).cards.find(t=>t.id===c.id).readiness,'waiting','助手作业不替业务签收')
   assert.equal(after.board_messages.filter(m=>m.body.includes('Fixture completed')&&m.body.includes('核对路线中的地名')).length,1)
   await launch({...body,cards:[b.id,c.id,a.id]},409)

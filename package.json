@@ -14,6 +14,7 @@
     "core:personal-fixture": "node core/tools/personal-fixture.ts",
     "core:start": "node core/main.ts",
     "core:init": "node core/tools/init.ts",
+    "memory:benchmark": "node core/tools/eval/memory-benchmark.ts",
     "core:eval": "node core/tools/eval/funnel-eval.ts",
     "core:test": "node --test 'core/test/**/*.test.ts'",
     "app:swift-build": "cd clients/supamec-mac && . ./scripts/select-sdk.sh && swift build",

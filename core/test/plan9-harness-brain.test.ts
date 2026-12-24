@@ -35,16 +35,16 @@ import { nightlyScope } from '../knowledge/nightly-scope.ts'
 import { PreferenceView } from '../knowledge/preferences/view.ts'
 import { scopePrefix } from '../knowledge/scope.ts'
 import { formatSessionAttachedDocumentsPrompt, indexDocument, listDocuments } from '../knowledge/scoped-documents.ts'
-import { learningCodingHooks } from '../learning/coding-hooks.ts'
 import { ReplayCoordinator, runRecordedSkillEpisode, type SkillPublisher } from '../learning/replay-coordinator.ts'
 import { LearningService } from '../learning/service.ts'
 import { dispatchTasks } from '../perception/clues/task-dispatch.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
+import { seedFacts } from './seed-facts.ts'
+import { runRetrievalRegression } from './retrieval-regression-suite.ts'
 import { SkillLoader } from '../skills/loader.ts'
 import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain-memory-controls.ts'
 import { Store } from '../storage/store.ts'
 import { fingerprint, TaskLines } from '../storage/task-lines.ts'
-import { runMemoryBenchmarkComparison } from '../tools/eval/memory-bench.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 
 const OWNER = 'owner'
@@ -344,7 +344,7 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(attempts, 1)
       assert.equal(store.harness.getSession(w2.sessionId)!.state, 'blocked')
 
-      // 3. `#7`: Synthetic `heartbeat:*` does NOT reset `lastProgressAt` AND stalled session terminates live child & frees `hasLiveExec`!
+      // 3. `#7`: Synthetic `heartbeat:*` does NOT reset `lastProgressAt` and a session with no process frees `hasLiveExec`; a live silent process keeps running.
       const dummyChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' })
       dummyChild.unref()
       const liveBuild = store.harness.createSession({
@@ -366,9 +366,12 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(store.harness.getSession(deadOrphan.sessionId)!.state, 'blocked', 'heartbeat:* must not mask stalled session')
       assert.equal(store.harness.getSession(deadOrphan.sessionId)!.hasLiveExec, false, 'Stalled session must clear hasLiveExec slot')
       await clock.advanceBy(200_000)
-      engine.detectStalls(started.run.runId)
-      assert.equal(store.harness.getSession(liveBuild.sessionId)!.state, 'blocked')
-      try { dummyChild.kill('SIGKILL') } catch { /* already terminated by detectStalls */ }
+      assert.deepEqual(engine.detectStalls(started.run.runId).quietSessions.map(s => s.sessionId), [liveBuild.sessionId])
+      assert.equal(engine.detectStalls(started.run.runId).quietSessions.length, 0, 'one silence is reported once')
+      assert.equal(store.harness.getSession(liveBuild.sessionId)!.state, 'running')
+      assert.equal(dummyChild.exitCode ?? dummyChild.signalCode, null, 'a live silent build must not be killed')
+      dummyChild.kill('SIGKILL')
+      store.harness.updateSession(liveBuild.sessionId, { state: 'stopped', hasLiveExec: false, pid: null }, clock.now().getTime())
 
       writeFileSync(join(repoDir, 'inherit-verified.txt'), 'ok\n', 'utf8')
       const inheritReview = await reviewChildWork((engine as unknown as { core: import('../harness/types.ts').HarnessCoreState }).core, started.run.runId, [deadOrphan.sessionId])
@@ -483,7 +486,7 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
     }
   })
 
-  it('G8 + I8: Strictly disjoint train/holdout trajectory distillation promoted via production runRecordedSkillEpisode & rollback', async () => {
+  it('G8 + I8: publishes a repeated host-checked workflow, never a draft without host checks, and rolls back', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'plan9-g8-replay-'))
     const store = new Store(':memory:')
     let nowMs = Date.parse('2026-12-24T01:30:00Z')
@@ -510,22 +513,19 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
         },
       }
       const learning = new LearningService({ db: store.rawDb, nowMs: () => nowMs })
-      const hooks = learningCodingHooks(learning, { claims: memRouter.claims })
-
-      // Record 7 distinct `(runId, sessionId)` verified episodes -> 1 training run + 6 strictly disjoint held-out episodes!
-      for (let i = 1; i <= 7; i += 1) {
-        const ctx = { owner: OWNER, runId: `run_ep_${i}`, sessionId: `sess_ep_${i}` }
-        const ev = [
-          { kind: 'diff' as const, subject: `harness:${ctx.runId}/${ctx.sessionId}`, observedAt: nowMs + i * 100, source: `diff:${i}`, diffIdentity: `d_${i}`, files: [`src/mod_${i}.ts`] },
-          { kind: 'test_run' as const, subject: `harness:${ctx.runId}/${ctx.sessionId}`, observedAt: nowMs + i * 100, source: `test:${i}`, command: 'npm test', exitCode: 0, rerunByHost: true as const },
-        ]
-        hooks.onTurnEvidence?.(ctx, ev)
-        if (i === 1) hooks.onTurnEvidence?.(ctx, ev)
-      }
+      const recordRun = (claims: typeof memRouter.claims, i: number, checked: boolean) => claims.recordLearningSignal({
+        owner: OWNER, kind: 'harness_trajectory', brain: 'work', sensitivity: 'normal', scopeKey: 'coding:coder',
+        payload: {
+          runId: `run_ep_${i}`, sessionId: `sess_ep_${i}`, goal: 'Raise a limit', verdict: 'verified', steps: ['read', 'edit'], toolsUsed: [],
+          ...(checked ? { verifierReceipt: { passed: true, command: 'npm test', exitCode: 0 } } : {}),
+        },
+      })
+      for (let i = 1; i <= 7; i += 1) recordRun(memRouter.claims, i, true)
+      recordRun(memRouter.claims, 1, true)
 
       memRouter.claims.recordLearningSignal({
         owner: OWNER, kind: 'harness_trajectory', brain: 'private', sensitivity: 'l4', scopeKey: 'coding:coder',
-        payload: { runId: 'run_l4_priv', sessionId: 'sess_l4_priv', goal: 'L4_PRIVATE_TRAJECTORY_MARKER_99', taskCategory: 'code_change', verified: true, verdict: 'verified', outcome: 'success', steps: ['Apply scoped changes inside isolated worktree', 'Verify host test command `npm test` exits 0'], stepCount: 2 },
+        payload: { runId: 'run_l4_priv', sessionId: 'sess_l4_priv', goal: 'L4_PRIVATE_TRAJECTORY_MARKER_99', taskCategory: 'code_change', verified: true, verdict: 'verified', outcome: 'success', steps: ['read', 'edit'], stepCount: 2 },
       })
       const seenComposePrompts: string[] = []
       const drafts = buildDistilledSkillCandidates({ claims: memRouter.claims, owner: OWNER, brain: 'work', db: store.rawDb, nowMs })
@@ -544,24 +544,17 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(holdoutKeys.length, 6)
       assert.equal(holdoutKeys.some(k => trainSet.has(k)), false, 'Held-out replay episodes must have ZERO overlap with training runs')
 
-      // Fail-closed without runner on isolated store
-      const noRunnerDb = new Store(':memory:')
-      const noRunnerClaims = new MemoryRouter({ store: noRunnerDb, dualBrain, nowMs: () => nowMs }).claims
-      const noRunnerHooks = learningCodingHooks(new LearningService({ db: noRunnerDb.rawDb, nowMs: () => nowMs }), { claims: noRunnerClaims })
-      for (let i = 1; i <= 7; i += 1) {
-        noRunnerHooks.onTurnEvidence?.({ owner: OWNER, runId: `nr_${i}`, sessionId: `ns_${i}` }, [
-          { kind: 'diff' as const, subject: `harness:nr_${i}/ns_${i}`, observedAt: nowMs + i, source: `d:${i}`, diffIdentity: `d_${i}`, files: [`src/m_${i}.ts`] },
-          { kind: 'test_run' as const, subject: `harness:nr_${i}/ns_${i}`, observedAt: nowMs + i, source: `t:${i}`, command: 'npm test', exitCode: 0, rerunByHost: true as const },
-        ])
-      }
+      // An agent's word, or a verifier agent's, is not a host check.
+      const uncheckedDb = new Store(':memory:')
+      const uncheckedClaims = new MemoryRouter({ store: uncheckedDb, dualBrain, nowMs: () => nowMs }).claims
+      for (let i = 1; i <= 7; i += 1) recordRun(uncheckedClaims, i, false)
       assert.equal((await new ReplayCoordinator({
-        db: noRunnerDb.rawDb, owner: OWNER, learning: new LearningService({ db: noRunnerDb.rawDb, nowMs: () => nowMs }),
-        evolution: new EvolutionService({ db: noRunnerDb.rawDb, owner: OWNER, claimsStore: noRunnerClaims, skillLoader, nowMs: () => nowMs }),
+        db: uncheckedDb.rawDb, owner: OWNER, learning: new LearningService({ db: uncheckedDb.rawDb, nowMs: () => nowMs }),
+        evolution: new EvolutionService({ db: uncheckedDb.rawDb, owner: OWNER, claimsStore: uncheckedClaims, skillLoader, nowMs: () => nowMs }),
         skillPublisher: publisher, nowMs: () => nowMs,
       }).run()).promoted, 0)
-      noRunnerDb.close()
+      uncheckedDb.close()
 
-      // Production `runRecordedSkillEpisode` evaluates held-out trajectories out of the box!
       const evoLive = new EvolutionService({ db: store.rawDb, owner: OWNER, claimsStore: memRouter.claims, skillLoader, skillEpisodeRunner: runRecordedSkillEpisode, nowMs: () => nowMs })
       const coordLive = new ReplayCoordinator({ db: store.rawDb, owner: OWNER, learning, evolution: evoLive, skillPublisher: publisher, nowMs: () => nowMs })
       const promotedReport = await coordLive.run()
@@ -612,23 +605,17 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       const contestedClaim = memRouter.claims.reconcileClaim({ owner: OWNER, brain: 'work', subjectId: 'owner', predicate: 'preference', qualifier: 'contested_editor', value: 'Emacs Only', trustTag: 'agent_consolidated', sensitivity: 'normal', sourceRef: 'conv:0' }).claim!
       memRouter.claims.updateClaim(OWNER, contestedClaim.claimId, { status: 'contested' })
 
-      await syncShareableAboutYouToWorkBrain({
-        owner: OWNER, store, claims: memRouter.claims, dualBrain,
-        findings: [
+      seedFacts(memRouter.claims, OWNER, nowMs, [
           { subjectId: 'owner', predicate: 'role', value: 'Principal Systems Architect', occurredAtIso: '2026-12-01T00:00:00Z', sourceRef: 'conv:role' },
           { subjectId: 'people/alex-rivera', predicate: 'current_role', value: 'Backend Lead', occurredAtIso: '2026-11-01T00:00:00Z', sourceRef: 'conv:1' },
-        ],
-        nowMs,
-      })
+        ])
+      await syncShareableAboutYouToWorkBrain({ owner: OWNER, store, claims: memRouter.claims, dualBrain, nowMs })
       assert.equal(memRouter.claims.getClaim(OWNER, ownerVerifiedRole.claimId)?.trustTag, 'owner_verified')
 
       nowMs += 60_000
-      const secondSync = await syncShareableAboutYouToWorkBrain({
-        owner: OWNER, store, claims: memRouter.claims, dualBrain,
-        findings: [{ subjectId: 'people/alex-rivera', predicate: 'current_role', value: 'VP of Infrastructure', occurredAtIso: '2026-12-20T00:00:00Z', sourceRef: 'conv:2' }],
-        nowMs,
-      })
-      assert.equal(secondSync.supersededClaimIds.length, 1)
+      const updated = seedFacts(memRouter.claims, OWNER, nowMs, [{ subjectId: 'people/alex-rivera', predicate: 'current_role', value: 'VP of Infrastructure', occurredAtIso: '2026-12-20T00:00:00Z', sourceRef: 'conv:2' }])
+      await syncShareableAboutYouToWorkBrain({ owner: OWNER, store, claims: memRouter.claims, dualBrain, nowMs })
+      assert.equal(updated[0]!.supersededIds.length, 1)
 
       assert.equal(dualBrain.readPage('work', 'system/about-you', 'external')?.trustTag, 'agent_consolidated')
       const aboutMd = readShareableAboutYouMarkdown({ owner: OWNER, store, dualBrain })
@@ -761,7 +748,7 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal((await memRouter.retrieve({ owner: OWNER, query: 'Alex Rivera', caller: 'owner', maxSensitivity: 'l4' })).sections.length, 0)
       await callApi(apiDeps, 'POST', '/api/memory/pause', { paused: false })
 
-      // 6. I6 Warm-boot skip-reindex + I7 Dual-mode Memory Benchmark comparison & positive macOS NLEmbedding semantic uplift
+      // 6. I6 Warm-boot skip-reindex + retrieval regression suite on invented pages
       let warmReindexes = 0
       const warmKb = new DualBrainKB({ baseDir: join(tmp, 'brains'), store, nowMs: () => nowMs })
       const origReindex = warmKb.reindexBrain.bind(warmKb)
@@ -770,13 +757,9 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(warmReindexes, 0)
       warmKb.close()
 
-      const comparison = await runMemoryBenchmarkComparison()
-      assert.equal(comparison.meetsReleaseBar, true)
-      assert.equal(comparison.embeddingFree.abstentionAccuracy, 1)
-      assert.equal(comparison.macOsNlEmbedding.abstentionAccuracy, 1)
-      if (process.platform === 'darwin') {
-        assert.ok(comparison.delta.recallAt5 > 0, `Expected positive macOS NLEmbedding recall@5 uplift, got ${JSON.stringify(comparison.delta)}`)
-      }
+      const retrieval = await runRetrievalRegression()
+      assert.equal(retrieval.passes, true)
+      assert.equal(retrieval.abstentionAccuracy, 1)
     } finally {
       dualBrain.close()
       store.close()

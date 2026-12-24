@@ -4,6 +4,9 @@ import { isChiefSpec } from './chief-spec.ts'
 import type { HarnessEngine } from './engine.ts'
 import type { HarnessStore } from './store.ts'
 
+/** Reading a playbook changes nothing, so a skill's own tool limits never cover it. Running a skill's scripts still needs a ticked skill. */
+export const SKILL_READING_TOOLS: readonly string[] = Object.freeze(['read_skill', 'read_skill_reference'])
+
 // executionSpec rejects a stale grant. The current workspace can narrow the skill set further.
 export function grantedSkills(
   store: HarnessStore, loader: SkillLoader, sessionId: string | undefined, owner: string,

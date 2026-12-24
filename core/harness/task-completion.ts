@@ -5,12 +5,11 @@ import type { MailboxRunnerBridge, MailboxRouter } from './mailbox.ts'
 import {
   enqueueSessionForConcurrency,
   handleQueuedLaunchFailure,
-  isHarnessRunPaused,
   isSessionQueued,
-  takeDeferredTaskLaunch,
   tryAcquireConcurrencySlot,
-} from './run-cockpit.ts'
-import { emitLearningSignal } from './runner/shared.ts'
+} from './launch-queue.ts'
+import { isHarnessRunPaused } from './run-controls.ts'
+import { emitTrajectoryLearningSignal } from './runner/shared.ts'
 import { extractCanonicalRuntimeId, isExternalCliRuntime, type HarnessSession, type SharedTask } from './schema.ts'
 import type { SessionSpawner } from './spawner.ts'
 import { isTaskDependencySatisfied } from './store/sessions-and-tasks.ts'
@@ -71,7 +70,8 @@ function collectObservedSessionTools(core: HarnessCoreState, runId: string, sess
 
 /**
  * `G1` Single Scheduler Task Completion & `HOST_FACTS` Gate:
- * - Requires affirmative `HOST_FACTS` verification (`verdict === 'verified'`) for writable/mutating tasks!
+ * - A writable task needs a change the host observed. A failing check blocks it. A passing check makes it verified.
+ *   Without a usable check it completes as done and says it was not verified, so dependents still start.
  * - Revalidates session/run state & attempt timestamp after async `reviewChildWork` so stopped/interrupted sessions are never overwritten!
  * - Commits `updateTask` + all dispatch `markSettled` rows atomically inside `runInTransaction`, checking `upd.updated`!
  */
@@ -184,10 +184,10 @@ export async function settleClaimedSessionTasksOnSuccess(params: {
       || hostReview.evidence.length > 0
     )
 
-  if (hostReview.verdict === 'failed' || (requiresAffirmativeHostFacts && hostReview.verdict !== 'verified')) {
+  if (hostReview.verdict === 'failed' || (requiresAffirmativeHostFacts && hostReview.verdict !== 'verified' && hostReview.verdict !== 'tentative')) {
     const failNote = hostReview.verdict === 'failed'
       ? 'HOST_FACTS verification failed: host test run exited non-zero'
-      : 'HOST_FACTS verification missing: affirmative machine evidence required before completing writable task'
+      : 'HOST_FACTS verification missing: the host observed no change from this writable task'
     core.store.runInTransaction(() => {
       const checkSess = core.store.getSession(sessionId)
       if (!checkSess || checkSess.state === 'stopped') return
@@ -210,32 +210,27 @@ export async function settleClaimedSessionTasksOnSuccess(params: {
     return
   }
 
+  const unverifiedNote = hostReview.verdict !== 'tentative' ? ''
+    : hostReview.unusableCheck ? `未核对：仓库自带的检查说明不了这次改动（${hostReview.unusableCheck}）`
+      : '未核对：这个仓库没有可运行的检查，只确认了改动存在'
+  if (unverifiedNote) {
+    core.emitAndRecordEvent({
+      runId: session.runId, sessionId, kind: 'task.completed_unverified',
+      payload: { taskIds: claimedTasks.map(t => t.taskId), refs: hostReview.refs, reason: hostReview.unusableCheck ?? 'no_check' },
+      nowMs: now,
+    })
+  }
   const observedToolsUsed = collectObservedSessionTools(core, session.runId, sessionId)
-  if (hostReview.verdict === 'verified') {
-    const spec = core.store.executionSpec(latestSession)
-    if (spec?.memoryScope !== 'none') {
-      emitLearningSignal(core, {
-        kind: 'harness_trajectory',
-        owner: latestRun.owner,
-        brain: 'work',
-        scopeKey: `dag:${latestSession.role}`,
-        payload: {
-          runId: session.runId,
-          sessionId,
-          role: latestSession.role,
-          goal: claimedTasks[0]!.title.slice(0, 240),
-          summary: summaryText.slice(0, 360),
-          steps: [
-            `Claim and execute DAG task "${claimedTasks[0]!.title}"`,
-            `Pass HOST_FACTS machine verification (${hostReview.refs.slice(0, 3).join(', ')})`,
-          ],
-          toolsUsed: observedToolsUsed,
-          outcome: 'success',
-          completed: true,
-          verdict: 'verified',
-        },
-      })
-    }
+  // An external agent's turn already recorded its own workflow with this evidence.
+  const check = hostReview.evidence.find(item => item.kind === 'test_run' && item.exitCode === 0)
+  if (hostReview.verdict === 'verified' && check?.kind === 'test_run' && !isExternalCliRuntime(latestSession.runtimeId)) {
+    const task = claimedTasks[0]!
+    emitTrajectoryLearningSignal(core, {
+      session: latestSession, run: latestRun, spec: core.store.executionSpec(latestSession),
+      goal: [task.title, task.description].filter(Boolean).join('\n'), summaryText, steps: observedToolsUsed, toolsUsed: observedToolsUsed,
+      stepCount: observedToolsUsed.length, failedByTool: new Map(), failedCallsAndFixes: [], outcome: 'success', verdict: 'verified',
+      hostCheck: { command: check.command, exitCode: check.exitCode },
+    })
   }
 
   core.store.runInTransaction(() => {
@@ -247,7 +242,8 @@ export async function settleClaimedSessionTasksOnSuccess(params: {
     for (const task of claimedTasks) {
       const latest = core.store.getTask(task.taskId)
       if (!latest || latest.status !== 'claimed' || latest.claimedBySessionId !== sessionId) continue
-      const cleanSummary = (summaryText || latestSession.summary || `Completed ${latest.title}`).trim().slice(0, 1_200)
+      const ownSummary = (summaryText || latestSession.summary || `Completed ${latest.title}`).trim().slice(0, 1_200)
+      const cleanSummary = unverifiedNote ? `[${unverifiedNote}]\n${ownSummary}` : ownSummary
       if (latest.requiresVerification) {
         dagScheduler.updateTask({
           runId: session.runId,
@@ -336,7 +332,7 @@ export function wakeUnlockedDagTasks(params: {
         runId, taskId: unlocked.taskId, sessionId: target.sessionId, expectedVersion: unlocked.version,
       })
       if (claimed.claimed) {
-        const deferred = takeDeferredTaskLaunch(core, target.sessionId)
+        const deferred = core.launchQueue.takeDeferred(target.sessionId)
         const basePrompt = buildTaskPrompt(unlocked)
         const launchReq = deferred
           ? { ...deferred, prompt: deferred.prompt ? `${deferred.prompt}\n\n${basePrompt}` : basePrompt, assignedTaskId: unlocked.taskId }

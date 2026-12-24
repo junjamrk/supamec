@@ -722,38 +722,3 @@ export function editClaimControl(params: {
     trustTag: 'owner_verified',
   })
 }
-
-export function getPeopleProjectionWatermark(db: DatabaseSync, owner: string): {
-  lastEventRowid: number
-  lastOutboundUpdatedAt: number
-  snapshotJson: string
-} | null {
-  ensureBrainMemoryControlsSchema(db)
-  const row = db.prepare(`
-    SELECT last_event_rowid, last_outbound_updated_at, snapshot_json
-    FROM people_projection_watermarks WHERE owner = ?
-  `).get(owner) as { last_event_rowid?: number; last_outbound_updated_at?: number; snapshot_json?: string } | undefined
-  if (!row) return null
-  return {
-    lastEventRowid: Number(row.last_event_rowid ?? 0),
-    lastOutboundUpdatedAt: Number(row.last_outbound_updated_at ?? 0),
-    snapshotJson: String(row.snapshot_json ?? '{}'),
-  }
-}
-
-export function savePeopleProjectionWatermark(
-  db: DatabaseSync,
-  owner: string,
-  watermark: { lastEventRowid: number; lastOutboundUpdatedAt: number; snapshotJson: string; nowMs?: number },
-): void {
-  ensureBrainMemoryControlsSchema(db)
-  db.prepare(`
-    INSERT INTO people_projection_watermarks(owner, last_event_rowid, last_outbound_updated_at, snapshot_json, updated_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(owner) DO UPDATE SET
-      last_event_rowid = excluded.last_event_rowid,
-      last_outbound_updated_at = excluded.last_outbound_updated_at,
-      snapshot_json = excluded.snapshot_json,
-      updated_at = excluded.updated_at
-  `).run(owner, watermark.lastEventRowid, watermark.lastOutboundUpdatedAt, watermark.snapshotJson, watermark.nowMs ?? Date.now())
-}

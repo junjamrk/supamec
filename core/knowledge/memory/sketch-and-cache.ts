@@ -575,8 +575,6 @@ export class ParsedPageCache {
   }
 }
 
-export { createMacOsNlEmbeddingReranker, createNoopNlEmbeddingReranker } from './nl-embedding-helper.ts'
-
 export function readTotalChanges(db: DatabaseSync | undefined): number {
   if (!db) return -1
   try { return Number((db.prepare('SELECT total_changes() AS c').get() as { c?: number } | undefined)?.c ?? 0) } catch { return -1 }

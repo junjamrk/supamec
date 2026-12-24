@@ -1,13 +1,12 @@
 import { cancelMcpApprovals } from './acp-permissions.ts'
 import {
   cancelQueuedSessionLaunch,
-  detectSmartSessionStalls,
   enqueueSessionForConcurrency,
-  isHarnessRunPaused,
   isSessionQueued,
-  saveRunControlPatch,
   tryAcquireConcurrencySlot,
-} from '../run-cockpit.ts'
+} from '../launch-queue.ts'
+import { isHarnessRunPaused, saveRunControlPatch } from '../run-controls.ts'
+import { detectSessionStalls } from '../stall-detection.ts'
 import { shouldAutoRetryAssistantTurn } from '../task-completion.ts'
 import { tighterLimit } from '../turn-limits.ts'
 import { grantedSkills } from '../skill-access.ts'
@@ -708,9 +707,7 @@ export class SessionRunner {
     if (this.core.freezeRunOutboundIntents) await this.core.freezeRunOutboundIntents(runId, run.owner, reason)
     if (this.core.cancelRunHelpers) await this.core.cancelRunHelpers(runId, reason)
 
-    for (let i = this.core.queuedLaunches.length - 1; i >= 0; i -= 1) {
-      if (this.core.queuedLaunches[i]!.runId === runId) this.core.queuedLaunches.splice(i, 1)
-    }
+    for (const queued of this.core.launchQueue.queued(runId)) this.core.launchQueue.remove(queued.sessionId)
     saveRunControlPatch(this.core, run, { paused: false, pauseReason: '' })
     const sessions = this.core.store.listSessions({ runId })
     const stoppedSessions: HarnessSession[] = []
@@ -760,23 +757,10 @@ export class SessionRunner {
     runId: string,
     opts: { stallThresholdMs?: number; maxNoProgressPolls?: number } = {},
   ): StallDetectionReport {
-    return detectSmartSessionStalls({
+    return detectSessionStalls({
       core: this.core,
       mailbox: this.mailbox,
       revokeEgressTokens: (f) => this.revokeEgressTokens(f),
-      abortStalledSession: (s, reason) => {
-        this.interruptedExternalSessions.add(s.sessionId)
-        this.abortSessionTurnSignal(s.sessionId, reason)
-        const loop = this.core.loops.get(s.sessionId)
-        loop?.clearPendingSteer()
-        loop?.abort()
-        const adapter = this.core.resolveRuntimeAdapter(s.runtimeId)
-        const handle = this.core.runtimeHandles.get(s.sessionId)
-        if (adapter && handle) void adapter.abort(handle, reason).catch(() => {})
-        const safePid = s.pid && s.pid !== process.pid ? s.pid : undefined
-        const safePgid = s.pgid && s.pgid !== process.pid ? s.pgid : undefined
-        if (safePid || safePgid) void this.core.terminateProcess(safePid, safePgid).catch(() => {})
-      },
       runId,
       opts,
     })
