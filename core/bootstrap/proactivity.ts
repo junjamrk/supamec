@@ -1,7 +1,7 @@
 import { wireAmbientReading } from './ambient-reading.ts'
 import { streamSessionId } from '../sessions/memory.ts'
 import { isScopedPage } from '../knowledge/scope.ts'
-import { announceCard } from './card-announcements.ts'
+import { announceCard, triageUnknownCards } from './card-announcements.ts'
 import { notifyReadOnlyRequest } from './session-alerts.ts'
 import { stageReadingDraft } from '../reading/draft.ts'
 import { handleInbound } from '../sessions/inbound.ts'
@@ -635,6 +635,10 @@ export function wireProactivitySubsystems(params: {
 
     const cardOutcome = frame.cardOutcome
     if (config && cardOutcome?.candidates.length) {
+      const cardTitle = row.content?.blocks.find(block => block.type === 'card')?.title ?? ''
+      void triageUnknownCards(store, cardOutcome.candidates, cardTitle, scope?.sensitivity ?? config.chief?.streamSensitivity?.(row.stream) ?? 'unknown',
+        () => options.clock.now().getTime())
+        .then(changed => { if (changed) refs.api?.inboxEvents.changed(config.owner) }).catch(err => config.onError?.(err))
       for (const cand of cardOutcome.candidates) {
         announceCard(store, config, cand, at, resolveProactivityPolicy(), {
           refresh: () => notifyInboxOnce(config.owner),

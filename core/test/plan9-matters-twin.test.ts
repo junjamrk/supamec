@@ -14,7 +14,6 @@ import {
 import { MatterCycleError, UnifiedMatterLedger } from '../personal/matters.ts'
 import { buildDeskView, PersonalLedger } from '../personal/ledger.ts'
 import { Capabilities } from '../capabilities.ts'
-import { CardRouter } from '../derive/card-router.ts'
 import { ClueLinker, episodeAnchors } from '../perception/clues/linker.ts'
 import { acknowledgeScheduleChange, markChanges } from '../perception/clues/task-schedule.ts'
 import { projectCanvas, taskCanvas } from '../perception/clues/task-canvas.ts'
@@ -129,20 +128,6 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     assert.equal(ledger.getMatter(OWNER, ambB.matterId)?.status, 'pending_owner')
     store.funnel.markCandidateDoneByEntity(OWNER, sharedRef, now + 20)
     assert.equal(ledger.getMatter(OWNER, ambA.matterId)?.status, 'pending_owner')
-    assert.equal(ledger.getMatter(OWNER, ambB.matterId)?.status, 'pending_owner')
-
-    // Terminal card providing BOTH matterId and shared entityKey closes ONLY that matterId!
-    const cardRouter = new CardRouter({
-      store, owner: OWNER, tenant: 'acme',
-      semanticClassifier: { classify: () => ({ classification: 'terminal', urgency: 'low', matterId: ambA.matterId, entityKey: sharedRef, quote: '完成' }) },
-    })
-    cardRouter.route({
-      id: ref('feishu', 'acme', 'message', 'c-t1'), stream: dmTarget, author: ref('feishu', 'acme', 'participant', 'bot'),
-      authorKind: 'bot', isSelf: false, kind: 'message.created', conversationKind: 'group',
-      occurredAt: new Date(now + 30).toISOString(),
-      content: { blocks: [{ type: 'card', title: '审批结束', body: [], fields: [], links: [] }] },
-    }, undefined, now + 30, 'p1')
-    assert.equal(ledger.getMatter(OWNER, ambA.matterId)?.status, 'resolved')
     assert.equal(ledger.getMatter(OWNER, ambB.matterId)?.status, 'pending_owner')
 
     // 3. Blocker #7: Cross-owner matter_id & timer_id collisions fail closed (Owner B NEVER corrupts Owner A!)

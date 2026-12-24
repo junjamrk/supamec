@@ -153,3 +153,20 @@ export function sameReply(asked: string, draft: string, sent: string): DecisionR
     items: [{ id: 'sent', evidence: JSON.stringify({ text: sent, asked, draft }) }],
   }
 }
+
+export const cardQuestions = {
+  kind: {
+    type: 'choice', quoteFor: ['todo', 'done', 'noise'], unquoted: 'unclear',
+    instructions: 'This is one entry of a notification card an app sent to the owner. What does it mean for them?',
+    criteria: {
+      todo: 'The owner has to do, approve, answer, attend or decide something, and it is still open.',
+      done: 'It reports that something is finished, approved, rejected, merged, cancelled or closed.',
+      noise: 'It asks nothing of the owner: a broadcast, a menu, marketing, a status or a statistic.',
+      unclear: 'The text does not say.',
+    },
+  },
+} satisfies Record<string, Question>
+
+export function cardTriage(items: DecisionRequest['items']): DecisionRequest {
+  return { purpose: 'card_triage', rubricVersion: 'card-triage-1', items, questions: cardQuestions }
+}

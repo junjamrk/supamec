@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { createSuperAgentDaemon } from '../main.ts'
-import type { Ref } from '../domain.ts'
+import type { Change, Ref } from '../domain.ts'
 import type { ChatModelPort, ChatTurnRequest, UserSessionConnector } from '../ports.ts'
 
 const token = 'twin-owner-agent-token-1234'
@@ -24,6 +24,16 @@ fs.appendFileSync(__dirname + '/calls.jsonl', JSON.stringify(request) + '\\n')
 const text = entry => { try { return JSON.parse(entry.evidence).text } catch { return entry.evidence } }
 const draft = request.items[0], background = request.background ?? []
 const words = { commitment: '明天给你', money: '三万' }
+const reply = items => console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false,
+  usage: { input_tokens: 10, output_tokens: 5 }, structured_output: { items } }))
+if (request.questions.kind) {
+  reply(request.items.map(item => {
+    const word = ['请核对', '午餐'].find(w => text(item).includes(w))
+    return { id: item.id, answers: { kind: word === '请核对' ? 'todo' : word ? 'noise' : 'unclear' },
+      quotes: { kind: word ? [{ from: item.id, quote: word }] : [] } }
+  }))
+  process.exit(0)
+}
 const answers = {}, quotes = {}
 if (request.questions.tracking) {
   const asks = text(draft).includes('麻烦'), now = JSON.parse(draft.evidence).now
@@ -40,21 +50,23 @@ for (const [key, question] of Object.entries(request.questions)) {
     answers[key] = !!hit; quotes[key] = hit ? [{ from: draft.id, quote: words[key] }] : []
   }
 }
-console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 },
-  structured_output: { items: [{ id: draft.id, answers, quotes }] } }))
+reply([{ id: draft.id, answers, quotes }])
 `
 
-function connector(sent: string[]): UserSessionConnector {
+function connector(sent: string[], incoming: Promise<Change[]>): UserSessionConnector {
   return {
     async me() { return { owner: ref('participant', 'zhang'), grantVersion: 'g1' } }, async resolve() { return null },
     async streams() { return { items: [], gaps: [] } }, async probe() { return { live: 'none', history: 'none', actions: {} } },
-    async status() { return { link: 'online' } }, async *watch() {}, async backfill() { return { items: [], gaps: [] } },
+    async status() { return { link: 'online' } }, async *watch(_cursor, signal) {
+      yield* await incoming
+      await new Promise<void>(resolve => signal?.addEventListener('abort', () => resolve(), { once: true }))
+    }, async backfill() { return { items: [], gaps: [] } },
     async write(_target, op) { sent.push(op.kind === 'send' ? op.text : ''); return { state: 'confirmed', receipt: ref('message', 'r' + sent.length) } },
     async reconcile() { return { state: 'unknown' } }, async revoke() {},
   }
 }
 
-async function boot(t: TestContext, chiefModel?: ChatModelPort, sent: string[] = []) {
+async function boot(t: TestContext, chiefModel?: ChatModelPort, sent: string[] = [], incoming: Promise<Change[]> = Promise.resolve([])) {
   const dir = mkdtempSync(join(tmpdir(), 'twin-agent-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const PATH = process.env.PATH
@@ -63,7 +75,7 @@ async function boot(t: TestContext, chiefModel?: ChatModelPort, sent: string[] =
   for (const name of ['claude', 'claude-agent-acp']) writeFileSync(join(dir, name), program, { mode: 0o755 })
   const daemon = createSuperAgentDaemon({
     config: { owner: 'owner', stateDir: join(dir, 'state'), apiPort: 0, packs: { enabled: ['work'], config: {} } } as never,
-    connectors: { demo: connector(sent) },
+    connectors: { demo: connector(sent, incoming) },
     token, hasModelCredentials: () => !!chiefModel, ...(chiefModel && { chiefModel }),
   })
   const url = await daemon.start()
@@ -187,4 +199,25 @@ it('offers to track a sent message that waits for an answer, with the due time i
   assert.equal(capsule.quote, '麻烦')
   assert.equal(capsule.confirmAction.endpoint, '/api/routines')
   assert.ok(Math.abs(Date.parse(dueAt) - Date.now() - 7_200_000) < 60_000)
+})
+
+it('has the agent read a card no recogniser knows, and turns it into a to-do only when it asks for something', async t => {
+  const card = (id: string, lines: string[]): Change => ({
+    id: ref('message', id), stream: ref('conversation', 'bots'), author: ref('participant', 'bot'), authorKind: 'bot', isSelf: false,
+    kind: 'message.created', conversationKind: 'group', occurredAt: new Date().toISOString(),
+    content: { blocks: [{ type: 'card', title: '行政通知', body: [{ type: 'text', spans: [{ type: 'text', text: lines.join('\n') }] }], fields: [], links: [] }] },
+  })
+  const { promise: incoming, resolve: deliver } = Promise.withResolvers<Change[]>()
+  const { call } = await boot(t, undefined, [], incoming)
+  await useLogin(call)
+  // The same title every time, so nothing about one card may settle another.
+  deliver([card('c1', ['周五前请核对工位清单']), card('c2', ['今日午餐：番茄牛腩']), card('c3', ['会议室换了新椅子'])])
+  const states = async () => Object.fromEntries(((await call('/api/funnel')).json.dispositions.ledger as Record<string, any>[])
+    .concat((await call('/api/funnel')).json.dispositions.brief).map(item => [item.candidate.anchor.split('/').at(-1), item.tier]))
+  let seen = await states()
+  for (let i = 0; i < 100 && (seen.c1 !== 'L2' || seen.c2 || !seen.c3); i++) {
+    await new Promise(resolve => setTimeout(resolve, 50))
+    seen = await states()
+  }
+  assert.deepEqual(seen, { c1: 'L2', c3: 'L3' }, 'a to-do, a card that asks nothing (gone), and one nobody can place')
 })
