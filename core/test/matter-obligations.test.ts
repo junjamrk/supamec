@@ -146,3 +146,20 @@ it('closing a matter ends its timers, alarms, snooze and reply wait, and leaves 
   assert.equal(store.rawDb.prepare("SELECT status FROM inbox_entries WHERE kind='timer_due'").get()?.status, 'skipped_silent')
   assert.equal(timers.get('other')?.status, 'scheduled')
 })
+
+it('a commitment copied by the upgrade follows its loop, and closing it closes the loop', t => {
+  const store = new Store(':memory:', undefined, { nowMs: () => start })
+  t.after(() => { store.close() })
+  const loop = (key: string) => store.openLoops.upsertRecord({ owner, dedupeKey: key, state: 'pending_me', direction: 'i_owe', title: key, stream: 'room' }).loopId
+  const first = loop('Send the deck'), second = loop('Book the room')
+  store.rawDb.exec('DELETE FROM matters')
+  backfillLegacyLedgersToMatters(store.rawDb, start)
+  const ledger = new UnifiedMatterLedger(store.rawDb, { nowMs: () => start })
+  store.openLoops.transitionState(owner, first, 'waiting_other')
+  assert.equal(ledger.getMatter(owner, first)!.status, 'waiting_other')
+  store.openLoops.markDoneByStream(owner, 'room', ['nothing'])
+  ledger.resolveMatter({ owner, matterId: first, reason: 'completed', nowMs: start })
+  assert.equal(store.openLoops.getUnifiedLoop(first)!.state, 'done')
+  assert.equal(store.openLoops.markDoneByStream(owner, 'room'), 1)
+  assert.equal(ledger.getMatter(owner, second)!.status, 'resolved')
+})
