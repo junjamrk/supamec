@@ -77,66 +77,42 @@ struct NativeMarketModels: View {
   }
 
   let scope: NativeMarketScope
+  @ObservedObject var agents: NativeAgentConnection
   let changed: () async -> Void
   @StateObject private var action = NativeConnectionAction()
+  @StateObject private var reading = NativeConnectionAction()
   @State private var directory: NativeModelDirectory?
   @State private var sheet: Sheet?
   @State private var removal: AddConnectionResponse?
   @State private var receipt: String?
   @State private var dirty = false
   @State private var readingVersion = 0
+  @State private var switching = false
+  @State private var addingKey = false
+  @State private var advanced = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      if let receipt {
-        Label(receipt, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-          .accessibilityIdentifier("settings.model.result")
+      summary
+      if switching || agents.status == .missing {
+        NativeAgentTiles(scope: scope, agents: agents, changed: settled).nativeMarketCard()
       }
-      if let error = action.error { NativeMarketFailure(message: error) }
-      if action.busy { ProgressView(sessionText("connect_loading")).controlSize(.small) }
-      if let directory {
-        NativeQuickApiConnectCard(scope: scope, directory: directory) {
-          scan()
-        }
-        NativeLiveUsageMeterSection(scope: scope)
+      NativeUsageLine(scope: scope).id(readingVersion)
+      DisclosureGroup(sessionText("agent_key_title"), isExpanded: $addingKey) {
+        NativeAgentKeyForm(scope: scope, agents: agents, changed: settled).padding(.top, 10)
       }
-      if directory != nil || action.error != nil {
-        NativeMarketReading(scope: scope, programs: directory?.programs ?? [])
-          .id(readingVersion)
+      .accessibilityIdentifier("settings.key")
+      .nativeMarketCard()
+      DisclosureGroup(sessionText("agent_advanced"), isExpanded: $advanced) {
+        VStack(alignment: .leading, spacing: 14) { details }.padding(.top, 10)
+          .onAppear { if directory == nil { scan() } }
       }
-      if let directory {
-        NativeMarketHeading(title: "connect_roles")
-        ForEach([NativeModelPurpose.thinking, .reading, .shadow], id: \.self) { purpose in
-          role(purpose, directory)
-        }
-        NativeMarketHeading(title: "settings_providers")
-        if directory.state.providers.isEmpty {
-          Text(sessionText("settings_empty_providers")).foregroundStyle(.secondary)
-        }
-        ForEach(directory.state.providers, id: \.id) { provider in providerRow(provider) }
-        Button { sheet = .add } label: {
-          Label(sessionText("settings_add_provider"), systemImage: "plus")
-        }
-        .accessibilityIdentifier("settings.model.add")
-        NativeMarketHeading(title: "connect_servers")
-        if directory.services.isEmpty {
-          Text(sessionText("connect_servers_empty")).foregroundStyle(.secondary)
-        }
-        ForEach(directory.services, id: \.baseUrl) { service in
-          NativeMarketRow(symbol: "desktopcomputer", title: service.name, detail: service.baseUrl) {
-            Button(sessionText("settings_add_provider")) { sheet = .local(service) }
-              .accessibilityIdentifier("settings.model.local." + service.name)
-          }
-        }
-      }
-      if !action.busy {
-        Button(sessionText("connect_rescan")) { scan() }
-          .accessibilityIdentifier("settings.model.scan")
-      }
+      .accessibilityIdentifier("settings.advanced")
     }
-    .disabled(action.busy)
-    .onAppear { if directory == nil { scan() } }
-    .onDisappear { action.cancel() }
+    .onDisappear {
+      action.cancel()
+      reading.cancel()
+    }
     .sheet(item: $sheet, onDismiss: {
       if dirty {
         dirty = false
@@ -162,6 +138,109 @@ struct NativeMarketModels: View {
       Button(sessionText("connect_remove"), role: .destructive) { remove(provider) }
         .accessibilityIdentifier("settings.model.confirmRemove")
       Button(sessionText("brain_cancel"), role: .cancel) { removal = nil }
+    }
+  }
+
+  /// One line that says what is true: who thinks for Mec, and whether it also reads in the background.
+  private var summary: some View {
+    let assistant = scope.context.store.memory.profile.assistantName
+    let line: String
+    switch agents.status {
+    case .unknown: line = sessionText("connect_loading")
+    case .missing: line = sessionText("agent_line_missing")
+    case let .connected(name): line = sessionText("agent_summary", ["mec": assistant, "name": name])
+    case let .broken(name, state):
+      line = sessionText(state == .signedOut ? "agent_line_signed_out" : "agent_line_broken", ["name": name])
+    }
+    let connected = agents.status != .unknown && agents.status != .missing
+    return VStack(alignment: .leading, spacing: 12) {
+      HStack(spacing: 12) {
+        if let program = agents.thinkingProgram {
+          CliSpriteIconView(preset: nativeProgramPreset(program.id), size: 30).frame(width: 34, height: 34)
+        } else {
+          NativeMarketGlyph(symbol: "sparkles")
+        }
+        Text(verbatim: line).font(.headline).accessibilityIdentifier("settings.agent.summary")
+        Spacer(minLength: 8)
+        if connected {
+          Button(sessionText(switching ? "agent_less" : "setup_change")) { switching.toggle() }
+            .accessibilityIdentifier("settings.agent.change")
+        }
+      }
+      if connected {
+        Divider()
+        Toggle(isOn: Binding(get: { agents.readingOn }, set: setReading)) {
+          VStack(alignment: .leading, spacing: 3) {
+            Text(sessionText(agents.readingOn ? "agent_reading_on" : "agent_reading_off"))
+            Text(sessionText("agent_reading_short")).font(.callout).foregroundStyle(.secondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .toggleStyle(.switch).disabled(reading.busy)
+        .accessibilityIdentifier("settings.agent.reading")
+      }
+      if let error = reading.error { NativeMarketFailure(message: error) }
+    }
+    .nativeMarketCard()
+  }
+
+  private func setReading(_ on: Bool) {
+    reading.run(scope) {
+      try await agents.setReading(on, scope: scope)
+      await settled()
+    }
+  }
+
+  /// The simple controls and the advanced ones show the same choices, so a change in one refreshes the other.
+  private func settled() async {
+    switching = false
+    if directory != nil, let state = agents.state { directory?.state = state }
+    readingVersion += 1
+    await changed()
+  }
+
+  @ViewBuilder private var details: some View {
+    if let receipt {
+      Label(receipt, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+        .accessibilityIdentifier("settings.model.result")
+    }
+    if let error = action.error { NativeMarketFailure(message: error) }
+    if action.busy { ProgressView(sessionText("connect_loading")).controlSize(.small) }
+    if let directory {
+      Group {
+        NativeMarketHeading(title: "connect_roles")
+        ForEach([NativeModelPurpose.thinking, .reading, .shadow], id: \.self) { purpose in
+          role(purpose, directory)
+        }
+        NativeMarketReading(scope: scope, programs: directory.programs).id(readingVersion)
+        NativeMarketHeading(title: "settings_providers")
+        if directory.state.providers.isEmpty {
+          Text(sessionText("settings_empty_providers")).foregroundStyle(.secondary)
+        }
+        ForEach(directory.state.providers, id: \.id) { provider in providerRow(provider) }
+        Button { sheet = .add } label: {
+          Label(sessionText("settings_add_provider"), systemImage: "plus")
+        }
+        .accessibilityIdentifier("settings.model.add")
+        NativeMarketHeading(title: "connect_servers")
+        if directory.services.isEmpty {
+          Text(sessionText("connect_servers_empty")).foregroundStyle(.secondary)
+        }
+        ForEach(directory.services, id: \.baseUrl) { service in
+          NativeMarketRow(symbol: "desktopcomputer", title: service.name, detail: service.baseUrl) {
+            Button(sessionText("settings_add_provider")) { sheet = .local(service) }
+              .accessibilityIdentifier("settings.model.local." + service.name)
+          }
+        }
+        NativeMarketMoreAgents(scope: scope, agents: agents, changed: changed)
+        NativeMarketHeading(title: "agent_network")
+        NativeNetworkFields(scope: scope)
+      }
+      .disabled(action.busy)
+    }
+    if !action.busy {
+      Button(sessionText("connect_rescan")) { scan() }
+        .accessibilityIdentifier("settings.model.scan")
     }
   }
 
@@ -219,6 +298,8 @@ struct NativeMarketModels: View {
             Set(services.map(\.baseUrl)).count == services.count,
             Set(state.providers.map(\.id)).count == state.providers.count else { throw CoreError.badResponse }
       directory = NativeModelDirectory(programs: programs, presets: presets, services: services, state: state)
+      agents.accept(programs)
+      agents.accept(state)
       readingVersion += 1
       await changed()
     }
@@ -227,10 +308,16 @@ struct NativeMarketModels: View {
   private func refresh() {
     receipt = nil
     action.run(scope, failure: "connect_refresh_failed") {
-      directory?.state = try await scope.connection(CoreAPI.listConnections())
+      try await update(CoreAPI.listConnections())
       readingVersion += 1
       await changed()
     }
+  }
+
+  private func update(_ request: CoreRequest<AssignConnectionResponse>) async throws {
+    let state = try await scope.connection(request)
+    directory?.state = state
+    agents.accept(state)
   }
 
   private func paidTest(_ provider: AddConnectionResponse) {
@@ -249,11 +336,38 @@ struct NativeMarketModels: View {
     receipt = nil
     action.run(scope) {
       let request = CoreAPI.removeConnection(id: provider.id, revision: provider.revision)
-      directory?.state = try await scope.connection(request)
+      try await update(request)
       readingVersion += 1
       receipt = sessionText("connect_removed")
       await changed()
     }
+  }
+}
+
+/// Today's use in one line. The receipts behind it hold the detail.
+@MainActor
+private struct NativeUsageLine: View {
+  let scope: NativeMarketScope
+  @State private var report: GetReadingReceiptsResponse?
+  @State private var showing = false
+
+  private var line: String {
+    guard let totals = report?.totals else { return sessionText("onboard_usage_failed") }
+    let tokens = (totals.input + totals.output).formatted(.number.notation(.compactName).locale(NativeReadingText.locale))
+    guard totals.calls > 0 else { return sessionText("agent_usage_none") }
+    guard let cost = totals.costUsd, cost > 0 else { return sessionText("agent_usage", ["tokens": tokens]) }
+    return sessionText("agent_usage_cost", ["tokens": tokens, "cost": String(format: "%.2f", cost)])
+  }
+
+  var body: some View {
+    HStack(spacing: 10) {
+      Text(verbatim: line).font(.callout).foregroundStyle(.secondary).accessibilityIdentifier("settings.usage")
+      Button(sessionText("reading_open")) { showing = true }.buttonStyle(.link)
+        .disabled(report == nil).accessibilityIdentifier("settings.usage.receipts")
+    }
+    .padding(.horizontal, 4)
+    .task { report = try? await scope.client.send(CoreAPI.getReadingReceipts(days: "1")) }
+    .sheet(isPresented: $showing) { NativeReadingReceipts(scope: scope, today: $report, close: { showing = false }) }
   }
 }
 

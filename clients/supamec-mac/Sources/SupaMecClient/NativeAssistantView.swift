@@ -19,7 +19,7 @@ struct NativeAssistantView: View {
 }
 
 /// One assistant's panel (web runtime-ui.js renderRuntimeStage): what waits on the owner, its sessions, what was
-/// interrupted, where it runs, and the bar that starts a new session. A session opens as its own stage.
+/// interrupted, and the bar that starts a new session. A session opens as its own stage.
 @MainActor
 private struct NativeAssistantWorkbench: View {
   let context: SessionContext
@@ -67,7 +67,6 @@ private struct NativeAssistantWorkbench: View {
               .id(snapshot.blocked.map(\.id))
             NativeSessionResults(context: context, sessionID: target.sessionID)
             sessions(snapshot)
-            environment(snapshot.spec)
           }
           .frame(maxWidth: 780, alignment: .leading)
           .padding(.horizontal, 24).padding(.vertical, 20)
@@ -125,7 +124,7 @@ private struct NativeAssistantWorkbench: View {
       .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 3) {
         HStack(spacing: 7) {
-          Text(verbatim: spec?.name ?? session.title).font(.title3.weight(.semibold)).lineLimit(1)
+          Text(verbatim: sessionCatalogLabel(spec?.name ?? session.title)).font(.title3.weight(.semibold)).lineLimit(1)
             .accessibilityAddTraits(.isHeader)
           if let spec {
             ViewThatFits(in: .horizontal) {
@@ -134,8 +133,6 @@ private struct NativeAssistantWorkbench: View {
             }
           }
         }
-        Text(sessionText("rtui_assistant_host", ["host": sessionText("host_this_mac")]))
-          .font(.caption).foregroundStyle(.secondary).lineLimit(1)
       }
       Spacer(minLength: 8)
       HStack(spacing: 8) {
@@ -161,9 +158,8 @@ private struct NativeAssistantWorkbench: View {
   private func badges(_ spec: AgentSpec, version: Bool = true) -> some View {
     if version {
       let number = programs?.probe.runtimes[spec.runtimeId]?.version
-      tag(number.map { "v" + $0 } ?? "—", tint: .secondary, mono: true)
+      if let number { tag("v" + number, tint: .secondary, mono: true) }
     }
-    tag("ACP", tint: Theme.agent, mono: true)
     let status = snapshot?.status(available: programs?.available(spec.runtimeId) ?? true) ?? .ready
     tag(sessionText(status.rawValue), tint: status.tint)
   }
@@ -229,7 +225,7 @@ private struct NativeAssistantWorkbench: View {
                Self.time(execution.session.updatedAt))
             .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
         }
-        Text(verbatim: ([execution.session.cwd] + [execution.branch].compactMap { $0 } + [execution.sandbox])
+        Text(verbatim: ([execution.session.cwd] + [execution.branch].compactMap { $0 })
           .joined(separator: " · "))
           .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
       }
@@ -240,48 +236,6 @@ private struct NativeAssistantWorkbench: View {
     }
     .buttonStyle(.plain)
     .accessibilityIdentifier("assistant.session." + execution.id)
-  }
-
-  private func environment(_ spec: AgentSpec) -> some View {
-    let preset = CliPreset(program: spec.avatar ?? spec.runtimeId)
-    let animated = preset == .codex || preset == .claude
-    return VStack(alignment: .leading, spacing: 12) {
-      HStack {
-        Text(sessionText("rtui_environment")).font(.caption.weight(.semibold))
-        Spacer(minLength: 8)
-        HStack(spacing: 6) {
-          if animated { CliSpriteIconView(preset: preset, size: 16) }
-          Text(sessionText(animated ? "rtui_animated" : "rtui_static")).foregroundStyle(Theme.muted)
-        }
-        .font(.caption)
-      }
-      Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 10) {
-        GridRow {
-          fact("rtui_binary", spec.command ?? "", mono: true)
-          fact("rtui_daemon", sessionText("rtui_daemon_local"))
-        }
-        GridRow {
-          fact("rtui_os_sandbox", programs?.sandboxName(spec.sandboxTier) ?? "")
-          fact("rtui_protocol", "ACP · JSON-RPC 2.0", mono: true)
-        }
-      }
-      .padding(12)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Theme.ink.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-    }
-    .padding(16)
-    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14))
-    .overlay(RoundedRectangle(cornerRadius: 14).stroke(Theme.line))
-  }
-
-  private func fact(_ key: String, _ value: String, mono: Bool = false) -> some View {
-    VStack(alignment: .leading, spacing: 3) {
-      Text(sessionText(key)).foregroundStyle(Theme.muted)
-      Text(verbatim: value).font(mono ? .caption.monospaced() : .caption)
-        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-    }
-    .font(.caption)
-    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   /// The to-do a session works on, when the desk still has it (web data/bootstrap.js episode link).

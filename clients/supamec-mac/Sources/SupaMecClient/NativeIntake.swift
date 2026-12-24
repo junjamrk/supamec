@@ -51,8 +51,11 @@ struct NativeFirstConnection: View {
   let summary: NativeIntakeSummary
   let navigation: SessionNavigation
 
+  /// Off is a choice the owner made, and Settings shows it. Only trouble is worth a line here.
+  private var mode: String? { summary.mode.flatMap { ["full", "none"].contains($0) ? nil : $0 } }
+
   @ViewBuilder private var status: some View {
-    if let mode = summary.mode, mode != "full" {
+    if let mode {
       Text(sessionText("intake_status_" + mode))
         .font(Theme.font(12)).foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
@@ -61,24 +64,20 @@ struct NativeFirstConnection: View {
   }
 
   var body: some View {
-    if summary.ready == false {
+    if summary.ready == false, summary.restoring {
       VStack(alignment: .leading, spacing: 9) {
-        Text(sessionText(summary.restoring ? "intake_restore" : "intake_welcome"))
+        Text(sessionText("intake_restore"))
           .font(Theme.font(14, .bold)).accessibilityAddTraits(.isHeader)
           .accessibilityIdentifier("chief.connect")
-        Text(sessionText(summary.restoring ? "intake_check" : "intake_start"))
+        Text(sessionText("intake_check"))
           .font(Theme.font(13)).fixedSize(horizontal: false, vertical: true)
         status
-        HStack(spacing: 10) {
-          Button(sessionText("intake_model")) { navigation.showSettings(.models) }
-            .buttonStyle(.borderedProminent).accessibilityIdentifier("chief.connect.model")
-          Button(sessionText("intake_program")) { navigation.showSettings(.assistants) }
-            .accessibilityIdentifier("chief.connect.program")
-        }
+        Button(sessionText("setup_change")) { navigation.showSettings(.models) }
+          .buttonStyle(.borderedProminent).accessibilityIdentifier("chief.connect.model")
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .nativeAutomationCard()
-    } else if let mode = summary.mode, mode != "full" {
+    } else if mode != nil {
       HStack(alignment: .firstTextBaseline, spacing: 10) {
         status
         Button(sessionText("intake_reading")) { navigation.showSettings(.models) }

@@ -50,6 +50,7 @@ public enum SessionDestination: Equatable, Sendable {
   case session(String)
   case desk
   case settings
+  case market
   case briefings
   case execution(String)
 }
@@ -59,12 +60,14 @@ public enum SessionBrainTab: String, CaseIterable, Sendable {
 }
 
 public enum SessionSettingsTab: String, CaseIterable, Sendable {
-  case market, sources, assistants, models, eager, more
+  case models, sources, assistants, eager, more
 }
 
 public enum SessionSheet: Identifiable, Equatable, Sendable {
   case setup(String)
+  /// Picks an assistant that is already here; `customAssistant` sets up a new one.
   case newAssistant
+  case customAssistant
   case knowledge(String)
   case notes(String)
   case automation(String)
@@ -72,6 +75,7 @@ public enum SessionSheet: Identifiable, Equatable, Sendable {
     switch self {
     case let .setup(id): return "setup:" + id
     case .newAssistant: return "new-assistant"
+    case .customAssistant: return "custom-assistant"
     case let .knowledge(id): return "knowledge:" + id
     case let .notes(id): return "notes:" + id
     case let .automation(id): return "automation:" + id
@@ -122,7 +126,7 @@ public final class SessionNavigation: ObservableObject {
   @Published public private(set) var rows: [SessionRecord] = []
   @Published public private(set) var selection: SessionDestination?
   @Published public var brainTab: SessionBrainTab = .you
-  @Published public var settingsTab: SessionSettingsTab = .market
+  @Published public var settingsTab: SessionSettingsTab = .models
   @Published public var sheet: SessionSheet?
   @Published public var chiefFocus: ChiefSurfaceFocusTarget?
   @Published public private(set) var failed = false
@@ -132,6 +136,7 @@ public final class SessionNavigation: ObservableObject {
   @Published private(set) var defaults: GetAutonomyResponse.SessionDefaults?
   @Published private(set) var programs: [String: String] = [:]
   @Published private(set) var dockOrder: [String] = []
+  let agents = NativeAgentConnection()
   @Published private(set) var probed: NativeAssistantPrograms?
   private var probedAt: Date?
   @Published private(set) var invalidation = UUID()
@@ -166,7 +171,7 @@ public final class SessionNavigation: ObservableObject {
     return input
   }
 
-  /// The Dock's assistants in runtime order: Core's assistant list order (web data/runtime-model.js buildRuntimeView).
+  /// Every assistant work can go to, in runtime order: Core's assistant list order (web data/runtime-model.js buildRuntimeView).
   public var assistants: [SessionRecord] {
     let rank = Dictionary(dockOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
     return rows.filter { $0.kind == .assistant && $0.specId != nil }.enumerated().sorted { a, b in
@@ -174,8 +179,12 @@ public final class SessionNavigation: ObservableObject {
       return left == right ? a.offset < b.offset : left < right
     }.map(\.element)
   }
-  /// The assistant a pending to-do suggests ("让 工程师 先看"): the first Dock assistant whose program can run
-  /// (web data/bootstrap.js defaultAgent, data/desk-model.js suggestedAgent). The Mac Dock hides no assistant.
+  /// The assistants on the left: what the owner added, and any that is working or waiting on them.
+  public var railAssistants: [SessionRecord] { assistants.filter { $0.listed != false } }
+  /// The assistants that came with the product or with an agent on this Mac, and wait behind "add".
+  var offeredAssistants: [SessionRecord] { assistants.filter { $0.listed == false } }
+  /// The assistant a pending to-do suggests ("让 工程师 先看"): the first assistant whose program can run
+  /// (web data/bootstrap.js defaultAgent, data/desk-model.js suggestedAgent). It may be one that is not on the left.
   public var suggestedAssistant: SessionRecord? { assistants.first(where: isReady) }
   /// Whether the assistant's program can run (web runtime-model.js auth): the probe's answer for its program, else
   /// an `acp:` program the probe does not list cannot run. Before the first probe answers, every program counts as ready.
@@ -214,7 +223,8 @@ public final class SessionNavigation: ObservableObject {
     brainTab = tab
     if let row = rows.first(where: { $0.kind == .brain }) { open(row.id) }
   }
-  public func showSettings(_ tab: SessionSettingsTab = .market) {
+  public func showMarket() { select(.market) }
+  public func showSettings(_ tab: SessionSettingsTab = .models) {
     settingsTab = tab
     select(.settings)
   }
@@ -319,6 +329,7 @@ public final class SessionNavigation: ObservableObject {
   }
 
   public func clear() {
+    agents.clear()
     chiefFocus = nil
     onClearChief?()
     draft = nil

@@ -312,7 +312,7 @@ export class ProviderConnections {
     return {
       providers: settings.customProviders.filter(p => p.revision && p.enabled !== false).map(p => this.view(p)),
       thinking: this.thinking(), reading: settings.reading ?? null, shadow: settings.shadow ?? null,
-      subscriptions: settings.subscriptions ?? [], readingAnswered: settings.reading !== undefined,
+      subscriptions: settings.subscriptions ?? [], readingAnswered: settings.reading !== undefined || !!settings.subscriptions?.length,
     }
   }
 

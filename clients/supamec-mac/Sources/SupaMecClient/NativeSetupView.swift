@@ -56,7 +56,7 @@ private struct NativeSetupEditor: View {
   @State private var saved = false
 
   private var active: Bool {
-    let expected = specID.map(SessionSheet.setup) ?? .newAssistant
+    let expected = specID.map(SessionSheet.setup) ?? .customAssistant
     return !Task.isCancelled && context.navigation.sheet == expected && context.navigation.chief?.owner == owner
   }
 

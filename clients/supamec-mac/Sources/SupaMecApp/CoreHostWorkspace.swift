@@ -189,7 +189,7 @@ struct DeskHostOverlays: View {
   }
 
   private func focusSlot(_ index: Int) {
-    let rows = superAgent.navigation.assistants
+    let rows = superAgent.navigation.railAssistants
     guard rows.indices.contains(index) else { return }
     superAgent.navigation.open(rows[index].id)
   }

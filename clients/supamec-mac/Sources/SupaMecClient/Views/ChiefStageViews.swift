@@ -15,6 +15,7 @@ struct PersonalAgentChatView: View {
   @ObservedObject private var chief: ChiefSessionStore
   @ObservedObject private var navigation: SessionNavigation
   @ObservedObject private var input: ChiefDraft
+  @ObservedObject private var agents: NativeAgentConnection
   @State private var intake: NativeIntakeSummary?
   @State private var reviewing: EpisodeReply?
   @State private var expanded: String?
@@ -32,6 +33,7 @@ struct PersonalAgentChatView: View {
     self.session = session
     inbox = context.reader
     navigation = context.navigation
+    agents = context.navigation.agents
     input = context.navigation.chiefDraft(context, session: session)
     desk = context.desk
     superAgent = context.store
@@ -44,7 +46,7 @@ struct PersonalAgentChatView: View {
     ZStack(alignment: .trailing) {
       VStack(spacing: 0) {
         header
-        hud
+        if !starting { hud }
         Divider()
         if let pending = desk.currentRedLineApproval, pending.source == reviewing {
           DeskRedLineApprovalBanner(desk: desk, pending: pending)
@@ -56,8 +58,14 @@ struct PersonalAgentChatView: View {
             reviewing = nil
           }.padding(10)
         }
-        conversation
-        composer
+        if starting {
+          ScrollView {
+            NativeFirstRunCard(context: context, session: session, agents: agents).padding(.horizontal, 22).padding(.vertical, 40)
+          }
+        } else {
+          conversation
+          composer
+        }
       }
       if let decision = inbox.decision {
         BriefingReason(decision: decision, api: desk.api, english: L10n.isEnglish) { inbox.closeDetail() }
@@ -101,6 +109,9 @@ struct PersonalAgentChatView: View {
       await memory.fetchMemoryFromCore()
     }
   }
+
+  /// Nothing is connected and nothing has been said, so the card stands in for the whole conversation.
+  private var starting: Bool { NativeFirstRunCard.shows(agents) && input.messages.isEmpty }
 
   // MARK: Header
 
@@ -231,7 +242,9 @@ struct PersonalAgentChatView: View {
     ScrollViewReader { reader in
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
-          if let intake, intake.connection == SessionConnection(context, owner: session.owner) {
+          if NativeFirstRunCard.shows(agents) {
+            NativeFirstRunCard(context: context, session: session, agents: agents)
+          } else if let intake, intake.connection == SessionConnection(context, owner: session.owner) {
             NativeFirstConnection(summary: intake, navigation: navigation)
           }
           NativeChiefBrief(context: context)

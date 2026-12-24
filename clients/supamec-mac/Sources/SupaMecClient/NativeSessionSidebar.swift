@@ -49,7 +49,7 @@ struct NativeSessionSidebar: View {
             let rows = navigation.rows.filter(section.contains)
             if !rows.isEmpty { group(section, rows: rows) }
           }
-          Button { navigation.showSettings(.market) } label: {
+          Button { navigation.showMarket() } label: {
             Label(sessionText("add_scenario"), systemImage: "plus")
               .font(Theme.font(12.5, .semibold)).foregroundStyle(Theme.muted)
               .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)

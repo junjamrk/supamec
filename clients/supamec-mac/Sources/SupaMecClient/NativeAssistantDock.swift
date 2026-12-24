@@ -1,8 +1,8 @@
 import SupaMecAPI
 import SwiftUI
 
-/// The Dock (web index.html runtime-dock, runtime-ui.js renderDock): this Mac's assistants in runtime order with their
-/// status, the add slot, then language, theme and settings, and the owner's avatar at the bottom.
+/// The Dock (web index.html runtime-dock, runtime-ui.js renderDock): the assistants the owner added in runtime order with their
+/// status, the add slot, then language, theme, the market and settings, and the owner's avatar at the bottom.
 @MainActor
 struct NativeAssistantDock: View {
   let context: SessionContext
@@ -27,12 +27,10 @@ struct NativeAssistantDock: View {
     VStack(spacing: 10) {
       ScrollView(.vertical, showsIndicators: false) {
         VStack(spacing: 9) {
-          Text(sessionText("host_local")).font(Theme.font(10, .semibold)).foregroundStyle(Theme.muted)
-            .help(sessionText("host_local") + " · 127.0.0.1")
-          ForEach(navigation.assistants, id: \.id) { row in
+          ForEach(navigation.railAssistants, id: \.id) { row in
             if let spec = row.specId { slot(row, spec: spec) }
           }
-          Divider().frame(width: 32)
+          if !navigation.railAssistants.isEmpty { Divider().frame(width: 32) }
           Button { navigation.sheet = .newAssistant } label: {
             Image(systemName: "plus").font(.system(size: 15, weight: .medium))
               .foregroundStyle(.secondary).frame(width: 36, height: 36)
@@ -61,6 +59,14 @@ struct NativeAssistantDock: View {
       .popover(isPresented: $themes, arrowEdge: .trailing) {
         WorkbenchThemePicker(store: WorkbenchThemeStore.shared).padding(16).frame(width: 360)
       }
+      Button { navigation.showMarket() } label: {
+        Image(systemName: "square.grid.2x2").font(.system(size: 17))
+          .foregroundStyle(navigation.selection == .market ? Theme.agent : Theme.muted)
+          .frame(width: 36, height: 34).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help(sessionText("settings_market")).accessibilityLabel(sessionText("settings_market"))
+      .accessibilityIdentifier("dock.market")
       Button { navigation.showSettings() } label: {
         Image(systemName: "gearshape").font(.system(size: 18))
           .foregroundStyle(navigation.selection == .settings ? Theme.agent : Theme.muted)
@@ -161,6 +167,8 @@ struct NativeAssistantDock: View {
       Button(sessionText("setup_title")) { navigation.sheet = .setup(spec) }
       Button(sessionText("macLibrary")) { navigation.sheet = .knowledge(row.id) }
       Button(sessionText("macNotes")) { navigation.sheet = .notes(spec) }
+      Divider()
+      Button(sessionText("assistant_unlist")) { Task { await context.list(row, on: false) } }
     }
     .dropDestination(for: String.self) { strings, _ in
       guard strings.count == 1, let id = strings.first.flatMap(SuperAgentStore.parseDraggedEpisodeId),

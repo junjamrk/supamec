@@ -49,6 +49,7 @@ public struct NativeSessionDesk: View {
           sheet(target, droppedLink: droppedLink).id(target.id)
         }
         .task { await observe() }
+        .task(id: ObjectIdentifier(context.client)) { await navigation.agents.follow(context.client) }
         .task(id: navigation.invalidation) {
           do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
           await context.refresh()
@@ -126,6 +127,8 @@ public struct NativeSessionDesk: View {
   @ViewBuilder private func sheet(_ target: SessionSheet, droppedLink: DroppedLink?) -> some View {
     switch target {
     case .newAssistant:
+      NativeAddAssistantView(context: context)
+    case .customAssistant:
       NativeSetupView(context: context, specID: nil)
     case .setup(let id):
       NativeSetupView(context: context, specID: id)
@@ -149,6 +152,8 @@ public struct NativeSessionDesk: View {
                                reduceMotion: reduceMotion, sourceRow: sourceRow)
     case .settings:
       NativeMarketView(context: context)
+    case .market:
+      NativeStoreView(context: context)
     case .briefings:
       NativeBriefingsView(context: context)
     case .execution(let id):

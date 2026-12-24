@@ -185,7 +185,7 @@ public struct NativePackageSurface: View {
       if reason == .repeatedCrash {
         Button(sessionText("package_enable")) { Task { await enable() } }.buttonStyle(.bordered).disabled(updating)
       } else {
-        Button(sessionText("settings_market")) { context.navigation.showSettings(.market) }.buttonStyle(.bordered)
+        Button(sessionText("settings_market")) { context.navigation.showMarket() }.buttonStyle(.bordered)
       }
     }
     .padding(20)

@@ -48,18 +48,6 @@ struct NativeAssistantPrograms: Equatable {
     return sessionText("setup_program_acp", ["name": name])
   }
 
-  /// The sandbox provider that serves a tier, by its own name (web runtime-model.js sandboxName).
-  func sandboxName(_ tier: AgentSpec.SandboxTier) -> String {
-    let providers = probe.providers
-    let all: [(String, [String])] = [
-      (providers.localSeatbelt.displayName, providers.localSeatbelt.sandboxTiers.map(\.rawValue)),
-      (providers.localSrt.displayName, providers.localSrt.sandboxTiers.map(\.rawValue)),
-      (providers.appleContainer.displayName, providers.appleContainer.sandboxTiers.map(\.rawValue)),
-      (providers.sshRemote.displayName, providers.sshRemote.sandboxTiers.map(\.rawValue)),
-    ]
-    return all.first { $0.1.contains(tier.rawValue) }?.0 ?? ""
-  }
-
   static func label(_ id: String) -> String {
     id == "internal" ? sessionText("setup_program_internal") : id
   }
@@ -92,11 +80,6 @@ struct NativeAssistantExecution {
     case .waiting: return .waiting
     default: return (session.exitCode ?? 0) != 0 ? .failed : .done
     }
-  }
-
-  var sandbox: String {
-    let tier = session.sandboxTier.rawValue
-    return sessionText(tier.contains("rw") || tier.contains("egress") ? "rtui_workspace_write" : "rtui_read_only")
   }
 
   /// Core's branch; absent when Core does not know it, and a folder name is never shown as one.

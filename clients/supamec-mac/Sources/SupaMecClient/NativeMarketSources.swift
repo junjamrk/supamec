@@ -162,7 +162,7 @@ struct NativeMarketSources: View {
         }
         Button { showMcpWizard = true } label: { Label(sessionText("mcpsrc_add_btn"), systemImage: "plus.rectangle.on.folder") }
           .accessibilityIdentifier("settings.sources.addMcp")
-        Button { scope.navigation.showSettings(.market) } label: { Label(sessionText("settings_market_add"), systemImage: "plus") }
+        Button { scope.navigation.showMarket() } label: { Label(sessionText("settings_market_add"), systemImage: "plus") }
       } else {
         if items.isEmpty && extraRegistered.isEmpty { Text(sessionText("settings_empty_sources")).foregroundStyle(.secondary) }
         ForEach(items, id: \.id) { source in row(source, manage: false) }
