@@ -71,10 +71,11 @@ export async function readDetail(
     [{ itemId: line.id, sourceRef: line.id, text: line.text, trusted: !(material?.untrusted) }],
     [{ itemId: line.id, quote }],
   ).valid
-  if (!quoteValid || (!draft && replyText) || !validHeading(store, line.id, summary, at)) {
-    return work.wait(job, 'invalid_response')
-  }
-  store.transaction(() => {
+  // Without the words that show it, a title or a deadline is not taken over. The matter keeps the message as its title,
+  // and a reply still reaches the owner, who reads both before anything is sent.
+  const heading = quoteValid && validHeading(store, line.id, summary, at)
+  if ((!draft && replyText) || !heading && !(draft && replyText)) return work.wait(job, 'invalid_response')
+  if (heading) store.transaction(() => {
     const saved = store.chats.atAnchor(job.scope, job.version, line.id)
     if (saved && !saved.signal.progress && saved.signal.kind !== 'resolution') {
       const deadline = parseGroundedDeadline(line.at, line.text, dueAt, scope.timeZone)
@@ -94,7 +95,7 @@ export async function readDetail(
     const published = await store.context.services.readingDraft?.({
       owner: scope.owner, connector: scope.connector, member: scope.sessionOwner, stream: scope.stream,
       version: job.version, event: trigger.id, rev: trigger.rev, receivedAt: entry.received, replyText, task: ticket,
-      replyRisk: result.answers.replyRisk, settles: result.answers.settles,
+      replyRisk: heading ? result.answers.replyRisk : 'unsure', settles: heading && result.answers.settles,
       claimRevisions: material.claimRevisions,
       scopedFacts: material.scopedFacts,
       ...(shadowObserveSample ? { shadowOnly: true } : {}),

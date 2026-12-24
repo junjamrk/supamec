@@ -83,7 +83,7 @@ export async function agentConversation(t: TestContext, script: Script = {}) {
   await core.api('/api/outbound/mode', { body: { liveWrites: true } })
   await core.api('/api/models/connections/uses', { method: 'PUT', body: {
     purpose: 'reading', selected: { kind: 'program', id: 'claude-code', model: '' }, subscriptionAcknowledged: true } })
-  const calls = (): { instruction: string; evidence?: { text?: string }; items?: unknown[] }[] => {
+  const calls = (): { instruction: string; evidence?: { text?: string }; items?: unknown[]; questions?: object }[] => {
     try { return readFileSync(join(dir, 'calls.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line)) } catch { return [] }
   }
   const reading = (event: string) => core.store.rawDb.prepare('SELECT * FROM reading_items WHERE event=?').get(event)

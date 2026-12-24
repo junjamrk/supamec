@@ -34,13 +34,15 @@ describe('a reply sent through the product', () => {
     assert.equal((await session()).session.attention, 'needs')
     await store.context.services.twinDirectory!.refresh()
     assert.equal((await session()).person.waitingOnMe, 1, 'the person’s card counts it too')
-    const before = calls().length
+    // After a send the agent is separately asked what the owner now waits for. That is not about this matter.
+    const about = () => calls().filter(call => !('tracking' in (call.questions ?? {}))).length
+    const before = about()
     await send()
     await eventually(() => matter()!.status === 'resolved', 'the matter to close')
     assert.deepEqual(delivered, ['在共享目录里。'])
     assert.equal((await session()).session.attention, 'quiet')
     assert.equal((await session()).person.waitingOnMe, 0)
-    assert.equal(calls().length, before, 'the drafting agent already said so, nothing is asked again')
+    assert.equal(about(), before, 'the drafting agent already said so, nothing is asked again')
 
     const obligation = await api('/api/obligations/' + matter()!.id)
     assert.equal(obligation.progress.kind, 'done')

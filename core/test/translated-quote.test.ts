@@ -47,4 +47,13 @@ describe('an agent that translates the line it was asked to quote', () => {
     await core.eventually(() => !!(core.reading(event)?.deep_at || core.reading(event)?.deep_wait), 'a draft')
     assert.ok(core.reading(event)!.draft)
   })
+
+  it('shows the draft for review even when no answer quotes the message, and keeps the message as the title', async t => {
+    const core = await agentConversation(t, { quote: 'Where is the list?' })
+    const event = core.conversation.say('peer', '最新版发布清单放哪儿了？')
+    await core.eventually(() => !!(core.reading(event)?.deep_at || core.reading(event)?.deep_wait), 'a draft')
+    const { delivery } = await core.session()
+    assert.deepEqual([delivery?.text, delivery?.level], ['在共享目录里。', 'ask'])
+    assert.equal(core.store.rawDb.prepare('SELECT title FROM matters').get()!.title, '最新版发布清单放哪儿了？')
+  })
 })
