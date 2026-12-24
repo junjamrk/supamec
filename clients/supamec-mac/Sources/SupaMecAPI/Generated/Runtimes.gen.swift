@@ -15,6 +15,8 @@ extension ListProgramsResponse {
     public var label: String
     public var state: State
     public var canRead: Bool
+    /// Present when this program runs here without tools, so it cannot be the chief.
+    public var canChief: Bool?
     public var checkedAt: Int
     public var version: String?
     public var homepage: String
@@ -23,11 +25,12 @@ extension ListProgramsResponse {
     public var hidden: Bool
     public var edited: Bool
 
-    public init(id: String, label: String, state: State, canRead: Bool, checkedAt: Int, version: String? = nil, homepage: String, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
+    public init(id: String, label: String, state: State, canRead: Bool, canChief: Bool? = nil, checkedAt: Int, version: String? = nil, homepage: String, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
       self.id = id
       self.label = label
       self.state = state
       self.canRead = canRead
+      self.canChief = canChief
       self.checkedAt = checkedAt
       self.version = version
       self.homepage = homepage
@@ -113,6 +116,8 @@ extension ProbeRuntimesResponse {
     public var label: String
     public var state: State
     public var canRead: Bool
+    /// Present when this program runs here without tools, so it cannot be the chief.
+    public var canChief: Bool?
     public var checkedAt: Int
     public var version: String?
     public var homepage: String
@@ -121,11 +126,12 @@ extension ProbeRuntimesResponse {
     public var hidden: Bool
     public var edited: Bool
 
-    public init(id: String, label: String, state: State, canRead: Bool, checkedAt: Int, version: String? = nil, homepage: String, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
+    public init(id: String, label: String, state: State, canRead: Bool, canChief: Bool? = nil, checkedAt: Int, version: String? = nil, homepage: String, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
       self.id = id
       self.label = label
       self.state = state
       self.canRead = canRead
+      self.canChief = canChief
       self.checkedAt = checkedAt
       self.version = version
       self.homepage = homepage

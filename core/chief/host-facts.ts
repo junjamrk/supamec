@@ -166,6 +166,12 @@ export function collectChiefHostFacts(params: {
         if (ev.sessionId && ev.sessionId !== rootSessionId && !childMutatingSessionIds.includes(ev.sessionId)) {
           childMutatingSessionIds.push(ev.sessionId)
         }
+      } else if (ev.kind === 'evidence.recorded' && ev.sessionId && ev.sessionId !== rootSessionId) {
+        // Programs edit with tools of their own. Core's record of what they changed counts, whatever the tool.
+        const { evidence } = (ev.payload ?? {}) as { evidence?: { kind?: unknown } }
+        if ((evidence?.kind === 'commit' || evidence?.kind === 'diff') && !childMutatingSessionIds.includes(ev.sessionId)) {
+          childMutatingSessionIds.push(ev.sessionId)
+        }
       } else if (ev.kind === 'outbound.dispatched' || ev.kind === 'external_action.dispatched') {
         mutatingTools.add('execute_external_action')
         if (ev.sessionId && ev.sessionId !== rootSessionId && !childMutatingSessionIds.includes(ev.sessionId)) {

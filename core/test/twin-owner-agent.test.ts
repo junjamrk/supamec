@@ -3,7 +3,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
-import { chiefSpecId } from '../harness/chief-spec.ts'
 import { createSuperAgentDaemon } from '../main.ts'
 import type { Change, Ref } from '../domain.ts'
 import type { ChatModelPort, ChatTurnRequest, UserSessionConnector } from '../ports.ts'
@@ -152,10 +151,7 @@ it('lets the owner state, list and remove a rule through the chief, and ignores 
     return { text: toolCalls.length ? '' : '好的。', toolCalls, model: 'stub', latencyMs: 1,
       usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
   } }
-  const { call, daemon } = await boot(t, model)
-  // An empty list is the default: every tool Core offers. Older installs saved a list, which hides later tools.
-  const specs = daemon.harness()!.store, chief = specs.getAgentSpec(chiefSpecId('owner'))!
-  specs.upsertAgentSpec({ ...chief, tools: [] })
+  const { call } = await boot(t, model)
   let n = 0
   const ask = async (question: string, tool: string, args: Record<string, unknown>) => {
     act = { name: tool, args }

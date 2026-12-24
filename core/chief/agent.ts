@@ -11,7 +11,7 @@ import {
   wrapUntrustedData,
 } from './context-assembler.ts'
 import { ChiefSpecError } from './dispatch.ts'
-import { mainQuestion } from './main-conversation.ts'
+import { mainQuestion, postChildResults } from './main-conversation.ts'
 import { IntentRouter } from './intent-router.ts'
 import type {
   ActiveSessionEntry,
@@ -128,16 +128,21 @@ export class ChiefAgent {
     if (!ctx) throw new Error('Wakeup context unavailable')
     const durableSession = ctx.store.harness.getSession(sessionId)
     if (!durableSession || durableSession.state === 'stopped' || ctx.store.harness.getRun(durableSession.runId)?.owner !== ctx.owner) throw new Error('Wakeup session unavailable')
+    const batch = createHash('sha256').update(JSON.stringify(wakeups.map(w => w.id).sort())).digest('hex')
+    const notify = ctx.onProactiveTurn ?? this.options.onProactiveTurn
+    if (ctx.store.context.services.connections?.allowsUnattended(durableSession.runtimeId) === false) {
+      const answer = postChildResults(ctx.store.harness, ctx.owner, durableSession, wakeups, `wakeup_${batch}`, this.now())
+      if (answer) notify?.({ sessionId, runId: durableSession.runId, owner: ctx.owner, answer, wakeups: wakeups.length })
+      return
+    }
     const wakeupLines = wakeups.map(
       (w, idx) => `${idx + 1}. [${w.kind}${w.sourceSessionId ? ` from ${w.sourceSessionId}` : ''}] ${JSON.stringify(w.payload ?? {}).slice(0, 400)}`,
     )
     const prompt = ['后台协作子任务触发了唤醒事件（Wakeup），请结合会话上下文继续处理并给出简要汇报：', wrapUntrustedData(wakeupLines.join('\n'), {
       nonce: ctx.store.harness.contextNonce(sessionId), source: 'wakeup',
     }).wrapped].join('\n')
-    const batch = createHash('sha256').update(JSON.stringify(wakeups.map(w => w.id).sort())).digest('hex')
     const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked')
     const result = await this.ask({ question: prompt, sessionId, requestId: `wakeup_${batch}`, runId: durableSession.runId, limits: { maxTurns: 6 } }, { ...ctx, summarizingWakeup })
-    const notify = ctx.onProactiveTurn ?? this.options.onProactiveTurn
     if (!result.deduplicated) notify?.({ sessionId, runId: result.runId ?? durableSession.runId, owner: ctx.owner, answer: result.answer, wakeups: wakeups.length })
   }
 
@@ -319,6 +324,9 @@ export class ChiefAgent {
         onAsyncEvolutionDispatch: this.options.onAsyncEvolutionDispatch,
       })
     } catch (error) {
+      if (!this.activeSessions.has(turn.sessionId) && turn.durableStore.getSession(turn.sessionId)?.state === 'running') {
+        turn.durableStore.updateSession(turn.sessionId, { state: 'waiting', hasLiveExec: false }, this.now())
+      }
       if (requestId) {
         turn.durableStore.upsertDurableRequest({
           owner: baseCtx.owner,

@@ -591,11 +591,13 @@ public struct ReplaceConnectionBody: Codable, Hashable, Sendable {
   public var defaultModel: String?
   public var costPerMillionInputTokens: Double?
   public var costPerMillionOutputTokens: Double?
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
+  public var quotaFallback: String?
   public var secret: String?
   public var revision: String
   public var clearSecret: Bool?
 
-  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, secret: String? = nil, revision: String, clearSecret: Bool? = nil) {
+  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, quotaFallback: String? = nil, secret: String? = nil, revision: String, clearSecret: Bool? = nil) {
     self.name = name
     self.baseUrl = baseUrl
     self.wireApi = wireApi
@@ -604,6 +606,7 @@ public struct ReplaceConnectionBody: Codable, Hashable, Sendable {
     self.defaultModel = defaultModel
     self.costPerMillionInputTokens = costPerMillionInputTokens
     self.costPerMillionOutputTokens = costPerMillionOutputTokens
+    self.quotaFallback = quotaFallback
     self.secret = secret
     self.revision = revision
     self.clearSecret = clearSecret
@@ -679,6 +682,7 @@ extension ScanLocalServicesResponse.Service {
 }
 
 public struct TestConnectionBody: Codable, Hashable, Sendable {
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
   public var id: String
   public var revision: String
   public var model: String

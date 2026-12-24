@@ -41,6 +41,12 @@ export interface AcpRuntimeAdapterOptions extends Partial<AcpAgentConfig> {
   usageAttribution?: AcpUsageAttribution
   /** Internal flag set ONLY by KeyInjectedAgentAdapter after verifying a strict loopback endpoint. */
   allowLocalOnlyL4?: boolean
+  /** Set when `spawnFn` confines the process to what the session's permission allows. */
+  confined?: boolean
+  /** Refuses to run or switch to a model the owner's sign-in does not cover here. */
+  refuseModel?: (model?: string) => boolean
+  /** What the agent writes before a model's name. Core uses the bare name everywhere else. */
+  modelPrefix?: string
   rpcTimeoutMs?: number
   /** How long a cancelled turn may take to report `cancelled` before the process is torn down. */
   cancelGraceMs?: number
@@ -56,6 +62,8 @@ export interface AcpTurn {
   /** Permission prompts of this turn still being answered. */
   readonly permissions: Set<Promise<unknown>>
   readonly toolScopes: Map<string, AcpToolScope>
+  /** Calls to Core's own tools and the names of the others; later updates of a call may omit its name. */
+  readonly tools: Map<string, { name: string; core: boolean }>
   readonly writeGrants: Map<string, string>
   /** Snapshot of model & pricing captured when the turn starts so mid-turn switchModel never mixes tariffs. */
   readonly activeModel: string
@@ -81,6 +89,7 @@ export interface AcpSessionState {
   turnTimeoutMs?: number
   permissionBridge?: RuntimePermissionBridge
   readOnly: boolean
+  coreMounted: boolean
   timeoutTimer?: NodeJS.Timeout
   closing: boolean
   disposed: boolean

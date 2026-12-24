@@ -1,0 +1,111 @@
+// A scripted ACP agent for tests that boot the real Core. It connects to exactly the MCP servers Core
+// mounted for the session, so a test sees the tools a real agent would see.
+// The last `@@[...]@@` block in a prompt is a list of steps; see runStep.
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
+const log = entry => { if (process.env.STUB_LOG) appendFileSync(process.env.STUB_LOG, JSON.stringify({ pid: process.pid, ...entry }) + '\n') }
+let servers = []
+let sessions = 0
+let calls = 0
+let requests = 0
+const waiting = new Map()
+const request = (method, params) => new Promise(resolve => {
+  const id = `stub-${++requests}`
+  waiting.set(id, resolve)
+  send({ id, method, params })
+})
+
+async function connect() {
+  const server = servers[0]
+  if (!server) throw new Error('no MCP server mounted')
+  const client = new Client({ name: 'stub', version: '1.0.0' })
+  const headers = Object.fromEntries((server.headers ?? []).map(h => [h.name, h.value]))
+  await client.connect(new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } }))
+  return client
+}
+
+async function runStep(step, sessionId) {
+  const update = body => send({ method: 'session/update', params: { sessionId, update: body } })
+  if (step.op === 'fail') throw new Error(step.message ?? 'simulated turn error')
+  if (step.op === 'exit') process.exit(1)
+  if (step.op === 'reply') return step.text
+  if (step.op === 'write') {
+    let error
+    try { writeFileSync(step.path, step.text ?? 'x') } catch (e) { error = e.code ?? String(e) }
+    log({ write: step.path, error: error ?? null })
+    return ''
+  }
+  const args = step.argsFile ? JSON.parse(readFileSync(step.argsFile, 'utf8')) : step.args ?? {}
+  const client = await connect()
+  try {
+    if (step.op === 'tools') {
+      log({ tools: (await client.listTools()).tools.map(tool => tool.name).sort() })
+      return ''
+    }
+    // Claude Code reports MCP tools under this title; Codex and Pi use other spellings.
+    const title = step.title ?? `mcp__${servers[0].name}__${step.name}`
+    const toolCallId = `call-${process.pid}-${++calls}`
+    const codex = step.as === 'codex'
+    const tool = codex
+      ? { toolCallId, title: `${servers[0].name}: ${step.name}`, kind: 'execute', status: 'pending',
+          rawInput: { server: servers[0].name, tool: step.name, arguments: args }, _meta: { is_mcp_tool_call: true } }
+      : { toolCallId, title, kind: 'other', status: 'pending', rawInput: args }
+    update({ sessionUpdate: 'tool_call', ...tool })
+    if (step.ask) {
+      // Codex names the call only in the update above.
+      const { outcome } = await request('session/request_permission', { sessionId,
+        toolCall: codex ? { toolCallId, kind: 'execute', status: 'pending' } : tool,
+        options: [{ optionId: 'yes', name: 'Yes', kind: 'allow_once' }, { optionId: 'no', name: 'No', kind: 'reject_once' }] })
+      log({ asked: step.name, answer: outcome.optionId ?? outcome.outcome })
+      if (outcome.optionId !== 'yes') return ''
+    }
+    const result = await client.callTool({ name: step.name, arguments: args })
+    log({ call: step.name, result: result.structuredContent ?? result.content, isError: result.isError === true })
+    update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.isError ? 'failed' : 'completed', rawOutput: result.structuredContent ?? result.content })
+    return ''
+  } finally { await client.close() }
+}
+
+async function handle(msg) {
+  if (!msg.method) { waiting.get(msg.id)?.(msg.result); waiting.delete(msg.id); return undefined }
+  log({ method: msg.method })
+  if (msg.id === undefined) return undefined
+  if (msg.method === 'initialize') {
+    return { protocolVersion: 1, agentInfo: { name: process.env.STUB_NAME ?? 'stub', version: '1.0.0' },
+      agentCapabilities: { loadSession: true, mcpCapabilities: { http: true, sse: false } } }
+  }
+  if (msg.method === 'session/new' || msg.method === 'session/load') {
+    servers = msg.params.mcpServers ?? []
+    log({ session: msg.method, cwd: msg.params.cwd, mcp: servers.map(s => s.type ?? 'stdio'), meta: msg.params._meta })
+    const modes = process.env.STUB_MODES && { currentModeId: 'auto', availableModes: process.env.STUB_MODES.split(',').map(id => ({ id, name: id })) }
+    return { ...(msg.method === 'session/new' ? { sessionId: `native-${process.pid}-${++sessions}` } : {}), ...(modes ? { modes } : {}) }
+  }
+  if (msg.method === 'session/set_mode') log({ mode: msg.params.modeId })
+  if (msg.method !== 'session/prompt') return {}
+  const { sessionId } = msg.params
+  const text = msg.params.prompt.map(part => part.text ?? '').join('')
+  log({ prompt: text, on: sessionId })
+  // Core's request to check someone's work. The verdict is the stub's own; the request quotes other scripts.
+  const verdict = text.includes('independent read-only Verifier session') && (process.env.STUB_NO_VERDICT ? '[]'
+    : '[{"op":"call","name":"finish","args":{"decision":"approve","evidence":"the file says what was asked","groundingScore":0.9}}]')
+  const script = verdict || [...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1)?.[1]
+  let reply = ''
+  for (const step of script ? JSON.parse(script) : []) reply += await runStep(step, sessionId) ?? ''
+  send({ method: 'session/update', params: { sessionId, update: {
+    sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply || 'stub answer' },
+  } } })
+  return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }
+}
+
+createInterface({ input: process.stdin }).on('line', line => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  handle(msg).then(
+    result => { if (result !== undefined) send({ id: msg.id, result }) },
+    error => { log({ failed: String(error?.message ?? error) }); send({ id: msg.id, error: { code: -32000, message: String(error?.message ?? error) } }) },
+  )
+})

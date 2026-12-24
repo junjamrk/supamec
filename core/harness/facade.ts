@@ -20,6 +20,8 @@ import {
 } from './facade/lifecycle.ts'
 import {
   configureSessionFinishContract,
+  createFinishContractLoopTool,
+  getSessionFinishContract,
   getSessionFinishedOutput,
   type SessionFinishContractConfig,
   type SessionFinishContractState,
@@ -338,6 +340,12 @@ export class HarnessFacade implements HarnessEngineLike {
 
   bindFinishContract(sessionId: string, config: SessionFinishContractConfig): SessionFinishContractState {
     return configureSessionFinishContract(this.core, sessionId, config)
+  }
+
+  /** The tool that hands in the result this session owes, if it owes one. */
+  sessionFinishTool(session: HarnessSession) {
+    const contract = getSessionFinishContract(this.core, session.sessionId)
+    return contract && createFinishContractLoopTool({ core: this.core, session, contract })
   }
 
   getFinishedOutput<T = unknown>(sessionId: string): T | undefined {

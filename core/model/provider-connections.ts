@@ -22,6 +22,7 @@ import type { ProviderAccess } from './provider-access.ts'
 import { oneShot } from '../reading/one-shot.ts'
 import { validateProxyUrl, validateRegistryUrl, type InstallProgramOptions } from '../runtime/programs/install.ts'
 import { keyProgram, agentModels, ensureKeyProgram, preferredKeyAgentForWire } from '../runtime/programs/key.ts'
+import { piUsesClaudeSubscription } from '../runtime/programs/pi.ts'
 import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { providerPricing, resolveModelPricing } from './router/pricing.ts'
 import { checkProviderOutput } from './router/provider-output.ts'
@@ -94,23 +95,13 @@ export function resolveUnattendedRoutingPriority(
   }
 
   const programList = programs?.list() ?? []
-  const agy = programList.find(p => p.id === 'antigravity' && p.state === 'ready' && p.canRead && programs?.reader('antigravity'))
-  if (agy) {
-    candidates.push({
-      priority: priority++,
-      tier: 'antigravity',
-      selection: { kind: 'program', id: 'antigravity', model: '' },
-      reason: 'Antigravity ready and readable (preferred over consumer CLI subscriptions)',
-    })
-  }
-
-  for (const subId of settings.subscriptions ?? []) {
-    if (subId === 'antigravity') continue
+  const optedIn = [...settings.subscriptions ?? []].sort((a, b) => Number(b === 'antigravity') - Number(a === 'antigravity'))
+  for (const subId of optedIn) {
     const prog = programList.find(p => p.id === subId && p.state === 'ready' && p.canRead && programs?.reader(subId))
-    if (!prog) continue
+    if (!prog || (subId === 'pi' && piUsesClaudeSubscription())) continue
     candidates.push({
       priority: priority++,
-      tier: 'opted_in_subscription',
+      tier: subId === 'antigravity' ? 'antigravity' : 'opted_in_subscription',
       selection: { kind: 'program', id: subId, model: '' },
       reason: `Owner explicitly opted in '${subId}' for unattended background work`,
     })
@@ -146,7 +137,9 @@ function detach(settings: FileState, id: string) {
     if (settings.roleOverrides && entry?.providerId === id) delete settings.roleOverrides[role]
   }
   settings.fallbacks = settings.fallbacks?.filter(f => f.providerId !== id)
-  if (matches(settings.reading, id)) delete settings.reading
+  settings.customProviders = settings.customProviders.map(p => p.quotaFallback === id ? { ...p, quotaFallback: undefined } : p)
+  // Another saved key was not chosen for private messages, so it does not take over. With none left, the next one may.
+  if (matches(settings.reading, id)) settings.reading = settings.customProviders.length ? null : undefined
   if (matches(settings.shadow, id)) delete settings.shadow
 }
 
@@ -159,7 +152,7 @@ function atRevision(settings: FileState, id: string, revision?: string): CustomP
 
 // 编辑版本每次递增。仅费率发生变化时，在途请求继续使用原费率和授权。
 function providerGrant(p: CustomProviderConfig) {
-  const { revision, grantVersion, costPerMillionInputTokens, costPerMillionOutputTokens, ...grant } = p
+  const { revision, grantVersion, costPerMillionInputTokens, costPerMillionOutputTokens, quotaFallback, ...grant } = p
   return Object.fromEntries(Object.entries(grant).filter(([, value]) => value !== undefined))
 }
 
@@ -285,6 +278,7 @@ export class ProviderConnections {
       id: p.id, name: p.name ?? p.id, baseUrl, wireApi: p.wireApi ?? 'chat', decision: p.decision, agent: p.agent,
       models: modelIds(p), defaultModel: p.defaultModel, revision: p.revision, keyStored, local: isLocalEndpoint(baseUrl),
       costPerMillionInputTokens: p.costPerMillionInputTokens, costPerMillionOutputTokens: p.costPerMillionOutputTokens,
+      quotaFallback: p.quotaFallback,
     })
   }
 
@@ -331,7 +325,7 @@ export class ProviderConnections {
   private isSelectionAvailable(settings: FileState, choice: SourceSelection): boolean {
     const programs = this.options.store.context.services.programs
     if (choice.kind === 'program') {
-      return Boolean(programs?.reader(choice.id))
+      return Boolean(programs?.reader(choice.id)) && !(choice.id === 'pi' && piUsesClaudeSubscription(choice.model))
     }
     const p = settings.customProviders.find(row => row.id === choice.id && row.revision && row.enabled !== false)
     if (!p || !p.baseUrl) return false
@@ -347,14 +341,26 @@ export class ProviderConnections {
   selection(role: 'reading' | 'shadow' = 'reading'): SourceSelection | undefined {
     const settings = this.read()
     const explicit = settings[role]
-    if (explicit && this.isSelectionAvailable(settings, explicit)) return explicit
-    if (role !== 'reading') return explicit && this.isSelectionAvailable(settings, explicit) ? explicit : undefined
+    if (explicit) return this.isSelectionAvailable(settings, explicit) ? explicit : undefined
+    // Only an owner who never chose a reader gets one picked for them.
+    if (role !== 'reading' || explicit === null) return undefined
     const ranked = resolveUnattendedRoutingPriority(
       settings,
       this.options.store.context.services.programs,
       this.options.access,
     )
     return ranked[0]?.selection
+  }
+
+  /**
+   * Whether work the owner is not waiting for may run on this runtime. A saved key or a local model is theirs to
+   * spend; a subscription program needs its own switch.
+   */
+  allowsUnattended(runtimeId: string): boolean {
+    if (!runtimeId.startsWith('acp:') || runtimeId.startsWith('acp:provider:')) return true
+    const id = runtimeId.slice('acp:'.length)
+    if (!this.options.store.context.services.programs?.list().some(program => program.id === id)) return true
+    return this.read().subscriptions?.includes(id) === true
   }
 
   private inUse(settings: FileState): Set<string> {
@@ -486,6 +492,9 @@ export class ProviderConnections {
     const changed = previous && previous.baseUrl !== baseUrl
     const models = [...new Set([...(input.defaultModel ? [input.defaultModel] : []), ...input.models])]
     if (!models.length) throw new ConnectionError('model_required')
+    if (input.quotaFallback && (input.quotaFallback === id || !settings.customProviders.some(row => row.id === input.quotaFallback && row.revision))) {
+      throw new ConnectionError('provider_missing', 409)
+    }
     if (update?.clearSecret && input.secret) throw new ConnectionError('credential_conflict')
     const keep = !changed && !update?.clearSecret && previous?.authCommand
     const curatedDefault = input.defaultModel ?? pickRecommendedModel(baseUrl, models)
@@ -495,6 +504,7 @@ export class ProviderConnections {
       kind: input.wireApi === 'anthropic' ? 'anthropic' : 'openai-compatible', wireApi: input.wireApi,
       decision: input.decision ?? endpoint.decision, enabled: true, firstParty: isLocalEndpoint(baseUrl),
       costPerMillionInputTokens: input.costPerMillionInputTokens, costPerMillionOutputTokens: input.costPerMillionOutputTokens,
+      quotaFallback: input.quotaFallback,
       ...(keep || input.secret ? { authCommand: {
         command: 'supamec-provider-key', args: [this.options.access.account(id, baseUrl)],
       } } : {}),
@@ -531,7 +541,7 @@ export class ProviderConnections {
       selectChief(settings, chief)
       // A7/A8: Auto-bind `reading` alongside `thinking` on connect() whenever `reading` is unset,
       // so newly connected API-key users immediately get background reading without a second step.
-      if (!settings.reading) {
+      if (settings.reading === undefined) {
         settings.reading = { kind: 'provider', id, model: activate.model }
       }
     }
@@ -553,7 +563,7 @@ export class ProviderConnections {
     if (selected?.kind === 'program') {
       if (selected.model.startsWith('-')) throw new ConnectionError('model_unavailable')
       // A9 invariant: never route a Claude subscription through Pi.
-      if (selected.id === 'pi' && /^claude(?:[-/:]|$)/iu.test(selected.model)) {
+      if (selected.id === 'pi' && (/^claude(?:[-/:]|$)/iu.test(selected.model) || piUsesClaudeSubscription(selected.model))) {
         throw new ConnectionError('claude_subscription_pi_forbidden', 409)
       }
       const directory = this.options.store.context.services.programs
@@ -561,8 +571,8 @@ export class ProviderConnections {
       if (!program || (purpose === 'thinking' ? !['ready', 'unknown'].includes(program.state) : !directory?.reader(selected.id))) {
         throw new ConnectionError('program_unavailable', 409)
       }
-      // Antigravity is a first-class native agent; other consumer CLI subscriptions require explicit unattended opt-in (A9).
-      if (purpose !== 'thinking' && selected.id !== 'antigravity' && !settings.subscriptions?.includes(selected.id)) {
+      if (purpose === 'thinking' && program.canChief === false) throw new ConnectionError('program_cannot_chief', 409)
+      if (purpose !== 'thinking' && !settings.subscriptions?.includes(selected.id)) {
         if (!input.subscriptionAcknowledged) throw new ConnectionError('subscription_notice', 409)
         settings.subscriptions = [...(settings.subscriptions ?? []), selected.id]
       }
@@ -574,7 +584,8 @@ export class ProviderConnections {
       selectChief(settings, selected)
       this.commit(settings, [], selected)
     } else {
-      settings[purpose] = selected ?? undefined
+      if (purpose === 'reading') settings.reading = selected
+      else settings.shadow = selected ?? undefined
       if (settings.reading && settings.shadow && JSON.stringify(settings.reading) === JSON.stringify(settings.shadow)) {
         if (purpose === 'shadow') throw new ConnectionError('same_source')
         delete settings.shadow
@@ -593,7 +604,7 @@ export class ProviderConnections {
     if (enabled) current.add(clean)
     else {
       current.delete(clean)
-      if (settings.reading?.kind === 'program' && settings.reading.id === clean) delete settings.reading
+      if (settings.reading?.kind === 'program' && settings.reading.id === clean) settings.reading = null
       if (settings.shadow?.kind === 'program' && settings.shadow.id === clean) delete settings.shadow
     }
     settings.subscriptions = [...current]

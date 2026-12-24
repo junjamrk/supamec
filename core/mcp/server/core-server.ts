@@ -247,6 +247,12 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     },
   )
 
+  /** A session that must hand in a structured result does so here, whichever program runs it. */
+  function finishTool() {
+    const session = binding && harness?.store.getSession(binding.sessionId)
+    return session && session.state !== 'stopped' ? harness?.sessionFinishTool(session) : undefined
+  }
+
   function activeTools(requested?: string): readonly McpShapeTool[] {
     const all = isDynamicToolSource() ? resolveTools() : initialTools
     const tools = requested === undefined ? all : all.filter(t => t.name === requested)
@@ -263,20 +269,33 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   }
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const finish = finishTool()
     return {
-      tools: activeTools().map(tool => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: toMcpToolSchema(tool),
-        annotations: {
-          readOnlyHint: tool.readOnly,
-          destructiveHint: !tool.readOnly,
-        },
-      })),
+      tools: [
+        ...activeTools().map(tool => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: toMcpToolSchema(tool),
+          annotations: {
+            readOnlyHint: tool.readOnly,
+            destructiveHint: !tool.readOnly,
+          },
+        })),
+        ...(finish ? [{
+          name: finish.name, description: finish.description,
+          inputSchema: { ...finish.parameters, type: 'object' as const },
+          annotations: { readOnlyHint: true, destructiveHint: false },
+        }] : []),
+      ],
     }
   })
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
+    const finish = request.params.name === 'finish' ? finishTool() : undefined
+    if (finish) {
+      const result = await finish.execute(request.params.arguments ?? {}, { toolCallId: String(extra.requestId), signal: extra.signal })
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: (result as { ok?: boolean })?.ok === false }
+    }
     const tool = activeTools(request.params.name)[0]
     if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
     const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling

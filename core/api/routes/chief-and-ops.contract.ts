@@ -353,12 +353,23 @@ export const chiefAskEventSchema = sseEvents({
 const sessionId = z.string().trim().min(1).max(160)
 const scope = z.string().trim().min(1).max(256)
 
+const chiefFocusSchema = z.object({
+  kind: z.enum(['session', 'app', 'matter', 'brain_page']),
+  targetId: z.string().trim().min(1).max(240),
+  title: z.string().trim().max(240).optional(),
+  activeTabId: z.string().trim().max(160).optional(),
+  stateSummary: z.string().trim().max(1_000).optional(),
+  editAppRequested: z.boolean().optional(),
+}).strict()
+
 export const askChief = defineRoute({
   method: 'POST', path: '/api/chief/ask',
   summary: 'Asks the Chief agent. Streams events when `stream=1`, `stream: true` or `Accept: text/event-stream`; otherwise returns the answer.',
   query: z.object({ stream: z.enum(['1']).optional() }),
   body: z.object({
     question: z.string().trim().min(1).max(4000),
+    chiefFocus: chiefFocusSchema.optional().describe('What the owner has selected. A chat brings its counterpart and recent messages along.'),
+    counterpartRef: z.string().trim().min(1).max(240).optional().describe('The person the question is about.'),
     mainConversation: z.boolean().optional(),
     sensitivity: z.enum(['normal', 'l4', 'unknown']).optional(),
     requestId: sessionId.optional(), request_id: sessionId.optional(),

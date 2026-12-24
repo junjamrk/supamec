@@ -1,3 +1,4 @@
+import { installFailure } from '../../runtime/programs/install.ts'
 import { z } from 'zod'
 import { harnessAddAgentRequest, harnessApprovalResolveRequest, harnessBoardPostRequest, harnessCreateRunRequest, harnessStopRunRequest } from '../schemas.ts'
 import { openEventStream, reply, type RouteResponse } from '../contract.ts'
@@ -130,7 +131,11 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       const parsed = provisionProgram.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid program')
       try { await programs.install(parsed.data.id) }
-      catch { throw new ApiError(503, 'program_install_failed') }
+      catch (error) {
+        const code = installFailure(error)
+        respond(res, 503, { error: code, code })
+        return true
+      }
       reply(res, provisionProgram, { programs: programAssistants.view() })
       return true
     }

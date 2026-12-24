@@ -8,15 +8,16 @@ import { z } from 'zod'
 import { ConnectionError, decisionApi, modelId, type ConnectionView, type KeyAgent } from '../../model/connection-types.ts'
 import { checkProviderOutput } from '../../model/router/provider-output.ts'
 import type { ProgramDirectory } from '../programs.ts'
+import type { RuntimeStartInput } from '../types.ts'
 import { piReadOnly, type ProgramReader } from './catalog.ts'
-import { resolveInstallProxyEnv, validateProxyUrl, type InstallProgramOptions } from './install.ts'
+import { installFailure, resolveInstallProxyEnv, validateProxyUrl, type InstallProgramOptions } from './install.ts'
 
 type Wire = ConnectionView['wireApi']
 type Service = Pick<ConnectionView, 'wireApi' | 'agent'>
 
 // Q89/Q90：只给了密钥的本人不必自己装程序，产品把缺的那个装进自己的目录。
 async function provide(directory: ProgramDirectory, id: KeyAgent, installOptions?: InstallProgramOptions) {
-  try { await directory.install(id, installOptions) } catch { throw new ConnectionError('program_unavailable', 409) }
+  try { await directory.install(id, installOptions) } catch (error) { throw new ConnectionError(installFailure(error), 409) }
   return directory.keyReader(id)
 }
 
@@ -168,19 +169,55 @@ export function configureKey(cwd: string, reader: ProgramReader, key: AgentKey, 
   return env
 }
 
+/** Pi lists a model as provider/model, under the provider name its configuration here uses. */
+export const PI_PROVIDER_PREFIX = 'supamec/'
+
 export interface NativeKeyAgentConfig {
   readonly agent: KeyAgent
   readonly env: Record<string, string>
-  readonly extraArgs: readonly string[]
-  readonly nativeToolsEnabled: true
+  readonly modelPrefix?: string
+  /** The session mode this agent must run in, when Core's sandbox replaces its own. */
+  readonly mode?: string
 }
 
+export interface NativeKeyAgentOptions {
+  readonly baseEnv?: NodeJS.ProcessEnv
+  readonly installOptions?: InstallProgramOptions
+  /** The outer profile already keeps a read-only agent from writing. This also stops offering it the write tools. */
+  readonly readOnly?: boolean
+  /** True when Core launches the agent inside its own Seatbelt profile. */
+  readonly confined?: boolean
+  readonly mcpServers?: RuntimeStartInput['mcpServers']
+  /** For questions about untrusted text: the agent answers and can do nothing else. */
+  readonly tools?: 'none'
+}
+
+// Pi reads MCP servers from its own file; its ACP adapter drops the ones a client passes. Secrets stay in the environment.
+function piMcpConfig(servers: RuntimeStartInput['mcpServers'], env: Record<string, string>) {
+  const mcpServers: Record<string, unknown> = {}
+  for (const raw of Array.isArray(servers) ? servers : []) {
+    const server = httpMcpServer.safeParse(raw)
+    if (!server.success) continue
+    const headers = Object.fromEntries(server.data.headers.map(({ name, value }, index) => {
+      const key = `SUPAMEC_MCP_${Object.keys(mcpServers).length}_${index}`
+      env[key] = value
+      return [name, '${' + key + '}']
+    }))
+    // A tool call may wait for the owner's approval or for an assistant.
+    mcpServers[server.data.name] = { url: server.data.url, headers, exposure: 'direct', timeout: 1_800 }
+  }
+  return { mcpServers }
+}
+
+const httpMcpServer = z.object({
+  type: z.literal('http'), name: z.string(), url: z.string().url(),
+  headers: z.array(z.object({ name: z.string(), value: z.string() })).default([]),
+})
+
 /**
- * Mode (a) of Dual-Native Execution (A5):
  * Configures an isolated ephemeral directory and key-injected environment for running a full
  * native-tool ACP agent (`pi`, `claude-code`, or `codex` matching the provider's wire format)
- * inside the session/worktree sandbox — WITH native tools enabled (never `--no-tools`),
- * proxy passthrough, and zero mutations to `~/.claude` or `~/.codex`.
+ * with zero mutations to `~/.claude` or `~/.codex`. The caller confines the process itself.
  */
 export function configureNativeKeyAgent(
   isolatedConfigDir: string,
@@ -188,8 +225,7 @@ export function configureNativeKeyAgent(
   key: AgentKey,
   model: string,
   searchPath: string,
-  baseEnv: NodeJS.ProcessEnv = process.env,
-  installOptions?: InstallProgramOptions,
+  { baseEnv = process.env, installOptions, readOnly = false, confined = false, mcpServers, tools }: NativeKeyAgentOptions = {},
 ): NativeKeyAgentConfig {
   if (!modelId.safeParse(model).success || model.startsWith('-')) throw new ConnectionError('model_unavailable')
   const { secret, wireApi } = key
@@ -218,37 +254,47 @@ export function configureNativeKeyAgent(
     PI_SKIP_VERSION_CHECK: '1',
     SUPAMEC_KEY_INJECTED_AGENT: '1',
   }
-  const extraArgs: string[] = []
 
   if (agent === 'claude-code') {
     env.CLAUDE_CONFIG_DIR = isolatedConfigDir
     env.ANTHROPIC_BASE_URL = baseUrl
     env.ANTHROPIC_API_KEY = secret ?? 'local'
     env.ANTHROPIC_MODEL = model
+    env.CLAUDE_CODE_TMPDIR = isolatedConfigDir
+    // The commands it runs do not see the key.
+    env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1'
+    // Finding tools on demand needs the provider's help. Compatible services may not offer it, so list them all.
+    if (new URL(baseUrl).hostname !== 'api.anthropic.com') env.ENABLE_TOOL_SEARCH = 'false'
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
     env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = '1'
     writeFileSync(
       join(isolatedConfigDir, 'settings.json'),
-      JSON.stringify({ model }),
+      JSON.stringify({ model, permissions: { defaultMode: 'default' } }),
       { mode: 0o600, flag: 'wx' },
     )
   } else if (agent === 'codex') {
     env.CODEX_HOME = isolatedConfigDir
     env.SUPAMEC_PROVIDER_KEY = secret ?? 'local'
-    // Disable Codex's inner nested sandbox so SupaMec's outer macOS Seatbelt enforces full
-    // HOME read/write isolation without nested-sandbox EPERM (Blocker #2).
     const configToml = [
       'model_provider = "supamec"',
       `model = ${JSON.stringify(model)}`,
-      'sandbox_mode = "danger-full-access"',
       '[model_providers.supamec]',
       'name = "SupaMec"',
       `base_url = ${JSON.stringify(baseUrl)}`,
       'wire_api = "responses"',
       'env_key = "SUPAMEC_PROVIDER_KEY"',
+      '[shell_environment_policy]',
+      'exclude = ["SUPAMEC_*", "MEC_*"]',
       '',
     ].join('\n')
     writeFileSync(join(isolatedConfigDir, 'config.toml'), configToml, { mode: 0o600, flag: 'wx' })
+    // macOS refuses a sandbox inside a sandbox, so Codex must not start its own here. In this mode it leaves
+    // confinement to the host and still asks before untrusted commands and file changes.
+    if (confined) {
+      env.CODEX_ACP_EXTERNAL_SANDBOX = 'true'
+      env.INITIAL_AGENT_MODE = 'external-sandbox'
+      return { agent, env, mode: 'external-sandbox' }
+    }
   } else {
     env.PI_CODING_AGENT_DIR = isolatedConfigDir
     env.SUPAMEC_PROVIDER_KEY = secret ?? 'local'
@@ -261,12 +307,18 @@ export function configureNativeKeyAgent(
     )
     writeFileSync(
       join(isolatedConfigDir, 'settings.json'),
-      JSON.stringify({ defaultProvider: 'supamec', defaultModel: model, quietStartup: true }),
+      JSON.stringify({
+        defaultProvider: 'supamec', defaultModel: model, quietStartup: true,
+        shellCommandPrefix: 'unset ${!SUPAMEC_@} ${!MEC_@}',
+        ...(tools === 'none' ? { defaultTools: [] } : readOnly ? { defaultTools: ['-edit', '-write'] } : {}),
+      }),
       { mode: 0o600, flag: 'wx' },
     )
+    writeFileSync(join(isolatedConfigDir, 'mcp.json'), JSON.stringify(piMcpConfig(mcpServers, env)), { mode: 0o600, flag: 'wx' })
+    return { agent, env, modelPrefix: PI_PROVIDER_PREFIX }
   }
 
-  return { agent, env, extraArgs, nativeToolsEnabled: true }
+  return { agent, env }
 }
 
 export function preferredKeyAgentForWire(wireApi: Wire): KeyAgent {

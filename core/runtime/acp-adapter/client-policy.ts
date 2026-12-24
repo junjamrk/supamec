@@ -113,12 +113,16 @@ export function acpPermissionDisposition(input: {
   tool: ToolCallUpdate
   source: 'permission' | 'write'
   readOnly: boolean
+  /** Core's own sandbox keeps the whole process from writing outside what the session allows. */
+  confined?: boolean
   writeGrants: Map<string, string>
   scope: AcpToolScope
 }): AcpPermissionDisposition {
-  const { workspace, sessionId, tool, source, readOnly, writeGrants, scope } = input
+  const { workspace, sessionId, tool, source, readOnly, confined, writeGrants, scope } = input
   const kind = scope.kind ?? 'other'
   const mutation = isAcpMutationKind(kind)
+  // A command that cannot write needs no question.
+  if (readOnly && confined && source === 'permission' && kind === 'execute') return { disposition: 'allow' }
   if (readOnly && (mutation || kind === 'execute' || kind === 'switch_mode')) return { disposition: 'deny' }
   if (scope.paths === 'unknown' || (mutation && !scope.paths.size)) return { disposition: 'deny' }
 

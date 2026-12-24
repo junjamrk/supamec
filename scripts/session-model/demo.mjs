@@ -153,10 +153,19 @@ if (providerLab) {
     return spawnSync(file, args, options)
   }
 }
+// On macOS Core starts every agent as `sandbox-exec [-D name=path]... -p profile command args`.
+function sandboxed(file, args) {
+  if (file !== '/usr/bin/sandbox-exec') return [file, args]
+  let at = 0
+  while (args[at] === '-D') at += 2
+  if (args[at] !== '-p') blocked()
+  return [args[at + 2], args.slice(at + 3)]
+}
 childProcess.spawn = (file, args, options) => {
   const fixture = programOptions(file, args, options)
   if (fixture) return spawn(file, args, fixture)
-  if (file !== localCommand || args.length !== 1 || args[0] !== agentScript || options?.cwd !== workspace || options.shell) blocked()
+  const [command, rest] = sandboxed(file, args)
+  if (command !== localCommand || rest.length !== 1 || rest[0] !== agentScript || options?.cwd !== workspace || options.shell) blocked()
   const env = { HOME: home, PATH: bin, DEMO_WORKSPACE: workspace, ...(assistantNotes && { DEMO_ASSISTANT_NOTES: '1' }),
     ...(process.argv.includes('--trace-tasks') && { DEMO_TRACE_TASKS: '1' }) }
   return spawn(file, args, { cwd: workspace, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })

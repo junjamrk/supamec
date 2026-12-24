@@ -17,7 +17,7 @@ import { isTargetStable, type Snapshot } from '../computer/protocol.ts'
 import type { ComputerProvider } from '../computer/provider.ts'
 import { ComputerService } from '../computer/service.ts'
 import {
-  CHIEF_DEFAULT_MCP_TOOLS, PROGRAM_ASSISTANT_READONLY_TOOLS, chiefSpecId, resolveChiefAuthority, seedChiefSpec,
+  PROGRAM_ASSISTANT_READONLY_TOOLS, chiefSpecId, resolveChiefAuthority, seedChiefSpec,
 } from '../harness/chief-spec.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
@@ -53,8 +53,8 @@ import { resolveInstallProxyEnv, resolveNpmRegistry } from '../runtime/programs/
 import { configureNativeKeyAgent } from '../runtime/programs/key.ts'
 import { spawnWithProtectedSettings } from '../runtime/programs/launch.ts'
 import { isAcpAdapterId } from '../runtime/types.ts'
-import { extractVerifiedToolEvidenceRefs } from '../runtime/warm-acp-decisions.ts'
-import { WarmAgentSessionManager, WarmAcpSessionPool, defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
+import { runStructuredRubricDecision } from '../runtime/warm-acp-decisions.ts'
+import { WarmAcpSessionPool, defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { DeclarativeSourceRegistry } from '../connectors/declarative-source.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
 import { Store } from '../storage/store.ts'
@@ -109,13 +109,13 @@ function tempDir(t: TestContext, prefix: string): string {
 }
 
 describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filtering & Assistant Tools', () => {
-  it('mounts Chief Core MCP toolset even with tools=[] & read_only, enforces money guards, and filters L4 matters/clues', async (t) => {
+  it('mounts Chief Core MCP toolset even with tools=[] & read_only, and filters L4 matters/clues', async (t) => {
     const dir = tempDir(t, 'plan9-a1-')
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(() => store.close())
     ensureHarnessV3Schema(store.rawDb)
     const policyGate = new UnifiedPolicyGate(store.rawDb)
-    for (const toolName of ['list_matters', 'list_clue_frames', 'propose_app_manifest', 'propose_source_declaration']) {
+    for (const toolName of ['list_matters', 'list_clue_frames', 'propose_source_declaration']) {
       policyGate.upsertToolRule({ owner: OWNER, scopeLevel: 'tool', targetPattern: toolName, effect: 'always_allow', priority: -10 })
     }
     const registry = new RuntimeRegistry()
@@ -140,7 +140,7 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
 
     const mcp = createCoreMcpServer({
       owner: OWNER, store, clock: new SystemClock(), harness, policyGate, extendedTools: true,
-      allowedTools: [...CHIEF_DEFAULT_MCP_TOOLS], binding: { sessionId: chiefSess.sessionId, runId: run.runId },
+      binding: { sessionId: chiefSess.sessionId, runId: run.runId },
     })
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
     const client = new Client({ name: 'a1-test', version: '1.0.0' })
@@ -149,30 +149,9 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
     t.after(async () => { await client.close(); await mcp.close() })
 
     const names = new Set((await client.listTools()).tools.map(tool => tool.name))
-    for (const req of ['create_draft', 'list_matters', 'list_clue_frames', 'search_events', 'query_kb', 'manage_memory', 'invoke_subagent', 'harness_spawn', 'send_message', 'define_agent', 'propose_app_manifest', 'propose_source_declaration']) {
+    for (const req of ['create_draft', 'list_matters', 'list_clue_frames', 'search_events', 'query_kb', 'manage_memory', 'invoke_subagent', 'harness_spawn', 'send_message', 'define_agent']) {
       assert.ok(names.has(req), `Chief MCP must expose '${req}'`)
     }
-
-    // Blocker #10: monetary.risk === 'money' forces involvesMoney=true, ask, paper_simulation even if involvesMoney=false!
-    const appProposal = await client.callTool({
-      name: 'propose_app_manifest',
-      arguments: {
-        id: 'stock-watch', name: 'Stock Watch', version: '0.1.0', description: 'Track equities',
-        tabs: [{ id: 'overview', title: 'Overview', entryPath: 'index.html', default: true }],
-        actions: [{
-          id: 'place_order', title: 'Place Order', description: 'Buy shares', kind: 'external_write',
-          defaultAutonomy: 'silent_auto', monetary: { risk: 'money', involvesMoney: false, tradingMode: 'none' },
-        }],
-      },
-    })
-    const parsedApp = JSON.parse((appProposal.content as Array<{ text: string }>)[0]!.text) as {
-      ok: boolean; manifest: { actions: Array<{ defaultAutonomy: string; monetary: { involvesMoney: boolean; risk: string; tradingMode: string } }> }
-    }
-    assert.equal(parsedApp.ok, true)
-    assert.equal(parsedApp.manifest.actions[0]?.defaultAutonomy, 'ask')
-    assert.equal(parsedApp.manifest.actions[0]?.monetary.involvesMoney, true)
-    assert.equal(parsedApp.manifest.actions[0]?.monetary.tradingMode, 'paper_simulation')
-    assert.equal(parsedApp.manifest.actions[0]?.monetary.risk, 'paper_trade')
 
     // SourceDeclaration + McpSourceMapping strict contract alignment.
     const srcProposal = await client.callTool({
@@ -305,43 +284,6 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
     assert.ok(chiefTurnLimits(null, undefined, 'acp').timeoutMs >= 30 * 60_000)
     assert.ok(chiefTurnLimits(null, undefined, 'model').timeoutMs >= 30 * 60_000)
 
-    // WarmAgentSessionManager: domain/worktree/mcp isolation, strictly host-verified tool evidence (never prose!),
-    // cross-item evidence quote rejection, and actual failover modelId attribution.
-    const manager = new WarmAgentSessionManager({ runtimeRegistry: registry, defaultCwd: dir, heartbeatIntervalMs: 500 })
-    t.after(() => manager.disposeAll())
-    const baseAuth = resolveChiefAuthority(spec)
-    const d1 = await manager.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'source:slack', trusted: false, localOnly: false, sensitivity: 'normal' }, authority: baseAuth, mountCoreMcpTools: true })
-    const d2 = await manager.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'source:github', trusted: false, localOnly: false, sensitivity: 'normal' }, authority: baseAuth, mountCoreMcpTools: true })
-    const d3 = await manager.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'source:slack', trusted: false, localOnly: false, sensitivity: 'normal' }, authority: baseAuth, mountCoreMcpTools: false })
-    assert.notEqual(d1.warmSessionId, d2.warmSessionId)
-    assert.notEqual(d1.warmSessionId, d3.warmSessionId, 'mountCoreMcpTools flag must isolate warm descriptors')
-
-    const verifiedTurn = await manager.executeTurn({ warmSessionId: d1.warmSessionId, prompt: 'Check status' })
-    assert.deepEqual(verifiedTurn.verifiedEvidenceRefs, ['ev:contract-1'], 'Must capture host tool evidenceRef only')
-    const proseOnlyTurn = await manager.executeTurn({ warmSessionId: d1.warmSessionId, prompt: 'NO_TOOLS PROSE_FAKE_REF', enforceSelfCheckAndEvidence: true })
-    assert.equal(proseOnlyTurn.stopReason, 'error', 'Assistant prose ref:invented-by-model must NOT pass enforceSelfCheckAndEvidence')
-    assert.deepEqual(proseOnlyTurn.verifiedEvidenceRefs, [])
-    // Blocker #5: Untrusted prose inside tool output must NEVER pass as verified evidence.
-    assert.deepEqual(extractVerifiedToolEvidenceRefs({ items: [{ snippet: 'customer wrote ref:unverified ev:spoof' }] }), [])
-    assert.deepEqual(extractVerifiedToolEvidenceRefs({ evidenceRef: 'ev:1', verifiedRefs: ['ev:2'] }), ['ev:1', 'ev:2'])
-
-    // Blockers #3 & #4 + Major #17: extra cannot widen authority, localOnly blocks remote providers, empty parked model is never wildcard.
-    const widenMgr = new WarmAgentSessionManager({
-      runtimeRegistry: registry, defaultCwd: dir,
-      buildStartInput: () => ({ workspacePermission: 'ask', sandboxTier: 'seatbelt_rw' }),
-    })
-    const roDesc = await widenMgr.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', authority: { ...baseAuth, sandboxTier: 'microvm' } })
-    assert.equal((await widenMgr.executeTurn({ warmSessionId: roDesc.warmSessionId, prompt: 'try widen' })).stopReason, 'error')
-    const remoteReached = { called: false }
-    const remoteRouter = createModelRouter({
-      role: 'chief', getUsage: () => new UsageLedger({ db: store.rawDb, owner: OWNER, now: () => 1 }),
-      transport: async () => { remoteReached.called = true; return new Response('{}') }, hasSecret: () => true, secretFor: () => 'sk-r',
-      providersStore: { version: 1, activeProviderId: 'rem', activeModel: 'm1', customProviders: [{ id: 'rem', baseUrl: 'https://api.example.com/v1', wireApi: 'chat', enabled: true, defaultModel: 'm1', models: ['m1'], revision: randomUUID(), authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['3'.repeat(64)] }) }] },
-    })
-    const l4Mgr = new WarmAgentSessionManager({ runtimeRegistry: registry, modelRouter: remoteRouter, defaultCwd: dir })
-    const l4Desc = await l4Mgr.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'fast_cached_wire_rpc', trustDomain: { domainId: 'local:priv', trusted: true, localOnly: true, sensitivity: 'l4' }, authority: { ...baseAuth, maxSensitivity: 'normal' } })
-    assert.equal((await l4Mgr.executeTurn({ warmSessionId: l4Desc.warmSessionId, prompt: 'secret' })).stopReason, 'error')
-    assert.equal(remoteReached.called, false, 'localOnly trust domain must never reach remote provider')
     const emptyModelPool = new WarmAcpSessionPool()
     const fakeWarmAdapter = { id: 'acp:m', isSessionWarm: () => true, continueTurn: async () => {}, probe: async () => ({ available: true, canaryPassed: true, supportedTiers: [] }), start: async () => ({ sessionId: 's', runId: 'r', runtimeId: 'acp:m', sandboxTier: 'seatbelt_ro' as const }), steer: async () => {}, events: async function* () {}, abort: async () => {}, dispose: async () => {} }
     emptyModelPool.park({ sessionId: 'sm', owner: OWNER, role: 'chief', trustDomainId: 'td', runtimeId: 'acp:m', cwd: dir, model: '', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', allowedToolsHash: 'h', systemPromptHash: 'p', adapter: fakeWarmAdapter, handle: { sessionId: 'sm', runId: 'r', runtimeId: 'acp:m', sandboxTier: 'seatbelt_ro' }, revokeToken: () => {}, lastTurnAtMs: 1 })
@@ -349,8 +291,6 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
     // Blocker #1: Warm pool rejects sensitivity mismatch & localOnly fails closed when adapter lacks isLocalOnlyCompatible.
     emptyModelPool.park({ sessionId: 'sm2', owner: OWNER, role: 'chief', trustDomainId: 'td', runtimeId: 'acp:m', cwd: dir, model: 'm1', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', allowedToolsHash: 'h', systemPromptHash: 'p', adapter: fakeWarmAdapter, handle: { sessionId: 'sm2', runId: 'r', runtimeId: 'acp:m', sandboxTier: 'seatbelt_ro' }, revokeToken: () => {}, lastTurnAtMs: 1 })
     assert.equal(await emptyModelPool.acquire('sm2', { owner: OWNER, runtimeId: 'acp:m', cwd: dir, model: 'm1', trustDomainId: 'td', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'l4', allowedToolsHash: 'h', systemPromptHash: 'p' }), null)
-    const localOnlyAcp = await l4Mgr.ensureWarmSession({ owner: OWNER, role: 'inbox_worker', lane: 'warm_acp_cli', runtimeId: 'acp:warm-stub', trustDomain: { domainId: 'local:acp', trusted: true, localOnly: true, sensitivity: 'l4' }, authority: baseAuth })
-    assert.equal((await l4Mgr.executeTurn({ warmSessionId: localOnlyAcp.warmSessionId, prompt: 'l4' })).stopReason, 'error')
 
     // Blocker #7: Cross-item quote smuggling (quoting item i2 for item i1) must be rejected!
     const crossQuoteRouter = {
@@ -365,8 +305,7 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
         }
       },
     } as unknown as import('../model/router.ts').ModelRouter
-    const strictMgr = new WarmAgentSessionManager({ runtimeRegistry: registry, modelRouter: crossQuoteRouter, defaultCwd: dir })
-    await assert.rejects(() => strictMgr.executeStructuredDecision({
+    await assert.rejects(() => runStructuredRubricDecision(crossQuoteRouter, Date.now, {
       owner: OWNER,
       spec: {
         specId: 's1', purpose: 'wake_filter', rubricVersion: '1',
@@ -430,7 +369,7 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
         version: 1, activeProviderId: 'p1', activeModel: 'deepseek-chat',
         roleBindings: { chief: { primary: { providerId: 'p1', model: 'deepseek-chat' } } },
         customProviders: [
-          { id: 'p1', baseUrl: `http://127.0.0.1:${port}/primary/v1`, wireApi: 'chat', enabled: true, defaultModel: 'deepseek-chat', models: ['deepseek-chat'], revision: randomUUID(), grantVersion: 'g1', authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['1'.repeat(64)] }) },
+          { id: 'p1', baseUrl: `http://127.0.0.1:${port}/primary/v1`, quotaFallback: 'p2', wireApi: 'chat', enabled: true, defaultModel: 'deepseek-chat', models: ['deepseek-chat'], revision: randomUUID(), grantVersion: 'g1', authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['1'.repeat(64)] }) },
           { id: 'p2', baseUrl: `http://127.0.0.1:${port}/secondary/v1`, wireApi: 'chat', enabled: true, defaultModel: 'deepseek-chat', models: ['deepseek-chat'], revision: randomUUID(), grantVersion: 'g2', authCommand: providerCommandAuthSchema.parse({ command: 'supamec-provider-key', args: ['2'.repeat(64)] }) },
         ],
       },
@@ -508,13 +447,16 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
     assert.equal(resolveDualNativeLane({ mode: 'agent_session' }), 'warm_acp_cli')
     assert.equal(resolveDualNativeLane({ mode: 'structured_rubric' }), 'fast_cached_wire_rpc')
     const claudeDir = tempDir(t, 'plan9-claude-')
-    const claudeCfg = configureNativeKeyAgent(claudeDir, 'claude-code', { baseUrl: 'https://api.anthropic.com/v1', wireApi: 'anthropic', secret: 'sk-ant' }, 'claude-sonnet-4-5', '/usr/bin:/bin', {})
+    const claudeCfg = configureNativeKeyAgent(claudeDir, 'claude-code', { baseUrl: 'https://api.anthropic.com/v1', wireApi: 'anthropic', secret: 'sk-ant' }, 'claude-sonnet-4-5', '/usr/bin:/bin', { baseEnv: {} })
     assert.equal(claudeCfg.env.ANTHROPIC_MODEL, 'claude-sonnet-4-5')
     assert.equal(claudeCfg.env.SUPAMEC_KEY_INJECTED_AGENT, '1')
     const codexDir = tempDir(t, 'plan9-codex-')
-    const codexCfg = configureNativeKeyAgent(codexDir, 'codex', { baseUrl: 'https://api.openai.com/v1', wireApi: 'responses', secret: 'sk-oai' }, 'gpt-5', '/usr/bin:/bin', {})
+    const codexCfg = configureNativeKeyAgent(codexDir, 'codex', { baseUrl: 'https://api.openai.com/v1', wireApi: 'responses', secret: 'sk-oai' }, 'gpt-5', '/usr/bin:/bin', { baseEnv: {}, confined: true })
     assert.equal(codexCfg.env.SUPAMEC_KEY_INJECTED_AGENT, '1')
-    assert.match(readFileSync(join(codexDir, 'config.toml'), 'utf8'), /sandbox_mode = "danger-full-access"/u)
+    // Core's profile confines Codex; Codex itself must neither nest a sandbox nor stop asking.
+    assert.equal(codexCfg.mode, 'external-sandbox')
+    assert.equal(codexCfg.env.CODEX_ACP_EXTERNAL_SANDBOX, 'true')
+    assert.doesNotMatch(readFileSync(join(codexDir, 'config.toml'), 'utf8'), /danger-full-access/u)
 
     const acpScript = join(dir, 'key-acp.mjs')
     const acpLog = join(dir, 'key-acp.log')
@@ -527,7 +469,7 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
       resolveTarget: () => ({ provider: { id: 'p-key', baseUrl: 'https://api.deepseek.com', wireApi: 'chat', defaultModel: 'deepseek-chat', revision: 'rev-1' }, secret: currentKeySecret }),
       resolveExecutable: () => ({ agent: 'pi', acpCommand: process.execPath, acpArgs: [acpScript], executableEnvKey: 'PI_ACP_PI_COMMAND', cliCommand: process.execPath, searchPath: '/usr/bin:/bin' }),
     })
-    const handle = await keyAdapter.start({ sessionId: 'key-warm-1', runId: 'run-key', cwd: dir, prompt: 'hello', sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', envAllowlist: { MOCK_LOG: acpLog } })
+    const handle = await keyAdapter.start({ sessionId: 'key-warm-1', runId: 'run-key', cwd: dir, prompt: 'hello', sandboxTier: 'seatbelt_rw', workspacePermission: 'accept_edits', envAllowlist: { MOCK_LOG: acpLog } })
     t.after(() => keyAdapter.dispose(handle))
     assert.equal(handle.appliedEvidence, 'key_injected_config:pi')
     for await (const ev of keyAdapter.events(handle)) if (ev.type === 'completed') break
@@ -548,7 +490,7 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
       resolveTarget: () => ({ provider: { id: 'local-l4', baseUrl: 'http://127.0.0.1:11434/v1', wireApi: 'chat', defaultModel: 'llama3', revision: 'r1' } }),
       resolveExecutable: () => ({ agent: 'pi', acpCommand: process.execPath, acpArgs: [acpScript], executableEnvKey: 'PI_ACP_PI_COMMAND', cliCommand: process.execPath, searchPath: '/usr/bin:/bin' }),
     })
-    const l4Handle = await localKeyAdapter.start({ sessionId: 'local-l4-1', runId: 'run-l4', cwd: dir, prompt: 'local l4', sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', maxSensitivity: 'l4', envAllowlist: { MOCK_LOG: acpLog } })
+    const l4Handle = await localKeyAdapter.start({ sessionId: 'local-l4-1', runId: 'run-l4', cwd: dir, prompt: 'local l4', sandboxTier: 'seatbelt_rw', workspacePermission: 'accept_edits', maxSensitivity: 'l4', envAllowlist: { MOCK_LOG: acpLog } })
     t.after(() => localKeyAdapter.dispose(l4Handle))
     for await (const ev of localKeyAdapter.events(l4Handle)) if (ev.type === 'completed') break
   })
@@ -684,11 +626,11 @@ describe('Plan-to-Nine Track A: A7/A8/A9 Mirror, ACP Registry, Probes, A9 Routin
     assert.throws(() => connections.setNetworkConfig({ proxyUrl: 'socks5://127.0.0.1:1080' }), (e: unknown) => e instanceof ConnectionError && e.message === 'connection_invalid')
     assert.throws(() => connections.setNetworkConfig({ proxyUrl: 'file:///etc/passwd' }), (e: unknown) => e instanceof ConnectionError && e.message === 'connection_invalid')
     connections.setSubscriptionOptIn('codex', true, true)
-    assert.deepEqual(resolveUnattendedRoutingPriority(JSON.parse(readFileSync(join(dir, 'providers.json'), 'utf8')), stubPrograms, access).map(r => r.tier), ['api_key', 'antigravity', 'opted_in_subscription'])
+    assert.deepEqual(resolveUnattendedRoutingPriority(JSON.parse(readFileSync(join(dir, 'providers.json'), 'utf8')), stubPrograms, access).map(r => r.tier), ['api_key', 'opted_in_subscription'])
 
-    // Dropping provider secret causes selection('reading') to fall back to Antigravity (never returning broken provider!).
+    // A chosen reader that lost its key stops; nothing else starts reading in its place.
     secrets.clear()
-    assert.deepEqual(connections.selection('reading'), { kind: 'program', id: 'antigravity', model: '' })
+    assert.equal(connections.selection('reading'), undefined)
   })
 
   it('macOS Keychain pure-Node /usr/bin/security fallback round-trips 0x hex, quotes & UTF-8 without corruption', { skip: !DARWIN }, (t) => {

@@ -119,7 +119,7 @@ struct ChiefFocusBannerView: View {
   }
 
   private var bannerTitle: String {
-    let base = sessionText("chief_focus_editing_app", ["title": focus.title])
+    let base = sessionText(focus.kind == "session" ? "chief_focus_session" : "chief_focus_editing_app", ["title": focus.title])
     if let tab = focus.activeTabId, !tab.isEmpty {
       return base + " · " + sessionText("chief_focus_tab", ["tab": tab])
     }

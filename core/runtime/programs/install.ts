@@ -11,6 +11,38 @@ import { z } from 'zod'
 export const installable = z.enum(['pi', 'codex', 'claude-code', 'antigravity'])
 export type Installable = z.infer<typeof installable>
 
+export const installFailures = [
+  'install_offline', 'install_unsupported', 'install_network', 'install_proxy', 'install_registry', 'install_disk_full',
+  'install_corrupt', 'install_folder', 'install_timeout', 'install_not_detected', 'install_failed',
+] as const
+export type InstallFailure = (typeof installFailures)[number]
+
+export class InstallError extends Error {
+  readonly code: InstallFailure
+  constructor(code: InstallFailure, message: string) { super(message); this.code = code }
+}
+
+/** Why an install stopped, from the codes npm, the system and the download report. Their text may hold local paths. */
+export function installFailure(error: unknown): InstallFailure {
+  for (let at: unknown = error; at instanceof Error; at = at.cause) {
+    if (at instanceof InstallError) return at.code
+    const { code, stderr, killed } = at as Error & { code?: unknown; stderr?: unknown; killed?: boolean }
+    if (killed || at.name === 'TimeoutError') return 'install_timeout'
+    const reported = typeof stderr === 'string' ? /^npm (?:error|ERR!) code (\w+)/mu.exec(stderr)?.[1] : undefined
+    switch (reported ?? code) {
+      case 'ENOSPC': case 'EDQUOT': return 'install_disk_full'
+      case 'EINTEGRITY': return 'install_corrupt'
+      case 'ENOTCACHED': return 'install_offline'
+      case 'E401': case 'E403': case 'E404': case 'ETARGET': return 'install_registry'
+      case 'EACCES': case 'EPERM': case 'EROFS': return 'install_folder'
+      case 'ENOTFOUND': case 'EAI_AGAIN': case 'ECONNREFUSED': case 'ECONNRESET': case 'ETIMEDOUT': case 'EHOSTUNREACH':
+      case 'ENETUNREACH': case 'ERR_SOCKET_TIMEOUT': case 'UND_ERR_CONNECT_TIMEOUT': case 'UND_ERR_SOCKET':
+      case 'SELF_SIGNED_CERT_IN_CHAIN': case 'UNABLE_TO_VERIFY_LEAF_SIGNATURE': return 'install_network'
+    }
+  }
+  return 'install_failed'
+}
+
 export interface InstallProgramOptions {
   /** Custom npm registry mirror URL (overrides `.npmrc` and `registry.npmjs.org`). */
   readonly registry?: string
@@ -112,7 +144,7 @@ export function resolveInstallProxyEnv(options: InstallProgramOptions = {}): Rec
   if (options.proxyUrl?.trim()) {
     const explicitProxy = validateProxyUrl(options.proxyUrl)
     if (!explicitProxy) {
-      throw new Error(`Unsupported or invalid proxy URL (only http:// and https:// are supported): ${options.proxyUrl.trim()}`)
+      throw new InstallError('install_proxy', `Unsupported or invalid proxy URL (only http:// and https:// are supported): ${options.proxyUrl.trim()}`)
     }
     out.HTTPS_PROXY = explicitProxy
     out.HTTP_PROXY = explicitProxy
@@ -161,7 +193,7 @@ export async function fetchWithInstallProxy(
       ? (env.HTTPS_PROXY ?? env.https_proxy ?? env.ALL_PROXY ?? env.all_proxy)
       : (env.HTTP_PROXY ?? env.http_proxy ?? env.ALL_PROXY ?? env.all_proxy)
     if (rawEnvProxy?.trim() && !validateProxyUrl(rawEnvProxy)) {
-      throw new Error(`Unsupported proxy scheme for install fetch (only http:// and https:// are supported): ${rawEnvProxy.trim()}`)
+      throw new InstallError('install_proxy', `Unsupported proxy scheme for install fetch (only http:// and https:// are supported): ${rawEnvProxy.trim()}`)
     }
   }
   const chosenProxy = !bypassed
@@ -172,11 +204,11 @@ export async function fetchWithInstallProxy(
 
   if (chosenProxy && !options.fetchFn) {
     if (!chosenProxy.startsWith('http://') && !chosenProxy.startsWith('https://')) {
-      throw new Error(`Unsupported proxy scheme for install fetch: ${chosenProxy}`)
+      throw new InstallError('install_proxy', `Unsupported proxy scheme for install fetch: ${chosenProxy}`)
     }
     const undici = await import('undici' as string) as { ProxyAgent?: new (uri: string) => { close(): Promise<void> } }
     if (!undici.ProxyAgent) {
-      throw new Error('Configured HTTP/HTTPS proxy could not be applied (undici ProxyAgent unavailable)')
+      throw new InstallError('install_proxy', 'Configured HTTP/HTTPS proxy could not be applied (undici ProxyAgent unavailable)')
     }
     const dispatcher = new undici.ProxyAgent(chosenProxy)
     try {
@@ -216,7 +248,7 @@ export function owned(path: string, kind: 'dir' | 'file') {
 
 export async function privateDir(path: string) {
   await mkdir(path, { recursive: true, mode: 0o700 })
-  if (!owned(path, 'dir')) throw Error('安装目录不可用')
+  if (!owned(path, 'dir')) throw new InstallError('install_folder', '安装目录不可用')
   return path
 }
 
@@ -268,11 +300,11 @@ async function antigravity(cwd: string, cache: string, offline: boolean, options
   const archive = join(cwd, 'agy.tgz')
   if (offline) {
     const file = join(cache, 'agy-darwin-' + process.arch + '.tgz')
-    if (!owned(file, 'file')) throw Error('安装包不可用')
+    if (!owned(file, 'file')) throw new InstallError('install_offline', '安装包不可用')
     await copyFile(file, archive)
   } else {
     const response = await fetchWithInstallProxy(source.url, options, { redirect:'error', signal:AbortSignal.timeout(300_000) })
-    if (!response.ok || !response.body) throw Error('下载失败')
+    if (!response.ok || !response.body) throw new InstallError('install_network', '下载失败')
     const reader = response.body.getReader()
     async function* download() {
       let size = 0
@@ -281,7 +313,7 @@ async function antigravity(cwd: string, cache: string, offline: boolean, options
           const chunk = await reader.read()
           if (chunk.done) return
           size += chunk.value.byteLength
-          if (size > 256 * 1024 * 1024) throw Error('安装包过大')
+          if (size > 256 * 1024 * 1024) throw new InstallError('install_corrupt', '安装包过大')
           yield chunk.value
         }
       } finally { await reader.cancel() }
@@ -290,7 +322,7 @@ async function antigravity(cwd: string, cache: string, offline: boolean, options
   }
   const hash = createHash('sha512')
   for await (const chunk of createReadStream(archive)) hash.update(chunk)
-  if (hash.digest('hex') !== source.sha512) throw Error('安装包校验不通过')
+  if (hash.digest('hex') !== source.sha512) throw new InstallError('install_corrupt', '安装包校验不通过')
   const dir = await privateDir(join(cwd, 'node_modules'))
   await run('/usr/bin/tar', ['-xzf', archive, 'antigravity'], { cwd:dir, env:{ HOME:cwd, PATH:'/usr/bin:/bin' }, timeout:30_000 })
   await rm(archive)
@@ -309,7 +341,7 @@ async function launchers(id: Installable, cwd: string, replace = false) {
   const bin = await privateDir(join(cwd, 'bin'))
   for (const [name, target] of Object.entries(entries(id))) {
     const path = join(cwd, 'node_modules', target)
-    if (!owned(path, 'file')) throw Error('缺少程序')
+    if (!owned(path, 'file')) throw new InstallError('install_corrupt', '缺少程序')
     if (!target.endsWith('.js')) await chmod(path, 0o700)
     if (replace) await rm(join(bin, name), { force:true })
     await writeFile(join(bin, name), launcher(target), { mode:0o700, flag:'wx' })
@@ -322,7 +354,7 @@ export async function installProgram(
   offline: boolean,
   options: InstallProgramOptions = {},
 ) {
-  if (process.platform !== 'darwin' || !['arm64','x64'].includes(process.arch)) throw Error('暂不支持这个系统')
+  if (process.platform !== 'darwin' || !['arm64','x64'].includes(process.arch)) throw new InstallError('install_unsupported', '暂不支持这个系统')
   const state = realpathSync(stateDir)
   const root = await privateDir(join(state, 'programs'))
   const dest = join(root, id)
@@ -332,7 +364,7 @@ export async function installProgram(
     if (complete()) return
     // 搬动 App 或升级 Node 会改掉启动文件里的 Node 路径。目录仍是产品自己的就重写；
     // 若缺少必需的包文件（如未装全的 ACP 适配器），则走全新原子重装修复。
-    if (!owned(dest, 'dir')) throw Error('已有同名目录，未覆盖')
+    if (!owned(dest, 'dir')) throw new InstallError('install_folder', '已有同名目录，未覆盖')
     const allTargetsPresent = Object.values(entries(id)).every(target => {
       try { return owned(join(dest, 'node_modules', target), 'file') } catch { return false }
     })

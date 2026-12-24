@@ -82,6 +82,9 @@ export class VerifyAndLearnStage {
     const lastText = loopRes.text.trim()
     if (loopRes.stoppedReason === 'error') {
       const msg = loopRes.errorMessage ?? 'Model error'
+      if (turn.durableStore.getSession(turn.sessionId)?.state === 'running') {
+        turn.durableStore.updateSession(turn.sessionId, { state: 'waiting', hasLiveExec: false }, now())
+      }
       if (turn.requestId) {
         turn.durableStore.upsertDurableRequest({
           owner: baseCtx.owner, scope: 'chief_ask', requestId: turn.requestId,

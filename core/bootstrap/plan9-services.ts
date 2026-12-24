@@ -14,7 +14,7 @@ import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ModelPort, ModelRequest } from '../ports.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import type { RuntimeRegistry } from '../runtime/adapter.ts'
-import { defaultWarmAcpPool, WarmAgentSessionManager } from '../runtime/warm-acp-pool.ts'
+import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
@@ -25,7 +25,7 @@ import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './ty
 const CHIEF_READONLY_MCP_TOOLS = [
   'list_matters',
   'list_clue_frames',
-  'propose_app_manifest',
+  // Only saves a proposal. The owner approves the source itself.
   'propose_source_declaration',
 ] as const
 
@@ -80,18 +80,6 @@ export function wirePlan9RuntimeServices(params: {
       nowMs: seedNow,
     })
   }
-
-  // 2. Track A: Wire Dual-Native WarmAgentSessionManager sharing `defaultWarmAcpPool`.
-  const defaultCwd = options.runtime?.workspaceDir
-    ?? (options.dbPath !== ':memory:' ? dirname(options.dbPath) : process.cwd())
-  const warmSessionManager = new WarmAgentSessionManager({
-    pool: defaultWarmAcpPool,
-    runtimeRegistry,
-    modelRouter: options.modelRouters?.chief ?? options.modelRouter,
-    defaultCwd,
-    nowMs: () => options.clock.now().getTime(),
-  })
-  ;(store.context.services as unknown as Record<string, unknown>).warmAgentSessionManager = warmSessionManager
 
   // 3. Track B/F: Ensure shared InboxSourceRuntime & register Chief `source_register_mcp` tool.
   const servicesBag = store.context.services as unknown as Record<string, unknown>
@@ -181,6 +169,5 @@ export function wirePlan9RuntimeServices(params: {
     delete servicesBag.appCodingAgentRunner
     delete servicesBag.inboxSourceRuntime
     delete servicesBag.inboxPort
-    delete servicesBag.warmAgentSessionManager
   }
 }

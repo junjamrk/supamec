@@ -1,3 +1,4 @@
+import { isAcpAdapterId } from '../runtime/types.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { detectL4OrSecretLeak } from '../knowledge/memfs.ts'
 import type { MailboxRunnerBridge } from './mailbox.ts'
@@ -250,7 +251,10 @@ export async function executeAutonomousDagVerification(
   let verifyTask = tasks.find(t => t.requiresVerification && t.status !== 'cancelled')
   const verifierRole = input.verifierRole ?? verifyTask?.requiredRole ?? 'verifier'
   const spec = findHelperSpec(listHelperSpecs(core.store, run.owner), verifierRole)
-  if (!core.modelPort && !(spec && core.resolveRuntimeAdapter(spec.runtimeId))) {
+  // Without a verifier of its own, work done on a connected program is checked by a separate session on that program.
+  const generator = core.store.getSession(input.generatorSessionId)
+  const borrowed = !spec && generator && isAcpAdapterId(generator.runtimeId) ? generator : undefined
+  if (!core.modelPort && !borrowed && !(spec && core.resolveRuntimeAdapter(spec.runtimeId))) {
     return { executed: false, approved: false, reason: 'no_execution_backend' }
   }
   let generateTask = verifyTask
@@ -342,6 +346,7 @@ export async function executeAutonomousDagVerification(
     mode: 'single',
     role: verifierRole,
     ...(spec ? { agentSpecId: spec.specId } : {}),
+    ...(borrowed ? { runtimeId: borrowed.runtimeId, model: borrowed.model } : {}),
     sandboxTier: 'seatbelt_ro',
     readOnly: true,
     toolsDeny: [...VERIFIER_READONLY_TOOLS_DENY],
@@ -369,7 +374,9 @@ export async function executeAutonomousDagVerification(
     'Conclude strictly by calling the `finish` tool with { "decision": "approve" | "reject", "evidence": "<grounded audit evidence>", "groundingScore": 0.0-1.0 }.',
   ].join('\n')
 
-  const waitMs = Math.max(500, Math.min(15_000, Math.floor((input.timeoutMs ?? 10_000) * 0.6)))
+  // A program reads the diff before it answers, which takes minutes, not seconds.
+  const external = isAcpAdapterId(verifierSession.runtimeId)
+  const waitMs = Math.max(500, Math.min(external ? 600_000 : 15_000, Math.floor((input.timeoutMs ?? 10_000) * 0.6)))
   await runner.launchSession(verifierSession.sessionId, {
     prompt: verifyPrompt,
     postResultToBoard: true,

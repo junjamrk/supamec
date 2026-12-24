@@ -298,6 +298,7 @@ public struct InspectConnectionBody: Codable, Hashable, Sendable {
   public var baseUrl: String
   public var wireApi: WireApi?
   public var secret: String?
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
   public var id: String?
   public var revision: String?
   public var inferOnly: Bool?

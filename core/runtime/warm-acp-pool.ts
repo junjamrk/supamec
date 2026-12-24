@@ -286,4 +286,3 @@ export class WarmAcpSessionPool {
 }
 
 export const defaultWarmAcpPool = new WarmAcpSessionPool()
-export { WarmAgentSessionManager, type WarmAgentSessionManagerOptions } from './warm-acp-manager.ts'

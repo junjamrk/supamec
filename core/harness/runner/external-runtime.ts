@@ -8,6 +8,7 @@ import type { TurnCheckpoint } from '../store/workspace-checkpoints.ts'
 import type { MailboxRouter } from '../mailbox.ts'
 import { assertAgentWorkspace } from '../spawner-policy.ts'
 import { isChiefSpec } from '../chief-spec.ts'
+import { getSessionFinishContract } from '../finish-contract.ts'
 import type { AgentSpec, HarnessRun, HarnessSession } from '../schema.ts'
 import {
   buildBoundedTranscriptBlock,
@@ -68,9 +69,12 @@ export async function startExternalAdapterHandle(
 
   // A1: Chief ALWAYS mounts the full Core MCP toolset even when `spec.tools` is `[]`
   // and `workspacePermission === 'read_only'` (decoupling `canDelegate` from repo writes).
-  const resolvedExternalTools = chief
+  const externalTools = chief
     ? (mcpUrl && core.sessionTokenSecret && spec ? resolveChiefExternalTools(core, session, spec) : [])
     : computeExternalAllowedTools(core, session, spec, isAcp ? permission : undefined)
+  // A verifier may have no other tool, and still has to reach Core to hand in its verdict.
+  const contract = isAcp ? getSessionFinishContract(core, session.sessionId) : undefined
+  const resolvedExternalTools = contract ? [...externalTools, 'finish'] : externalTools
   const allowedToolsHash = hashWarmStrings(resolvedExternalTools)
   const systemPromptHash = hashWarmText(systemPrompt)
 

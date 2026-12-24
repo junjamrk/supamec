@@ -66,14 +66,16 @@ final class NativeConnectionAction: ObservableObject {
       "credential_unavailable": "connect_keychain_error", "key_rejected": "connect_key_invalid",
       "model_in_use": "connect_model_in_use", "sensitive_local_only": "connect_sensitivity",
       "subscription_notice": "connect_subscription", "same_source": "connect_same",
-      "program_unavailable": "connect_program_missing",
+      "program_unavailable": "connect_program_missing", "program_cannot_chief": "connect_cannot_chief",
     ]
+    if code.hasPrefix("install_") { return sessionText(code) }
     return sessionText(keys[code] ?? failure)
   }
 }
 
 extension ListProgramsResponse.Program {
   var canLaunch: Bool { state == .ready || state == .unknown }
+  var canBeChief: Bool { canLaunch && canChief != false }
 }
 
 @MainActor
@@ -195,7 +197,7 @@ struct NativeMarketPrograms: View {
       } else if program.state == .ready {
         if isChief {
           NativeMarketPill(text: sessionText("onboard_in_use"), color: Theme.agent)
-        } else {
+        } else if program.canBeChief {
           Button(sessionText("onboard_use_chief")) { assignProgram(program, purpose: .thinking, enabled: true) }
             .accessibilityIdentifier("settings.program.useChief." + program.id)
         }

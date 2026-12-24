@@ -8,6 +8,7 @@ import { providerPricing, resolveModelPricing } from '../model/router/pricing.ts
 import type { UsageLedger } from '../model/usage.ts'
 import { AcpRuntimeAdapter, type SpawnProcessFn } from './acp-adapter.ts'
 import {
+  normalizeWorkspacePermission,
   RuntimeSandboxError,
   type RuntimeCapabilities,
   type RuntimeEvent,
@@ -21,7 +22,7 @@ import {
 } from './adapter.ts'
 import type { InstallProgramOptions } from './programs/install.ts'
 import { configureNativeKeyAgent, preferredKeyAgentForWire } from './programs/key.ts'
-import { spawnWithProtectedSettings } from './programs/launch.ts'
+import { spawnConfinedTo } from './programs/launch.ts'
 import type { WarmCapableRuntimeAdapter } from './warm-acp-pool.ts'
 
 export interface KeyInjectedTarget {
@@ -75,13 +76,14 @@ function hashTargetCredentials(target: KeyInjectedTarget, proxyUrl?: string): st
  * Mode (a) of Dual-Native Execution (A5):
  * Injects an API key from Keychain just-in-time into a warm, Seatbelt-isolated native ACP
  * agent (`claude-code` for Anthropic wire, `codex` for Responses wire, `pi` for OpenAI Chat
- * or universal fallback) WITH native tools enabled inside the session/worktree sandbox.
+ * or universal fallback) with native tools, confined to what the session's permission allows.
  *
  * Security invariants:
  * - Isolated per-session config dir (`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `PI_CODING_AGENT_DIR`),
  *   cleaned up on dispose; `~/.claude` and `~/.codex` are never modified.
- * - Seatbelt read-isolation blocks `~/.mec/brains/private-brain`, `super-agent.sqlite*`,
- *   `vault.enc.json`, and `~/.ssh`.
+ * - The Seatbelt profile allows writes only to that directory and, unless the session is read-only,
+ *   its worktree or workspace. It also blocks reading `~/.mec/brains/private-brain`,
+ *   `super-agent.sqlite*`, the vault, Core's API token and `~/.ssh`.
  * - Keychain secret is resolved only at session start and never serialized to disk or argv.
  */
 export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
@@ -174,6 +176,15 @@ export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
       throw new Error(`No model selected for API-key provider '${provider.id}'`)
     }
 
+    const permission = normalizeWorkspacePermission(input.workspacePermission)
+      ?? (input.sandboxTier === 'seatbelt_ro' ? 'read_only' : 'ask')
+    // Claude Code and Pi rely on Core's profile. Codex can fall back to its own sandbox.
+    const confined = process.platform === 'darwin'
+    if (!confined && exec.agent !== 'codex' && !this.options.spawnFn) {
+      throw new RuntimeSandboxError('missing_dependency', {
+        runtimeId: this.id, tier: input.sandboxTier, detail: `${exec.agent} cannot be confined on this system`,
+      })
+    }
     const isolatedConfigDir = mkdtempSync(join(tmpdir(), `supamec-key-agent-${exec.agent}-`))
     try {
       const nativeCfg = configureNativeKeyAgent(
@@ -182,19 +193,25 @@ export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
         { baseUrl: provider.baseUrl, wireApi: provider.wireApi, secret },
         model,
         exec.searchPath,
-        input.baseEnv,
-        installOpts,
+        {
+          baseEnv: input.baseEnv, installOptions: installOpts, readOnly: permission === 'read_only', confined,
+          mcpServers: input.mcpServers,
+        },
       )
+      const writable = [isolatedConfigDir, ...(permission === 'read_only' ? [] : [input.worktreePath ?? input.cwd])]
       const explicitPricing = providerPricing(provider)
       const adapter = new AcpRuntimeAdapter({
         id: this.id,
         command: exec.acpCommand,
-        args: [...(exec.acpArgs ?? []), ...nativeCfg.extraArgs],
+        args: exec.acpArgs ?? [],
+        ...(nativeCfg.mode ? { mode: nativeCfg.mode } : {}),
+        ...(nativeCfg.modelPrefix ? { modelPrefix: nativeCfg.modelPrefix } : {}),
         env: {
           ...nativeCfg.env,
           [exec.executableEnvKey]: exec.cliCommand,
         },
-        spawnFn: this.options.spawnFn ?? spawnWithProtectedSettings,
+        spawnFn: this.options.spawnFn ?? spawnConfinedTo(writable),
+        confined: confined && !this.options.spawnFn,
         allowLocalOnlyL4: isLocal,
         getUsage: this.options.getUsage,
         usageAttribution: {
@@ -211,6 +228,8 @@ export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
       const handle = await adapter.start({
         ...input,
         model,
+        // The agent's own session files live in the per-session directory and go with it.
+        fallbackToNewOnLoadFailure: true,
       })
       handle.desiredModel = model
       if (handle.appliedModel) {

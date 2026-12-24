@@ -35,9 +35,23 @@ import {
   streamVoiceChunk, transitionOpenLoop, updateAmbientPolicy, upsertMcpServer,
 } from './chief-and-ops.contract.ts'
 import { handleRoutines } from './routines.ts'
+import type { Ref } from '../../domain.ts'
+import { sessionDirectory } from '../../sessions/providers.ts'
 
 /** A stream chunk framed under its own type; the data repeats the type. */
 type ChiefStreamFrame = { [K in ChiefStreamChunk['type']]: { type: K, data: Extract<ChiefStreamChunk, { type: K }> } }[ChiefStreamChunk['type']]
+
+/** The chat behind a selected session. A muted or vanished one adds nothing to the question. */
+async function selectedChat(deps: SuperAgentApiDeps, owner: string, id: string) {
+  const entry = (await sessionDirectory(deps, owner)).get(id)
+  if (!entry || entry.record.muted || (entry.seed.kind !== 'person' && entry.seed.kind !== 'group')) return undefined
+  const { kind, streams, authors } = entry.seed
+  return {
+    stream: streams.find((stream): stream is Ref => stream.startsWith('ref:')),
+    // In a group nobody is the counterpart.
+    counterpart: kind === 'person' ? authors[0] : undefined,
+  }
+}
 
 function resolveApiModelRouters(deps: SuperAgentApiDeps): ModelRouter[] {
   const collected = new Set<ModelRouter>([
@@ -428,36 +442,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         respond(res, 503, { error: 'Chief model is not configured on this host' })
         return true
       }
-      const rawReqJson = await readJson(req)
-      const rawObj = rawReqJson && typeof rawReqJson === 'object' && !Array.isArray(rawReqJson)
-        ? { ...(rawReqJson as Record<string, unknown>) }
-        : rawReqJson
-      const extraFocusSchema = z.object({
-        kind: z.enum(['session', 'app', 'matter', 'brain_page']),
-        targetId: z.string().trim().min(1).max(240),
-        title: z.string().trim().max(240).optional(),
-        activeTabId: z.string().trim().max(160).optional(),
-        stateSummary: z.string().trim().max(1_000).optional(),
-        editAppRequested: z.boolean().optional(),
-      }).strict()
-      let extractedChiefFocus: z.infer<typeof extraFocusSchema> | undefined
-      let extractedCounterpartRef: string | undefined
-      if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
-        if ('chiefFocus' in rawObj && rawObj.chiefFocus !== undefined) {
-          const cf = extraFocusSchema.safeParse(rawObj.chiefFocus)
-          if (!cf.success) throw new ApiError(400, 'Invalid chiefFocus payload')
-          extractedChiefFocus = cf.data
-        }
-        delete (rawObj as Record<string, unknown>).chiefFocus
-        if ('counterpartRef' in rawObj && rawObj.counterpartRef !== undefined) {
-          if (typeof rawObj.counterpartRef !== 'string' || !rawObj.counterpartRef.trim() || rawObj.counterpartRef.length > 240) {
-            throw new ApiError(400, 'Invalid counterpartRef')
-          }
-          extractedCounterpartRef = rawObj.counterpartRef.trim()
-        }
-        delete (rawObj as Record<string, unknown>).counterpartRef
-      }
-      const parsed = askChief.spec.body.safeParse(rawObj)
+      const parsed = askChief.spec.body.safeParse(await readJson(req))
       if (!parsed.success) throw new ApiError(400, 'Invalid Chief ask payload')
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
       const requestId = parsed.data.requestId ?? parsed.data.request_id ?? headerValue(req.headers['idempotency-key'])
@@ -468,7 +453,7 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         if (prov.untrusted) throw new ApiError(403, 'Owner required for the main conversation')
         if (!requestId?.trim() || requestId.length > 160 || sessionId || parsed.data.history ||
             typeof parsed.data.stream === 'string' || parsed.data.scopeKey || parsed.data.scope_key ||
-            parsed.data.appliesTo || parsed.data.applies_to || parsed.data.project || extractedCounterpartRef) {
+            parsed.data.appliesTo || parsed.data.applies_to || parsed.data.project) {
           throw new ApiError(400, 'Main conversation requires a request ID and no client history or scope')
         }
       }
@@ -480,6 +465,10 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         ? 'normal'
         : (parsed.data.sensitivity ?? (prov.maxSensitivity === 'l4' ? undefined : prov.maxSensitivity))
       const streamScope = typeof parsed.data.stream === 'string' ? parsed.data.stream : undefined
+      const { chiefFocus } = parsed.data
+      const selected = chiefFocus?.kind === 'session' && !prov.untrusted ? await selectedChat(deps, owner, chiefFocus.targetId) : undefined
+      const originStream = streamScope?.startsWith('ref:') ? streamScope as Ref : selected?.stream
+      const counterpartRef = parsed.data.counterpartRef ?? selected?.counterpart
       const askInput = {
         question: parsed.data.question,
         mainConversation,
@@ -487,8 +476,8 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         sensitivity: effectiveSens,
         ...(requestId ? { requestId } : {}),
         ...(sessionId ? { sessionId } : {}),
-        ...(extractedChiefFocus ? { chiefFocus: extractedChiefFocus } : {}),
-        ...(extractedCounterpartRef ? { counterpartRef: extractedCounterpartRef } : {}),
+        ...(chiefFocus ? { chiefFocus } : {}),
+        ...(counterpartRef ? { counterpartRef } : {}),
         limits: {
           ...(parsed.data.maxTurns !== undefined ? { maxTurns: parsed.data.maxTurns } : {}),
           ...(parsed.data.timeoutMs !== undefined ? { timeoutMs: parsed.data.timeoutMs } : {}),
@@ -509,8 +498,8 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         clock: deps.clock,
         origin: prov.origin,
         ...(prov.untrusted ? { maxSensitivity: 'normal' as const } : {}),
-        ...(streamScope && streamScope.startsWith('ref:') ? { originStream: streamScope as import('../../domain.ts').Ref } : {}),
-        ...(extractedCounterpartRef ? { counterpartRef: extractedCounterpartRef } : {}),
+        ...(originStream ? { originStream } : {}),
+        ...(counterpartRef ? { counterpartRef } : {}),
         ledger: deps.ledger,
         caps: deps.caps,
         outboundGate: deps.outboundGate,

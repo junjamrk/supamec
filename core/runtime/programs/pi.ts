@@ -1,9 +1,27 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
+import { z } from 'zod'
 import type { SpawnProcessFn } from '../acp-adapter.ts'
 import { piReadOnly } from './catalog.ts'
+
+const loginFile = z.object({ anthropic: z.object({ type: z.string() }).optional() })
+const settingsFile = z.object({ defaultProvider: z.string().optional() })
+
+function agentFile<T extends z.ZodTypeAny>(name: string, schema: T): z.output<T> | undefined {
+  try { return schema.parse(JSON.parse(readFileSync(join(process.env.HOME ?? '', '.pi', 'agent', name), 'utf8'))) } catch { return undefined }
+}
+
+/**
+ * Whether Pi would answer on a Claude subscription, which only Claude Code itself may use. Clients usually leave
+ * the model empty, so what counts is how the owner signed in to Pi and which provider it starts with.
+ */
+export function piUsesClaudeSubscription(model = ''): boolean {
+  if (agentFile('auth.json', loginFile)?.anthropic?.type !== 'oauth') return false
+  const provider = model.includes('/') ? model.slice(0, model.indexOf('/')) : agentFile('settings.json', settingsFile)?.defaultProvider
+  return !provider || provider === 'anthropic'
+}
 
 // pi-acp 只接收一个可执行路径。限制它启动的 Pi，不能靠提示词要求工具保持只读。
 export const spawnReadOnlyPi: SpawnProcessFn = (command, args, options) => {
