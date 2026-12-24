@@ -275,8 +275,8 @@ struct NativeClueCanvasView: View {
 
       // 3. Matter / Task Cards
       ForEach(snapshot.visibleCards, id: \.id) { card in
-        if let origin = liveOrigin(for: card.id, base: snapshot.origins) {
-          matterCardView(board: board, card: card, origin: origin, frames: snapshot.frames)
+        if let origin = liveOrigin(for: card.id, base: snapshot.origins), let resting = snapshot.origins[card.id] {
+          matterCardView(board: board, card: card, origin: origin, resting: resting, frames: snapshot.frames)
             .zIndex(draggingCardId == card.id ? 40 : 10)
         }
       }
@@ -426,6 +426,7 @@ struct NativeClueCanvasView: View {
     board: TaskCanvas,
     card: TaskCanvas.Card,
     origin: CGPoint,
+    resting: CGPoint,
     frames: [NativeClueCanvasModel.FrameLayout]
   ) -> some View {
     let isSelected = model.selectedCardIds.contains(card.id)
@@ -462,7 +463,7 @@ struct NativeClueCanvasView: View {
       .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13))
       .overlay(RoundedRectangle(cornerRadius: 13).stroke(borderTint, lineWidth: lineW))
       .shadow(color: Color.black.opacity(0.08), radius: shadowRadius, x: 0, y: 2)
-      .gesture(cardDragGesture(card: card, origin: origin, frames: frames))
+      .gesture(cardDragGesture(card: card, resting: resting, frames: frames))
       .opacity(card.state == .done ? 0.6 : 1.0)
       .position(
         x: origin.x + NativeClueCanvasModel.cardWidth / 2.0,
@@ -475,9 +476,10 @@ struct NativeClueCanvasView: View {
     assistantFrames.first { $0.value.contains(point) }?.key
   }
 
+  /// `resting` is where the card was picked up. The drawn position already follows the pointer.
   private func cardDragGesture(
     card: TaskCanvas.Card,
-    origin: CGPoint,
+    resting: CGPoint,
     frames: [NativeClueCanvasModel.FrameLayout]
   ) -> some Gesture {
     DragGesture(minimumDistance: 5, coordinateSpace: .named(Self.space))
@@ -489,8 +491,8 @@ struct NativeClueCanvasView: View {
       .onEnded { value in
         guard draggingCardId == card.id else { return }
         let finalPos = CGPoint(
-          x: max(16, origin.x + value.translation.width / model.zoom),
-          y: max(16, origin.y + value.translation.height / model.zoom)
+          x: max(16, resting.x + value.translation.width / model.zoom),
+          y: max(16, resting.y + value.translation.height / model.zoom)
         )
         draggingCardId = nil
         dragDelta = .zero
