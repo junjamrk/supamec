@@ -235,13 +235,16 @@ public struct AssignConnectionResponse: Codable, Hashable, Sendable {
   public var reading: Reading?
   public var shadow: Shadow?
   public var subscriptions: [String]
+  /// Whether the owner has said yes or no to background reading.
+  public var readingAnswered: Bool
 
-  public init(providers: [AddConnectionResponse], thinking: Thinking? = nil, reading: Reading? = nil, shadow: Shadow? = nil, subscriptions: [String]) {
+  public init(providers: [AddConnectionResponse], thinking: Thinking? = nil, reading: Reading? = nil, shadow: Shadow? = nil, subscriptions: [String], readingAnswered: Bool) {
     self.providers = providers
     self.thinking = thinking
     self.reading = reading
     self.shadow = shadow
     self.subscriptions = subscriptions
+    self.readingAnswered = readingAnswered
   }
 
   enum CodingKeys: String, CodingKey {
@@ -250,6 +253,7 @@ public struct AssignConnectionResponse: Codable, Hashable, Sendable {
     case reading
     case shadow
     case subscriptions
+    case readingAnswered
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -259,6 +263,7 @@ public struct AssignConnectionResponse: Codable, Hashable, Sendable {
     try container.encode(self.reading, forKey: .reading)
     try container.encode(self.shadow, forKey: .shadow)
     try container.encode(self.subscriptions, forKey: .subscriptions)
+    try container.encode(self.readingAnswered, forKey: .readingAnswered)
   }
 }
 
@@ -412,13 +417,16 @@ public struct ConnectWithKeyBody: Codable, Hashable, Sendable {
   public var wireApi: WireApi
   public var secret: String
   public var model: String?
+  /// The agent that carries the key. Unset picks the one that fits the protocol.
+  public var agent: Agent?
 
-  public init(name: String, baseUrl: String, wireApi: WireApi, secret: String, model: String? = nil) {
+  public init(name: String, baseUrl: String, wireApi: WireApi, secret: String, model: String? = nil, agent: Agent? = nil) {
     self.name = name
     self.baseUrl = baseUrl
     self.wireApi = wireApi
     self.secret = secret
     self.model = model
+    self.agent = agent
   }
 }
 
@@ -433,6 +441,23 @@ extension ConnectWithKeyBody {
       (.chat, "chat"),
       (.responses, "responses"),
       (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ConnectWithKeyBody {
+  /// The agent that carries the key. Unset picks the one that fits the protocol.
+  public enum Agent: CoreStringEnum {
+    case claudeCode
+    case codex
+    case pi
+    case undocumented(String)
+
+    public static let wireValues: [(Agent, String)] = [
+      (.claudeCode, "claude-code"),
+      (.codex, "codex"),
+      (.pi, "pi"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
@@ -479,12 +504,14 @@ extension ConnectionCatalogResponse {
     public var name: String
     public var docsUrl: String?
     public var endpoints: [Endpoint]
+    public var carriers: [Carrier]
 
-    public init(id: String, name: String, docsUrl: String? = nil, endpoints: [Endpoint]) {
+    public init(id: String, name: String, docsUrl: String? = nil, endpoints: [Endpoint], carriers: [Carrier]) {
       self.id = id
       self.name = name
       self.docsUrl = docsUrl
       self.endpoints = endpoints
+      self.carriers = carriers
     }
   }
 }
@@ -502,6 +529,52 @@ extension ConnectionCatalogResponse.Preset {
 }
 
 extension ConnectionCatalogResponse.Preset.Endpoint {
+  public enum WireApi: CoreStringEnum {
+    case chat
+    case responses
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.chat, "chat"),
+      (.responses, "responses"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ConnectionCatalogResponse.Preset {
+  public struct Carrier: Codable, Hashable, Sendable {
+    public var agent: Agent
+    public var baseUrl: String
+    public var wireApi: WireApi
+
+    public init(agent: Agent, baseUrl: String, wireApi: WireApi) {
+      self.agent = agent
+      self.baseUrl = baseUrl
+      self.wireApi = wireApi
+    }
+  }
+}
+
+extension ConnectionCatalogResponse.Preset.Carrier {
+  public enum Agent: CoreStringEnum {
+    case claudeCode
+    case codex
+    case pi
+    case undocumented(String)
+
+    public static let wireValues: [(Agent, String)] = [
+      (.claudeCode, "claude-code"),
+      (.codex, "codex"),
+      (.pi, "pi"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ConnectionCatalogResponse.Preset.Carrier {
   public enum WireApi: CoreStringEnum {
     case chat
     case responses
@@ -668,105 +741,5 @@ extension GetReadingHistoryResponse.Item.Estimate {
       self.deepItems = deepItems
       self.tokensPerMessage = tokensPerMessage
     }
-  }
-}
-
-extension GetReadingHistoryResponse.Item {
-  public struct Progress: Codable, Hashable, Sendable {
-    public var total: Int
-    public var judged: Int
-    public var digested: Int
-    public var deep: Int
-    public var complete: Int
-    public var waiting: Int
-    public var rules: Int
-    public var oldest: String?
-    public var newest: String?
-    public var next: String?
-    public var gaps: Int
-
-    public init(total: Int, judged: Int, digested: Int, deep: Int, complete: Int, waiting: Int, rules: Int, oldest: String? = nil, newest: String? = nil, next: String? = nil, gaps: Int) {
-      self.total = total
-      self.judged = judged
-      self.digested = digested
-      self.deep = deep
-      self.complete = complete
-      self.waiting = waiting
-      self.rules = rules
-      self.oldest = oldest
-      self.newest = newest
-      self.next = next
-      self.gaps = gaps
-    }
-
-    enum CodingKeys: String, CodingKey {
-      case total
-      case judged
-      case digested
-      case deep
-      case complete
-      case waiting
-      case rules
-      case oldest
-      case newest
-      case next
-      case gaps
-    }
-
-    public func encode(to encoder: Encoder) throws {
-      var container = encoder.container(keyedBy: CodingKeys.self)
-      try container.encode(self.total, forKey: .total)
-      try container.encode(self.judged, forKey: .judged)
-      try container.encode(self.digested, forKey: .digested)
-      try container.encode(self.deep, forKey: .deep)
-      try container.encode(self.complete, forKey: .complete)
-      try container.encode(self.waiting, forKey: .waiting)
-      try container.encode(self.rules, forKey: .rules)
-      try container.encode(self.oldest, forKey: .oldest)
-      try container.encode(self.newest, forKey: .newest)
-      try container.encode(self.next, forKey: .next)
-      try container.encode(self.gaps, forKey: .gaps)
-    }
-  }
-}
-
-public struct GetReadingLimitsResponse: Codable, Hashable, Sendable {
-  public var settings: Settings
-  public var revision: Double
-  public var pool: String?
-  public var available: Bool
-  public var current: [CurrentItem]
-  public var changes: [Change]
-  public var waiting: [WaitingItem]
-
-  public init(settings: Settings, revision: Double, pool: String? = nil, available: Bool, current: [CurrentItem], changes: [Change], waiting: [WaitingItem]) {
-    self.settings = settings
-    self.revision = revision
-    self.pool = pool
-    self.available = available
-    self.current = current
-    self.changes = changes
-    self.waiting = waiting
-  }
-
-  enum CodingKeys: String, CodingKey {
-    case settings
-    case revision
-    case pool
-    case available
-    case current
-    case changes
-    case waiting
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(self.settings, forKey: .settings)
-    try container.encode(self.revision, forKey: .revision)
-    try container.encode(self.pool, forKey: .pool)
-    try container.encode(self.available, forKey: .available)
-    try container.encode(self.current, forKey: .current)
-    try container.encode(self.changes, forKey: .changes)
-    try container.encode(self.waiting, forKey: .waiting)
   }
 }

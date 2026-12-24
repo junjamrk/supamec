@@ -25,6 +25,8 @@ export const sessionRecordSchema = z.object({
   aiLabel: z.boolean().optional(), canDeliver: z.boolean().optional(), remote: z.boolean().optional(),
   obligationReplies: z.array(obligationReplySchema).optional(),
   muted: z.boolean(), pinned: z.boolean(), updatedAt: z.number().int(),
+  /** False for an assistant that waits behind "add". It can still be given work. */
+  listed: z.literal(false).optional(),
   avatar: sessionAvatarSchema,
   /** Members of a group conversation, as its source last reported them. */
   memberCount: z.number().int().nonnegative().optional(),
@@ -39,6 +41,7 @@ export const sessionPatchSchema = z.object({
   level: autonomyLevelSchema.nullable().optional(),
   muted: z.boolean().optional(),
   pinned: z.boolean().optional(),
+  listed: z.boolean().optional(),
   foregroundSpecId: z.string().min(1).max(256).nullable().optional(),
 }).strict()
 export type SessionPatch = z.infer<typeof sessionPatchSchema>
@@ -112,7 +115,9 @@ type Projection = {
   memberCount?: number
 }
 export type SessionSeed = Projection & (
-  | { kind: 'superagent' | 'assistant'; specId: string }
+  | { kind: 'superagent'; specId: string }
+  /** `supplied` marks an assistant that came with the product and that the owner has not changed. */
+  | { kind: 'assistant'; specId: string; supplied?: boolean }
   | { kind: 'brain' }
   | { kind: 'person' | 'group' | 'connection'; streams: string[]; authors: string[]; readers?: string[]; source: z.infer<typeof sourceSchema> }
   | { kind: 'worktree'; cwd: string; runIds: string[]; foregroundSpecId?: string }

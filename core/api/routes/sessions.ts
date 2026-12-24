@@ -123,6 +123,9 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
     (foregroundSpecId !== null && !directory.hasAssistant(foregroundSpecId)))) {
     throw new ApiError(400, 'Select an enabled assistant for a worktree')
   }
+  if (patch.data.listed !== undefined && record.kind !== 'assistant') {
+    throw new ApiError(400, 'Only an assistant can be added to or removed from the left side')
+  }
   if (pinned === false && (record.kind === 'superagent' || record.kind === 'brain')) {
     throw new ApiError(400, 'This session is always pinned')
   }

@@ -1,3 +1,4 @@
+import { sessionListedMigration } from './102-session-listed.ts'
 import { appHostStorageMigration, ensureAppHostStorageSchema } from './101-app-host-storage.ts'
 import { brainMemoryControlsMigration, ensureBrainMemoryControlsSchema } from './100-brain-memory-controls.ts'
 import { ensureUnifiedMattersReviewerSchema, unifiedMattersReviewerMigration } from './099-unified-matters-reviewer.ts'
@@ -250,6 +251,7 @@ export {
   ensureBrainMemoryControlsSchema,
   ensureAppHostStorageSchema,
   appHostStorageMigration,
+  sessionListedMigration,
   brainMemoryControlsMigration,
   unifiedInboxTimersSourcesMigration,
   unifiedMattersReviewerMigration,
@@ -382,6 +384,7 @@ export const MIGRATIONS: readonly Migration[] = [
   unifiedMattersReviewerMigration,
   brainMemoryControlsMigration,
   appHostStorageMigration,
+  sessionListedMigration,
 ] as const
 
 export function applyUnifiedSchemaModules(db: DatabaseSync): void {
@@ -462,6 +465,7 @@ export function applyUnifiedSchemaModules(db: DatabaseSync): void {
       unifiedMattersReviewerMigration.run!(db)
       brainMemoryControlsMigration.run!(db)
       appHostStorageMigration.run!(db)
+      sessionListedMigration.run!(db)
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
       if (fkViolations.length > 0) {
         throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)

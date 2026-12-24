@@ -6,21 +6,53 @@ import http from 'node:http'
 import https from 'node:https'
 import { z } from 'zod'
 import { isPrivateOrLoopbackHost } from '../security/egress-broker/network-policy.ts'
-import { type localService, type modelInspection, providerDetails, providerId } from './connection-types.ts'
+import { keyCarrier, type KeyCarrier, type localService, type modelInspection, providerDetails, providerId } from './connection-types.ts'
 
 const endpointSchema = providerDetails.pick({ baseUrl: true, wireApi: true })
-export const providerPresetSchema = z.object({
+const presetData = z.object({
   id: providerId,
   name: providerDetails.shape.name,
   docsUrl: z.string().url().optional(),
   endpoints: z.array(endpointSchema).min(1),
 }).strict()
+export const providerPresetSchema = presetData.extend({ carriers: z.array(keyCarrier).min(1) })
+type Endpoint = z.infer<typeof endpointSchema>
+
+/**
+ * Claude Code speaks the Anthropic protocol and Codex speaks Responses. Pi speaks all three, so it carries the
+ * services that offer only chat and is the second choice for the rest.
+ */
+export function keyCarriers(endpoints: readonly Endpoint[]): KeyCarrier[] {
+  const at = (wire: Endpoint['wireApi']) => endpoints.find(row => row.wireApi === wire)
+  const [claude, codex, pi] = [at('anthropic'), at('responses'), at('chat') ?? endpoints[0]]
+  return [
+    ...(claude ? [{ agent: 'claude-code' as const, ...claude }] : []),
+    ...(codex ? [{ agent: 'codex' as const, ...codex }] : []),
+    ...(pi ? [{ agent: 'pi' as const, ...pi }] : []),
+  ]
+}
+
 export type ProviderPreset = z.infer<typeof providerPresetSchema>
 export type LocalService = z.infer<typeof localService>
 type InferredProvider = Omit<z.infer<typeof modelInspection>, 'models'>
 
 // Prefer chat when a service supports several protocols at the same address.
-export const providerPresets: readonly ProviderPreset[] = z.array(providerPresetSchema).parse([
+export const providerPresets: readonly ProviderPreset[] = z.array(presetData).parse([
+  {
+    id: 'anthropic', name: 'Anthropic',
+    docsUrl: 'https://docs.claude.com/en/api/overview',
+    endpoints: [
+      { baseUrl: 'https://api.anthropic.com/v1', wireApi: 'anthropic' },
+    ],
+  },
+  {
+    id: 'openai', name: 'OpenAI',
+    docsUrl: 'https://platform.openai.com/docs/overview',
+    endpoints: [
+      { baseUrl: 'https://api.openai.com/v1', wireApi: 'responses' },
+      { baseUrl: 'https://api.openai.com/v1', wireApi: 'chat' },
+    ],
+  },
   {
     id: 'sub2api', name: 'Sub2API',
     docsUrl: 'https://github.com/Wei-Shaw/sub2api',
@@ -376,7 +408,7 @@ export const providerPresets: readonly ProviderPreset[] = z.array(providerPreset
       { baseUrl: 'https://tokenrhythm.studio/v1', wireApi: 'anthropic' },
     ],
   },
-])
+]).map(preset => ({ ...preset, carriers: keyCarriers(preset.endpoints) }))
 
 /**
  * Curated recommended default chat models per provider preset (A7, §5), so onboarding
@@ -466,6 +498,17 @@ export function pickRecommendedModel(
   }
   return availableModels.find(isAvailableChatModel)
     ?? availableModels.find(m => !isNonChatModel(m))
+}
+
+/**
+ * Where to list a service's models. An Anthropic-format address often has no model list of its own, so the same
+ * service's chat address is asked first.
+ */
+export function modelListEndpoints(target: Endpoint): Endpoint[] {
+  const own = providerPresets.find(row => row.endpoints.some(item =>
+    item.baseUrl === target.baseUrl && item.wireApi === target.wireApi))
+  const chat = target.wireApi === 'chat' ? undefined : own?.endpoints.find(item => item.wireApi === 'chat')
+  return chat ? [chat, target] : [target]
 }
 
 /**

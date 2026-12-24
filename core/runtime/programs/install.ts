@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
 import { z } from 'zod'
+import { withSystemProxy } from './system-proxy.ts'
 
 export const installable = z.enum(['pi', 'codex', 'claude-code', 'antigravity'])
 export type Installable = z.infer<typeof installable>
@@ -51,6 +52,9 @@ export interface InstallProgramOptions {
   readonly env?: NodeJS.ProcessEnv
   readonly npmrcPaths?: readonly string[]
 }
+
+/** `bridge` adds only the small ACP package, for an agent the owner already has. `program` installs the agent too. */
+export type InstallScope = 'bridge' | 'program'
 
 const DEFAULT_NPM_REGISTRY = 'https://registry.npmjs.org/'
 const PROXY_KEYS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'all_proxy', 'no_proxy'] as const
@@ -180,9 +184,10 @@ function shouldBypassProxy(targetUrl: string, noProxyRaw: string | undefined): b
  */
 export async function fetchWithInstallProxy(
   url: string,
-  options: InstallProgramOptions & { readonly fetchFn?: typeof fetch } = {},
+  requested: InstallProgramOptions & { readonly fetchFn?: typeof fetch } = {},
   init: RequestInit = {},
 ): Promise<Response> {
+  const options = await withSystemProxy(requested)
   const fetchFn = options.fetchFn ?? fetch
   const env = options.env ?? process.env
   const proxyEnv = resolveInstallProxyEnv(options)
@@ -240,6 +245,16 @@ function entries(id: Installable): Record<string, string> {
   }
 }
 
+const bridges: Partial<Record<Installable, string>> = {
+  'claude-code': 'claude-agent-acp', codex: 'codex-acp', pi: 'pi-acp',
+}
+
+function wanted(id: Installable, scope: InstallScope): Record<string, string> {
+  const all = entries(id)
+  const bridge = bridges[id]
+  return scope === 'bridge' && bridge ? { [bridge]: all[bridge]! } : all
+}
+
 export function owned(path: string, kind: 'dir' | 'file') {
   const info = lstatSync(path)
   return (kind === 'dir' ? info.isDirectory() : info.isFile() && info.nlink === 1)
@@ -268,7 +283,7 @@ export function managedCommand(stateDir: string | undefined, name: string) {
   } catch { /* 没有安装或已移走 */ }
 }
 
-async function nodePackages(id: Installable, cwd: string, cache: string, offline: boolean, options: InstallProgramOptions = {}) {
+async function nodePackages(id: Installable, scope: InstallScope, cwd: string, cache: string, offline: boolean, options: InstallProgramOptions = {}) {
   const source = new URL('./packages/' + id + '/', import.meta.url)
   for (const name of ['package.json', 'package-lock.json']) await copyFile(new URL(name, source), join(cwd, name))
   // 随 Node 打包的 npm。干净机器上不需要额外命令、不加载用户脚本，支持镜像与代理。
@@ -279,6 +294,8 @@ async function nodePackages(id: Installable, cwd: string, cache: string, offline
   const proxyEnv = resolveInstallProxyEnv(options)
   const args = [npm, 'ci', '--ignore-scripts', '--no-bin-links', '--omit=dev', '--no-audit', '--no-fund',
     '--no-update-notifier', '--fetch-retries=1', '--loglevel=error', '--logs-max=0', '--registry', registry, '--cache', cache]
+  // The agents themselves arrive as optional platform packages, about 200 MB each. A bridge runs the owner's copy.
+  if (scope === 'bridge') args.push('--omit=optional')
   if (offline) args.push('--offline')
   await run(node, args, {
     cwd, timeout: 300_000, killSignal: 'SIGKILL', maxBuffer: 262_144,
@@ -337,9 +354,9 @@ function launcher(target: string) {
   return '#!/bin/sh\nexec ' + prefix + '"${0%/*}/../node_modules/' + target + '" "$@"\n'
 }
 
-async function launchers(id: Installable, cwd: string, replace = false) {
+async function launchers(files: Record<string, string>, cwd: string, replace = false) {
   const bin = await privateDir(join(cwd, 'bin'))
-  for (const [name, target] of Object.entries(entries(id))) {
+  for (const [name, target] of Object.entries(files)) {
     const path = join(cwd, 'node_modules', target)
     if (!owned(path, 'file')) throw new InstallError('install_corrupt', '缺少程序')
     if (!target.endsWith('.js')) await chmod(path, 0o700)
@@ -352,24 +369,27 @@ export async function installProgram(
   stateDir: string,
   id: Installable,
   offline: boolean,
-  options: InstallProgramOptions = {},
+  requested: InstallProgramOptions = {},
+  scope: InstallScope = 'program',
 ) {
   if (process.platform !== 'darwin' || !['arm64','x64'].includes(process.arch)) throw new InstallError('install_unsupported', '暂不支持这个系统')
   const state = realpathSync(stateDir)
   const root = await privateDir(join(state, 'programs'))
   const dest = join(root, id)
-  const complete = () => Object.keys(entries(id)).every(name => managedCommand(state, name))
+  const files = wanted(id, scope)
+  const options = offline ? requested : await withSystemProxy(requested)
+  const complete = () => Object.keys(files).every(name => managedCommand(state, name))
   const destExists = Boolean(lstatSync(dest, { throwIfNoEntry: false }))
   if (destExists) {
     if (complete()) return
     // 搬动 App 或升级 Node 会改掉启动文件里的 Node 路径。目录仍是产品自己的就重写；
     // 若缺少必需的包文件（如未装全的 ACP 适配器），则走全新原子重装修复。
     if (!owned(dest, 'dir')) throw new InstallError('install_folder', '已有同名目录，未覆盖')
-    const allTargetsPresent = Object.values(entries(id)).every(target => {
+    const allTargetsPresent = Object.values(files).every(target => {
       try { return owned(join(dest, 'node_modules', target), 'file') } catch { return false }
     })
     if (allTargetsPresent) {
-      await launchers(id, dest, true)
+      await launchers(files, dest, true)
       if (complete()) return
     }
   }
@@ -377,8 +397,8 @@ export async function installProgram(
   try {
     const cache = offline ? await privateDir(join(state, 'program-cache')) : join(tmp, '.install/cache')
     if (id === 'antigravity') await antigravity(tmp, cache, offline, options)
-    else await nodePackages(id, tmp, cache, offline, options)
-    await launchers(id, tmp)
+    else await nodePackages(id, scope, tmp, cache, offline, options)
+    await launchers(files, tmp)
     if (destExists) {
       const backup = `${dest}.stale-${Date.now()}`
       await rename(dest, backup)

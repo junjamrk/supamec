@@ -1,3 +1,4 @@
+import { basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import type { AcpAgentConfig, AcpRuntimeAdapterOptions } from './acp-adapter.ts'
@@ -9,7 +10,10 @@ import {
   type AcpRegistryCatalog,
 } from './programs/acp-registry.ts'
 import { programTable, type ProgramEntry, type ProgramReader } from './programs/catalog.ts'
-import { InstallError, installProgram, quoted, type Installable, type InstallProgramOptions } from './programs/install.ts'
+import {
+  InstallError, installable, installFailure, installFailures, installProgram, quoted,
+  type InstallFailure, type Installable, type InstallProgramOptions, type InstallScope,
+} from './programs/install.ts'
 import { spawnCodexSubscription, spawnWithProtectedSettings } from './programs/launch.ts'
 import { piUsesClaudeSubscription, spawnReadOnlyPi } from './programs/pi.ts'
 import { searchPath, type SearchPath } from './programs/probe.ts'
@@ -40,6 +44,9 @@ export const programStatusSchema = z.object({
   checkedAt: z.number().int().nonnegative(),
   version: z.string().regex(/^\d+\.\d+\.\d+$/u).optional(),
   homepage: z.string().url(),
+  installable: z.boolean().optional().describe('Whether the product can install this program into its own folder.'),
+  preparing: z.boolean().optional().describe('The product is installing something this program needs right now.'),
+  prepareFailure: z.enum(installFailures).optional().describe('Why the last install for this program stopped.'),
   action: z.object({
     kind: z.enum(['install', 'login', 'upgrade']), command: z.string(), url: z.string().url().optional(),
   }).strict().optional(),
@@ -53,6 +60,8 @@ interface DirectoryOptions {
   bundled: boolean
   overrides?: Record<string, string>
   installOptions?: InstallProgramOptions
+  /** Replaces the download in tests. */
+  installer?: typeof installProgram
   reconcile: (statuses: readonly ProgramStatus[], agents: readonly AcpAgentConfig[]) => void
 }
 
@@ -61,7 +70,12 @@ interface Discovered {
   agent?: AcpAgentConfig & Pick<AcpRuntimeAdapterOptions, 'binaryResolver' | 'spawnFn' | 'ephemeral' | 'refuseModel'>
   keyReader?: ProgramReader
   reader?: ProgramReader
+  /** The owner has this agent and the small package that connects it is missing. */
+  needsBridge?: boolean
 }
+
+/** A download that failed is tried again when the owner comes back, but not on every scan. */
+const BRIDGE_RETRY_MS = 60_000
 
 const ACP_READER_BRIDGE_PATH = fileURLToPath(new URL('./programs/acp-reader-cli.mjs', import.meta.url))
 
@@ -87,7 +101,8 @@ function buildNativeAcpReader(
 
 async function discover(entry: ProgramEntry, path: SearchPath, isBuiltin: boolean, installed?: string): Promise<Discovered> {
   const { id, label, homepage, acp } = entry
-  const base = { id, label, homepage, checkedAt: Date.now(), canRead: false, ...(id === 'pi' ? { canChief: false as const } : {}) }
+  const base = { id, label, homepage, checkedAt: Date.now(), canRead: false,
+    installable: isBuiltin && installable.safeParse(id).success, ...(id === 'pi' ? { canChief: false as const } : {}) }
   const command = installed ?? path.find(entry.detect, id)
   if (!command) return { status: { ...base, state: 'not_installed' } }
 
@@ -147,17 +162,19 @@ async function discover(entry: ProgramEntry, path: SearchPath, isBuiltin: boolea
   // 产品目录不进 PATH。装在里面的程序要给完整路径，否则终端只会回答找不到命令。
   const loginCommand = command === path.managed(entry.detect[0])
     ? [quoted(command), ...entry.loginCommand.split(' ').slice(1)].join(' ') : entry.loginCommand
+  const adapter = path.find([entry.acp.command], entry.acp.command)
+  // Pi and an old CLI are not worth a download until something asks for them.
+  const needsBridge = !adapter && Boolean(version) && id !== 'pi'
   if (login === 'signed_out') return {
-    keyReader,
+    keyReader, needsBridge,
     status: { ...found, state: 'signed_out', action: { kind: 'login', command: loginCommand } },
   }
   // Reading uses the CLI directly. A missing ACP adapter affects assistants only.
-  const adapter = path.find([entry.acp.command], entry.acp.command)
   const reader = state === 'ready' ? keyReader : undefined
   const canRead = Boolean(reader)
   if (!adapter) return {
     status: { ...found, canRead, state: 'adapter_missing', action: { kind: 'install', command: entry.acp.install } },
-    reader, keyReader,
+    reader, keyReader, needsBridge,
   }
   return {
     status: { ...found, state, canRead },
@@ -186,6 +203,8 @@ export class ProgramDirectory {
   private available?: SearchPath['available']
   private pending?: Promise<readonly ProgramStatus[]>
   private readonly installs = new Map<string, Promise<void>>()
+  private readonly failures = new Map<string, { reason: InstallFailure; at: number }>()
+  private needsBridge = new Set<string>()
 
   constructor(options: DirectoryOptions) {
     this.options = options
@@ -248,10 +267,23 @@ export class ProgramDirectory {
     return id ? this.installs.has(id) : this.installs.size > 0
   }
 
+  /** What the last scan cannot know: an install that is running, or why the last one stopped. */
+  progress(id: string): Pick<ProgramStatus, 'preparing' | 'prepareFailure'> {
+    if (this.installs.has(id)) return { preparing: true }
+    const failure = this.failures.get(id)
+    return failure ? { prepareFailure: failure.reason } : {}
+  }
+
   install(id: Installable, options?: InstallProgramOptions): Promise<void> {
     const current = this.installs.get(id)
     if (current) return current
-    const pending = this.installOnce(id, options).finally(() => { this.installs.delete(id) })
+    this.failures.delete(id)
+    const pending = this.installOnce(id, options)
+      .catch(error => {
+        this.failures.set(id, { reason: installFailure(error), at: Date.now() })
+        throw error
+      })
+      .finally(() => { this.installs.delete(id) })
     this.installs.set(id, pending)
     return pending
   }
@@ -294,20 +326,39 @@ export class ProgramDirectory {
     const { stateDir, isolated } = this.options
     if (!stateDir) throw Error('没有安装目录')
     const alreadyComplete = (status?: ProgramStatus) =>
-      status?.state === 'ready' && (id === 'antigravity' || Boolean(this.keyAgentExecutable(id, id)))
+      ['ready', 'signed_out'].includes(status?.state ?? '') && (id === 'antigravity' || Boolean(this.keyAgentExecutable(id, id)))
     if (alreadyComplete(this.statuses.find(s => s.id === id)) &&
       alreadyComplete((await this.refresh()).find(s => s.id === id))) return
-    await installProgram(
+    const scope: InstallScope = this.needsBridge.has(id) ? 'bridge' : 'program'
+    await (this.options.installer ?? installProgram)(
       stateDir,
       id,
       isolated || process.env.MEC_NETWORK_DISABLED === '1',
       { ...this.getInstallOptions(), ...options },
+      scope,
     )
     await this.pending
     const installed = (await this.refresh()).find(s => s.id === id)
-    if (!installed?.version || !['ready', 'signed_out'].includes(installed.state)) throw new InstallError('install_not_detected', '没有探测到程序')
+    if (!installed?.version || !['ready', 'signed_out', ...(scope === 'bridge' ? ['unknown'] : [])].includes(installed.state)) throw new InstallError('install_not_detected', '没有探测到程序')
     if (id !== 'antigravity' && (!this.keyReader(id) || !this.keyAgentExecutable(id, id))) {
       throw new InstallError('install_not_detected', '程序适配器未安装完整')
+    }
+  }
+
+  /** The bridge is the product's business, so nobody is asked. Failures show on the program until the next try. */
+  private prepareBridges(): void {
+    const { stateDir, isolated, installer } = this.options
+    if (!stateDir || !installer && (isolated || process.env.MEC_NETWORK_DISABLED === '1')) return
+    for (const id of installable.options) {
+      const failure = this.failures.get(id)
+      if (!this.needsBridge.has(id)) {
+        if (this.keyAgents.has(id)) this.failures.delete(id)
+        continue
+      }
+      if (this.installs.has(id) || failure && Date.now() - failure.at < BRIDGE_RETRY_MS) continue
+      void this.install(id).catch(error => {
+        process.stderr.write(`[supamec][programs] Could not prepare ${id}: ${installFailure(error)}\n`)
+      })
     }
   }
 
@@ -356,7 +407,11 @@ export class ProgramDirectory {
     this.keyAgents = keyAgents
     this.available = path.available
     this.statuses = statuses
+    // A bridge missing beside a copy of the agent the product installed itself is a broken install, not a found agent.
+    this.needsBridge = new Set(results.flatMap(({ status, keyReader, needsBridge }) =>
+      needsBridge && keyReader && keyReader.command !== path.managed(basename(keyReader.command)) ? [status.id] : []))
     this.options.reconcile(statuses, agents)
+    this.prepareBridges()
     return statuses
   }
 }

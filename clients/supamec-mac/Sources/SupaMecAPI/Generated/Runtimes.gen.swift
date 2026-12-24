@@ -20,12 +20,18 @@ extension ListProgramsResponse {
     public var checkedAt: Int
     public var version: String?
     public var homepage: String
+    /// Whether the product can install this program into its own folder.
+    public var installable: Bool?
+    /// The product is installing something this program needs right now.
+    public var preparing: Bool?
+    /// Why the last install for this program stopped.
+    public var prepareFailure: PrepareFailure?
     public var action: Action?
     public var specId: String?
     public var hidden: Bool
     public var edited: Bool
 
-    public init(id: String, label: String, state: State, canRead: Bool, canChief: Bool? = nil, checkedAt: Int, version: String? = nil, homepage: String, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
+    public init(id: String, label: String, state: State, canRead: Bool, canChief: Bool? = nil, checkedAt: Int, version: String? = nil, homepage: String, installable: Bool? = nil, preparing: Bool? = nil, prepareFailure: PrepareFailure? = nil, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
       self.id = id
       self.label = label
       self.state = state
@@ -34,6 +40,9 @@ extension ListProgramsResponse {
       self.checkedAt = checkedAt
       self.version = version
       self.homepage = homepage
+      self.installable = installable
+      self.preparing = preparing
+      self.prepareFailure = prepareFailure
       self.action = action
       self.specId = specId
       self.hidden = hidden
@@ -59,6 +68,39 @@ extension ListProgramsResponse.Program {
       (.tooOld, "too_old"),
       (.notInstalled, "not_installed"),
       (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListProgramsResponse.Program {
+  /// Why the last install for this program stopped.
+  public enum PrepareFailure: CoreStringEnum {
+    case installOffline
+    case installUnsupported
+    case installNetwork
+    case installProxy
+    case installRegistry
+    case installDiskFull
+    case installCorrupt
+    case installFolder
+    case installTimeout
+    case installNotDetected
+    case installFailed
+    case undocumented(String)
+
+    public static let wireValues: [(PrepareFailure, String)] = [
+      (.installOffline, "install_offline"),
+      (.installUnsupported, "install_unsupported"),
+      (.installNetwork, "install_network"),
+      (.installProxy, "install_proxy"),
+      (.installRegistry, "install_registry"),
+      (.installDiskFull, "install_disk_full"),
+      (.installCorrupt, "install_corrupt"),
+      (.installFolder, "install_folder"),
+      (.installTimeout, "install_timeout"),
+      (.installNotDetected, "install_not_detected"),
+      (.installFailed, "install_failed"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
@@ -121,12 +163,18 @@ extension ProbeRuntimesResponse {
     public var checkedAt: Int
     public var version: String?
     public var homepage: String
+    /// Whether the product can install this program into its own folder.
+    public var installable: Bool?
+    /// The product is installing something this program needs right now.
+    public var preparing: Bool?
+    /// Why the last install for this program stopped.
+    public var prepareFailure: PrepareFailure?
     public var action: Action?
     public var specId: String?
     public var hidden: Bool
     public var edited: Bool
 
-    public init(id: String, label: String, state: State, canRead: Bool, canChief: Bool? = nil, checkedAt: Int, version: String? = nil, homepage: String, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
+    public init(id: String, label: String, state: State, canRead: Bool, canChief: Bool? = nil, checkedAt: Int, version: String? = nil, homepage: String, installable: Bool? = nil, preparing: Bool? = nil, prepareFailure: PrepareFailure? = nil, action: Action? = nil, specId: String? = nil, hidden: Bool, edited: Bool) {
       self.id = id
       self.label = label
       self.state = state
@@ -135,6 +183,9 @@ extension ProbeRuntimesResponse {
       self.checkedAt = checkedAt
       self.version = version
       self.homepage = homepage
+      self.installable = installable
+      self.preparing = preparing
+      self.prepareFailure = prepareFailure
       self.action = action
       self.specId = specId
       self.hidden = hidden
@@ -160,6 +211,39 @@ extension ProbeRuntimesResponse.Program {
       (.tooOld, "too_old"),
       (.notInstalled, "not_installed"),
       (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ProbeRuntimesResponse.Program {
+  /// Why the last install for this program stopped.
+  public enum PrepareFailure: CoreStringEnum {
+    case installOffline
+    case installUnsupported
+    case installNetwork
+    case installProxy
+    case installRegistry
+    case installDiskFull
+    case installCorrupt
+    case installFolder
+    case installTimeout
+    case installNotDetected
+    case installFailed
+    case undocumented(String)
+
+    public static let wireValues: [(PrepareFailure, String)] = [
+      (.installOffline, "install_offline"),
+      (.installUnsupported, "install_unsupported"),
+      (.installNetwork, "install_network"),
+      (.installProxy, "install_proxy"),
+      (.installRegistry, "install_registry"),
+      (.installDiskFull, "install_disk_full"),
+      (.installCorrupt, "install_corrupt"),
+      (.installFolder, "install_folder"),
+      (.installTimeout, "install_timeout"),
+      (.installNotDetected, "install_not_detected"),
+      (.installFailed, "install_failed"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }

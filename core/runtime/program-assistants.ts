@@ -268,7 +268,8 @@ export class ProgramAssistants {
 
   view(): ProgramView[] {
     const links = this.links()
-    return this.statuses.map(status => {
+    return this.statuses.map(scanned => {
+      const status = { ...scanned, ...this.options.store.context.services.programs?.progress(scanned.id) }
       const link = links.get(status.id)
       const spec = link && this.options.store.harness.getAgentSpec(link.spec_id)
       if (!link || !spec) return { ...status, hidden: !!link, edited: false }

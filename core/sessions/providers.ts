@@ -68,6 +68,14 @@ function streamAttention(deps: Dependencies, owner: string, obligations: readonl
   return { streams, pending: unlinked.size + visible.size + extra }
 }
 
+/** Assistants that came with a pack or with a detected agent, as long as the owner has not changed them. */
+function suppliedAssistants(deps: Dependencies, owner: string): Set<string> {
+  const presets = deps.store.rawDb.prepare('SELECT id,revision FROM pack_preset_owners WHERE owner=?').all(owner)
+    .filter(row => deps.store.harness.specRevisions.latest(owner, String(row.id))?.revision === row.revision)
+  const programs = deps.store.context.services.programAssistants?.view().filter(row => !row.edited) ?? []
+  return new Set([...presets.map(row => String(row.id)), ...programs.flatMap(row => row.specId ? [row.specId] : [])])
+}
+
 export async function sessionDirectory(deps: Dependencies, owner: string) {
   const ledger = await deps.ledger?.read(owner, deps.clock.now())
   const groups = ledger?.groups
@@ -75,7 +83,7 @@ export async function sessionDirectory(deps: Dependencies, owner: string) {
   const state = new SessionPreferences(deps.store.rawDb)
   const { streams, pending } = streamAttention(deps, owner, obligations, state)
   const providers: SessionProvider[] = [
-    { list: actor => agentSeeds(deps.store.rawDb, deps.harness, actor, pending) },
+    { list: actor => agentSeeds(deps.store.rawDb, deps.harness, actor, pending, suppliedAssistants(deps, actor)) },
     { list: actor => [knowledge(deps, actor)] },
     { list: () => streams },
     { list: actor => applicationSeeds(deps.appMarket, actor) },

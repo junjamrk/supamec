@@ -88,7 +88,9 @@ export async function handleConnections({ req, res, deps, auth, path, url, owner
     } else if (req.method === 'POST' && !id) {
       reply(res, addConnection, manager.save(validate(addConnection.spec.body, await readJson(req))))
     } else if (req.method === 'PUT' && id === 'uses') {
-      manager.assign(validate(assignConnection.spec.body, await readJson(req)))
+      const body = validate(assignConnection.spec.body, await readJson(req))
+      await manager.prepareProgram(body)
+      manager.assign(body)
       reply(res, assignConnection, manager.state())
     } else if (req.method === 'PUT' && id) {
       validate(replaceConnection.spec.params, { id })

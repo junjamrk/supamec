@@ -50,7 +50,8 @@ function ownerActivity(db: DatabaseSync, owner: string) {
   }))
 }
 
-export function agentSeeds(db: DatabaseSync, harness: HarnessEngine | undefined, owner: string, pending: number): SessionSeed[] {
+export function agentSeeds(db: DatabaseSync, harness: HarnessEngine | undefined, owner: string, pending: number,
+  supplied: ReadonlySet<string> = new Set()): SessionSeed[] {
   const specs = harness?.store.listAgentSpecs(owner, { includeDisabled: false }) ?? []
   const chief = specs.find(isChiefSpec)
   const assistants = specs.filter(s => !isChiefSpec(s) && !s.specId.startsWith('app.'))
@@ -77,6 +78,7 @@ export function agentSeeds(db: DatabaseSync, harness: HarnessEngine | undefined,
     const rows = bySpec.get(spec.specId) ?? []
     result.push({
       kind: 'assistant', scenario: 'core', key: [spec.specId], specId: spec.specId, specAvatar: spec.avatar,
+      supplied: supplied.has(spec.specId),
       title: spec.name, subtitle: spec.description ?? undefined, surface: 'builtin:assistant',
       updatedAt: Math.max(spec.updatedAt, rows[0]?.updatedAt ?? 0), ...aggregate(rows),
     })

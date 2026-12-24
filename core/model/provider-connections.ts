@@ -16,11 +16,13 @@ import {
   isAvailableChatModel,
   isLocalEndpoint,
   isNonChatModel,
+  keyCarriers,
+  modelListEndpoints,
   pickRecommendedModel,
 } from './provider-catalog.ts'
 import type { ProviderAccess } from './provider-access.ts'
 import { oneShot } from '../reading/one-shot.ts'
-import { validateProxyUrl, validateRegistryUrl, type InstallProgramOptions } from '../runtime/programs/install.ts'
+import { installable, installFailure, validateProxyUrl, validateRegistryUrl, type InstallProgramOptions } from '../runtime/programs/install.ts'
 import { keyProgram, agentModels, ensureKeyProgram, preferredKeyAgentForWire } from '../runtime/programs/key.ts'
 import { piUsesClaudeSubscription } from '../runtime/programs/pi.ts'
 import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
@@ -310,7 +312,7 @@ export class ProviderConnections {
     return {
       providers: settings.customProviders.filter(p => p.revision && p.enabled !== false).map(p => this.view(p)),
       thinking: this.thinking(), reading: settings.reading ?? null, shadow: settings.shadow ?? null,
-      subscriptions: settings.subscriptions ?? [],
+      subscriptions: settings.subscriptions ?? [], readingAnswered: settings.reading !== undefined,
     }
   }
 
@@ -436,7 +438,8 @@ export class ProviderConnections {
     if (input.secret && (input.baseUrl.includes(input.secret) || endpoint.baseUrl.includes(input.secret))) {
       throw new ConnectionError('credential_in_metadata')
     }
-    if (input.inferOnly) return modelInspection.parse({ ...endpoint, wireApi, models: [] })
+    const carriers = keyCarriers([{ baseUrl: endpoint.baseUrl, wireApi }])
+    if (input.inferOnly) return modelInspection.parse({ ...endpoint, wireApi, models: [], carriers })
     let secret = input.secret
     if (input.id && !secret) {
       const saved = atRevision(this.read(), input.id, input.revision)
@@ -451,13 +454,25 @@ export class ProviderConnections {
       secret,
       this.installOptions(),
     )
-    return modelInspection.parse({ ...endpoint, wireApi, models: info.models, decision: info.decision ?? endpoint.decision })
+    return modelInspection.parse({ ...endpoint, wireApi, models: info.models, decision: info.decision ?? endpoint.decision, carriers })
+  }
+
+  private async listModels(target: Pick<ConnectionView, 'baseUrl' | 'wireApi'>, secret: string, net: InstallProgramOptions) {
+    const directory = this.options.store.context.services.programs
+    const [first, second] = modelListEndpoints(target)
+    try {
+      const { models } = await agentModels(directory, first!.baseUrl, first!.wireApi, secret, net)
+      if (models.length || !second) return models
+    } catch (error) {
+      if (!second || !(error instanceof ConnectionError) || error.message !== 'provider_unreachable') throw error
+    }
+    return (await agentModels(directory, second!.baseUrl, second!.wireApi, secret, net)).models
   }
 
   async connect(input: z.infer<typeof connectWithKeyBody>) {
     const endpoint = guessProvider(input.baseUrl)
     if (!endpoint) throw new ConnectionError('provider_url')
-    const { name, wireApi, secret } = input
+    const { name, wireApi, secret, agent } = input
     const { baseUrl } = endpoint
     try { checkProviderOutput(secret, [input.baseUrl, baseUrl, name, input.model]) }
     catch { throw new ConnectionError('credential_in_metadata') }
@@ -465,9 +480,9 @@ export class ProviderConnections {
     const before = JSON.stringify([snapshot, this.thinking()])
     const netOpts = this.installOptions(snapshot)
     const directory = this.options.store.context.services.programs
-    const route = await ensureKeyProgram(directory, { wireApi }, netOpts)
+    const route = await ensureKeyProgram(directory, { wireApi, ...(agent ? { agent } : {}) }, netOpts)
     if (!route) throw new ConnectionError('program_unavailable', 409)
-    const models = input.model ? [input.model] : (await agentModels(directory, baseUrl, wireApi, secret, netOpts)).models
+    const models = input.model ? [input.model] : await this.listModels({ baseUrl, wireApi }, secret, netOpts)
     // A7: Choose curated recommended default chat model for this provider instead of blind models[0],
     // excluding embedding/audio/moderation models before falling back to mini/small chat models.
     const recommended = input.model
@@ -561,6 +576,16 @@ export class ProviderConnections {
     settings.customProviders = settings.customProviders.filter(row => row.id !== id)
     detach(settings, id)
     this.commit(settings, p.authCommand && p.baseUrl ? [{ url: p.baseUrl, id }] : [], matches(this.thinking(), id) ? null : undefined)
+  }
+
+  /** An agent the owner picked may still be missing the package that connects it. Finish that before binding it. */
+  async prepareProgram({ purpose, selected }: z.infer<typeof usageAssignment>): Promise<void> {
+    const directory = this.options.store.context.services.programs
+    if (purpose !== 'thinking' || selected?.kind !== 'program' || !directory) return
+    const id = installable.safeParse(selected.id).data
+    const state = directory.list().find(row => row.id === selected.id)?.state
+    if (!id || state !== 'adapter_missing' && !directory.installing(id)) return
+    try { await directory.install(id, this.installOptions()) } catch (error) { throw new ConnectionError(installFailure(error), 409) }
   }
 
   assign(input: z.infer<typeof usageAssignment>) {

@@ -550,6 +550,8 @@ export type AssignConnectionResponse = {
     model: string | ""
   } | null
   subscriptions: string[]
+  /** Whether the owner has said yes or no to background reading. */
+  readingAnswered: boolean
 }
 
 export type AssistantNotesResponse = {
@@ -1099,6 +1101,8 @@ export type ConnectWithKeyBody = {
   wireApi: "chat" | "responses" | "anthropic"
   secret: string
   model?: string
+  /** The agent that carries the key. Unset picks the one that fits the protocol. */
+  agent?: "claude-code" | "codex" | "pi"
 }
 
 export type ConnectWithKeyResponse = {
@@ -1113,6 +1117,11 @@ export type ConnectionCatalogResponse = {
     name: string
     docsUrl?: string
     endpoints: {
+      baseUrl: string
+      wireApi: "chat" | "responses" | "anthropic"
+    }[]
+    carriers: {
+      agent: "claude-code" | "codex" | "pi"
       baseUrl: string
       wireApi: "chat" | "responses" | "anthropic"
     }[]
@@ -2882,6 +2891,11 @@ export type InspectConnectionResponse = {
   wireApi: "chat" | "responses" | "anthropic"
   models: string[]
   decision?: "openai" | "systemone"
+  carriers?: {
+    agent: "claude-code" | "codex" | "pi"
+    baseUrl: string
+    wireApi: "chat" | "responses" | "anthropic"
+  }[]
 }
 
 export type InstallSourceBody = Record<string, unknown>
@@ -3512,6 +3526,12 @@ export type ListProgramsResponse = {
     checkedAt: number
     version?: string
     homepage: string
+    /** Whether the product can install this program into its own folder. */
+    installable?: boolean
+    /** The product is installing something this program needs right now. */
+    preparing?: boolean
+    /** Why the last install for this program stopped. */
+    prepareFailure?: "install_offline" | "install_unsupported" | "install_network" | "install_proxy" | "install_registry" | "install_disk_full" | "install_corrupt" | "install_folder" | "install_timeout" | "install_not_detected" | "install_failed"
     action?: {
       kind: "install" | "login" | "upgrade"
       command: string
@@ -4697,6 +4717,12 @@ export type ProbeRuntimesResponse = {
     checkedAt: number
     version?: string
     homepage: string
+    /** Whether the product can install this program into its own folder. */
+    installable?: boolean
+    /** The product is installing something this program needs right now. */
+    preparing?: boolean
+    /** Why the last install for this program stopped. */
+    prepareFailure?: "install_offline" | "install_unsupported" | "install_network" | "install_proxy" | "install_registry" | "install_disk_full" | "install_corrupt" | "install_folder" | "install_timeout" | "install_not_detected" | "install_failed"
     action?: {
       kind: "install" | "login" | "upgrade"
       command: string
@@ -5801,6 +5827,7 @@ export type SessionPatch = {
   level?: "observe" | "draft" | "ask" | "auto_undo" | "silent_auto" | null
   muted?: boolean
   pinned?: boolean
+  listed?: boolean
   foregroundSpecId?: string | null
 }
 
@@ -5830,6 +5857,7 @@ export type SessionRecord = {
   muted: boolean
   pinned: boolean
   updatedAt: number
+  listed?: false
   avatar: {
     kind: "monogram"
     text: string
