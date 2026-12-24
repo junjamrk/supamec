@@ -89,7 +89,10 @@ async function handle(msg) {
   const { sessionId } = msg.params
   const text = msg.params.prompt.map(part => part.text ?? '').join('')
   log({ prompt: text, on: sessionId })
-  const script = [...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1)?.[1]
+  // Core's request to check someone's work. The verdict is the stub's own; the request quotes other scripts.
+  const verdict = text.includes('independent read-only Verifier session') && (process.env.STUB_NO_VERDICT ? '[]'
+    : '[{"op":"call","name":"finish","args":{"decision":"approve","evidence":"the file says what was asked","groundingScore":0.9}}]')
+  const script = verdict || [...text.matchAll(/@@(\[.*?\])@@/gsu)].at(-1)?.[1]
   let reply = ''
   for (const step of script ? JSON.parse(script) : []) reply += await runStep(step, sessionId) ?? ''
   send({ method: 'session/update', params: { sessionId, update: {

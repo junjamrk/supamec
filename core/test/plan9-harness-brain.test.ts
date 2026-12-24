@@ -13,7 +13,6 @@ import { ChiefAgent } from '../chief/agent.ts'
 import { ContextAssembler, resolveChiefTurnToolsAndIndexes } from '../chief/context-assembler.ts'
 import { scopeChiefContext } from '../chief/dispatch.ts'
 import { classifyChiefIntent, evaluateChiefBeforeToolCall, IntentRouter } from '../chief/intent-router.ts'
-import { collectAcpSessionToolEvents } from '../chief/stages/loop-execution.ts'
 import { createClueChiefTools } from '../chief/tools/desk-tools.ts'
 import { createHarnessChiefTools } from '../chief/tools/harness-tools.ts'
 import { toModelToolSpecs } from '../chief/tools.ts'
@@ -391,13 +390,6 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
         turnTools: gateTool, hasCanonicalQueryKb: true, turnTaintTags: new Set(), policyGate, durableStore: store.harness,
         now: () => clock.now().getTime(), onApprovalBlocked: () => assert.fail('Must consume grant'), onAbortLoop: () => {},
       }), undefined)
-
-      const preSeq = store.harness.listEvents(started.run.runId).reduce((m, e) => Math.max(m, e.seq), 0)
-      store.harness.appendEvent({ runId: started.run.runId, sessionId: w1.sessionId, kind: 'mcp.tool_end', payload: { toolCallId: 'sib_1', toolName: 'sibling_tool', isError: false }, nowMs: clock.now().getTime() })
-      store.harness.appendEvent({ runId: started.run.runId, sessionId: started.rootSession!.sessionId, kind: 'mcp.tool_end', payload: { toolCallId: 'own_1', toolName: 'chief_own_tool', isError: false }, nowMs: clock.now().getTime() })
-      const acpCalls: Array<{ turn: number; name: string; args: Record<string, unknown>; ok: boolean; elapsedMs: number; summary: string }> = []
-      collectAcpSessionToolEvents({ durableStore: store.harness, runId: started.run.runId, sessionId: started.rootSession!.sessionId, afterSeq: preSeq, recordedCallIds: new Set(), toolCalls: acpCalls })
-      assert.deepEqual(acpCalls.map(c => c.name), ['chief_own_tool'])
 
       const secretStream = 'ref:im/chat/conversation/l4_secret_room' as Ref
       const publicStream = 'ref:im/chat/conversation/public_eng' as Ref

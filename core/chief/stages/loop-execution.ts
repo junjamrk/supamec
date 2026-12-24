@@ -85,39 +85,6 @@ export function computeSwarmFanoutTimeoutBudget(remainingTurnMs: number): number
   return Math.max(500, remainingTurnMs - leadSynthesisReserveMs)
 }
 
-export function collectAcpSessionToolEvents(params: {
-  durableStore: TurnContextState['durableStore']
-  runId: string
-  sessionId: string
-  afterSeq: number
-  recordedCallIds: Set<string>
-  toolCalls: TurnContextState['toolCalls']
-}): number {
-  let maxSeq = params.afterSeq
-  for (const ev of params.durableStore.listEvents(params.runId)) {
-    if (ev.seq <= params.afterSeq) continue
-    if (ev.seq > maxSeq) maxSeq = ev.seq
-    if (ev.sessionId !== params.sessionId) continue
-    if (ev.kind === 'mcp.tool_end' || ev.kind === 'loop.tool_end') {
-      const p = ev.payload && typeof ev.payload === 'object' ? (ev.payload as Record<string, unknown>) : {}
-      const toolCallId = typeof p.toolCallId === 'string' ? p.toolCallId : `acp_${ev.seq}`
-      const toolName = typeof p.toolName === 'string' ? p.toolName : ''
-      if (toolName && !params.recordedCallIds.has(toolCallId)) {
-        params.recordedCallIds.add(toolCallId)
-        params.toolCalls.push({
-          turn: 1,
-          name: toolName,
-          args: (p.args && typeof p.args === 'object' && !Array.isArray(p.args) ? p.args : {}) as Record<string, unknown>,
-          ok: p.isError !== true,
-          elapsedMs: typeof p.elapsedMs === 'number' ? p.elapsedMs : 0,
-          summary: p.isError === true ? 'tool_error' : 'ok',
-        })
-      }
-    }
-  }
-  return maxSeq
-}
-
 export class LoopExecutionStage {
   async execute(params: LoopExecutionStageInput): Promise<LoopExecutionOutput> {
     const { input, turn, plan, now, activeSessions } = params
@@ -168,14 +135,7 @@ export class LoopExecutionStage {
     }
 
     if (turn.dispatch.kind === 'acp') {
-      const collectTurnEvents = (afterSeq: number): number => collectAcpSessionToolEvents({
-        durableStore: turn.durableStore, runId: turn.runId, sessionId: turn.sessionId,
-        afterSeq, recordedCallIds: turn.recordedCallIds, toolCalls: turn.toolCalls,
-      })
-
-      const preTurnSeq = turn.durableStore.listEvents(turn.runId).reduce((mx, e) => Math.max(mx, e.seq), 0)
       let acpOut = await executeChiefAcpTurn(params, effectivePrompt, slowTailMeta)
-      let cursorSeq = collectTurnEvents(preTurnSeq)
 
       const needsHardGate = () => shouldTriggerHardVerificationGate({
         classification: turn.intentClassification,
@@ -210,7 +170,6 @@ export class LoopExecutionStage {
           ].join('\n')
           const firstOut = acpOut
           const repairOut = await executeChiefAcpTurn(params, repairPrompt, slowTailMeta)
-          cursorSeq = collectTurnEvents(cursorSeq)
           const combinedText = repairOut.loopRes.text.trim() ? repairOut.loopRes.text : firstOut.loopRes.text
           const combinedUsage = {
             inputTokens: firstOut.usage.inputTokens + repairOut.usage.inputTokens,
@@ -233,7 +192,6 @@ export class LoopExecutionStage {
               timeoutMs: Math.max(500, turn.timeoutMs - Math.max(0, now() - turn.startedAt)),
             })
           }
-          const stillUnverified = needsHardGate()
           acpOut = {
             ...repairOut,
             usage: combinedUsage,
@@ -241,24 +199,10 @@ export class LoopExecutionStage {
               ...repairOut.loopRes,
               text: combinedText,
               turns: firstOut.loopRes.turns + repairOut.loopRes.turns,
-              ...(stillUnverified && repairOut.loopRes.stoppedReason === 'completed'
-                ? {
-                    stoppedReason: 'error' as const,
-                    errorMessage: 'verification_receipt_missing: independent HOST_FACTS verifier receipt was not satisfied',
-                  }
-                : {}),
-            },
-          }
-        } else if (needsHardGate()) {
-          acpOut = {
-            ...acpOut,
-            loopRes: {
-              ...acpOut.loopRes,
-              stoppedReason: 'error',
-              errorMessage: 'verification_receipt_missing: independent HOST_FACTS verifier receipt was not satisfied',
             },
           }
         }
+        // Still without a verdict, the next stage locks drafts and marks the answer as not verified.
       }
       return acpOut
     }

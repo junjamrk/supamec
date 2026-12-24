@@ -39,11 +39,12 @@ export async function bootAcpDaemon(t: TestContext, options: BootCoreOptions = {
         watchAgentSpecs: false, watchWorkspace: false, workspaceDir: workspace,
         acpAgents: ([
           { name: 'stub', env: {} },
+          { name: 'stub-silent', env: { STUB_NO_VERDICT: '1' } },
           // Shares its id with a program in the product's table, so Core treats it as a subscription.
           { name: 'gemini', env: {} },
           { name: 'stub-claude', env: { STUB_NAME: '@agentclientprotocol/claude-agent-acp', STUB_MODES: 'auto,default,plan' } },
         ] satisfies { name: string; env: Record<string, string> }[]).map(({ name, env }) => ({
-          name, command: process.execPath, env: { STUB_LOG: log, ...env } as Record<string, string>,
+          name, command: process.execPath, env: { STUB_LOG: log, ...env as Record<string, string> },
           args: [fileURLToPath(new URL('./acp-stub-agent.mjs', import.meta.url))],
         })),
         ...options.config?.runtime,

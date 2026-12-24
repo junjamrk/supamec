@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { it } from 'node:test'
@@ -166,7 +167,7 @@ it('calls to Core tools raise no question of their own, whichever way the agent 
 it('a Claude Code chief may act through Core: it is not put in plan mode, and it cannot change files itself', async t => {
   const d = await bootAcpDaemon(t)
   await d.patchChief({ runtime_id: 'acp:stub-claude' })
-  assert.equal((await d.ask('hello')).body.stoppedReason, 'completed')
+  assert.equal((await d.ask(script({ op: 'reply', text: 'hi' }))).body.stoppedReason, 'completed')
   assert.deepEqual(d.log().filter(e => e.mode).map(e => e.mode), ['default'])
   const { disallowedTools, settings } = d.log().find(e => e.session)!.meta!.claudeCode.options
   for (const tool of ['Edit', 'Write', 'NotebookEdit']) assert.ok(disallowedTools.includes(tool))
@@ -194,4 +195,40 @@ it('the chief sees the chat the owner has selected, and only while it is selecte
   assert.equal((await d.ask('make it blue', { chiefFocus: { kind: 'app', targetId: 'stock-desk', title: 'Stock desk', editAppRequested: true } })).status, 200)
   assert.match(lastPrompt(d), /target=stock-desk .*editAppRequested=true/u)
   assert.equal((await d.ask('x', { chiefFocus: { kind: 'session', targetId: 'gone' } })).status, 200, 'a vanished chat does not stop the question')
+})
+
+/** Sends out an assistant that changes a file in its own worktree, and waits for it. */
+async function sendWriter(t: Parameters<typeof bootAcpDaemon>[0], chiefRuntime: string) {
+  const d = await bootAcpDaemon(t)
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: d.workspace, stdio: 'ignore' })
+  git('init', '-q')
+  git('commit', '-q', '--allow-empty', '-m', 'start')
+  await d.patchChief({ runtime_id: chiefRuntime })
+  const made = await d.api('POST', '/api/harness/specs', {
+    spec_id: 'writer', name: 'Writer', role: 'assistant', runtime_id: 'acp:stub', model: '',
+    workspace_mode: 'worktree', workspace_permission: 'accept_edits', sandbox_tier: 'seatbelt_rw',
+    system_prompt: script({ op: 'write', path: 'answer.txt', text: 'forty-two' }),
+  })
+  assert.equal(made.status, 200, JSON.stringify(made.body))
+  const answer = await d.ask(script({ op: 'call', name: 'invoke_subagent', args: { specId: 'writer', prompt: 'write it', waitForResultMs: 20_000 } }))
+  return { d, answer: answer.body }
+}
+
+it('work an assistant did is checked by a separate session before the chief calls it verified', async t => {
+  const { d, answer } = await sendWriter(t, 'acp:stub')
+  assert.equal(answer.stoppedReason, 'completed', JSON.stringify(answer))
+  assert.equal(answer.hostFacts.childMutatingSessionIds.length, 1, 'Core saw the change although the program used its own tools')
+  assert.equal(answer.hostFacts.independentVerificationPassed, true)
+  assert.equal(answer.verificationBadge, 'verifier_independent')
+  assert.equal(d.log().find(e => e.call === 'finish')?.isError, false)
+})
+
+it('without a verdict the answer arrives marked as not verified, and the conversation goes on', async t => {
+  const { d, answer } = await sendWriter(t, 'acp:stub-silent')
+  assert.equal(answer.stoppedReason, 'completed', JSON.stringify(answer))
+  assert.equal(answer.validation.outcome, 'degraded')
+  assert.ok(answer.validation.violations.some((v: { code: string }) => v.code === 'missing_independent_verification'))
+  // Nothing more may be sent from the unverified run, so the chief moves to a new one and takes the conversation along.
+  assert.equal((await d.ask(script({ op: 'reply', text: 'hi' }))).body.stoppedReason, 'completed')
+  assert.match(lastPrompt(d), /conversation_history[\s\S]*invoke_subagent/u)
 })
