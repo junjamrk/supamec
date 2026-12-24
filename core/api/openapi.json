@@ -39379,6 +39379,13 @@
             "type": "integer",
             "minimum": 0
           },
+          "stopped": {
+            "type": "string",
+            "enum": [
+              "repeated_crash",
+              "integrity_mismatch"
+            ]
+          },
           "specId": {
             "type": "string"
           },

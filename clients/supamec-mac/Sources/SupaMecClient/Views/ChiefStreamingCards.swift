@@ -9,7 +9,6 @@ public struct ChiefSurfaceFocusTarget: Equatable, Sendable {
   public let targetId: String
   public let title: String
   public let activeTabId: String?
-  public let note: String?
   public let stateSummary: String?
   public let editAppRequested: Bool
 
@@ -18,7 +17,6 @@ public struct ChiefSurfaceFocusTarget: Equatable, Sendable {
     targetId: String,
     title: String,
     activeTabId: String? = nil,
-    note: String? = nil,
     stateSummary: String? = nil,
     editAppRequested: Bool = true
   ) {
@@ -26,20 +24,11 @@ public struct ChiefSurfaceFocusTarget: Equatable, Sendable {
     self.targetId = targetId
     self.title = title
     self.activeTabId = activeTabId
-    self.note = note
-    self.stateSummary = stateSummary ?? note
+    self.stateSummary = stateSummary
     self.editAppRequested = editAppRequested
   }
 
-  /// Structured focus prefix embedded into `question` so `/api/chief/ask` (`.strict()`) stays contract-valid.
-  public var promptPrefix: String {
-    let tab = (activeTabId?.isEmpty == false) ? activeTabId! : "-"
-    let rawState = (stateSummary ?? note ?? "")
-      .replacingOccurrences(of: "\n", with: " ")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    return "[Focus Surface: kind=\(kind) id=\(targetId) tab=\(tab) state=\(rawState)]\n"
-  }
-
+  /// `chiefFocus` of `/api/chief/ask`.
   public var jsonValue: JSONValue {
     var obj: [String: JSONValue] = [
       "kind": .string(kind),
@@ -48,10 +37,7 @@ public struct ChiefSurfaceFocusTarget: Equatable, Sendable {
       "editAppRequested": .bool(editAppRequested),
     ]
     if let activeTabId, !activeTabId.isEmpty { obj["activeTabId"] = .string(activeTabId) }
-    if let summary = stateSummary ?? note, !summary.isEmpty {
-      obj["stateSummary"] = .string(summary)
-      obj["note"] = .string(summary)
-    }
+    if let stateSummary, !stateSummary.isEmpty { obj["stateSummary"] = .string(stateSummary) }
     return .object(obj)
   }
 }

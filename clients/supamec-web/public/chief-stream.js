@@ -3,7 +3,7 @@ import { t } from './i18n.js'
 /**
  * Warm Streaming Chief client & live stream card renderer (A2, A4, H5, Q113):
  * - Strictly complies with `askChief.spec.body` (`.strict()` — never sends unrecognized keys;
- *   embeds `chiefFocus` (`stateSummary` / `activeTabId`) cleanly into `question`).
+ *   sends the app the owner is changing as `chiefFocus`, never inside their own words).
  * - Streams live text deltas, tool-call cards (`tool_call` `argumentsJson` + `tool_result` `callId`/`isError`),
  *   progress heartbeats, self-check retries, and inline live App Preview cards (`H5`).
  * - Distinguishes `application/json` vs `text/event-stream` responses, rejects truncated streams lacking
@@ -90,28 +90,10 @@ export function resetChiefStreamOnScopeChange(state) {
   state.verifiedEvidenceRefs = []
 }
 
-export function formatChiefFocusContext(focus) {
-  if (!focus || typeof focus !== 'object') return ''
-  const summary = String(focus.stateSummary ?? focus.note ?? '').trim().slice(0, 300)
-  const parts = [
-    `kind=${focus.kind || 'app'}`,
-    focus.targetId ? `id=${focus.targetId}` : '',
-    focus.title ? `title=${JSON.stringify(String(focus.title).slice(0, 120))}` : '',
-    focus.activeTabId ? `tab=${focus.activeTabId}` : '',
-    focus.editAppRequested ? 'intent=modify_app' : '',
-    summary ? `stateSummary=${JSON.stringify(summary)}` : '',
-  ].filter(Boolean)
-  return `[Focus Surface: ${parts.join(' ')}]\n`
-}
-
 export async function streamChiefAsk(core, state, { question, chiefFocus, scope = null, onUpdate }) {
   const trimmed = String(question ?? '').trim()
   if (!trimmed) throw new Error(t('conv_empty_text'))
   if (trimmed.length > 4000) throw new Error(t('mac_room_replyLimit'))
-  const focusPrefix = formatChiefFocusContext(chiefFocus)
-  const effectiveQuestion = focusPrefix
-    ? (focusPrefix + trimmed).slice(0, 4000)
-    : trimmed
 
   cancelChiefStream(state)
   const ctrl = new AbortController()
@@ -133,7 +115,8 @@ export async function streamChiefAsk(core, state, { question, chiefFocus, scope 
   onUpdate?.()
 
   const body = {
-    question: effectiveQuestion,
+    question: trimmed,
+    ...(chiefFocus ? { chiefFocus } : {}),
     requestId,
     mainConversation: true,
     stream: true,
@@ -361,7 +344,7 @@ export function renderChiefLiveStreamHtml(state, esc, { ownerAv, assistantAv, ow
       const tabsHtml = prev.tabs.map(tab => `<span class="badge badge-neutral">${esc(tab.title ?? tab.id)}</span>`).join('')
       const openBtn = appSess
         ? `<button type="button" class="btn-ink-sm" data-sx-session="${esc(appSess.id)}">${esc(t('chief_app_preview_open'))} →</button>`
-        : `<button type="button" class="btn-ink-sm" data-open-v2-app="${esc(prev.appId)}" data-app-name="${esc(prev.title)}">${esc(t('chief_app_preview_open'))} →</button>`
+        : `<button type="button" class="btn-ink-sm" data-open-v2-app="${esc(prev.appId)}">${esc(t('chief_app_preview_open'))} →</button>`
       const inlineFrame = prev.previewHtml
         ? `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" data-chief-inline-preview-frame data-preview-app-id="${esc(prev.appId)}" title="${esc(prev.title)}" src="/app-sandbox.html" style="width:100%;height:260px;border:1px solid var(--pc-line,#E9E2D8);border-radius:10px;background:#FFFDF9;margin-top:8px"></iframe>`
         : ''

@@ -12,6 +12,7 @@ enum NativeAppSseDisposition: Equatable {
   case reconcileReady(digest: String, revisionTag: String)
   case hotReload(revisionKey: String)
   case permissionApprovalRequired
+  case stopped
   case guestData(String)
 }
 
@@ -122,6 +123,10 @@ extension NativePackageSurface {
       return .hotReload(revisionKey: payloadKey)
     case "permission_approval_required":
       return .permissionApprovalRequired
+    case "integrity_mismatch":
+      return .stopped
+    case "process_state":
+      return (parsed?["data"] ?? parsed)?["state"]?.stringValue == "disabled_repeated_crash" ? .stopped : .ignore
     case "data":
       return data.isEmpty ? .ignore : .guestData(data)
     default:
@@ -191,6 +196,9 @@ extension NativePackageSurface {
               }
             case .permissionApprovalRequired:
               await refreshPendingPermissionGrowth(appId: appId, expectedRevision: revision)
+            case .stopped:
+              // The refreshed session row carries the reason, and the pane shows it.
+              await context.refresh()
             case .guestData(let jsonPayload):
               pushSeq += 1
               dataPushEvent = (seq: pushSeq, json: jsonPayload)

@@ -118,3 +118,17 @@ extension SessionRecord.Avatar {
     }
   }
 }
+
+extension SessionRecord {
+  public enum Stopped: CoreStringEnum {
+    case repeatedCrash
+    case integrityMismatch
+    case undocumented(String)
+
+    public static let wireValues: [(Stopped, String)] = [
+      (.repeatedCrash, "repeated_crash"),
+      (.integrityMismatch, "integrity_mismatch"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}

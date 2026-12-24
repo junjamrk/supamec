@@ -1,8 +1,45 @@
 import type { AppMarket } from '../extensions/app-market.ts'
-import type { SessionMessage, SessionSeed } from './model.ts'
+import type { InstalledDirectoryAppRecord } from '../extensions/app-storage.ts'
+import type { DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
+import { appStopped, sessionId, type SessionMessage, type SessionSeed } from './model.ts'
+
+type AppSeed = Extract<SessionSeed, { kind: 'app' }>
+
+const installationKey = (app: Pick<InstalledDirectoryAppRecord, 'appId' | 'installationId'>) =>
+  ({ kind: 'app', scenario: app.appId, key: [app.installationId] }) as const
+
+/** The session an installed directory app is opened as. */
+export const appSessionId = (app: Pick<InstalledDirectoryAppRecord, 'appId' | 'installationId'>) => sessionId(installationKey(app))
+
+/** The directory app a session shows. A version 1 app may share its id, so the installation decides. */
+export function sessionApp(runtime: DirectoryAppRuntime, seed: AppSeed): InstalledDirectoryAppRecord | null {
+  const app = runtime.getApp(seed.packId)
+  return app && app.installationId === seed.key[0] ? app : null
+}
+
+// An app the owner switched off or has not approved yet has no entry. One a fault stopped keeps its entry, with the reason.
+function directoryAppSeeds(runtime: DirectoryAppRuntime): AppSeed[] {
+  return runtime.storage.listInstalls(runtime.owner).flatMap(app => {
+    const stopped = app.enabled ? undefined : appStopped.safeParse(app.disabledReason).data
+    if (!app.enabled && !stopped) return []
+    const approvals = runtime.listActionHistory(app.appId).filter(action => action.outcome === 'pending_owner_approval').length
+    const permissions = runtime.storage.listPermissionRequests(runtime.owner, app.appId, 'pending').length
+    return [{
+      ...installationKey(app), packId: app.appId, title: app.manifest.name, subtitle: app.manifest.description,
+      surface: 'ui://' + app.appId, updatedAt: app.updatedAt,
+      signals: { needs: approvals + permissions + (stopped ? 1 : 0) },
+      ...(stopped && { stopped }),
+    }]
+  })
+}
 
 export function applicationSeeds(market: AppMarket | undefined, owner: string): SessionSeed[] {
   if (market?.owner !== owner) return []
+  const runtime = market.getDirectoryRuntime()
+  return [...scenarioSeeds(market), ...(runtime ? directoryAppSeeds(runtime) : [])]
+}
+
+function scenarioSeeds(market: AppMarket): AppSeed[] {
   return market.activeGrants().map(grant => {
     const { manifest, installation } = grant
     const entries = market.feed(grant)
@@ -22,7 +59,7 @@ export function applicationSeeds(market: AppMarket | undefined, owner: string): 
 }
 
 export function applicationMessages(
-  market: AppMarket | undefined, owner: string, seed: Extract<SessionSeed, { kind: 'app' }>,
+  market: AppMarket | undefined, owner: string, seed: AppSeed,
 ): SessionMessage[] {
   if (market?.owner !== owner) return []
   const grant = market.activeGrants().find(g => g.manifest.id === seed.packId && g.installation === seed.key[0])

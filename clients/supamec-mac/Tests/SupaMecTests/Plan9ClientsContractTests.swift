@@ -700,6 +700,8 @@ private func makePlan9Client(port: Int) throws -> CoreClient {
   var conn1Seen = Set<String>()
   #expect(NativePackageSurface.classifySseFrame(eventName: "ready", eventId: nil, data: #"{"revision":5,"snapshotSha256":"abc"}"#, seenIds: &conn1Seen) == .reconcileReady(digest: "abc", revisionTag: "5"))
   #expect(NativePackageSurface.classifySseFrame(eventName: "process_state", eventId: "1", data: #"{"state":"running"}"#, seenIds: &conn1Seen) == .ignore)
+  #expect(NativePackageSurface.classifySseFrame(eventName: "process_state", eventId: nil, data: #"{"state":"disabled_repeated_crash"}"#, seenIds: &conn1Seen) == .stopped)
+  #expect(NativePackageSurface.classifySseFrame(eventName: "integrity_mismatch", eventId: nil, data: #"{"appId":"stock-desk"}"#, seenIds: &conn1Seen) == .stopped)
   #expect(NativePackageSurface.classifySseFrame(eventName: "data", eventId: "2", data: #"{"quote":101}"#, seenIds: &conn1Seen) == .guestData(#"{"quote":101}"#))
   #expect(NativePackageSurface.classifySseFrame(eventName: "data", eventId: "2", data: #"{"quote":101}"#, seenIds: &conn1Seen) == .ignore)
   var conn2Seen = Set<String>() // Reconnect resets event.id dedupe set

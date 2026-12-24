@@ -21,6 +21,8 @@ import { isLoopbackAddress } from '../../mcp/server/http-handler.ts'
 import { OutboundError } from '../../outbound/intents.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../../security/http-csrf.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
+import { appSessionId } from '../../sessions/applications.ts'
+import { SessionPreferences } from '../../sessions/state.ts'
 import { ObservationConflict } from '../../storage/observations.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
 import { reply, sseFrame } from '../contract.ts'
@@ -381,9 +383,11 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
     const body = invokeActionBodySchema.safeParse(await readJson(req))
     if (!body.success) throw new ApiError(400, 'Invalid action invoke payload')
     // Caller is ALWAYS server-derived ('app_ui'); sessionLevel is resolved server-side (never client-supplied).
+    const install = runtime.getApp(appId)
+    const choice = install && new SessionPreferences(ctx.deps.store.rawDb).list(owner).get(appSessionId(install))
     const result = await runtime.invokeGatedAction({
       owner, appId, actionId: body.data.actionId, caller: 'app_ui', args: body.data.args,
-      structuredAmount: body.data.structuredAmount,
+      structuredAmount: body.data.structuredAmount, sessionLevel: choice?.level,
     })
     respond(res, 200, result)
     return true

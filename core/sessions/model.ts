@@ -10,6 +10,8 @@ export const sessionKind = z.enum(['superagent', 'brain', 'assistant', 'person',
 export const attentionKind = z.enum(['needs', 'undoable', 'suggest', 'working', 'quiet'])
 export const sessionIdSchema = z.string().max(200).regex(/^[a-z0-9][a-z0-9._-]*:[a-z]+:[A-Za-z0-9_-]+$/)
 export const sourceSchema = z.object({ id: z.string(), label: z.string() })
+/** Why Core stopped an installed app. Clients say it in the owner's language. */
+export const appStopped = z.enum(['repeated_crash', 'integrity_mismatch'])
 const strings = z.array(z.string())
 export const obligationReplySchema = z.object({
   id: z.string(), status: z.enum(['submitted', 'unknown', 'confirmed']),
@@ -26,6 +28,8 @@ export const sessionRecordSchema = z.object({
   avatar: sessionAvatarSchema,
   /** Members of a group conversation, as its source last reported them. */
   memberCount: z.number().int().nonnegative().optional(),
+  /** Set while a fault keeps an installed app from running. Absent for an app that can run. */
+  stopped: appStopped.optional(),
   specId: z.string().optional(), packId: z.string().optional(), foregroundSpecId: z.string().optional(),
   runIds: strings.optional(), streams: strings.optional(), authors: strings.optional(), episodeIds: strings.optional(),
 })
@@ -105,7 +109,7 @@ export type SessionSeed = Projection & (
   | { kind: 'brain' }
   | { kind: 'person' | 'group' | 'connection'; streams: string[]; authors: string[]; readers?: string[]; source: z.infer<typeof sourceSchema> }
   | { kind: 'worktree'; cwd: string; runIds: string[]; foregroundSpecId?: string }
-  | { kind: 'app'; packId: string }
+  | { kind: 'app'; packId: string; stopped?: z.infer<typeof appStopped> }
 )
 export type StreamSeed = Extract<SessionSeed, { streams: string[] }>
 export type SessionAttribution = { stream?: string; author?: string; runId?: string; entityKey?: string }

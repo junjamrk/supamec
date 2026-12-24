@@ -632,6 +632,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
   public var updatedAt: Int
   public var avatar: Avatar
   public var memberCount: Int?
+  public var stopped: Stopped?
   public var specId: String?
   public var packId: String?
   public var foregroundSpecId: String?
@@ -640,7 +641,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
   public var authors: [String]?
   public var episodeIds: [String]?
 
-  public init(id: String, owner: String, scenario: String, kind: Kind, title: String, subtitle: String? = nil, source: Source? = nil, parent: String? = nil, surface: String, attention: Attention, attentionCount: Int, level: Level? = nil, aiLabel: Bool? = nil, canDeliver: Bool? = nil, remote: Bool? = nil, obligationReplies: [ObligationReply]? = nil, muted: Bool, pinned: Bool, updatedAt: Int, avatar: Avatar, memberCount: Int? = nil, specId: String? = nil, packId: String? = nil, foregroundSpecId: String? = nil, runIds: [String]? = nil, streams: [String]? = nil, authors: [String]? = nil, episodeIds: [String]? = nil) {
+  public init(id: String, owner: String, scenario: String, kind: Kind, title: String, subtitle: String? = nil, source: Source? = nil, parent: String? = nil, surface: String, attention: Attention, attentionCount: Int, level: Level? = nil, aiLabel: Bool? = nil, canDeliver: Bool? = nil, remote: Bool? = nil, obligationReplies: [ObligationReply]? = nil, muted: Bool, pinned: Bool, updatedAt: Int, avatar: Avatar, memberCount: Int? = nil, stopped: Stopped? = nil, specId: String? = nil, packId: String? = nil, foregroundSpecId: String? = nil, runIds: [String]? = nil, streams: [String]? = nil, authors: [String]? = nil, episodeIds: [String]? = nil) {
     self.id = id
     self.owner = owner
     self.scenario = scenario
@@ -662,6 +663,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
     self.updatedAt = updatedAt
     self.avatar = avatar
     self.memberCount = memberCount
+    self.stopped = stopped
     self.specId = specId
     self.packId = packId
     self.foregroundSpecId = foregroundSpecId
@@ -693,6 +695,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
     case updatedAt
     case avatar
     case memberCount
+    case stopped
     case specId
     case packId
     case foregroundSpecId
@@ -725,6 +728,7 @@ public struct SessionRecord: Codable, Hashable, Sendable {
     try container.encode(self.updatedAt, forKey: .updatedAt)
     try container.encode(self.avatar, forKey: .avatar)
     try container.encodeIfPresent(self.memberCount, forKey: .memberCount)
+    try container.encodeIfPresent(self.stopped, forKey: .stopped)
     try container.encodeIfPresent(self.specId, forKey: .specId)
     try container.encodeIfPresent(self.packId, forKey: .packId)
     try container.encodeIfPresent(self.foregroundSpecId, forKey: .foregroundSpecId)

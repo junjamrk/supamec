@@ -5761,6 +5761,7 @@ export type SessionRecord = {
     asset: string
   }
   memberCount?: number
+  stopped?: "repeated_crash" | "integrity_mismatch"
   specId?: string
   packId?: string
   foregroundSpecId?: string

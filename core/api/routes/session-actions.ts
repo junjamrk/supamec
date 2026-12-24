@@ -2,6 +2,7 @@ import { reply, sseFrame } from '../contract.ts'
 import { ApiError, readJson, respond, type ApiRouteContext } from '../context.ts'
 import { OutboundError } from '../../outbound/intents.ts'
 import { decideAction, requestAction, scenarioHistory } from '../../extensions/scenario-actions.ts'
+import { sessionApp } from '../../sessions/applications.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
 import { resolveDirectoryAppRuntime } from './apps.ts'
 import { decideSessionAction, getSessionActions, getSessionSurface, proposeSessionAction } from './session-actions.contract.ts'
@@ -13,17 +14,18 @@ export async function handleSessionActions(ctx: ApiRouteContext, id: string): Pr
   const data = post ? await readJson(req) : undefined
   const entry = (await sessionDirectory(deps, owner)).get(id)
 
-  // First check whether this session corresponds to an installed `supamec.app.v2` directory app.
   const directoryRuntime = resolveDirectoryAppRuntime(deps, owner)
-  const candidateAppId = entry?.seed.kind === 'app'
-    ? entry.seed.packId
-    : (id.includes(':app:') ? id.split(':')[0] : undefined)
-  const v2Install = candidateAppId ? directoryRuntime.getApp(candidateAppId) : null
+  const v2Install = entry?.seed.kind === 'app' ? sessionApp(directoryRuntime, entry.seed) : null
 
   if (v2Install) {
     if (path[4] === 'surface' && path.length === 5 && req.method === 'GET') {
       const tabId = url.searchParams.get('tab') ?? undefined
-      const rendered = directoryRuntime.renderTabSurface(v2Install.appId, tabId)
+      let rendered
+      try {
+        rendered = directoryRuntime.renderTabSurface(v2Install.appId, tabId)
+      } catch (err) {
+        throw new ApiError(409, err instanceof Error ? err.message : String(err))
+      }
       respond(res, 200, {
         protocol: rendered.manifest.protocol,
         appId: rendered.appId,

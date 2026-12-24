@@ -76,7 +76,7 @@ export function sessionRows(index, desk, runtime) {
     if (record.kind === 'app') {
       row.glyph = 'chart'
       row.name = catalogCopy(record.title)
-      row.sub = catalogCopy(record.subtitle)
+      row.sub = record.stopped ? t('app_stopped_' + record.stopped) : catalogCopy(record.subtitle)
     }
     if (record.kind === 'group') {
       const people = new Set(record.authors?.map(ref => index.people.get(ref)).filter(Boolean))

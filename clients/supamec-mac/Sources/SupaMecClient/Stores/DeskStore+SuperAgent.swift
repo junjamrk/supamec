@@ -84,7 +84,6 @@ extension DeskStore {
     input.local.append(DeskChiefMessage(id: requestID + ":user", own: true, at: Date(), text: text, ref: nil))
     input.local.append(DeskChiefMessage(id: answerID, own: false, at: Date(), text: "", ref: nil))
     let activeFocus = context.navigation.chiefFocus
-    let effectiveQuestion = Self.composeFocusedQuestion(text: text, focus: activeFocus)
 
     let heartbeatTask = Task { @MainActor in
       while !Task.isCancelled && input.thinking {
@@ -105,13 +104,13 @@ extension DeskStore {
       }
       guard let self, !Task.isCancelled, input.isCurrent(context), !input.accessDenied else { return }
       do {
-        // `askChief.spec.body` is `.strict()` and has no `chiefFocus` key — focus is embedded in `question`.
-        let askDict: [String: JSONValue] = [
-          "question": .string(effectiveQuestion),
+        var askDict: [String: JSONValue] = [
+          "question": .string(text),
           "mainConversation": .bool(true),
           "requestId": .string(requestID),
           "stream": .bool(true),
         ]
+        if let activeFocus { askDict["chiefFocus"] = activeFocus.jsonValue }
         let (result, meter) = try await self.chiefAnswer(
           JSONValue.object(askDict), input: input, answerID: answerID, in: context
         )
@@ -161,26 +160,6 @@ extension DeskStore {
     }
     activeChiefTurns[storeKey] = (turnToken, turnTask)
     return true
-  }
-
-  private static func composeFocusedQuestion(text: String, focus: ChiefSurfaceFocusTarget?) -> String {
-    guard let focus else { return text }
-    let prefix = focus.promptPrefix
-    let maxQuestionUnits = 4000
-    guard prefix.utf16.count + text.utf16.count > maxQuestionUnits else {
-      return prefix + text
-    }
-    let budget = max(1, maxQuestionUnits - prefix.utf16.count)
-    var clipped = ""
-    clipped.reserveCapacity(min(text.count, budget))
-    var used = 0
-    for ch in text {
-      let units = String(ch).utf16.count
-      if used + units > budget { break }
-      clipped.append(ch)
-      used += units
-    }
-    return prefix + clipped
   }
 
   /// `@assistant …` from the superagent's composer: a new task for that assistant (web data/actions.js dispatch).

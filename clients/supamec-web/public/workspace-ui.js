@@ -51,7 +51,6 @@ export function createWorkspace(host) {
     setup: null,
     treeDrafts: new Map(),
     savingTrees: new Set(),
-    v2AppNames: new Map(),
   }
   const text = value => esc(localized(value) ?? '')
   let app
@@ -158,12 +157,12 @@ export function createWorkspace(host) {
     renderAll()
   }
 
-  function openV2App(appId, displayName) {
-    if (!appId) return
-    const existing = ctx.ws.sessions.find(s => s.kind === 'app' && s.packId === appId && hasAppSurface(s))
-    if (existing) return go('view:' + existing.id)
-    if (displayName) state.v2AppNames.set(appId, displayName)
-    go('appv2:' + appId)
+  async function openV2App(appId) {
+    const entry = () => ctx.ws.sessions.find(s => s.kind === 'app' && s.packId === appId && hasAppSurface(s))
+    if (!entry()) await refresh()
+    const row = entry()
+    if (!row) throw Error(t('session_missing'))
+    go('view:' + row.id)
   }
 
   function openSession(id) {
@@ -255,29 +254,6 @@ export function createWorkspace(host) {
           })
       }
       case 'briefings': return briefingPage(ctx)
-    }
-    if (ui.route.startsWith('appv2:')) {
-      const appId = ui.route.slice('appv2:'.length)
-      const label = state.v2AppNames.get(appId) || appId
-      const syntheticRow = {
-        id: ui.route,
-        appId,
-        packId: appId,
-        owner: ui.data?.meta?.owner ?? 'local',
-        kind: 'app',
-        isV2: true,
-        isV2Direct: true,
-        name: label,
-        title: label,
-        glyph: 'grid',
-        surface: 'ui://' + appId,
-      }
-      detail.clear()
-      return {
-        surface: syntheticRow,
-        header: ctx.header(syntheticRow, t('conv_pack_header'), ''),
-        body: '<div class="sx-surface" style="width:100%;height:100%;flex:1;display:flex;flex-direction:column" data-session-surface></div>',
-      }
     }
     const row = ctx.ws.sessions.find(s => 'view:' + s.id === ui.route)
     const conversation = row?.kind === 'person' || row?.kind === 'group'
@@ -539,7 +515,7 @@ export function createWorkspace(host) {
     if (!b || b.disabled) return
     const d = b.dataset
     if (d.readingSession) openDepth(ctx, d.readingSession, settingsModal)
-    else if (d.openV2App) openV2App(d.openV2App, d.appName)
+    else if (d.openV2App) void run(() => openV2App(d.openV2App))
     else if (d.sxSession) openSession(d.sxSession)
     else if ('sxRetry' in d) { detail.clear(); renderPage() }
     else if (d.sxPatch === 'muted' || d.sxPatch === 'pinned') {

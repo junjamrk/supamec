@@ -7,7 +7,7 @@ import { actionCardHtml, normalizeActionHistoryRow } from './public/session-surf
 import { buildPersonPageUrl, deleteSingleOwnerMemory, executeCascadingForget, normalizePersonSlugTail } from './public/brain-ui.js'
 import { outboundModePillHtml, readOutboundControlState, setLiveOutboundMode } from './public/outbound-mode-ui.js'
 import { resolveLiveOutboundFlag } from './public/workspace-ui.js'
-import { createChiefStreamState, formatChiefFocusContext, renderChiefLiveStreamHtml, resetChiefStreamOnScopeChange, streamChiefAsk } from './public/chief-stream.js'
+import { createChiefStreamState, renderChiefLiveStreamHtml, resetChiefStreamOnScopeChange, streamChiefAsk } from './public/chief-stream.js'
 import { buildCanvasActionPayload } from './public/clue-canvas.js'
 import { buildLineAdjacency, topologicalOrder } from './public/clue-canvas-layout.js'
 import { dispatchPlanDialogHtml, gatedHoldBannerHtml } from './public/clue-canvas-panels.js'
@@ -260,18 +260,7 @@ test('Outbound mode honors liveWrites=false, preserves keepAwake when launchd un
   )
 })
 
-test('Chief streaming omits strict-forbidden chiefFocus key, processes tool_result, and rejects truncated EOF (#10)', async () => {
-  const focusPrefix = formatChiefFocusContext({
-    kind: 'app',
-    targetId: 'stock-desk',
-    title: 'Stock Desk',
-    activeTabId: 'positions',
-    stateSummary: 'Showing NVDA position',
-    editAppRequested: true,
-  })
-  assert.match(focusPrefix, /stateSummary="Showing NVDA position"/)
-  assert.match(focusPrefix, /tab=positions/)
-
+test('Chief streaming sends the app being changed beside the question, processes tool_result, and rejects truncated EOF (#10)', async () => {
   const sentBodies = []
   const state = createChiefStreamState()
   const okCore = {
@@ -288,8 +277,8 @@ test('Chief streaming omits strict-forbidden chiefFocus key, processes tool_resu
     question: 'Add stop-loss column',
     chiefFocus: { kind: 'app', targetId: 'stock-desk', title: 'Stock Desk', activeTabId: 'positions' },
   })
-  assert.equal('chiefFocus' in sentBodies[0], false, 'must never send chiefFocus in strict askChief body')
-  assert.match(sentBodies[0].question, /\[Focus Surface:/)
+  assert.equal(sentBodies[0].question, 'Add stop-loss column')
+  assert.deepEqual(sentBodies[0].chiefFocus, { kind: 'app', targetId: 'stock-desk', title: 'Stock Desk', activeTabId: 'positions' })
   assert.equal(reply.reply, 'Updated Stock Desk.')
   assert.equal(state.toolCalls[0].status, 'done')
   assert.equal(state.toolCalls[0].inputPreview, '{"q":"NVDA"}')

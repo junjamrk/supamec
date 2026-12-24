@@ -163,8 +163,8 @@ struct NativeSessionSidebar: View {
               Text(verbatim: tag).font(Theme.font(10, .semibold)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
                 .padding(.horizontal, 5).frame(height: 16).background(Theme.ink.opacity(0.06), in: Capsule())
             }
-            if let sub = row.subtitle {
-              Text(sessionCatalogLabel(sub)).font(Theme.font(11.5)).lineLimit(1)
+            if let sub = row.stopped.map({ sessionText("app_stopped_" + $0.rawValue) }) ?? row.subtitle.map(sessionCatalogLabel) {
+              Text(verbatim: sub).font(Theme.font(11.5)).lineLimit(1)
                 .foregroundStyle(row.attention == .undoable && !row.muted ? DeskColors.warning : Color.secondary)
             }
           }

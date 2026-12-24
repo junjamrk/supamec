@@ -1,10 +1,11 @@
 import { isEn, t } from './i18n.js'
 import { AppBridge, boundedJson, projectSurface } from './app-bridge.js'
+import { localized } from './session-view.js'
 
 /**
  * Full-Bleed Multi-Tab Hot-Reload Custom App Surface (`H3`, `H4`, `H5`, `H7`, `H8`, `Q107`, `Q113`):
  * - Fills 100% of the right-hand stage (no cramped 320px box, NO chat box inside the app per Q107!).
- * - Supports both session-backed apps (`/core/sessions/:id/surface`) and direct V2 directory apps (`/core/apps/v2/:id/surface`).
+ * - Mounts the app of one session row. An app a fault stopped (`session.stopped`) shows the reason instead of its page.
  * - Multi-tab switcher bar (`ui://<appId>/<tabId>`) + `<2s` live hot-reload on SSE app file changes.
  * - Top-bar `"改这个" (Modify with Chief)` button jumping to Chief carrying `chiefFocus`.
  * - Serialized FIFO `confirmHostModal` queue with deterministic dismiss/teardown resolution.
@@ -110,9 +111,8 @@ export function actionCardHtml(esc, row, declaration) {
 
 export function mountSessionSurface(root, session, ctx) {
   const { ui, apiGet, apiPost, esc, mobile = false } = ctx
-  const { id, owner, surface: resource } = session
-  const isDirectV2 = Boolean(session.isV2Direct)
-  let isV2 = Boolean(isDirectV2 || session.isV2)
+  const { id, owner, surface: resource, stopped } = session
+  let isV2 = false
   const sessionPath = '/core/sessions/' + encodeURIComponent(id)
   const lang = isEn()
   let bridge = null
@@ -129,13 +129,13 @@ export function mountSessionSurface(root, session, ctx) {
   const deciding = new Set()
 
   const resolvedAppId = () =>
-    surface?.appId || session.appId || session.packId ||
+    surface?.appId || session.packId ||
     (typeof resource === 'string' && resource.startsWith('ui://') ? resource.slice(5).split('/')[0] : id)
 
   const current = () => !closed && root.isConnected && ui.data?.connection?.mode === 'local' &&
-    (mobile || ui.route === 'view:' + id || (isDirectV2 && ui.route === id)) &&
+    (mobile || ui.route === 'view:' + id) &&
     ui.data.can?.sessions === true &&
-    (isDirectV2 || ui.data.workspace.sessions.some(s => s.id === id && s.owner === owner && s.surface === resource))
+    ui.data.workspace.sessions.some(s => s.id === id && s.owner === owner && s.surface === resource && s.stopped === stopped)
 
   function stopDataStreams() {
     for (const ctrl of dataStreams.values()) ctrl.abort()
@@ -171,7 +171,7 @@ export function mountSessionSurface(root, session, ctx) {
         <span class="badge badge-green" data-hotreload-pill hidden>⚡ ${esc(t('appsurf_hot_reloaded'))}</span>
         <button type="button" class="btn-pill" data-perm-growth-banner hidden style="border-color:#E04F33;color:#E04F33">⚠ ${esc(t('package_perm_review_btn'))}</button>
         <button type="button" class="btn-pill" data-toggle-actions hidden>${esc(t('appsurf_actions_drawer', { n: 0 }))}</button>
-        ${mobile ? '' : `<button type="button" class="btn-ink-sm" data-modify-chief>✎ ${esc(t('appsurf_modify_chief'))}</button>`}
+        <button type="button" class="btn-ink-sm" data-modify-chief>✎ ${esc(t('appsurf_modify_chief'))}</button>
       </div>
     </div>
     <div style="flex:1;position:relative;display:flex;min-height:0;width:100%" data-surface-stage>
@@ -198,16 +198,19 @@ export function mountSessionSurface(root, session, ctx) {
   const refreshBtn = root.querySelector('[data-refresh]')
   const confirmDialog = root.querySelector('[data-host-confirm-dialog]')
 
-  root.querySelector('[data-modify-chief]')?.addEventListener('click', () => {
+  // The top-bar button and the page's `sdk.ui.requestEdit` both land here.
+  function changeWithChief(note) {
     const appId = resolvedAppId()
-    ctx.modifyWithChief?.({
+    ctx.modifyWithChief({
       kind: 'app',
       targetId: appId,
-      title: String(Array.isArray(session.name) ? session.name[0] : (session.name || session.title || appId)),
+      title: String(localized(session.name) || session.title || appId),
       ...(activeTabId ? { activeTabId } : {}),
+      ...(note ? { stateSummary: note } : {}),
       editAppRequested: true,
     })
-  })
+  }
+  root.querySelector('[data-modify-chief]').onclick = () => changeWithChief()
 
   toggleDrawerBtn?.addEventListener('click', () => {
     drawerOpen = !drawerOpen
@@ -216,7 +219,7 @@ export function mountSessionSurface(root, session, ctx) {
 
   async function fetchSurfaceResponse(tabOverride = activeTabId) {
     const qs = tabOverride ? `?tab=${encodeURIComponent(tabOverride)}` : ''
-    if (isDirectV2 || isV2) {
+    if (isV2) {
       return apiGet(`/core/apps/v2/${encodeURIComponent(resolvedAppId())}/surface${qs}`)
     }
     const res = await apiGet(`${sessionPath}/surface${qs}`)
@@ -449,12 +452,17 @@ export function mountSessionSurface(root, session, ctx) {
       if (!current() || data === undefined) return
       const kind = type || data?.type
       if (kind === 'hot_reload') {
-        void reloadActiveSurface()
+        void hotReload()
         return
       }
       if (kind === 'permission_approval_required') {
         if (permBannerBtn) permBannerBtn.hidden = false
         void refreshPendingPermissionBanner()
+        return
+      }
+      // Core stopped the app. The refreshed session row carries the reason, and the pane remounts with it.
+      if (kind === 'integrity_mismatch' || (kind === 'process_state' && data?.state === 'disabled_repeated_crash')) {
+        void ctx.refresh()
         return
       }
       if (kind === 'ready' || kind === 'process_state' || kind === 'reload_error') {
@@ -499,6 +507,10 @@ export function mountSessionSurface(root, session, ctx) {
     renderTabs()
     bridge?.hotReloadSurface(surface, activeTabId)
     void refreshPendingPermissionBanner()
+  }
+
+  async function hotReload() {
+    await reloadActiveSurface()
     hotPill.hidden = false
     setTimeout(() => { if (hotPill.isConnected) hotPill.hidden = true }, 2400)
   }
@@ -713,11 +725,30 @@ export function mountSessionSurface(root, session, ctx) {
     const isReload = ['app.reloaded', 'app.updated', 'app.changed', 'app.file_changed', 'surface.updated'].includes(type)
     if (isReload && (!data?.appId || data.appId === surface.appId || data.sessionId === id)) {
       try {
-        await reloadActiveSurface()
+        await hotReload()
       } catch {}
     }
   }
   window.addEventListener('supamec:core-event', onCoreEvent)
+
+  function showStopped() {
+    const crashed = stopped === 'repeated_crash'
+    const market = !crashed && ctx.settings
+    view.innerHTML = `<div style="padding:20px" role="alert">${esc(t('app_stopped_' + stopped))}
+      ${crashed || market ? `<button type="button" class="btn-link">${esc(t(crashed ? 'package_enable' : 'settings_market'))}</button>` : ''}</div>`
+    const button = view.querySelector('button')
+    if (!button) return
+    button.onclick = async () => {
+      if (!crashed) return ctx.settings('market')
+      button.disabled = true
+      try {
+        await apiPost(`/core/apps/v2/${encodeURIComponent(resolvedAppId())}/lifecycle`, { action: 'enable' })
+        await ctx.refresh()
+      } catch (err) {
+        view.querySelector('[role="alert"]').textContent = err?.message || t('package_grant_failed')
+      }
+    }
+  }
 
   async function load() {
     view.innerHTML = `<div class="text-xs muted" style="padding:20px" role="status">${esc(t('package_surface_loading'))}</div>`
@@ -772,25 +803,18 @@ export function mountSessionSurface(root, session, ctx) {
           }
           return false
         },
-        oneditrequest(note) {
-          const appId = resolvedAppId()
-          ctx.modifyWithChief?.({
-            kind: 'app',
-            targetId: appId,
-            title: String(Array.isArray(session.name) ? session.name[0] : (session.name || session.title || appId)),
-            ...(activeTabId ? { activeTabId } : {}),
-            ...(note ? { stateSummary: note } : {}),
-            editAppRequested: true,
-          })
-        },
+        oneditrequest: changeWithChief,
       })
     } catch {
       if (!current()) return
       view.innerHTML = `<div style="padding:20px" role="alert">${esc(t('package_surface_failed'))} <button class="btn-link">${esc(t('tree_retry'))}</button></div>`
       view.querySelector('button').onclick = load
+      // Opening an app whose files changed stops it. The refreshed row then carries the reason.
+      void ctx.refresh()
     }
   }
 
-  void load()
+  if (stopped) showStopped()
+  else void load()
   return { close, current: () => current() && isEn() === lang }
 }

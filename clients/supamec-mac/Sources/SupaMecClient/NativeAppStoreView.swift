@@ -20,7 +20,6 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
   let scope: NativeMarketScope
   @Binding var searchQuery: String
   @Binding var filterTab: FilterTab
-  var onOpenDirectoryApp: ((String, String, String) -> Void)? = nil
   let onChanged: () async -> Void
 
   @State private var registryItems: [RegistryItem] = []
@@ -365,7 +364,7 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
         }
         if item.enabled {
           Button(sessionText("settings_open_session")) {
-            openInstalledV2App(item)
+            Task { await openInstalledV2App(item) }
           }
         }
         Button(sessionText(item.enabled ? "package_disable" : "package_enable")) {
@@ -390,16 +389,18 @@ struct NativeUnifiedStoreHeaderAndRegistryView: View {
     }
   }
 
-  private func openInstalledV2App(_ item: RegistryItem) {
-    if let row = scope.navigation.rows.first(where: {
-      $0.owner == scope.id.owner && $0.kind == .app && (
-        $0.packId == item.id || $0.surface == "ui://\(item.id)" || $0.surface.hasPrefix("ui://\(item.id)/")
-      )
-    }) {
-      scope.open(row)
+  private func openInstalledV2App(_ item: RegistryItem) async {
+    func entry() -> SessionRecord? {
+      scope.navigation.rows.first {
+        $0.owner == scope.id.owner && $0.kind == .app && $0.packId == item.id && $0.surface.hasPrefix("ui://")
+      }
+    }
+    if entry() == nil { await scope.context.refresh() }
+    guard let row = entry() else {
+      errorMessage = sessionText("session_missing")
       return
     }
-    onOpenDirectoryApp?(item.id, item.name, item.description)
+    scope.open(row)
   }
 
   // MARK: Data & Actions

@@ -231,7 +231,7 @@ export function renderUnifiedStoreHtml(ctx, { apps = [], builtInPacks = [], sour
       if (session) {
         actions.push(`<button type="button" class="btn-link" data-sx-session="${esc(session.id)}">${esc(t('settings_open_session'))}</button>`)
       } else if (app.isV2) {
-        actions.push(`<button type="button" class="btn-link" data-open-v2-app="${esc(app.id)}" data-app-name="${esc(typeof app.name === 'string' ? app.name : app.id)}">${esc(t('settings_open_session'))}</button>`)
+        actions.push(`<button type="button" class="btn-link" data-open-v2-app="${esc(app.id)}">${esc(t('settings_open_session'))}</button>`)
       }
     }
     if (isNonAppRegistryKind) {
