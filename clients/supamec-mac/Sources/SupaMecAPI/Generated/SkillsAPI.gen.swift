@@ -8,6 +8,12 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "skills"])
   }
 
+  /// The text of a listed skill.
+  /// `GET /api/skills/text`
+  public static func readSkillText(path: String) -> CoreRequest<ReadSkillTextResponse> {
+    CoreRequest(method: .get, path: ["api", "skills", "text"], query: CoreAPI.query(["path": path]))
+  }
+
   /// Enable or disable one installed skill on one assistant.
   /// `PATCH /api/skills/{skillName}`
   public static func setAssistantSkill(skillName: String, _ body: SetAssistantSkillBody) -> CoreRequest<SetAssistantSkillResponse> {

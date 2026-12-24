@@ -3586,6 +3586,13 @@ export type ListSkillsResponse = {
     revision: number
     enabled: boolean
   }[]
+  inherited: {
+    name: string
+    description: string
+    path: string
+    program: string
+    plugin?: string
+  }[]
 }
 
 export type ListSourcesResponse = {
@@ -4955,6 +4962,10 @@ export type ReadDocumentPartResponse = {
     startLine: number
     endLine: number
   }
+}
+
+export type ReadSkillTextResponse = {
+  text: string
 }
 
 /** Opaque JSON payload handed to the pack. */

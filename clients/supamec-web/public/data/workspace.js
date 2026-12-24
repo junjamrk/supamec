@@ -66,7 +66,7 @@ function skillRow(skill, assistants, sessions, programOf) {
     : skill.source === 'builtin' ? t('skill_builtin') : root.replace(HOME, '~')
   return {
     ...skill, src: ({ workspace: 'repo', builtin: 'shared' })[skill.source] ?? skill.source,
-    desc: skill.description, where, who, share: skill.source === 'cli',
+    desc: skill.description, where, who,
   }
 }
 
@@ -172,7 +172,11 @@ export async function buildWorkspace({ core, connection, runtime, me, desk, spec
     automationResults: raw.results,
     brain,
     skills: (skillCatalog.items ?? []).map(skill => skillRow(skill, skillCatalog.assistants, sessions,
-      specId => programLabel(specs.find(s => s.specId === specId)?.runtimeId, runtime.discovered ?? []))),
+      specId => programLabel(specs.find(s => s.specId === specId)?.runtimeId, runtime.discovered ?? [])))
+      .concat((skillCatalog.inherited ?? []).map(skill => ({
+        name: skill.name, path: skill.path, src: 'cli', desc: skill.description, inherited: true,
+        where: [skill.program, skill.plugin].filter(Boolean).join(' · '),
+      }))),
     chief: {
       sessionId: chief?.id, specId: chief?.specId, title: chief?.title,
       ready: setupState.models?.ready, activeProvider: setupState.models?.activeProvider, readingMode: homeReadingMode(limits),

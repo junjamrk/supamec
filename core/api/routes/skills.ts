@@ -1,7 +1,7 @@
 import type { HarnessEngine } from '../../harness/engine.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
-import { listSkills, setAssistantSkill } from './skills.contract.ts'
+import { listSkills, readSkillText, setAssistantSkill } from './skills.contract.ts'
 
 function revision(harness: HarnessEngine, owner: string, specId: string) {
   return harness.store.specRevisions.latest(owner, specId)?.revision ?? 0
@@ -21,7 +21,13 @@ export async function handleSkills(ctx: ApiRouteContext): Promise<boolean> {
       name, description, path, source, sourceId, revision,
       enabledFor: specs.filter(s => s.skills?.includes(name)).map(s => s.specId),
     }))
-    reply(res, listSkills, { items, assistants })
+    reply(res, listSkills, { items, assistants, inherited: skillLoader.inheritedSkills() })
+    return true
+  }
+  if (path.length === 4 && path[3] === 'text' && req.method === 'GET') {
+    const text = skillLoader.textAt(ctx.url.searchParams.get('path') ?? '')
+    if (text === null) throw new ApiError(404, 'Skill not found')
+    reply(res, readSkillText, { text })
     return true
   }
   if (path.length !== 4 || !path[3] || req.method !== 'PATCH') throw new ApiError(404, 'Unknown skill route')

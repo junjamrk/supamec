@@ -533,6 +533,9 @@ export function coreApi(core: CoreTransport) {
     /** Read the exact cited part if the revision is current. `POST /api/brain/excerpt` */
     readDocumentPart: (body: T.ReadDocumentPartBody) =>
       core.json<T.ReadDocumentPartResponse>("POST", `/api/brain/excerpt`, { body }),
+    /** The text of a listed skill. `GET /api/skills/text` */
+    readSkillText: (params: { path: string }) =>
+      core.json<T.ReadSkillTextResponse>("GET", `/api/skills/text`, { query: { path: params.path } }),
     /** Receives a scenario pack webhook. Authenticated by its HMAC signature headers instead of the owner token. `POST /api/webhooks/{packId}` */
     receiveWebhook: (params: { packId: string }, body: T.ReceiveWebhookBody) =>
       core.json<T.ReceiveWebhookResponse>("POST", `/api/webhooks/${encodeURIComponent(String(params.packId))}`, { body }),

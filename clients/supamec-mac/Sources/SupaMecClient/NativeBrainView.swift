@@ -182,7 +182,8 @@ private struct NativeBrainWorkspace: View {
         if data.failed.contains(.skills) {
           failed("brain_skills")
         } else if let skills = data.skills {
-          count(skills.items.count == 1 ? "brain_one_skill" : "brain_skill_count", skills.items.count)
+          let n = skills.items.count + skills.inherited.count
+          count(n == 1 ? "brain_one_skill" : "brain_skill_count", n)
         }
         if data.failed.contains(.learning) {
           failed("brain_learning")

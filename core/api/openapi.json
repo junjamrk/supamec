@@ -10698,6 +10698,47 @@
         }
       }
     },
+    "/api/skills/text": {
+      "get": {
+        "operationId": "readSkillText",
+        "summary": "The text of a listed skill.",
+        "tags": [
+          "skills"
+        ],
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The text of a listed skill.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadSkillTextResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/skills/{skillName}": {
       "patch": {
         "operationId": "setAssistantSkill",
@@ -29063,11 +29104,42 @@
               ],
               "additionalProperties": false
             }
+          },
+          "inherited": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "program": {
+                  "type": "string"
+                },
+                "plugin": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "description",
+                "path",
+                "program"
+              ],
+              "additionalProperties": false
+            }
           }
         },
         "required": [
           "items",
-          "assistants"
+          "assistants",
+          "inherited"
         ],
         "additionalProperties": false
       },
@@ -35549,6 +35621,18 @@
         },
         "required": [
           "excerpt"
+        ],
+        "additionalProperties": false
+      },
+      "ReadSkillTextResponse": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
         ],
         "additionalProperties": false
       },
