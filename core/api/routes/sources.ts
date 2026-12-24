@@ -387,6 +387,8 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
         respond(res, 404, { error: 'Unknown declared source' })
         return true
       }
+      // What waited because it could not leave this Mac may be read now.
+      if (parsed.data.localOnly === false) deps.store.context.services.resumeReading()
       respond(res, 200, { source: updated })
       return true
     }

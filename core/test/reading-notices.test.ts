@@ -23,12 +23,16 @@ it('says in the conversation that drafts are paused, until when, and stops sayin
   assert.equal((await session()).reading.some((n: { code: string }) => n.code === 'drafts_paused'), false)
 })
 
-it('says why a message on a source kept on this Mac was not read', async t => {
+it('says why a message on a source kept on this Mac was not read, and reads it when that is lifted', async t => {
   const { conversation, eventually, reading, session, api } = await agentConversation(t)
   await api('/api/sources/' + conversation.adapter.id + '/policy', { method: 'PATCH', body: { localOnly: true } })
   const event = conversation.say('peer', '最新版发布清单放哪儿了？')
   await eventually(() => !!reading(event)?.judge_wait, 'the message to wait')
   assert.deepEqual((await session()).reading, [{ code: 'local_only', count: 1 }])
+
+  await api('/api/sources/' + conversation.adapter.id + '/policy', { method: 'PATCH', body: { localOnly: false } })
+  await eventually(() => !!reading(event)?.deep_at, 'the message to be read once it may be')
+  assert.deepEqual((await session()).reading, [])
 })
 
 it('leaves room for a working day of drafts on a subscription by default', async t => {
