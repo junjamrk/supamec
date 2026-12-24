@@ -67,6 +67,7 @@ export function buildGitHubSourceDeclaration(opts: { readonly localOnly?: boolea
       occurredAtField: 'updatedAt',
       sessionKeyField: 'repo',
       counterpartField: 'author',
+      ownerAction: { field: 'ownerAction', opens: ['review_requested', 'assigned'], closes: ['reviewed', 'released'] },
     },
     risk: {
       level: 'low',

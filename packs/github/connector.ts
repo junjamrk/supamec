@@ -14,7 +14,7 @@ import {
   type UserSessionConnector,
   type WriteResult,
 } from '../../core/sdk/index.ts'
-import { buildGitHubSourceDeclaration } from './declarative.ts'
+import { buildGitHubSourceDeclaration, unifiedGitHubEntityKey } from './declarative.ts'
 import { GitHubAuthError, GitHubRateLimited, type GitHubRest } from './rest.ts'
 import { GitHubSearch } from './search.ts'
 
@@ -287,6 +287,8 @@ export class GitHubReadConnector implements UserSessionConnector {
       sensitivity: this.localOnly ? 'l4' : 'normal',
       attributes: {
         forge: 'github', repo: payload.repo, number: payload.number, event: payload.event, localOnly: this.localOnly,
+        entityKey: unifiedGitHubEntityKey(payload.repo, payload.isPr ? 'pr' : 'issue', payload.number),
+        ...this.ownerAction(payload.event, change.isSelf),
         ...(payload.headSha ? { headSha: payload.headSha } : {}),
         ...(payload.headBranch ? { headBranch: payload.headBranch } : {}),
         ...(payload.mergeCommitSha ? { mergeCommitSha: payload.mergeCommitSha } : {}),
@@ -294,6 +296,15 @@ export class GitHubReadConnector implements UserSessionConnector {
           payload.refs[0] ? { closingCommitSha: payload.refs[0] } : {}),
       },
     }
+  }
+
+  /** The timeline names who was asked, so only requests aimed at this account become the owner's to-do. */
+  private ownerAction(event: string, isSelf: boolean | undefined): { ownerAction?: 'review_requested' | 'assigned' | 'reviewed' | 'released' } {
+    if (isSelf && event.startsWith('review_') && !event.includes(':')) return { ownerAction: 'reviewed' }
+    const [kind, subject] = event.split(':')
+    if (!subject || subject !== this.member?.login.toLowerCase()) return {}
+    if (kind === 'review_requested' || kind === 'assigned') return { ownerAction: kind }
+    return kind === 'review_request_removed' || kind === 'unassigned' ? { ownerAction: 'released' } : {}
   }
 
   async write(): Promise<WriteResult> { return { state: 'unsupported' } }
@@ -385,7 +396,7 @@ export class GitHubReadConnector implements UserSessionConnector {
           : issue.pull_request?.merged_at ? 'merged' : 'closed'
         return this.state(item, `event/${e.id}`, actor, e.created_at, e.event, state, e.commit_id ? [e.commit_id] : [], pull)
       }
-      case 'review_requested': case 'assigned': case 'ready_for_review': case 'convert_to_draft': case 'head_ref_force_pushed': {
+      case 'review_requested': case 'review_request_removed': case 'assigned': case 'unassigned': case 'ready_for_review': case 'convert_to_draft': case 'head_ref_force_pushed': {
         if (!e.id) return []
         const subject = e.requested_reviewer?.login ?? e.assignee?.login
         return this.state(item, `event/${e.id}`, actor, e.created_at, subject ? `${e.event}:${subject.toLowerCase()}` : e.event, 'updated', [], pull)

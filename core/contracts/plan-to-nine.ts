@@ -157,6 +157,17 @@ export interface SourceItemSchema {
   readonly titleField?: string; readonly bodyField?: string; readonly occurredAtField?: string
   readonly sessionKeyField?: string; readonly counterpartField?: string; readonly crossRefsField?: string
   readonly attributes?: Readonly<Record<string, SourceItemAttributeSchema>>
+  /** Which item states mean the owner personally has to act. Without it, items are stored and shown but never become to-dos. */
+  readonly ownerAction?: SourceOwnerActionRule
+}
+
+export interface SourceOwnerActionRule {
+  /** Item field to read. An array field matches when any of its values does. */
+  readonly field: string
+  /** Values that put the item on the owner's to-do list, for example `review_requested`. */
+  readonly opens: readonly string[]
+  /** Values that mean the owner has already done it. */
+  readonly closes?: readonly string[]
 }
 
 export interface SourceRiskManifest {

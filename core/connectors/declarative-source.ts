@@ -253,8 +253,16 @@ export class DeclarativeSourceRegistry {
     opts: { trusted?: boolean; localOnly?: boolean; nowMs?: number } = {},
   ): RegisteredDeclaredSource {
     const existing = this.get(owner, declaration.id)
-    if (existing) return existing
     const now = opts.nowMs ?? this.nowMs()
+    if (existing) {
+      // The shipped declaration can change between versions. The owner's own choices (trust, local-only, consent) stay.
+      const shipped = JSON.stringify({ ...declaration, origin: 'builtin', trusted: existing.trusted, localOnly: existing.localOnly })
+      if (shipped === JSON.stringify(existing.declaration)) return existing
+      this.db.prepare(`UPDATE declared_sources SET declaration_json = ?,
+        history_budget_json = COALESCE(history_budget_json, ?), updated_at_ms = ? WHERE owner = ? AND source_id = ?`)
+        .run(shipped, declaration.initialHistoryBudget ? JSON.stringify(declaration.initialHistoryBudget) : null, now, owner, declaration.id)
+      return this.get(owner, declaration.id)!
+    }
     const trusted = opts.trusted ?? declaration.trusted
     const localOnly = opts.localOnly ?? declaration.localOnly
     return withStoreSavepoint(this.db, () => {

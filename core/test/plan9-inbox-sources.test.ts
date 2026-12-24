@@ -444,7 +444,7 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
       const mcpDecl: SourceDeclaration = {
         id: 'mcp.linear', platform: 'linear', name: 'Linear Issues', version: '1.0.0', origin: 'mcp', transport: 'mcp_readonly_tool',
         configFields: [{ key: 'team', label: 'Team Key', kind: 'text', required: true, secret: false }, { key: 'api_key', label: 'API Key', kind: 'secret', required: true, secret: true }],
-        itemSchema: { idField: 'id', statusField: 'state', refField: 'url', titleField: 'title', occurredAtField: 'updatedAt' },
+        itemSchema: { idField: 'id', statusField: 'state', refField: 'url', titleField: 'title', occurredAtField: 'updatedAt', ownerAction: { field: 'state', opens: ['open'] } },
         risk: { level: 'medium', readOnly: true, allowedDomains: ['api.linear.app'], identityMode: 'api_key', note: 'Read-only Linear MCP tool.' },
         trusted: true, localOnly: false, sessionProjection: { unit: 'per-counterpart-per-source', surface: 'builtin:feed', supportsOutboundReply: false, supportedActions: [] },
       }
