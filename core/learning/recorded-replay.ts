@@ -7,8 +7,6 @@ import {
   decisionInputSchema, executeDecision, proposeDecisionRules, type DecisionInput, type DecisionScope,
 } from '../knowledge/evolution/decision-loop.ts'
 import { verifiedOutcomeSchema } from '../knowledge/evolution/types.ts'
-import { matchesAllowedToolPattern } from '../skills/loader.ts'
-import { parseSkillMarkdown } from '../skills/parse.ts'
 import type { LearningArtifactBody } from './artifacts.ts'
 import type { CounterfactualRunner, ReplayArm, ReplayCase } from './replay.ts'
 import type { SkillEpisodeRunner, SkillReplayEpisode } from './skill-gate.ts'
@@ -176,52 +174,6 @@ export const runRecordedSkillEpisode: SkillEpisodeRunner = (arm, episode, skill)
     if (episode.episodeId !== task.taskId || episode.scopeKey !== task.scopeKey || !skill) return []
     return runDecision(arm, task, readSkillRule(skill, task.scopeKey))
   }
-  const receipt = episode.trajectoryReceipt
-  if (!receipt || !skill) return []
-  const isHostMachineReceipt =
-    (receipt.kind === 'test_run' && receipt.rerunByHost === true)
-    || (receipt.kind === 'read_back' && Boolean(receipt.reference?.trim()) && Boolean(receipt.version?.trim()))
-  if (!isHostMachineReceipt) return []
-  let parsed
-  try {
-    parsed = parseSkillMarkdown(skill.markdown)
-  } catch {
-    return []
-  }
-  if (episode.patternSlug && parsed.frontmatter.name !== episode.patternSlug) return []
-  if (arm === 'without') {
-    return [{
-      kind: 'test_run',
-      subject: episode.episodeId,
-      source: receipt.source,
-      observedAt: receipt.observedAt,
-      command: `trajectory.without_skill(${skill.slug})`,
-      rerunByHost: true,
-      exitCode: 1,
-    }]
-  }
-  const rawAllowed = parsed.frontmatter['allowed-tools'] ?? parsed.frontmatter.allowedTools
-  const allowedList = typeof rawAllowed === 'string'
-    ? rawAllowed.split(/\s+/u).filter(Boolean)
-    : Array.isArray(rawAllowed)
-      ? rawAllowed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-      : []
-  const toolsCovered = allowedList.length === 0
-    || (episode.toolsUsed ?? []).every(t => allowedList.some(pat => matchesAllowedToolPattern(t, pat)))
-  const normalizeStepStem = (s: string) => s.toLowerCase().replace(/\s*\([^)]*\)/gu, '').replace(/\s+/gu, ' ').trim()
-  const lowerBody = normalizeStepStem(skill.markdown)
-  const stepsCovered = (episode.steps ?? []).every(s => {
-    const stem = normalizeStepStem(s)
-    return stem.length > 0 && lowerBody.includes(stem)
-  })
-  const receiptPassed = receipt.kind === 'read_back' || receipt.exitCode === 0
-  return [{
-    kind: 'test_run',
-    subject: episode.episodeId,
-    source: receipt.source,
-    observedAt: receipt.observedAt,
-    command: `trajectory.with_skill(${skill.slug})`,
-    rerunByHost: true,
-    exitCode: toolsCovered && stepsCovered && receiptPassed ? 0 : 1,
-  }]
+  // A finished conversation with an agent cannot be run again with and without the skill, so there is nothing to compare.
+  return []
 }

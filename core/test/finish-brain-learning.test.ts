@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { buildChiefFixedTurnContextEnvelope } from '../knowledge/fixed-context-data.ts'
 import { bootBrain, type ReaderCall } from './brain-daemon-fixture.ts'
+import { repository, ScriptedAgent } from './scripted-agent.ts'
 
 const nothing = { deltas: [] }
 type Brain = Awaited<ReturnType<typeof bootBrain>>
@@ -174,5 +177,50 @@ describe('speaking style', () => {
     const { style } = JSON.parse(draft()!).twin.aboutYou as { style: string }
     assert.deepEqual(style.split('\n').slice(0, 3), ['- Call them Pia', `- ${long}`, '- No greetings'])
     assert.doesNotMatch(style, /emoji/u)
+  })
+})
+
+describe('skills learned from real runs', () => {
+  it('publishes a workflow after the host checked it in three separate runs, and says that is why', async (t) => {
+    const answer = learner(() => undefined)
+    // The reader names the kind of work; the distiller asks for one short slug.
+    const brain = await bootBrain(t, call => /task pattern slug/u.test(call.instruction) ? { text: 'raise-limit-value' } : answer(call))
+    brain.connectReader()
+    const agent = new ScriptedAgent()
+    brain.daemon.runtimeRegistry()!.register(agent.adapter)
+    const repo = repository(brain.stateDir, { Makefile: 'test:\n\tgrep -q ok value.txt\n', 'value.txt': 'ok 0\n' })
+    const work = async (n: number, value: string) => {
+      const { run } = brain.harness.startRun({ owner: brain.owner, title: `job ${n}` })
+      const { sessions } = await brain.harness.spawn({
+        runId: run.runId, mode: 'single', role: 'worker', runtimeId: 'acp:worker', source: 'owner_ui', cwd: repo, autoStart: true,
+        workspaceMode: 'worktree', sandboxTier: 'seatbelt_rw', prompt: `Raise the limit to ${n}`,
+      })
+      const { sessionId } = sessions[0]!
+      const input = agent.started.findLast(s => s.sessionId === sessionId)!
+      agent.step(sessionId, 'read', `Read value ${n}`)
+      agent.step(sessionId, 'edit', `Edit value ${n}`)
+      writeFileSync(join(input.worktreePath!, 'value.txt'), value)
+      agent.finish(sessionId, `Raised the limit to ${n}`)
+      assert.equal(await brain.harness.waitForSessionIdle(sessionId, 60_000), true)
+      await brain.clock.advanceBy(60_000)
+    }
+    const learned = () => brain.daemon.skillLoader()!.listSkills().filter(skill => skill.name === 'raise-limit-value')
+
+    await work(1, 'ok 1\n')
+    await work(2, 'bad\n')
+    await work(3, 'ok 3\n')
+    await work(4, 'ok 4\n')
+    await brain.runNightly()
+    assert.equal(learned().length, 0, 'only two checked runs since the failure')
+
+    await work(5, 'ok 5\n')
+    await brain.clock.advanceBy(9 * 3_600_000)
+    await brain.runNightly()
+    assert.equal(learned().length, 1)
+    const text = readFileSync(learned()[0]!.path, 'utf8')
+    assert.match(text, /published_on: repeated_success/u)
+    assert.match(text, /3 separate runs of \/raise-limit-value passed the host's own check\. No with-and-without comparison was run\./u)
+    assert.match(text, /Checked with: `make test`/u)
+    assert.doesNotMatch(text, /allowed-tools/u, "an agent's own tools must not become a limit")
   })
 })

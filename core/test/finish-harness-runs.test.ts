@@ -1,52 +1,14 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { HarnessEngine } from '../harness/engine.ts'
-import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent, type RuntimeStartInput } from '../runtime/adapter.ts'
+import { RuntimeRegistry } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
+import { repository, ScriptedAgent } from './scripted-agent.ts'
 
 const owner = 'owner'
-
-/** A coding agent the test finishes by hand. */
-class ScriptedAgent {
-  readonly started: RuntimeStartInput[] = []
-  private readonly queues = new Map<string, AsyncEventQueue<RuntimeEvent>>()
-
-  readonly adapter: RuntimeAdapter = {
-    id: 'acp:worker',
-    probe: async () => ({ available: true, canaryPassed: true, supportedTiers: ['seatbelt_ro', 'seatbelt_rw'] }),
-    start: async input => {
-      this.started.push(input)
-      const queue = new AsyncEventQueue<RuntimeEvent>()
-      this.queues.set(input.sessionId, queue)
-      queue.push({ type: 'started', ...this.base(input.sessionId, input.runId) })
-      return { sessionId: input.sessionId, runId: input.runId, runtimeId: 'acp:worker', sandboxTier: input.sandboxTier, nativeSessionId: `native-${input.sessionId}` }
-    },
-    steer: async () => {},
-    abort: async (handle, reason) => {
-      this.queues.get(handle.sessionId)?.push({ type: 'aborted', ...this.base(handle.sessionId, handle.runId), reason: reason ?? 'aborted' })
-      this.queues.get(handle.sessionId)?.close()
-    },
-    dispose: async handle => { this.queues.get(handle.sessionId)?.close() },
-    events: handle => this.queues.get(handle.sessionId)!,
-  }
-
-  finish(sessionId: string, text: string, costUsd?: number, tokens?: number): void {
-    const input = this.started.findLast(s => s.sessionId === sessionId)!
-    this.queues.get(sessionId)!.push({
-      type: 'completed', ...this.base(sessionId, input.runId), text, stopReason: 'end_turn',
-      ...(costUsd !== undefined || tokens !== undefined ? { usage: { inputTokens: tokens ?? 0, outputTokens: 0, ...(costUsd !== undefined ? { costUsd } : {}) } } : {}),
-    } as RuntimeEvent)
-    this.queues.get(sessionId)!.close()
-  }
-
-  private base(sessionId: string, runId: string) {
-    return { sessionId, runId, runtimeId: 'acp:worker', ts: new Date().toISOString() }
-  }
-}
 
 function setup(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'supamec-runs-'))
@@ -124,21 +86,6 @@ describe('runs survive a restart', () => {
     assert.deepEqual(new Set(after.agent.started.map(s => s.sessionId)), new Set([working.sessionId, queued.sessionId]))
   })
 })
-
-/** A repository on a feature branch, so a diff against `main` alone would show changes nobody made in this run. */
-function repository(dir: string, files: Record<string, string>): string {
-  const repo = join(dir, 'repo')
-  mkdirSync(repo, { recursive: true })
-  const git = (...args: string[]) => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { stdio: 'ignore' })
-  const write = (name: string, body: string) => { writeFileSync(join(repo, name), body) }
-  git('init', '-b', 'main')
-  write('README.md', '# repo\n')
-  git('add', '.'); git('commit', '-m', 'base')
-  git('checkout', '-b', 'feature')
-  for (const [name, body] of Object.entries(files)) write(name, body)
-  git('add', '.'); git('commit', '--allow-empty', '-m', 'feature')
-  return repo
-}
 
 describe('a writable task completes on what the host can see', () => {
   /** Runs one writer with a dependent task behind it, on the default checks. */

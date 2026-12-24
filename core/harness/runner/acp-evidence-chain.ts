@@ -21,6 +21,7 @@ export interface TurnEvidenceSummary {
   diffIdentity: string | null
   commitSha: string | null
   testExitCode: number | null
+  testCommand: string | null
 }
 
 /**
@@ -41,6 +42,7 @@ export async function recordAgentTurnEvidence(core: HarnessCoreState, turn: Agen
     claim: claim.slice(0, 2048),
   }]
   if (session.worktreePath && turn.baseSha) {
+    core.codingExecutor.cleanWorkspace?.(session.worktreePath, core.store.getRun(session.runId)?.owner ?? '')
     evidence.push(...await collectWorktreeEvidence({
       worktreePath: session.worktreePath,
       baseSha: turn.baseSha,
@@ -99,5 +101,6 @@ export async function recordAgentTurnEvidence(core: HarnessCoreState, turn: Agen
     diffIdentity: find('diff')?.diffIdentity ?? null,
     commitSha: find('commit')?.sha ?? null,
     testExitCode: find('test_run')?.exitCode ?? null,
+    testCommand: find('test_run')?.command ?? null,
   }
 }

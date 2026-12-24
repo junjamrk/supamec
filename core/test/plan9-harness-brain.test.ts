@@ -36,7 +36,6 @@ import { nightlyScope } from '../knowledge/nightly-scope.ts'
 import { PreferenceView } from '../knowledge/preferences/view.ts'
 import { scopePrefix } from '../knowledge/scope.ts'
 import { formatSessionAttachedDocumentsPrompt, indexDocument, listDocuments } from '../knowledge/scoped-documents.ts'
-import { learningCodingHooks } from '../learning/coding-hooks.ts'
 import { ReplayCoordinator, runRecordedSkillEpisode, type SkillPublisher } from '../learning/replay-coordinator.ts'
 import { LearningService } from '../learning/service.ts'
 import { dispatchTasks } from '../perception/clues/task-dispatch.ts'
@@ -495,7 +494,7 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
     }
   })
 
-  it('G8 + I8: Strictly disjoint train/holdout trajectory distillation promoted via production runRecordedSkillEpisode & rollback', async () => {
+  it('G8 + I8: publishes a repeated host-checked workflow, never a draft without host checks, and rolls back', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'plan9-g8-replay-'))
     const store = new Store(':memory:')
     let nowMs = Date.parse('2026-12-24T01:30:00Z')
@@ -522,22 +521,19 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
         },
       }
       const learning = new LearningService({ db: store.rawDb, nowMs: () => nowMs })
-      const hooks = learningCodingHooks(learning, { claims: memRouter.claims })
-
-      // Record 7 distinct `(runId, sessionId)` verified episodes -> 1 training run + 6 strictly disjoint held-out episodes!
-      for (let i = 1; i <= 7; i += 1) {
-        const ctx = { owner: OWNER, runId: `run_ep_${i}`, sessionId: `sess_ep_${i}` }
-        const ev = [
-          { kind: 'diff' as const, subject: `harness:${ctx.runId}/${ctx.sessionId}`, observedAt: nowMs + i * 100, source: `diff:${i}`, diffIdentity: `d_${i}`, files: [`src/mod_${i}.ts`] },
-          { kind: 'test_run' as const, subject: `harness:${ctx.runId}/${ctx.sessionId}`, observedAt: nowMs + i * 100, source: `test:${i}`, command: 'npm test', exitCode: 0, rerunByHost: true as const },
-        ]
-        hooks.onTurnEvidence?.(ctx, ev)
-        if (i === 1) hooks.onTurnEvidence?.(ctx, ev)
-      }
+      const recordRun = (claims: typeof memRouter.claims, i: number, checked: boolean) => claims.recordLearningSignal({
+        owner: OWNER, kind: 'harness_trajectory', brain: 'work', sensitivity: 'normal', scopeKey: 'coding:coder',
+        payload: {
+          runId: `run_ep_${i}`, sessionId: `sess_ep_${i}`, goal: 'Raise a limit', verdict: 'verified', steps: ['read', 'edit'], toolsUsed: [],
+          ...(checked ? { verifierReceipt: { passed: true, command: 'npm test', exitCode: 0 } } : {}),
+        },
+      })
+      for (let i = 1; i <= 7; i += 1) recordRun(memRouter.claims, i, true)
+      recordRun(memRouter.claims, 1, true)
 
       memRouter.claims.recordLearningSignal({
         owner: OWNER, kind: 'harness_trajectory', brain: 'private', sensitivity: 'l4', scopeKey: 'coding:coder',
-        payload: { runId: 'run_l4_priv', sessionId: 'sess_l4_priv', goal: 'L4_PRIVATE_TRAJECTORY_MARKER_99', taskCategory: 'code_change', verified: true, verdict: 'verified', outcome: 'success', steps: ['Apply scoped changes inside isolated worktree', 'Verify host test command `npm test` exits 0'], stepCount: 2 },
+        payload: { runId: 'run_l4_priv', sessionId: 'sess_l4_priv', goal: 'L4_PRIVATE_TRAJECTORY_MARKER_99', taskCategory: 'code_change', verified: true, verdict: 'verified', outcome: 'success', steps: ['read', 'edit'], stepCount: 2 },
       })
       const seenComposePrompts: string[] = []
       const drafts = buildDistilledSkillCandidates({ claims: memRouter.claims, owner: OWNER, brain: 'work', db: store.rawDb, nowMs })
@@ -556,24 +552,17 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal(holdoutKeys.length, 6)
       assert.equal(holdoutKeys.some(k => trainSet.has(k)), false, 'Held-out replay episodes must have ZERO overlap with training runs')
 
-      // Fail-closed without runner on isolated store
-      const noRunnerDb = new Store(':memory:')
-      const noRunnerClaims = new MemoryRouter({ store: noRunnerDb, dualBrain, nowMs: () => nowMs }).claims
-      const noRunnerHooks = learningCodingHooks(new LearningService({ db: noRunnerDb.rawDb, nowMs: () => nowMs }), { claims: noRunnerClaims })
-      for (let i = 1; i <= 7; i += 1) {
-        noRunnerHooks.onTurnEvidence?.({ owner: OWNER, runId: `nr_${i}`, sessionId: `ns_${i}` }, [
-          { kind: 'diff' as const, subject: `harness:nr_${i}/ns_${i}`, observedAt: nowMs + i, source: `d:${i}`, diffIdentity: `d_${i}`, files: [`src/m_${i}.ts`] },
-          { kind: 'test_run' as const, subject: `harness:nr_${i}/ns_${i}`, observedAt: nowMs + i, source: `t:${i}`, command: 'npm test', exitCode: 0, rerunByHost: true as const },
-        ])
-      }
+      // An agent's word, or a verifier agent's, is not a host check.
+      const uncheckedDb = new Store(':memory:')
+      const uncheckedClaims = new MemoryRouter({ store: uncheckedDb, dualBrain, nowMs: () => nowMs }).claims
+      for (let i = 1; i <= 7; i += 1) recordRun(uncheckedClaims, i, false)
       assert.equal((await new ReplayCoordinator({
-        db: noRunnerDb.rawDb, owner: OWNER, learning: new LearningService({ db: noRunnerDb.rawDb, nowMs: () => nowMs }),
-        evolution: new EvolutionService({ db: noRunnerDb.rawDb, owner: OWNER, claimsStore: noRunnerClaims, skillLoader, nowMs: () => nowMs }),
+        db: uncheckedDb.rawDb, owner: OWNER, learning: new LearningService({ db: uncheckedDb.rawDb, nowMs: () => nowMs }),
+        evolution: new EvolutionService({ db: uncheckedDb.rawDb, owner: OWNER, claimsStore: uncheckedClaims, skillLoader, nowMs: () => nowMs }),
         skillPublisher: publisher, nowMs: () => nowMs,
       }).run()).promoted, 0)
-      noRunnerDb.close()
+      uncheckedDb.close()
 
-      // Production `runRecordedSkillEpisode` evaluates held-out trajectories out of the box!
       const evoLive = new EvolutionService({ db: store.rawDb, owner: OWNER, claimsStore: memRouter.claims, skillLoader, skillEpisodeRunner: runRecordedSkillEpisode, nowMs: () => nowMs })
       const coordLive = new ReplayCoordinator({ db: store.rawDb, owner: OWNER, learning, evolution: evoLive, skillPublisher: publisher, nowMs: () => nowMs })
       const promotedReport = await coordLive.run()

@@ -96,20 +96,22 @@ export function normalizeTrajectoryPatternSlug(input: {
   return 'distilled-workflow'
 }
 
-export async function normalizePatternSlugWithModel(
+/** The model's name for this kind of work, or null when it gave none. */
+export async function nameWorkflowWithModel(
   modelPort: ChatModelPort,
   input: {
     goal?: string
     taskCategory?: string
     steps?: readonly string[]
     summary?: string
+    /** Names already in use, so the same kind of work keeps one name. */
+    known?: readonly string[]
   },
-): Promise<string> {
-  const fallback = normalizeTrajectoryPatternSlug(input)
+): Promise<string | null> {
   try {
     const resp = await modelPort.turn({
       usageContext: { origin: 'reading', stage: 'digest', purpose: 'pattern_name' },
-      instructions: 'Return ONLY a short 2-4 word kebab-case task pattern slug (e.g., "deploy-canary-check", "fix-auth-tests") describing this reusable workflow. No JSON, no explanation.',
+      instructions: 'Return ONLY a short 2-4 word kebab-case task pattern slug (e.g., "deploy-canary-check", "fix-auth-tests") describing this reusable workflow. Return one of the known slugs when it names the same kind of work. No JSON, no explanation.',
       messages: [{
         role: 'user',
         content: JSON.stringify({
@@ -117,6 +119,7 @@ export async function normalizePatternSlugWithModel(
           goal: (input.goal ?? '').slice(0, 240),
           steps: (input.steps ?? []).slice(0, 6),
           summary: (input.summary ?? '').slice(0, 240),
+          ...(input.known?.length ? { known: input.known.slice(0, 60) } : {}),
         }),
       }],
       tools: [],
@@ -128,7 +131,7 @@ export async function normalizePatternSlugWithModel(
       return slugifySkillName(candidate)
     }
   } catch {
-    // deterministic fallback
+    // Asked again the next night.
   }
-  return fallback
+  return null
 }

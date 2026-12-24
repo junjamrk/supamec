@@ -58,6 +58,7 @@ import {
 } from './dual-brain.ts'
 import { detectL4OrSecretLeak, validateMemfsWrite } from './memfs.ts'
 import { sanitizeStylePlaybookContent } from './memory/signals.ts'
+import { maintenanceKey, maintenanceReceipt } from './maintenance.ts'
 import { prepareNightly, type NightlyReading } from './nightly-reading.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
@@ -363,19 +364,15 @@ export async function runDreamInWorktree(
         }
       }
 
-      if (layer === 'L2_nightly' && claims && brain === 'work' && (!nightly || nightly.allowed())) {
+      const skills = nightly ? ('skills' in nightly ? nightly.skills : undefined) : { model: modelPort, allowed: () => true }
+      if (layer === 'L2_nightly' && claims && brain === 'work' && skills?.allowed()) {
         try {
           // Keep the same authorized records across normalization, candidate building and replay.
-          const trajectories = nightly && claims.queryLearningSignals({
-            owner: input.owner, brain, kind: 'harness_trajectory', limit: 500,
-          }).filter(nightly.scope.signal)
-          const trajPreview = trajectories ?? claims.queryLearningSignals({
-            owner: input.owner,
-            brain,
-            kind: 'harness_trajectory',
-            limit: 4,
-          })
-          if (trajPreview.length >= 2) {
+          const recorded = claims.queryLearningSignals({ owner: input.owner, brain, kind: 'harness_trajectory', limit: 500 })
+          const trajectories = nightly ? recorded.filter(nightly.scope.signal) : recorded
+          const progress = nightly && maintenanceReceipt(host.store, input.owner, 'skills:' + brain)
+          const runs = maintenanceKey(trajectories.map(signal => signal.signalId))
+          if (trajectories.length >= 2 && !progress?.matches(runs)) {
             await distillSkillCandidatesAsync({
               claims, trajectories,
               owner: input.owner,
@@ -383,12 +380,13 @@ export async function runDreamInWorktree(
               skillsDir: host.skillsDir,
               db,
               nowMs: now,
-              triageModel: modelPort ?? undefined,
+              triageModel: skills.model ?? undefined,
               toolRegistry: input.toolRegistry ?? host.toolRegistry,
               evolutionService: host.store.context.services.evolutionService,
               enableHarness2Compose: true,
               includeMarkdown: true,
             })
+            if (skills.model) progress?.save(runs, null, now)
             await host.store.context.services.evolutionService?.replay?.run()
           }
         } catch {

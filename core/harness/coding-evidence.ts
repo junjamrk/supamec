@@ -15,6 +15,8 @@ export interface CodingTask {
 export interface CodingExecutorHooks {
   /** Runs before an agent session opens in the worktree, e.g. to compile a context pack into it. */
   prepareWorkspace?(worktreePath: string, task: CodingTask): Promise<void> | void
+  /** Runs when the turn is over and before its change is recorded, to take the host's own files out again. */
+  cleanWorkspace?(worktreePath: string, owner: string): void
   /** Host-owned test command for the worktree; `baseSha` is the revision the turn started from. */
   testCommand?(worktreePath: string, baseSha: string): HostTestCommand | null
   /** Receives the host-observed evidence of a finished agent turn, e.g. for the learning ledger. */

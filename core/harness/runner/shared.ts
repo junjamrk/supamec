@@ -570,6 +570,8 @@ export function emitTrajectoryLearningSignal(
     outcome: 'success' | 'failed' | 'stopped'
     /** Verdict over the host-observed evidence of this turn; only `verified` may teach. */
     verdict?: string
+    /** The host's own check of this work, when one ran. Without it a workflow is never published as a skill. */
+    hostCheck?: { command: string, exitCode: number }
   },
 ): void {
   // Do not export an isolated worker's private input or findings to the shared work brain.
@@ -598,6 +600,7 @@ export function emitTrajectoryLearningSignal(
       role: input.session.role,
       runtimeId: input.session.runtimeId,
       patternSlug,
+      patternSource: 'goal_words',
       goal: input.goal.slice(0, 300),
       stepCount: input.stepCount,
       steps: [...input.steps],
@@ -606,6 +609,7 @@ export function emitTrajectoryLearningSignal(
       outcome: input.outcome,
       completed: input.outcome === 'success',
       ...(input.verdict ? { verdict: input.verdict } : {}),
+      ...(input.hostCheck ? { verifierReceipt: { ...input.hostCheck, passed: input.hostCheck.exitCode === 0, verifierId: 'host_check' } } : {}),
       summary: input.summaryText.slice(0, 400),
     },
   })

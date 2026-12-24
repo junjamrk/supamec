@@ -9,7 +9,7 @@ import {
   tryAcquireConcurrencySlot,
 } from './launch-queue.ts'
 import { isHarnessRunPaused } from './run-controls.ts'
-import { emitLearningSignal } from './runner/shared.ts'
+import { emitTrajectoryLearningSignal } from './runner/shared.ts'
 import { extractCanonicalRuntimeId, isExternalCliRuntime, type HarnessSession, type SharedTask } from './schema.ts'
 import type { SessionSpawner } from './spawner.ts'
 import { isTaskDependencySatisfied } from './store/sessions-and-tasks.ts'
@@ -221,31 +221,16 @@ export async function settleClaimedSessionTasksOnSuccess(params: {
     })
   }
   const observedToolsUsed = collectObservedSessionTools(core, session.runId, sessionId)
-  if (hostReview.verdict === 'verified') {
-    const spec = core.store.executionSpec(latestSession)
-    if (spec?.memoryScope !== 'none') {
-      emitLearningSignal(core, {
-        kind: 'harness_trajectory',
-        owner: latestRun.owner,
-        brain: 'work',
-        scopeKey: `dag:${latestSession.role}`,
-        payload: {
-          runId: session.runId,
-          sessionId,
-          role: latestSession.role,
-          goal: claimedTasks[0]!.title.slice(0, 240),
-          summary: summaryText.slice(0, 360),
-          steps: [
-            `Claim and execute DAG task "${claimedTasks[0]!.title}"`,
-            `Pass HOST_FACTS machine verification (${hostReview.refs.slice(0, 3).join(', ')})`,
-          ],
-          toolsUsed: observedToolsUsed,
-          outcome: 'success',
-          completed: true,
-          verdict: 'verified',
-        },
-      })
-    }
+  // An external agent's turn already recorded its own workflow with this evidence.
+  const check = hostReview.evidence.find(item => item.kind === 'test_run' && item.exitCode === 0)
+  if (hostReview.verdict === 'verified' && check?.kind === 'test_run' && !isExternalCliRuntime(latestSession.runtimeId)) {
+    const task = claimedTasks[0]!
+    emitTrajectoryLearningSignal(core, {
+      session: latestSession, run: latestRun, spec: core.store.executionSpec(latestSession),
+      goal: [task.title, task.description].filter(Boolean).join('\n'), summaryText, steps: observedToolsUsed, toolsUsed: observedToolsUsed,
+      stepCount: observedToolsUsed.length, failedByTool: new Map(), failedCallsAndFixes: [], outcome: 'success', verdict: 'verified',
+      hostCheck: { command: check.command, exitCode: check.exitCode },
+    })
   }
 
   core.store.runInTransaction(() => {
