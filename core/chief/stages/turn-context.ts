@@ -27,7 +27,7 @@ import {
   retrieveChiefTurnMemory,
 } from '../context-assembler.ts'
 import { buildChiefTurnContext, classifyChiefIntent, IntentRouter, type ChiefIntentClassification } from '../intent-router.ts'
-import { bindChiefModel, ChiefSpecError, chatNotice, chiefChatCeiling, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
+import { bindChiefModel, ChiefSpecError, chatNotice, chiefChatCeiling, memoryNotice, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
 import type { ChiefAskInput, ChiefAskResult, ChiefToolTrace, TurnContextState } from '../stage-types.ts'
 import {
   registerChiefToolsInRegistry,
@@ -402,7 +402,7 @@ export class TurnContextStage {
     })
     const instructions = [spec?.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')
     const modelContext = {
-      prefix: `[本轮上下文]\n${assembled.dynamicTail}\n\n[本轮提问]\n`,
+      prefix: [`[本轮上下文]\n${assembled.dynamicTail}`, ...(!noBrain && caller === 'owner' ? [memoryNotice(isMemoryPaused)] : []), '[本轮提问]\n'].join('\n\n'),
       scope: JSON.stringify([owner, baseCtx.origin, caller, kbMaxSens, isFirstPartyModel, !noBrain && !!baseCtx.memoryRouter,
         baseCtx.appliesTo, baseCtx.defaultProject, baseCtx.workspaceRoot]),
     }

@@ -126,6 +126,16 @@ const kbQuerySchema = z.object({
   limit: z.number().int().min(1).max(20).optional(),
 }).strict()
 
+/** Paused memory is not read or written by anyone, and the agent is told why instead of getting an empty result. */
+function whileMemoryRuns(tool: McpShapeTool): McpShapeTool {
+  return {
+    ...tool,
+    execute: (input, ctx) => ctx.store.knowledgeJournal.isMemoryPaused(ctx.owner).paused
+      ? { ok: false, blocked: true, reason: 'memory_paused', note: 'The owner paused memory. Say so instead of answering from an earlier turn.', hits: [] }
+      : tool.execute(input, ctx),
+  }
+}
+
 export function createKbChiefTools(): readonly McpShapeTool[] {
   const queryKnowledgeBase: McpShapeTool<z.infer<typeof kbQuerySchema>> = {
     name: 'query_knowledge_base',
@@ -421,15 +431,10 @@ export function createKbChiefTools(): readonly McpShapeTool[] {
     },
   }
 
+  const memoryTools = [queryKnowledgeBase, queryKb, writeKnowledgePage, memorySearch, memoryRead, memoryTreeNav, memoryGrep] as McpShapeTool[]
   return [
-    queryKnowledgeBase as McpShapeTool,
-    queryKb as McpShapeTool,
-    writeKnowledgePage as McpShapeTool,
+    ...memoryTools.map(whileMemoryRuns),
     readSkill as McpShapeTool,
-    memorySearch as McpShapeTool,
-    memoryRead as McpShapeTool,
-    memoryTreeNav as McpShapeTool,
-    memoryGrep as McpShapeTool,
     lcmGrepTool as McpShapeTool,
     lcmDescribeTool as McpShapeTool,
     lcmExpandTool as McpShapeTool,

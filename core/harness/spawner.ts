@@ -398,7 +398,7 @@ export class SessionSpawner {
         const promptPlaybook = extractStylePlaybookBody(input.systemPrompt) || extractStylePlaybookBody(spec?.systemPrompt)
         const { scope } = resolveEffectiveMemoryScope(spec?.memoryScope, { isExternal: isExternalCliRuntime(targetRuntimeId) })
         const resolvedPlaybook = scope === 'none' || scope === 'run' ? undefined :
-          explicitPlaybook || promptPlaybook || readEffectiveStylePlaybook(this.core, {
+          explicitPlaybook || promptPlaybook || readEffectiveStylePlaybook(this.core, run.owner, {
             allowPrivateBrain: scope === 'owner' && spec?.maxSensitivity === 'l4' && effectiveSensitivity === 'l4' && targetProviderCeiling === 'l4',
           }) || undefined
 

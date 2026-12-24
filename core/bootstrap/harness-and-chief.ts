@@ -272,7 +272,7 @@ export function wireHarnessAndChief(params: {
       })
     },
   })
-  store.context.services.onReadingResume.add(async () => { await resumePendingStyle(ownerForKnowledge, styleOptions()) })
+  store.context.services.onReadingResume.add(async () => { if (!memoryRouter.isPaused(ownerForKnowledge)) await resumePendingStyle(ownerForKnowledge, styleOptions()) })
 
   const handleStyleLearningSignal = (sig: {
     signalId: string
@@ -282,7 +282,7 @@ export function wireHarnessAndChief(params: {
     payload?: Record<string, unknown>
     createdAt?: string
   }) => {
-    if (sig.owner !== ownerForKnowledge) return
+    if (sig.owner !== ownerForKnowledge || memoryRouter.isPaused(sig.owner)) return
     if (sig.kind === 'draft_edited' || sig.kind === 'verbal_correction') {
       const payload = sig.payload ?? {}
       const originalText = typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null)

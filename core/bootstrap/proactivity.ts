@@ -342,7 +342,7 @@ export function wireProactivitySubsystems(params: {
                       systemPrompt: 'Read-only background pre-research worker. Gather verifiable evidence without modifying state.',
                     })
                   }
-                  const rawWorkPlaybook = dualBrain?.memfs.readFile('work', 'system/style-playbook.md') ?? null
+                  const rawWorkPlaybook = memoryRouter.isPaused(ownerForKnowledge) ? null : dualBrain?.memfs.readFile('work', 'system/style-playbook.md') ?? null
                   const stylePlaybook = sanitizeStylePlaybookSnippet(rawWorkPlaybook)
                   const spawned = await harnessRef.spawn({
                     runId: run.runId,

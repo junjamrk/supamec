@@ -145,6 +145,7 @@ export class MemoryRouter {
       init: () => dual.init(), flushBrainWrites: b => dual.flushBrainWrites(b), adapterFor: b => dual.adapterFor(b),
       pageIndexFor: b => dual.pageIndexFor(b), readPage: (b, slug, caller) => dual.readPage(b, slug, caller),
       getSessionCommits: (owner, opts) => dual.getSessionCommits(owner, opts), anchors: this.anchors, people: this.people,
+      paused: () => this.isPaused(this.profileOwner ?? 'owner'),
     })
     this.weknora = options.weknora
     this.scopedVectors = options.scopedVectors
