@@ -27689,6 +27689,37 @@
               "additionalProperties": false
             }
           },
+          "imported": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "brain": {
+                  "type": "string",
+                  "enum": [
+                    "work",
+                    "private"
+                  ]
+                },
+                "slug": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "brain",
+                "slug",
+                "title",
+                "updatedAt"
+              ],
+              "additionalProperties": false
+            }
+          },
           "known": {
             "type": "array",
             "items": {
@@ -27720,6 +27751,7 @@
         "required": [
           "items",
           "people",
+          "imported",
           "known"
         ],
         "additionalProperties": false

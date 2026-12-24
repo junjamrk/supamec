@@ -24,6 +24,8 @@ export const listBrainPages = defineRoute({
       received: z.number().int(), sent: z.number().int(), lastAt: z.number().int(),
     })),
     /** Pages about people the owner spoke of, whom no listed conversation covers. */
+    /** Pages the owner imported from another tool. */
+    imported: z.array(z.object({ brain: z.enum(['work', 'private']), slug: z.string(), title: z.string(), updatedAt: z.number().int() })),
     known: z.array(z.object({ slug: z.string(), title: z.string(), facts: z.string(), updatedAt: z.number().int() })),
   }),
 })

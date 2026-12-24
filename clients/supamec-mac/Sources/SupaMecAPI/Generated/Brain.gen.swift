@@ -252,11 +252,13 @@ public struct ImportDocumentResponse: Codable, Hashable, Sendable {
 public struct ListBrainPagesResponse: Codable, Hashable, Sendable {
   public var items: [Item]
   public var people: [PeopleItem]
+  public var imported: [ImportedItem]
   public var known: [KnownItem]
 
-  public init(items: [Item], people: [PeopleItem], known: [KnownItem]) {
+  public init(items: [Item], people: [PeopleItem], imported: [ImportedItem], known: [KnownItem]) {
     self.items = items
     self.people = people
+    self.imported = imported
     self.known = known
   }
 }
@@ -292,6 +294,36 @@ extension ListBrainPagesResponse {
       self.sent = sent
       self.lastAt = lastAt
     }
+  }
+}
+
+extension ListBrainPagesResponse {
+  public struct ImportedItem: Codable, Hashable, Sendable {
+    public var brain: Brain
+    public var slug: String
+    public var title: String
+    public var updatedAt: Int
+
+    public init(brain: Brain, slug: String, title: String, updatedAt: Int) {
+      self.brain = brain
+      self.slug = slug
+      self.title = title
+      self.updatedAt = updatedAt
+    }
+  }
+}
+
+extension ListBrainPagesResponse.ImportedItem {
+  public enum Brain: CoreStringEnum {
+    case work
+    case `private`
+    case undocumented(String)
+
+    public static let wireValues: [(Brain, String)] = [
+      (.work, "work"),
+      (.private, "private"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 

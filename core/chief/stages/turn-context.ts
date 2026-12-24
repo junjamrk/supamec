@@ -331,10 +331,12 @@ export class TurnContextStage {
       const carried = input.mainConversation
         ? carriedConversation(store.rawDb, durableStore, owner, providerCeiling ?? 'normal') : undefined
       for (const { sensitivity, tags } of carried?.taints ?? []) recordTurnTaint(sensitivity, tags)
+      // What Core asks on its own is written for the model. The owner sees this title in lists and on cards.
+      const ownWords = baseCtx.origin === 'system_observation' ? '处理一条后台提醒' : question
       if (!durableStore.getRun(runId)) {
         durableStore.createRun({
-          runId, owner: baseCtx.owner, title: `Chief: ${question.slice(0, 80) || 'ask'}`,
-          goal: question.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 16, budgetTokens: maxTotalTokens, nowMs: startedAt,
+          runId, owner: baseCtx.owner, title: `Chief: ${ownWords.slice(0, 80) || 'ask'}`,
+          goal: ownWords.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 16, budgetTokens: maxTotalTokens, nowMs: startedAt,
         })
       }
       durableStore.createSession({

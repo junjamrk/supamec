@@ -14,8 +14,9 @@ struct NativeBrainComposer: View {
     VStack(alignment: .leading, spacing: 9) {
       DeskFlowLayout {
         chip(sessionText("brain_remember_chip"), id: "remember") { fill(sessionText("brain_remember_chip"), sample: true) }
-        let question = person.map { sessionText("brain_question_chip", ["name": $0]) } ?? sessionText("brain_question")
-        chip(question, id: "question") { fill(question, sample: false) }
+        if let question = person.map({ sessionText("brain_question_chip", ["name": $0]) }) {
+          chip(question, id: "question") { fill(question, sample: false) }
+        }
         chip(sessionText("brain_import"), id: "import") { model.context.navigation.sheet = .knowledge(sessionID) }
       }
       HStack(spacing: 10) {

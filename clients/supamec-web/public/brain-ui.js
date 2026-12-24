@@ -551,7 +551,7 @@ export function brainPage(ctx) {
     `<button data-sx-brain-tab="${id}" class="${selected === id ? 'active' : ''}">${t(key)}</button>`).join('')
   const name = text(brain.knowledge?.people?.[0]?.title)
   const bar = omnibar([
-    t('brain_remember_chip'), name ? t('brain_question_chip', { name }) : t('brain_question'), t('brain_import'),
+    t('brain_remember_chip'), ...(name ? [t('brain_question_chip', { name })] : []), t('brain_import'),
   ], t('brain_placeholder'))
   const buttons = controls(ctx)
   const paused = Boolean(ctx.ui.data?.me?.profile?.pauseMemory)

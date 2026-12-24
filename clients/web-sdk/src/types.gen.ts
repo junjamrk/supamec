@@ -3308,6 +3308,12 @@ export type ListBrainPagesResponse = {
     sent: number
     lastAt: number
   }[]
+  imported: {
+    brain: "work" | "private"
+    slug: string
+    title: string
+    updatedAt: number
+  }[]
   known: {
     slug: string
     title: string

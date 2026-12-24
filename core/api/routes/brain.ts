@@ -185,7 +185,7 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
   }
   if (req.method === 'GET' && path.length === 4 && path[3] === 'pages') {
     if (router.isPaused(owner)) {
-      reply(res, listBrainPages, { people: [], known: [], items: [] })
+      reply(res, listBrainPages, { people: [], known: [], imported: [], items: [] })
       return true
     }
     const directory = await sessionDirectory(deps, owner)
@@ -205,6 +205,11 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
       const facts = page ? factLines(page.compiledTruth) : ''
       return page && facts && !/-evidence-\d+$/u.test(slug) ? [{ slug, title: page.title, facts, updatedAt: page.updatedAt }] : []
     }).sort((a, b) => b.updatedAt - a.updatedAt)
+    const imported = (['work', 'private'] as const).flatMap(brain => router.directory.listPages(brain, { caller: 'owner', maxSensitivity: 'l4' })
+      .filter(slug => slug.startsWith('imports/')).flatMap(slug => {
+        const page = router.directory.readPage(brain, slug, { caller: 'owner', maxSensitivity: 'l4' })
+        return page ? [{ brain, slug, title: page.title, updatedAt: page.updatedAt }] : []
+      }))
     const brainSession = sessions.find(s => s.kind === 'brain')
     const brainSessionId = brainSession?.id ?? 'core:brain:global'
     const brainSessionTitle = brainSession?.title ?? 'Brain'
@@ -220,7 +225,7 @@ export async function handleBrain(ctx: ApiRouteContext): Promise<boolean> {
           sessionId: s.id, sessionTitle: s.title, page,
         })))
     const items = [...globalItems, ...sessionItems]
-    reply(res, listBrainPages, { people, known, items: items.sort((a, b) => b.page.updatedAt - a.page.updatedAt) })
+    reply(res, listBrainPages, { people, known, imported, items: items.sort((a, b) => b.page.updatedAt - a.page.updatedAt) })
     return true
   }
   if (req.method !== 'POST' || path.length !== 4) throw new ApiError(404, 'Unknown knowledge route')

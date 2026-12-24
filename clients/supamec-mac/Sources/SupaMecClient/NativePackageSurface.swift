@@ -284,7 +284,7 @@ public struct NativePackageSurface: View {
     context.navigation.modifyWithChief(
       ChiefSurfaceFocusTarget(
         kind: "app", targetId: resolvedAppId, title: sessionCatalogLabel(session.title),
-        activeTabId: activeTabId, stateSummary: note, editAppRequested: true
+        activeTabId: content?.tabs.first { $0.id == activeTabId }?.title ?? activeTabId, stateSummary: note, editAppRequested: true
       )
     )
   }

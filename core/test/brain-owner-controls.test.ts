@@ -105,3 +105,15 @@ describe('what the owner tells the chief about a person', () => {
     assert.ok(claim?.tValidTo && Date.parse(claim.tValidTo) > Date.parse(until))
   })
 })
+
+it('lists pages imported from another tool with the knowledge, where they can be read and removed', async (t) => {
+  const core = await bootAcpDaemon(t)
+  await send(core, 'POST', '/api/memory/import', { format: 'markdown', payload: '# 装修笔记\n\n客厅用暖白色。' })
+  const listed = async () => (await send(core, 'GET', '/api/brain/pages')).imported as Array<{ brain: string, slug: string, title: string }>
+  const [page] = await listed()
+  assert.equal(page?.title, '装修笔记')
+  const path = `/api/memory/pages/${page!.brain}/${page!.slug}`
+  assert.match((await send(core, 'GET', path)).page.compiledTruth, /暖白色/u)
+  await send(core, 'DELETE', path)
+  assert.deepEqual(await listed(), [])
+})
