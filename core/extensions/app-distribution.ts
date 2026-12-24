@@ -29,7 +29,7 @@ const releaseSchema = z.object({
 }).strict()
 type Release = z.infer<typeof releaseSchema>
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
-const keyId = (key: KeyObject) => hash(key.export({ format:'der', type:'spki' }))
+export const keyId = (key: KeyObject) => hash(key.export({ format:'der', type:'spki' }))
 const utf8 = (data: Buffer) => new TextDecoder('utf-8',{fatal:true}).decode(data)
 const manifestBytes = (app: CatalogScenario) => Buffer.from(JSON.stringify(app))
 const message = (kind: Release['kind'], body: string) => Buffer.from('supamec.release.v1\n'+kind+'\n'+body)

@@ -62,6 +62,7 @@ import {
 } from './directory-app-manifest.ts'
 import {
   ensureOwnerSigningKeyPair,
+  ownSigningKeyId,
   executePermissionDecision,
   executeRegisterOrReloadApp,
   exportInstalledDirectoryApp,
@@ -293,6 +294,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       storage: this.storage,
       registry: this.registry,
       nowMs: this.nowMs,
+      ownKeyId: () => ownSigningKeyId(this.tenantDir),
       withActivationLock: (appId, fn) => this.withAppActivationLock(appId, fn),
       onRestoreAfterDiskRollback: (appId) => this.restoreWatchersAndTools(appId),
       registerInstalledUnlocked: (i) => this.registerOrReloadUnlocked(i),
@@ -622,7 +624,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   exportSignedApp(appId: string, privateKeyPemOrPath: string, outputPath?: string): ExportAppBundleResult { return exportInstalledDirectoryApp(this.installDeps(), appId, privateKeyPemOrPath, outputPath) }
   async inspectPackage(source: string | Buffer, trustedPublicKeyPemOrPath?: string, opts?: { allowLocalFile?: boolean }): Promise<InspectedAppBundleSummary & { readonly publisherWarning: string | null }> {
     const summary = await inspectSignedAppPackage(source, trustedPublicKeyPemOrPath, opts)
-    return { ...summary, publisherWarning: publisherChange(this.storage, this.owner, summary.id, summary.publisherKeyId)?.message ?? null }
+    return { ...summary, publisherWarning: publisherChange(this.storage, this.owner, summary.id, summary.publisherKeyId, summary.publisherKeyId === ownSigningKeyId(this.tenantDir))?.message ?? null }
   }
   installFromBundle(input: Parameters<typeof installDirectoryAppFromBundle>[1]) { return installDirectoryAppFromBundle(this.installDeps(), input) }
   installFromRegistry(input: Parameters<typeof installDirectoryAppFromRegistry>[1]) { return installDirectoryAppFromRegistry(this.installDeps(), input) }

@@ -471,7 +471,9 @@ export class AppBuilderService {
   private modifiable(appId: string): ChangeBase {
     const install = this.requireInstall(appId)
     if (install.provenance === 'signed_package') {
-      throw new Error(`Store-installed signed package '${appId}' is immutable; update via signed package instead`)
+      throw new Error(`"${install.manifest.name}" was made by somebody else and installed as they released it, so it cannot be changed here. `
+        + 'Its publisher can release a new version, which the owner then installs. '
+        + 'Or build the owner an app of their own that does the same with their changes; that one can be changed at any time.')
     }
     const staged = this.pendingGrants(appId).find(grant => grant.stagedDir && existsSync(grant.stagedDir))
     const dir = staged?.stagedDir ?? install.directoryPath
