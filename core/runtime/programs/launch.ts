@@ -89,6 +89,29 @@ function readIsolatedPaths(homeRoots: readonly string[], extraStateDirs: readonl
   return [...targets].map(([path, folder]) => ({ path, folder }))
 }
 
+function stateFolders(homeRoots: readonly string[], extraStateDirs: readonly string[]): string[] {
+  const roots = [...homeRoots.map(home => join(home, '.mec')), ...extraStateDirs.map(dir => dir.trim()).filter(Boolean)]
+  return [...new Set(roots.flatMap(dir => [dir, resolved(dir)]))]
+}
+
+/**
+ * Later rules in the profile win, so these come first and the protections below still apply inside the folders.
+ * Metadata stays readable because resolving the working folder walks through its parents.
+ */
+function confinementRules(confineTo: readonly string[], stateRoots: readonly string[], params: string[]): string[] {
+  const subpaths = (prefix: string, paths: readonly string[]) => [...new Set(paths)].map((path, index) => {
+    params.push('-D', `${prefix}${index}=${path}`)
+    return `(subpath (param "${prefix}${index}"))`
+  }).join(' ')
+  const folders = subpaths('C', confineTo.flatMap(path => [path, resolved(path)]))
+  const programs = subpaths('P', stateRoots.map(root => join(root, 'programs')))
+  const state = subpaths('S', stateRoots)
+  return [
+    `(deny file-write* (require-not (require-any ${folders} (literal "/dev/null") (literal "/dev/tty") (subpath "/dev/fd"))))`,
+    `(deny file-read-data (require-all (require-any ${state}) (require-not (require-any ${folders} ${programs}))))`,
+  ]
+}
+
 export interface AcpSeatbeltSpec {
   params: readonly string[]
   profile: string
@@ -99,11 +122,13 @@ export interface AcpSeatbeltSpec {
  * - Protects `~/.claude`, `~/.codex`, and `~/.claude.json` byte-for-byte against writes
  *   across BOTH real user `HOME`/`os.homedir()` and any isolated child `env.HOME`;
  * - Blocks reads and writes to `~/.mec/brains/private-brain`, `~/.mec/super-agent.sqlite*`,
- *   `~/.mec/vault.enc.json`, `~/.mec/vault.master.key`, and `~/.ssh`.
+ *   `~/.mec/vault.enc.json`, `~/.mec/vault.master.key`, and `~/.ssh`;
+ * - With `confineTo`, allows writes only inside those folders and hides the rest of the state folder.
  */
 export function buildAcpSeatbeltProfile(
   homes: string | readonly (string | undefined)[],
   extraStateDirs: readonly string[] = [],
+  confineTo?: readonly string[],
 ): AcpSeatbeltSpec {
   const allHomes = uniqueHomes(homes)
   const writeProtected = settingsPaths(allHomes)
@@ -129,6 +154,7 @@ export function buildAcpSeatbeltProfile(
   const profileLines = [
     '(version 1)',
     '(allow default)',
+    ...(confineTo ? confinementRules(confineTo, stateFolders(allHomes, extraStateDirs), params) : []),
     ...(writeRules.length > 0 ? [`(deny file-write* ${writeRules.join(' ')})`] : []),
     ...(readRules.length > 0 ? [`(deny file-read* ${readRules.join(' ')})`] : []),
     '(deny file-read* (regex #"(/|^)\\.ssh(/|$)"))',
@@ -146,11 +172,12 @@ export function programLaunch(
   args: readonly string[],
   home = process.env.HOME,
   extraStateDirs: readonly string[] = process.env.MEC_STATE_DIR ? [process.env.MEC_STATE_DIR] : [],
+  confineTo?: readonly string[],
 ) {
   if (process.platform !== 'darwin') return { command, args }
   const protectedHomes = uniqueHomes([process.env.HOME, homedir(), home])
   if (protectedHomes.length === 0) return { command, args }
-  const { params, profile } = buildAcpSeatbeltProfile(protectedHomes, extraStateDirs)
+  const { params, profile } = buildAcpSeatbeltProfile(protectedHomes, extraStateDirs, confineTo)
   return {
     command: '/usr/bin/sandbox-exec',
     args: [...params, '-p', profile, command, ...args],
@@ -164,7 +191,7 @@ export const spawnWithProtectedSettings: SpawnProcessFn = (command, args, option
     ...(options.env?.MEC_STATE_DIR ? [options.env.MEC_STATE_DIR] : []),
     ...(process.env.MEC_STATE_DIR ? [process.env.MEC_STATE_DIR] : []),
   ]
-  const launch = programLaunch(command, args, options.env?.HOME, extraStateDirs)
+  const launch = programLaunch(command, args, options.env?.HOME, extraStateDirs, options.confineTo)
   return spawn(launch.command, launch.args, options)
 }
 

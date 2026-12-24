@@ -20,6 +20,7 @@ import { defaultWarmAcpPool, WarmAgentSessionManager } from '../runtime/warm-acp
 import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
+import { createAppBuildAnnouncer } from './app-build-announcer.ts'
 import { createHostCodingAgentRunner } from './app-coding-runner.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
@@ -49,6 +50,9 @@ const CHIEF_READONLY_MCP_TOOLS = [
   'propose_source_declaration',
 ] as const
 
+// A build changes nothing outside its own folder, and the owner approves what the finished app may do.
+const APP_BUILD_TOOLS = ['create_app', 'modify_app', 'preview_app'] as const
+
 function resolveReviewerModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {
   if (config?.triageModel) return config.triageModel
   const router = options.modelRouters?.triage ?? options.modelRouter
@@ -57,20 +61,6 @@ function resolveReviewerModelPort(options: EngineOptions, config: PersonalWorker
     get model() { return router.model },
     generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
   }
-}
-
-function resolveBuilderModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {
-  const routers = [options.modelRouters?.chief, options.modelRouter, options.modelRouters?.triage]
-  for (const router of routers) {
-    if (router && !router.needsCredentials()) {
-      return {
-        get model() { return router.model },
-        generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
-      }
-    }
-  }
-  if (routers.some(Boolean)) return undefined
-  return config?.triageModel
 }
 
 export function createEngineCleanContextReviewer(
@@ -145,7 +135,7 @@ export function wirePlan9RuntimeServices(params: {
   }
   const seedNow = options.clock.now().getTime()
   const existingRules = new Set(policyGate.listToolRules(ownerForKnowledge, 'tool').map(r => r.targetPattern))
-  for (const toolName of CHIEF_READONLY_MCP_TOOLS) {
+  for (const toolName of [...CHIEF_READONLY_MCP_TOOLS, ...APP_BUILD_TOOLS]) {
     if (existingRules.has(toolName)) continue
     policyGate.upsertToolRule({
       ruleId: `tr_seed_tool_${toolName}`,
@@ -203,10 +193,9 @@ export function wirePlan9RuntimeServices(params: {
   }
 
   // 5. Track H: Wire DirectoryAppRuntime (`supamec.app.v2`) + codingAgentRunner without duplicate pack reloads.
+  const nowMs = () => options.clock.now().getTime()
   const codingAgentRunner = createHostCodingAgentRunner({
-    store,
-    owner: ownerForKnowledge,
-    resolveModelPort: () => resolveBuilderModelPort(options, config),
+    store, owner: ownerForKnowledge, harness: () => refs.harness, runtimes: runtimeRegistry, nowMs,
   })
   servicesBag.appCodingAgentRunner = codingAgentRunner
   let directoryAppRuntime: DirectoryAppRuntime | undefined
@@ -232,6 +221,7 @@ export function wirePlan9RuntimeServices(params: {
       egressBroker: options.security?.egressBroker,
       agentRunner: createHostScopedAgentRunner({ modelPort, usageLedger: store.context.services.usage }),
       codingAgentRunner,
+      onAppBuildFinished: createAppBuildAnnouncer({ store, owner: ownerForKnowledge, nowMs, refs }),
       readSource: createHostReadSourceBridge({ db: store.rawDb }),
       nowMs: () => options.clock.now().getTime(),
       timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,

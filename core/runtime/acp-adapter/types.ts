@@ -15,10 +15,13 @@ export interface AcpUsageAttribution {
   readonly resolvePricing?: (model: string) => ModelPricing | undefined
 }
 
+/** `confineTo` lists the only folders the process may write to. */
+export type AgentSpawnOptions = SpawnOptions & { confineTo?: readonly string[] }
+
 export type SpawnProcessFn = (
   command: string,
   args: readonly string[],
-  options: SpawnOptions,
+  options: AgentSpawnOptions,
 ) => ChildProcess
 
 /** One ACP agent registered by the owner. */
@@ -47,6 +50,9 @@ export interface AcpRuntimeAdapterOptions extends Partial<AcpAgentConfig> {
   spawnFn?: SpawnProcessFn
   binaryResolver?: SandboxBinaryResolver
 }
+
+/** The reason of a turn the agent itself gave up, as some do after a refused tool. */
+export const AGENT_CANCELLED_TURN = 'agent cancelled the turn'
 
 export type TurnEnd = 'steer' | 'abort' | 'timeout'
 

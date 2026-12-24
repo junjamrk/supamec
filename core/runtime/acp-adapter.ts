@@ -15,7 +15,9 @@ import {
   CANCELLED_PERMISSION, chooseSessionMode, mapSessionUpdate, matchModelValue, modeControl,
   modelControl, readTextWithinRoot, selectPermissionOutcome, toAcpMcpServers, writeTextWithinRoot,
 } from './acp-adapter/protocol.ts'
-import type { AcpRuntimeAdapterOptions, AcpSessionState, AcpTurn, SpawnProcessFn, TurnEnd } from './acp-adapter/types.ts'
+import {
+  AGENT_CANCELLED_TURN, type AcpRuntimeAdapterOptions, type AcpSessionState, type AcpTurn, type SpawnProcessFn, type TurnEnd,
+} from './acp-adapter/types.ts'
 import { isProgramCommand } from './acp-launch.ts'
 import { spawnWithProtectedSettings } from './programs/launch.ts'
 import {
@@ -152,6 +154,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     try {
       child = this.spawnFn(command, [...this.args, ...(input.args ?? []), ...(input.commandArgs ?? [])], {
         cwd: workspace.cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+        ...(input.confineToWorkspace && { confineTo: [workspace.root, ...(input.sessionTmpDir ? [input.sessionTmpDir] : [])] }),
       })
     } catch {
       throw new Error('Failed to launch the ACP agent')
@@ -386,6 +389,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         baseEnv: base,
         envAllowlist: input.envAllowlist,
         egressSessionToken: input.egressSessionToken,
+        sessionTmpDir: input.sessionTmpDir,
         runtimeId: this.id,
         tier: input.sandboxTier,
         extraEnv: { GIT_CONFIG_GLOBAL: undefined, GIT_CONFIG_NOSYSTEM: undefined },
@@ -680,7 +684,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       const message = err instanceof Error ? err.message : String(err)
       this.push(state, { type: 'error', code: 'prompt_failed', message: `ACP prompt failed: ${message}`, fatal: true })
     } else if (stopReason === 'cancelled') {
-      this.push(state, { type: 'aborted', reason: 'agent cancelled the turn' })
+      this.push(state, { type: 'aborted', reason: AGENT_CANCELLED_TURN })
     } else if (stopReason === 'refusal') {
       this.push(state, { type: 'error', code: 'refusal', message: 'agent refused to continue the turn', fatal: true })
     } else {

@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,8 +11,9 @@ import type {
   DirectoryAppManifest,
 } from '../contracts/plan-to-nine.ts'
 import type { McpShapeTool } from '../chief/tools.ts'
+import { AppBuilds, type AppBuild, type AppCodingAgentRunner } from './app-builds.ts'
 import { lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
-import { APP_SDK_DEVELOPER_GUIDE, appIdFor } from './app-scaffold.ts'
+import { APP_SDK_DEVELOPER_GUIDE, appIdFor, buildStarterAppFiles } from './app-scaffold.ts'
 import type { AppHostStorage, AppPermissionRequestRecord, InstalledDirectoryAppRecord } from './app-storage.ts'
 import { bundleDirectoryAppTab } from './app-ui-bundler.ts'
 import {
@@ -22,17 +24,10 @@ import {
   type ValidatedAppDirectory,
 } from './directory-app-manifest.ts'
 
-export type AppCodingAgentRunner = (input: {
-  readonly mode: 'create' | 'modify'
-  readonly appId: string
-  readonly worktreeDir: string
-  readonly prompt: string
-  readonly sdkGuide: string
-}) => Promise<void>
-
 export interface AppBuilderDeps {
   readonly owner: string
   readonly installedRootDir: string
+  readonly buildsRootDir: string
   readonly pendingRootDir: string
   readonly storage: AppHostStorage
   readonly nowMs: () => number
@@ -55,9 +50,12 @@ export interface AppBuilderDeps {
   readonly holdForApproval: (directoryPath: string) => Promise<unknown>
   readonly onRestoreAfterDiskRollback?: (appId: string) => void
   readonly onApprovalRequired?: (appId: string, snapshotSha256: string, diff: PermissionGrowthDiff) => void
+  /** Called when a background build ends. `preview` is absent when it failed. */
+  readonly onBuildFinished?: (build: AppBuild, preview?: AppPreviewRef) => void
   readonly verifyIntegrity?: (install: InstalledDirectoryAppRecord) => void
   readonly getLatestData?: (appId: string) => unknown
   readonly getProcessState?: (appId: string) => string
+  readonly onError?: (context: string, error: unknown) => void
 }
 
 export interface CreateAppRequest {
@@ -69,6 +67,7 @@ export interface CreateAppRequest {
   readonly includeWorker?: boolean
 }
 
+/** `files` is the complete app. Without files a coding agent has to write it, through `startCreate`. */
 export interface CreateAppInput extends CreateAppRequest {
   readonly files?: Readonly<Record<string, string>>
 }
@@ -121,6 +120,12 @@ export interface AppInlinePreviewPayload {
   /** Set while this snapshot waits for the owner. Its pages have no network and no worker runs. */
   readonly approval: AppApproval | null
 }
+
+/** Points at a preview. `previewUrl` answers with the page and with what is still waiting for the owner. */
+export type AppPreviewRef = Pick<
+  AppInlinePreviewPayload,
+  'appId' | 'name' | 'description' | 'tabs' | 'snapshotSha256' | 'previewUrl'
+> & { readonly buildId?: string; readonly grantId?: string }
 
 /** The owner has to agree before an app may reach the network, a source, the agent, or anything outside itself. */
 export function needsOwnerApproval(manifest: DirectoryAppManifest): boolean {
@@ -256,34 +261,114 @@ function requireSound(projectDir: string, appId: string, provenance: Provenance)
   return validated
 }
 
+/** Parses every module without running it. Resolves to the first error, or to nothing. */
+function moduleSyntaxError(source: Buffer): Promise<string | undefined> {
+  return new Promise(done => {
+    const child = execFile(process.execPath, ['--input-type=module', '--check', '-'], { timeout: 10_000, env: {} }, (error, _out, stderr) => {
+      done(error ? stderr.split('\n    at ')[0]!.replace(/\s+/gu, ' ').trim().slice(0, 400) || error.message : undefined)
+    })
+    child.stdin?.on('error', () => undefined)
+    child.stdin?.end(source)
+  })
+}
+
+async function syntaxProblems(validated: ValidatedAppDirectory): Promise<string[]> {
+  const found: string[] = []
+  for (const file of validated.files) {
+    if (!/\.m?js$/u.test(file.relativePath)) continue
+    const error = await moduleSyntaxError(file.bytes)
+    if (error) found.push(`${file.relativePath}: ${error}`)
+  }
+  return found
+}
+
+function previewRef({ appId, name, description, tabs, snapshotSha256, previewUrl }: AppInlinePreviewPayload, grantId?: string): AppPreviewRef {
+  return { appId, name, description, tabs, snapshotSha256, previewUrl, ...(grantId && { grantId }) }
+}
+
 export class AppBuilderService {
+  readonly builds: AppBuilds
   private readonly deps: AppBuilderDeps
 
   constructor(deps: AppBuilderDeps) {
     this.deps = deps
+    this.builds = new AppBuilds({
+      rootDir: deps.buildsRootDir, runner: deps.codingAgentRunner, nowMs: deps.nowMs, onError: deps.onError,
+      onFinished: build => deps.onBuildFinished?.(build, build.state === 'failed'
+        ? undefined
+        : { ...previewRef(this.previewApp(build.appId, undefined, build.grantId), build.grantId), buildId: build.buildId }),
+    })
   }
 
-  /** Installs an app, or holds it for the owner when it asks for something. */
+  close(): Promise<void> { return this.builds.close() }
+
+  /** Installs or stages an app whose files are supplied complete. */
   async createApp(input: CreateAppInput): Promise<AppInlinePreviewPayload> {
     const { files } = input
+    if (!files || Object.keys(files).length === 0) throw new Error('createApp needs the app files. Use startCreate to have an agent write them')
     const appId = appIdFor(input)
     return this.inStagingDir(async staging => {
-      if (files) applySafeRelativeFiles(staging, files)
-      await this.runAgent({ mode: 'create', appId, worktreeDir: staging, prompt: input.prompt, sdkGuide: APP_SDK_DEVELOPER_GUIDE }, files)
+      applySafeRelativeFiles(staging, files)
       await this.install(appId, staging)
       return this.previewApp(appId)
     })
   }
 
-  /** Changes an installed app: live at once, or staged when it asks for more than was approved. */
+  /** Has a coding agent write the app. Returns at once; the build runs for minutes. */
+  async startCreate(input: CreateAppRequest): Promise<AppBuild> {
+    const appId = appIdFor(input)
+    this.assertIdFree(appId)
+    let scaffold = ''
+    return this.builds.start({
+      appId, name: input.name, mode: 'create', prompt: input.prompt,
+      instructions: APP_SDK_DEVELOPER_GUIDE,
+      brief: [
+        `Build the app "${input.name}" in the current folder. Its id is "${appId}" and must not change.`,
+        ...(input.description ? [`Description: ${input.description}`] : []),
+        ...(input.tabs?.length ? [`Tabs: ${input.tabs.map(tab => tab.title).join(', ')}`] : []),
+        'The folder holds a small working app. Turn it into what the owner asked for, and remove its placeholder text, note action and sample feed.',
+        '', 'The owner asked for:', input.prompt,
+      ].join('\n'),
+      prepare: dir => {
+        applySafeRelativeFiles(dir, buildStarterAppFiles({ ...input, id: appId }))
+        scaffold = requireSound(dir, appId, 'owner_authored').snapshotSha256
+      },
+      check: (dir, said) => this.check(dir, appId, { provenance: 'owner_authored', snapshotSha256: scaffold }, said),
+      finish: dir => this.install(appId, dir),
+    })
+  }
+
+  /** Applies supplied files to an installed app: live at once, or staged when it asks for more than was approved. */
   async modifyApp(input: ModifyAppInput): Promise<ModifyAppResult> {
     const { appId, files } = input
+    if (!files || Object.keys(files).length === 0) throw new Error('modifyApp needs changed files. Use startModify to have an agent write them')
     const base = this.modifiable(appId)
     return this.inStagingDir(async staging => {
       cpSync(base.dir, staging, { recursive: true })
-      if (files) applySafeRelativeFiles(staging, files)
-      await this.runAgent({ mode: 'modify', appId, worktreeDir: staging, prompt: input.prompt, sdkGuide: APP_SDK_DEVELOPER_GUIDE }, files)
+      applySafeRelativeFiles(staging, files)
       return this.applyChange(appId, staging, base)
+    })
+  }
+
+  /** Has a coding agent change an installed app. The running version stays as it is until the change is accepted. */
+  async startModify(input: { readonly appId: string; readonly prompt: string }): Promise<AppBuild> {
+    const { appId, prompt } = input
+    const base = this.modifiable(appId)
+    return this.builds.start({
+      appId, name: base.name, mode: 'modify', prompt,
+      instructions: APP_SDK_DEVELOPER_GUIDE,
+      brief: [
+        `Change the app "${base.name}" in the current folder. Its id is "${appId}" and must not change.`,
+        'Read the existing files first. Keep what the owner did not ask to change, and raise "version" in app.json.',
+        '', 'The owner asked for:', prompt,
+      ].join('\n'),
+      prepare: dir => cpSync(base.dir, dir, { recursive: true }),
+      check: (dir, said) => this.check(dir, appId, base, said),
+      finish: async dir => {
+        const { permissionApprovalRequired, preview } = await this.applyChange(appId, dir, base)
+        const grantId = preview.approval?.kind === 'update' ? preview.approval.grantId : null
+        return { state: permissionApprovalRequired ? 'awaiting_approval' : 'installed', ...(grantId && { grantId }) }
+      },
     })
   }
 
@@ -354,11 +439,6 @@ export class AppBuilderService {
     }
   }
 
-  private async runAgent(job: Parameters<AppCodingAgentRunner>[0], files?: object): Promise<void> {
-    if (this.deps.codingAgentRunner) await this.deps.codingAgentRunner(job)
-    else if (!files) throw new Error('Coding agent runner is not configured on this host; supply explicit files or wire codingAgentRunner')
-  }
-
   private async inStagingDir<T>(work: (dir: string) => Promise<T>): Promise<T> {
     const staging = mkdtempSync(join(tmpdir(), 'supamec-app-'))
     try { return await work(staging) } finally { rmSync(staging, { recursive: true, force: true }) }
@@ -398,6 +478,14 @@ export class AppBuilderService {
       dir, name: install.manifest.name, provenance: install.provenance,
       installed: install.snapshotSha256, snapshotSha256: validateAppDirectory(dir).snapshotSha256,
     }
+  }
+
+  private async check(dir: string, appId: string, before: Pick<ChangeBase, 'provenance' | 'snapshotSha256'>, said: string): Promise<string[]> {
+    const { validated, problems } = inspectProject(dir, appId, before.provenance)
+    if (validated?.snapshotSha256 === before.snapshotSha256) {
+      throw new Error(`The agent finished without changing anything${said ? `. It said: ${said.slice(0, 300)}` : ''}`)
+    }
+    return validated ? [...problems, ...await syntaxProblems(validated)] : problems
   }
 
   /** Puts a new app in place. It runs right away only when there is nothing for the owner to approve. */
@@ -495,50 +583,47 @@ export class AppBuilderService {
   }
 
   createChiefTools(): readonly McpShapeTool[] {
-    const createTool: McpShapeTool<{
-      id?: string; name: string; description?: string; prompt: string
-      tabs?: Array<{ id: string; title: string; icon?: string }>
-      files?: Record<string, string>; includeWorker?: boolean
-    }> = {
+    const started = (build: AppBuild) => ({
+      ok: true, buildId: build.buildId, appId: build.appId, state: build.state, agent: build.agent,
+      note: 'The coding agent works for a few minutes. The result and its preview are posted into this conversation when it ends. Do not wait or poll. Only the owner can approve the app, on that card.',
+    })
+    const createTool: McpShapeTool<CreateAppRequest> = {
       name: 'create_app',
-      description: 'Create a zero-npm-install SupaMec directory app (`supamec.app.v2`), validate & security-lint it, install it, or hold it for the owner to approve when it asks for permissions, and return an inline preview.',
+      description: 'Have the owner\'s coding agent build a SupaMec app from a description. Returns a build id at once. The finished app is posted into the conversation with a preview and the permissions it asks for, and the owner approves it there.',
       readOnly: false,
       inputSchema: z.object({
-        id: z.string().min(1).max(40).optional(),
+        id: z.string().min(1).max(40).optional().describe('Short lowercase id with hyphens, such as stock-watch'),
         name: z.string().trim().min(1).max(120),
         description: z.string().trim().max(512).optional(),
-        prompt: z.string().trim().min(1).max(4000),
+        prompt: z.string().trim().min(1).max(4000).describe('Everything the owner asked for, including data sources and what each tab shows'),
         tabs: z.array(z.object({ id: z.string().min(1), title: z.string().min(1), icon: z.string().optional() })).max(12).optional(),
-        files: z.record(z.string()).optional(),
-        includeWorker: z.boolean().optional(),
       }).strict(),
-      execute: (input) => this.createApp(input),
+      execute: async input => started(await this.startCreate(input)),
     }
 
-    const modifyTool: McpShapeTool<{
-      appId: string; prompt: string; files?: Record<string, string | null>
-    }> = {
+    const modifyTool: McpShapeTool<{ appId: string; prompt: string }> = {
       name: 'modify_app',
-      description: 'Modify an installed owner-authored SupaMec directory app, run security lint, stage safely pending owner permission approval if capabilities grow, and hot-reload in <2s when permissions do not grow.',
+      description: 'Have the owner\'s coding agent change an installed app the owner made. Returns a build id at once. A change that asks for no new permissions goes live when it is ready; otherwise the owner approves it in the conversation.',
       readOnly: false,
       inputSchema: z.object({
         appId: z.string().trim().min(1).max(40),
         prompt: z.string().trim().min(1).max(4000),
-        files: z.record(z.string().nullable()).optional(),
       }).strict(),
-      // Security (B4): Chief tool NEVER approves permission growth; owner approves separately via grantId.
-      execute: (input) => this.modifyApp(input),
+      execute: async input => started(await this.startModify(input)),
     }
 
-    const previewTool: McpShapeTool<{ appId: string; tabId?: string }> = {
+    const previewTool: McpShapeTool<{ appId: string }> = {
       name: 'preview_app',
-      description: 'Return an inline live preview payload, tabs, permissions, and security audit report for an installed SupaMec directory app.',
+      description: 'Show an app: its tabs, what it waits for the owner to approve, and how its latest build went.',
       readOnly: true,
-      inputSchema: z.object({
-        appId: z.string().trim().min(1).max(40),
-        tabId: z.string().trim().min(1).max(64).optional(),
-      }).strict(),
-      execute: (input) => this.previewApp(input.appId, input.tabId),
+      inputSchema: z.object({ appId: z.string().trim().min(1).max(40) }).strict(),
+      execute: ({ appId }) => {
+        const build = this.builds.latestFor(appId)
+        if (!this.deps.storage.getInstall(this.deps.owner, appId) && build) return { appId, name: build.name, build }
+        const staged = this.pendingGrants(appId).find(grant => grant.stagedDir && existsSync(grant.stagedDir))
+        const preview = this.previewApp(appId, undefined, staged?.grantId)
+        return { ...previewRef(preview, staged?.grantId), approval: preview.approval, ...(build && { build }) }
+      },
     }
 
     return [createTool, modifyTool, previewTool]

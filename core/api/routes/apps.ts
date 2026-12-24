@@ -6,7 +6,7 @@ import type {
   InboxPort,
   TypedDecisionSpec,
 } from '../../contracts/plan-to-nine.ts'
-import type { AppCodingAgentRunner } from '../../extensions/app-builder.ts'
+import { CodingAgentUnavailable, type AppCodingAgentRunner } from '../../extensions/app-builds.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../../extensions/app-host-adapters.ts'
 import { appAction } from '../../extensions/app-market.ts'
 import { AppSourceDenied, readApprovedSource } from '../../extensions/app-source-read.ts'
@@ -235,6 +235,20 @@ function openAppEventsSse(
   res.once('close', cleanup)
 }
 
+function builderError(err: unknown): ApiError {
+  return new ApiError(err instanceof CodingAgentUnavailable ? 503 : 400, err instanceof Error ? err.message : String(err))
+}
+
+function handleAppBuilds({ req, res, path }: ApiRouteContext, runtime: DirectoryAppRuntime): boolean {
+  const { builds } = runtime.builder
+  if (req.method !== 'GET' || path.length > 5) throw new ApiError(404, 'Unknown app build route')
+  if (path.length === 4) { respond(res, 200, { items: builds.list() }); return true }
+  const build = builds.get(path[4]!)
+  if (!build) throw new ApiError(404, 'App build not found')
+  respond(res, 200, build)
+  return true
+}
+
 async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryAppRuntime): Promise<boolean> {
   const { req, res, path, url, owner } = ctx
 
@@ -252,11 +266,11 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
     const body = createAppBodySchema.safeParse(await readJson(req, 1024 * 1024))
     if (!body.success) throw new ApiError(400, body.error.issues[0]?.message ?? 'Invalid create_app payload')
     try {
-      const preview = await runtime.createApp(body.data)
-      respond(res, 201, preview)
+      const { files, ...request } = body.data
+      if (files) respond(res, 201, await runtime.createApp(body.data))
+      else respond(res, 202, await runtime.builder.startCreate(request))
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      throw new ApiError(msg.includes('not configured') ? 503 : 400, msg)
+      throw builderError(err)
     }
     return true
   }
@@ -283,10 +297,11 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
     const body = modifyAppBodySchema.safeParse(await readJson(req, 1024 * 1024))
     if (!body.success) throw new ApiError(400, body.error.issues[0]?.message ?? 'Invalid modify_app payload')
     try {
-      respond(res, 200, await runtime.modifyApp({ appId, ...body.data }))
+      const { files, prompt } = body.data
+      if (files) respond(res, 200, await runtime.modifyApp({ appId, prompt, files }))
+      else respond(res, 202, await runtime.builder.startModify({ appId, prompt }))
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      throw new ApiError(msg.includes('not configured') ? 503 : 400, msg)
+      throw builderError(err)
     }
     return true
   }
@@ -637,6 +652,7 @@ export async function handleApps(ctx: ApiRouteContext) {
   }
 
   if (path[3] === 'v2') return handleDirectoryAppsV2(ctx, resolveDirectoryAppRuntime(deps, owner))
+  if (path[3] === 'builds') return handleAppBuilds(ctx, resolveDirectoryAppRuntime(deps, owner))
   if (path[3] === 'registry') return handleRegistryRoutes(ctx, resolveDirectoryAppRuntime(deps, owner))
 
   // Existing v1 AppMarket endpoints (100% preserved)

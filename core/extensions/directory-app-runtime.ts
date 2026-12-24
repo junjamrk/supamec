@@ -24,10 +24,11 @@ import { AppAgentBridge, type AppScopedAgentRunner } from './app-agent-bridge.ts
 import {
   AppBuilderService,
   type AppInlinePreviewPayload,
-  type AppCodingAgentRunner,
+  type AppPreviewRef,
   type CreateAppInput,
   type ModifyAppInput,
 } from './app-builder.ts'
+import type { AppBuild, AppCodingAgentRunner } from './app-builds.ts'
 import {
   AppChiefBridge,
   registerMultiOwnerBuilderTools,
@@ -80,6 +81,7 @@ export interface DirectoryAppRuntimeOptions {
   readonly agentRunner?: AppScopedAgentRunner; readonly codingAgentRunner?: AppCodingAgentRunner
   readonly readSource?: (input: { owner: string; appId: string; sourceId: string; limit?: number }) => Promise<unknown>
   readonly onNotification?: (notice: AppProcessNotification) => void
+  readonly onAppBuildFinished?: (build: AppBuild, preview?: AppPreviewRef) => void
   readonly onError?: (context: string, error: unknown) => void
   readonly sandboxMode?: 'seatbelt' | 'none'; readonly idleTimeoutMs?: number
   readonly autoUndoWindowMs?: number; readonly hotReloadDebounceMs?: number
@@ -226,8 +228,8 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
     this.builder = new AppBuilderService({
       owner: opts.owner, installedRootDir: this.installedRootDir, storage: this.storage,
-      pendingRootDir: this.pendingRootDir, nowMs: this.nowMs,
-      codingAgentRunner: opts.codingAgentRunner,
+      buildsRootDir: join(this.tenantDir, 'builds'), pendingRootDir: this.pendingRootDir, nowMs: this.nowMs, onError: reportError,
+      codingAgentRunner: opts.codingAgentRunner, onBuildFinished: opts.onAppBuildFinished,
       holdForApproval: (sourceDir) => mountDirectoryAppForLoader({
         sourceDir, owner: this.owner, enabled: true, storage: this.storage, nowMs: this.nowMs,
         register: (args) => this.registerOrReloadUnlocked(args),
@@ -746,6 +748,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   async close(): Promise<void> {
     if (this.toolPlane) unregisterMultiOwnerBuilderTools(this.toolPlane, this.owner)
+    await this.builder.close()
     this.hotReloader.close()
     this.actionGate.close()
     await this.processHost.close()

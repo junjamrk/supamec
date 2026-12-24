@@ -194,7 +194,10 @@ export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
           ...nativeCfg.env,
           [exec.executableEnvKey]: exec.cliCommand,
         },
-        spawnFn: this.options.spawnFn ?? spawnWithProtectedSettings,
+        // A confined agent still keeps its own login and session files in the folder made for this run.
+        spawnFn: (command, args, options) => (this.options.spawnFn ?? spawnWithProtectedSettings)(command, args, {
+          ...options, ...(options.confineTo && { confineTo: [...options.confineTo, isolatedConfigDir] }),
+        }),
         allowLocalOnlyL4: isLocal,
         getUsage: this.options.getUsage,
         usageAttribution: {

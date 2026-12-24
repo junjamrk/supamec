@@ -125,6 +125,11 @@ export interface RuntimeStartInput {
   egressSessionToken?: string
   isolatedHomeDir?: string
   sessionTmpDir?: string
+  /**
+   * The agent may write only inside its workspace and `sessionTmpDir`, and cannot read Core's state folder
+   * outside them. macOS enforces it on the process. Codex enforces it with its own read-only sandbox.
+   */
+  confineToWorkspace?: boolean
   cpus?: number
   memoryMb?: number
   workspacePermission?: WorkspacePermissionInput
