@@ -7,7 +7,7 @@ import { registerChannelDb } from '../outbound/intent-store-channels.ts'
 import { formatAttentionDay } from '../proactivity/attention-math.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import { readSentWrite } from './app-action-ledger.ts'
-import { checkAmount, classifyAction, resolveActionLevel } from './app-action-policy.ts'
+import { checkAmount, classifyAction, leavesThisMac, resolveActionLevel } from './app-action-policy.ts'
 import { AppActionExecutor, type SendWrite } from './app-action-executor.ts'
 import { unresolvedReason, type ExecutionResult, type PendingDispatchMeta } from './app-action-settlement.ts'
 import type { AppWriteRequest } from './app-outbound-writes.ts'
@@ -299,7 +299,7 @@ export class AppActionGate {
           audience: draft.audience,
           knowledgeRevisions: draft.knowledgeRevisions,
           acknowledgedRedLines,
-        })
+        }, { local: !leavesThisMac(classifyAction(install, action)) })
         // Once the worker has run, only its settled result counts, whatever became of the gate's own record.
         return this.lastWorkerResult.get(outboundIntentId)
           ?? { outcome: 'denied', error: `OutboundGate state=${submitted.state}` }
@@ -370,6 +370,14 @@ export class AppActionGate {
       return this.recordDenied(input, day, 'Session or action autonomy is observe-only', {
         simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
         currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null,
+      })
+    }
+
+    // Said before the owner is asked: approving something that cannot be sent would be for nothing.
+    if (leavesThisMac(tier) && this.deps.outboundGate?.getRuntimeMode(input.owner).liveWrites === false) {
+      return this.recordDenied(input, day, '现在是「只看模式」，不会对外发出任何内容。切到「允许外发」后再试。', {
+        simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
+        currency: amountInfo?.currency ?? null, amount: amountInfo?.amount ?? null, resultReason: 'observe_mode',
       })
     }
 

@@ -15,12 +15,12 @@ type Reply = { status: number; body: any }
  * Starts `core/main.ts` the way an owner's install runs: a fresh HOME, state in `~/.mec`, no overrides.
  * `prepare` may put files into that HOME before Core reads it.
  */
-export async function defaultInstall(t: TestContext, prepare: (state: string) => void = () => {}) {
+export async function defaultInstall(t: TestContext, prepare: (state: string) => void = () => {}, args: readonly string[] = []) {
   const root = mkdtempSync(join(tmpdir(), 'default-install-'))
   const home = join(root, 'home'), state = join(home, '.mec')
   mkdirSync(state, { recursive: true, mode: 0o700 })
   prepare(state)
-  const core = spawn(process.execPath, ['core/main.ts', '--port', '0'], {
+  const core = spawn(process.execPath, ['core/main.ts', '--port', '0', ...args], {
     cwd: resolve(import.meta.dirname, '../..'), stdio: ['ignore', 'pipe', 'pipe'],
     env: { HOME: home, TMPDIR: root, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8', MEC_NETWORK_DISABLED: '1' },
   })

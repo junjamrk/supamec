@@ -50,6 +50,11 @@ export function classifyAction(install: InstalledDirectoryAppRecord, action: App
   }
 }
 
+/** Money and outside writes leave this Mac. A paper order or a change in the app's own storage does not. */
+export function leavesThisMac(tier: ActionTier): boolean {
+  return tier.money || tier.writesOutside
+}
+
 /** Money always asks. Anything else that writes outside asks until the owner sets a level for the app. */
 export function resolveActionLevel(tier: ActionTier, declared: AutonomyLevel, ownerLevel: AutonomyLevel | null | undefined): AutonomyLevel {
   const level = stricterLevel(declared, ownerLevel ?? (tier.writesOutside ? 'ask' : declared))

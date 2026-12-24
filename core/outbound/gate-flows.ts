@@ -480,12 +480,13 @@ export async function runApproveAndSubmitFlow(
   owner: string,
   key: string,
   approval: ApprovalInput,
+  local = false,
 ): Promise<OutboundIntentRecord> {
   if (ctx.store.isStopped(owner)) {
     throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
   }
   const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
-  if (!runtimeMode.liveWrites) {
+  if (!runtimeMode.liveWrites && !local) {
     throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
   }
   const existing = ctx.store.getIntent(owner, key)
@@ -612,7 +613,7 @@ export async function runApproveAndSubmitFlow(
   const manualGuard = (): boolean => {
     if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
     const liveMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
-    if (!liveMode.liveWrites) {
+    if (!liveMode.liveWrites && !local) {
       throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
     }
     if (writer !== ctx.channelRouter?.getWriter(actualChannel)) return false
