@@ -293,7 +293,7 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
 
   if (req.method === 'GET' && path.length === 6 && sub === 'preview') {
     try {
-      respond(res, 200, runtime.previewApp(appId, url.searchParams.get('tab') ?? undefined))
+      respond(res, 200, runtime.previewApp(appId, url.searchParams.get('tab') ?? undefined, url.searchParams.get('grant') ?? undefined))
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       throw new ApiError(msg.includes('not found') ? 404 : 409, msg)

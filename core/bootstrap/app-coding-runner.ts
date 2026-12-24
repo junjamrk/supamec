@@ -2,10 +2,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, resolve } from 'node:path'
 import { z } from 'zod'
-import {
-  buildStarterAppFiles,
-  type AppCodingAgentRunner,
-} from '../extensions/app-builder.ts'
+import type { AppCodingAgentRunner } from '../extensions/app-builder.ts'
+import { buildStarterAppFiles } from '../extensions/app-scaffold.ts'
 import { lintValidatedAppDirectory } from '../extensions/app-publish-linter.ts'
 import { AppHostStorage } from '../extensions/app-storage.ts'
 import {

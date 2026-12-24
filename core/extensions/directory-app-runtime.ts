@@ -23,9 +23,8 @@ import { AppActionGate, type InvokeDirectoryAppActionResult } from './app-action
 import { AppAgentBridge, type AppScopedAgentRunner } from './app-agent-bridge.ts'
 import {
   AppBuilderService,
-  atomicReplaceDirectory,
-  type AppCodingAgentRunner,
   type AppInlinePreviewPayload,
+  type AppCodingAgentRunner,
   type CreateAppInput,
   type ModifyAppInput,
 } from './app-builder.ts'
@@ -52,6 +51,7 @@ import {
 } from './app-storage.ts'
 import { bundleDirectoryAppTab, type BundledDirectoryAppTab } from './app-ui-bundler.ts'
 import {
+  DEFAULT_DENY_PERMISSIONS,
   diffPermissions,
   mergePermissions,
   validateAppDirectory,
@@ -226,7 +226,13 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
     this.builder = new AppBuilderService({
       owner: opts.owner, installedRootDir: this.installedRootDir, storage: this.storage,
+      pendingRootDir: this.pendingRootDir, nowMs: this.nowMs,
       codingAgentRunner: opts.codingAgentRunner,
+      holdForApproval: (sourceDir) => mountDirectoryAppForLoader({
+        sourceDir, owner: this.owner, enabled: true, storage: this.storage, nowMs: this.nowMs,
+        register: (args) => this.registerOrReloadUnlocked(args),
+        enableApp: (id, enableOpts) => this.enableApp(id, enableOpts), disableApp: (id, r) => this.disableApp(id, r),
+      }),
       withActivationLock: (appId, fn) => this.withAppActivationLock(appId, fn),
       verifyIntegrity: (install) => this.assertSignedPackageIntegrity(install),
       onRestoreAfterDiskRollback: (appId) => this.restoreWatchersAndTools(appId),
@@ -242,33 +248,10 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
           audit: res.audit,
         }
       },
-      onStagePendingPermissionGrowth: async ({ appId, stagedDir, manifest, diff }) => {
-        const validated = validateAppDirectory(stagedDir)
-        const grantId = randomUUID()
-        const pendingDest = join(this.pendingRootDir, appId, grantId)
-        atomicReplaceDirectory(stagedDir, pendingDest)
-        this.storage.createPermissionRequest({
-          grantId,
-          owner: this.owner,
-          appId,
-          requested: manifest.permissions,
-          reason: 'Modified app requested additional capabilities; staged pending owner approval',
-          stagedSnapshotSha256: validated.snapshotSha256,
-          stagedDir: pendingDest,
-          nowMs: this.nowMs(),
-        })
-        this.broadcastStreamEvent(appId, {
-          type: 'permission_approval_required',
-          event: {
-            type: 'permission_approval_required',
-            appId,
-            snapshotSha256: validated.snapshotSha256,
-            diff,
-            changedFiles: ['app.json'],
-            detectedAtMs: this.nowMs(),
-          },
-        })
-      },
+      onApprovalRequired: (appId, snapshotSha256, diff) => this.broadcastStreamEvent(appId, {
+        type: 'permission_approval_required',
+        event: { type: 'permission_approval_required', appId, snapshotSha256, diff, changedFiles: ['app.json'], detectedAtMs: this.nowMs() },
+      }),
       getLatestData: (appId) => this.processHost.getLatestData(appId),
       getProcessState: (appId) => this.processHost.getStatus(appId).state,
     })
@@ -571,11 +554,19 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     return { granted: false, grantId: created.grantId, effectivePermissions: install.approvedPermissions }
   }
 
-  decidePermissionRequest(input: {
+  async decidePermissionRequest(input: {
     readonly owner: string; readonly appId: string; readonly grantId?: string
     readonly approve: boolean; readonly permissions?: Partial<AppPermissionManifest>
   }): Promise<{ readonly approvedPermissions: AppPermissionManifest; readonly reloaded: boolean }> {
     this.assertOwner(input.owner)
+    const grant = input.grantId ? this.storage.getPermissionRequest(input.owner, input.grantId, input.appId) : null
+    // The first approval is for one exact snapshot, whichever way the owner gives it. A refused app does not stay.
+    if (grant?.status === 'pending' && grant.stagedSnapshotSha256 && this.getApp(input.appId)?.disabledReason === 'awaiting_owner_approval') {
+      if (input.approve) return { ...await this.enableApp(input.appId, { approvedDigest: grant.stagedSnapshotSha256 }), reloaded: false }
+      this.storage.decidePermissionRequest(input.owner, grant.grantId, 'denied', this.nowMs(), input.appId)
+      await this.uninstallApp(input.appId)
+      return { approvedPermissions: DEFAULT_DENY_PERMISSIONS, reloaded: false }
+    }
     return this.withAppActivationLock(input.appId, () => executePermissionDecision({
       ...input,
       storage: this.storage,
@@ -727,7 +718,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
 
   createApp(input: CreateAppInput): Promise<AppInlinePreviewPayload> { return this.builder.createApp(input) }
   modifyApp(input: ModifyAppInput) { return this.builder.modifyApp(input) }
-  previewApp(appId: string, tabId?: string): AppInlinePreviewPayload { return this.builder.previewApp(appId, tabId) }
+  previewApp(appId: string, tabId?: string, grantId?: string): AppInlinePreviewPayload { return this.builder.previewApp(appId, tabId, grantId) }
   listNotifications(limit = 50): readonly AppProcessNotification[] { return this.notifications.slice(0, limit) }
   listDiagnostics(limit = 50): ReadonlyArray<{ context: string; error: string; atMs: number }> { return this.diagnostics.slice(0, limit) }
   listInboxEmissions(appId?: string, limit = 50): readonly AppChiefInboxRecord[] { return this.chiefBridge.listRecentEmissions(appId, limit) }
