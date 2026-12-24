@@ -260,8 +260,8 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     const hiddenPred = ledger.upsertMatter({ owner: OWNER, title: '隐藏前置', legacyOrigin: 'chat', nowMs: now })
     const visSucc = ledger.upsertMatter({ owner: OWNER, title: '可见后件', nowMs: now })
     ledger.upsertRelation(OWNER, {
-      fromMatterId: hiddenPred.matterId, toMatterId: visSucc.matterId, kind: 'wait', origin: 'agent', enforcedOnOutbound: true, updatedAtMs: now,
-    }, { syncTaskLines: false })
+      fromMatterId: hiddenPred.matterId, toMatterId: visSucc.matterId, kind: 'wait', origin: 'owner', enforcedOnOutbound: true, updatedAtMs: now,
+    })
     const personal = new PersonalLedger(store, new Capabilities([], new VirtualClock(now), store, () => {}))
     store.context.services.taskLedger = () => personal
     const holdCanvas = await taskCanvas(store, personal, OWNER, new Date(now))

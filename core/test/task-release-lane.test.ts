@@ -5,6 +5,7 @@ import type { ChatScope } from '../derive/chat-intake.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { UserSessionConnector } from '../ports.ts'
 import { taskPermit } from '../reading/task-gate.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { ReadingWork } from '../reading/work.ts'
 import { Store } from '../storage/store.ts'
 import { TaskLines } from '../storage/task-lines.ts'
@@ -44,11 +45,15 @@ function rooms(t: TestContext, options: { live: boolean }) {
     work.put(room.lane, version, row.id, '', row.occurredAt, when, live, true, 'direct')
     return row
   }
+  // 和正式路径一样，记下原话的同时写进事项账本。
+  const ledger = new UnifiedMatterLedger(store.rawDb)
   const signal = (room: typeof first, item: string, root: Ref, anchor: Ref, kind: string, when: number) => {
     store.chats.save(room.lane.key, version, {
       root, proofs: [], signal: { id: 'sig-' + anchor, anchor, item, peer: room.peer, kind, summary: item,
         quote: item, dueAt: null, at: new Date(when).toISOString(), model: 'judge', promptVersion: 'conversation-1' },
     } as never)
+    if (kind === 'resolution') ledger.resolveMatter({ owner, matterId: item, reason: 'completed', nowMs: when })
+    else ledger.upsertMatter({ owner, matterId: item, legacyOrigin: 'chat', title: item, nowMs: when })
   }
 
   const [itemA, itemB] = ['item-a', 'item-b']

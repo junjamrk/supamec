@@ -126,7 +126,7 @@ export function listVerifiedNativeMatters(
     const baseFields = {
       id: m.matterId,
       owner,
-      project: m.clueFrameId ?? 'default',
+      project: 'default',
       entityKey,
       systemOfRecord: m.sourceIds[0] ?? 'matters',
       sourceTitle: { zh: '事项账本', en: 'Matters' },

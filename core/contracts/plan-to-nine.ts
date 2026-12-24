@@ -293,12 +293,11 @@ export interface MatterLedgerPort {
   resolveMatter(input: { readonly owner: string; readonly matterId: string; readonly status?: 'resolved' | 'cancelled' | 'ignored'; readonly reason: MatterResolutionReason; readonly evidence?: MatterEvidence; readonly nowMs: number }): { readonly matter: MatterRecord; readonly cancelledTimerIds: readonly string[] }
   evaluateReadiness(owner: string, matterId: string): MatterReadinessView
   upsertRelation(owner: string, edge: MatterRelationEdge): void
-  removeRelation(input: { readonly owner: string; readonly fromMatterId: string; readonly toMatterId: string; readonly kind: MatterRelationKind; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): void
+  removeRelation(input: { readonly owner: string; readonly fromMatterId: string; readonly toMatterId: string; readonly kind: MatterRelationKind; readonly nowMs: number }): void
   listRelations(owner: string, filter?: { readonly clueFrameId?: string; readonly matterId?: string }): readonly MatterRelationEdge[]
   assignClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): MatterRecord
   detachFromClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly nowMs: number }): MatterRecord
   mergeClueFrames(input: { readonly owner: string; readonly fromFrameId: string; readonly intoFrameId: string; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): { readonly movedMatterIds: readonly string[]; readonly preservedExclusions: number }
-  confirmReschedule(owner: string, matterId: string, nowMs: number): MatterRecord | null
   linkHarnessTask(input: { readonly owner: string; readonly matterId: string; readonly harnessTaskId: string; readonly nowMs: number }): MatterRecord
 }
 

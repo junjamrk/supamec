@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { describe, it, type TestContext } from 'node:test'
 import { taskCanvas } from '../perception/clues/task-canvas.ts'
-import { ResponsibilityLoops } from '../proactivity/loop-ledger/responsibilities.ts'
 import { taskPermit } from '../reading/task-gate.ts'
 import { CanvasConflict, TaskLines } from '../storage/task-lines.ts'
 import { Store } from '../storage/store.ts'
@@ -23,9 +22,8 @@ function board(t: TestContext, titles: Record<string, string>) {
     history: [{ state: 'pending_me', occurredAt: now.toISOString(), reason: 'r', evidence: [proof] },
       ...(done ? [{ state: 'done', occurredAt: done, reason: 'merged', evidence: [proof] }] : [])],
   })
-  const loops = new ResponsibilityLoops(store.rawDb, () => now.getTime())
   for (const [id, title] of Object.entries(titles)) {
-    loops.upsert({
+    store.openLoops.responsibilities.upsert({
       id, owner, project: 'p', capability: 'github.pr', entity: 'e-' + id.slice(0, 6), type: 'github.pr',
       phase: 'pending_me', revision: 1, ticket: 1, changed: now.toISOString(), readId: 1, data: record(id, title),
     })
@@ -54,10 +52,12 @@ function board(t: TestContext, titles: Record<string, string>) {
       { requestId: randomUUID(), baseVersion: (await view()).version, action, from, to, kind })
   const prune = async (card: string) => taskCanvas(store, ledger, owner, new Date(),
     { requestId: randomUUID(), baseVersion: (await view()).version, action: 'prune', card })
-  const release = (id: string) =>
-    loops.update(id, { phase: 'released', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!) })
-  const finish = (id: string, at: string) =>
-    loops.update(id, { phase: 'done', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!, at) })
+  const release = (id: string) => {
+    store.openLoops.responsibilities.update(id, { phase: 'released', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!) })
+  }
+  const finish = (id: string, at: string) => {
+    store.openLoops.responsibilities.update(id, { phase: 'done', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!, at) })
+  }
   const hide = (id: string, verification: 'incomplete' | 'complete' = 'incomplete') => {
     unreadable.add(id)
     incomplete = verification === 'incomplete'

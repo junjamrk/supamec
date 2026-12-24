@@ -57,7 +57,7 @@ export function artifactAnchors(event: Pick<ArtifactPerceptionEvent, 'artifactKe
 /**
  * Link source references and hard identifiers into unified Clues.
  * Retired clue-level `situation_edges` BLOCKS/FOLLOWS per Plan-to-Nine §7 (task-level
- * causal lines live exclusively in `task_lines` / `matter_relations`).
+ * causal lines live exclusively in `task_lines`).
  */
 export class ClueLinker {
   readonly index: ClueIndex

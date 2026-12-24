@@ -11,7 +11,7 @@ export const canvasAction = z.union([
   z.object({ ...request, action:z.enum(['detach','restore','prune']), card:id }).strict(),
 ])
 export type CanvasAction = z.infer<typeof canvasAction>
-export type SavedLine = TaskLine & { origin:'agent'|'owner'|'reply'|'removed'; event:string|null; scheduledAt:string|null }
+export type SavedLine = TaskLine & { origin:'agent'|'owner'|'reply'|'removed'; event:string|null; scheduledAt:string|null; quote:string|null; changedAt:number }
 
 export function normalized({from,to,kind}: TaskLine): TaskLine {
   return kind==='conflict' && to<from ? {from:to,to:from,kind} : {from,to,kind}
@@ -33,6 +33,9 @@ export class CanvasConflict extends Error {
   }
 }
 
+/**
+ * 任务之间的线只存在这一处。画布、发送闸门、幕僚的工具和简报读的都是它，事项账本的关系接口也转到这里。
+ */
 export class TaskLines {
   private db:DatabaseSync
   private owner:string
@@ -42,8 +45,8 @@ export class TaskLines {
   }
 
   list() {
-    return this.db.prepare(`SELECT predecessor AS "from",successor AS "to",kind,origin,event,scheduled_at AS scheduledAt
-      FROM task_lines WHERE owner=? ORDER BY predecessor,successor,kind`).all(this.owner) as SavedLine[]
+    return this.db.prepare(`SELECT predecessor AS "from",successor AS "to",kind,origin,event,
+      scheduled_at AS scheduledAt,quote,changed_at AS changedAt FROM task_lines WHERE owner=? ORDER BY predecessor,successor,kind`).all(this.owner) as SavedLine[]
   }
 
   requires(item:string) {
@@ -61,6 +64,19 @@ export class TaskLines {
       .all(this.owner,item,item,this.owner,item,item).map(row=>String(row.id))
   }
 
+  /** 这几件事所在的线索。归属只看事项账本，本人拖进拖出的结果已经写在那里。 */
+  framesOf(items: readonly string[]): string[] {
+    return this.db.prepare(`SELECT DISTINCT clue_frame_id AS id FROM matters WHERE owner=? AND clue_frame_id IS NOT NULL
+      AND matter_id IN (SELECT value FROM json_each(?)) ORDER BY id`).all(this.owner, JSON.stringify(items)).map(row => String(row.id))
+  }
+
+  /** 线索里聊天任务的原话。 */
+  frameRoots(frames: readonly string[]) {
+    return this.db.prepare(`SELECT DISTINCT c.scope,c.version,c.root AS event FROM matters m JOIN chat_signals c
+      ON c.item=m.matter_id AND c.anchor=c.root WHERE m.owner=? AND m.clue_frame_id IN (SELECT value FROM json_each(?))`)
+      .all(this.owner, JSON.stringify(frames))
+  }
+
   /** 只按已经归组的编号找候选，不从索引取标题或摘要。 */
   frameIds(episodes: readonly string[]): string[] {
     if (!episodes.length) return []
@@ -72,33 +88,36 @@ export class TaskLines {
   frameRecords(frames: readonly string[]) {
     if (!frames.length) return []
     return this.db.prepare(`SELECT r.id,r.entity,r.read_id,r.revision,r.phase,a.audience_scope FROM json_each(?) j
-      CROSS JOIN artifacts_index a ON a.owner=? AND a.situation_id=j.value
-      CROSS JOIN responsibility_loops r ON r.owner=a.owner AND r.entity=a.artifact_key AND r.phase<>'released'
+      CROSS JOIN matters m ON m.owner=? AND m.clue_frame_id=j.value
+      CROSS JOIN responsibility_loops r ON r.owner=m.owner AND r.id=m.matter_id AND r.phase<>'released'
+      CROSS JOIN artifacts_index a ON a.owner=r.owner AND a.artifact_key=r.entity
       WHERE a.sensitivity='normal' AND (a.audience_scope GLOB 'repo:?*' OR a.audience_scope GLOB 'group:?*'
         OR a.audience_scope GLOB 'dm:?*' OR a.audience_scope GLOB 'system:?*')
-      AND NOT EXISTS(SELECT 1 FROM task_detachments d WHERE d.owner=a.owner AND d.item=r.id)
       ORDER BY r.id`).all(JSON.stringify(frames), this.owner)
   }
 
   isDetached(item:string) {
-    return Boolean(this.db.prepare('SELECT 1 FROM task_detachments WHERE owner=? AND item=?').get(this.owner,item))
+    return this.detached().has(item)
   }
 
+  /** 本人拖出来、现在不在任何线索里的卡片。 */
   detached() {
-    return new Set(this.db.prepare('SELECT item FROM task_detachments WHERE owner=?').all(this.owner).map(r=>String(r.item)))
+    return new Set(this.db.prepare(`SELECT item FROM task_detachments WHERE owner=? UNION
+      SELECT x.item_id FROM clue_frame_exclusions x LEFT JOIN matters m ON m.owner=x.owner AND m.matter_id=x.item_id
+      WHERE x.owner=? AND m.clue_frame_id IS NULL`).all(this.owner,this.owner).map(r=>String(r.item)))
   }
 
-  /** 从目标回到源的路径会构成等待环。时间箭头只给出先后提示。 */
+  /** 从目标沿等待线和先后线能回到源，就是环，任何一件都说不出该先办。 */
   private cycle(line:TaskLine) {
     if(line.from===line.to)return true
-    return line.kind==='wait' && Boolean(this.db.prepare(`WITH RECURSIVE follow(node) AS (
+    return line.kind!=='conflict' && Boolean(this.db.prepare(`WITH RECURSIVE follow(node) AS (
         VALUES(?) UNION SELECT l.successor FROM task_lines l JOIN follow ON l.predecessor=follow.node
-        WHERE l.owner=? AND l.kind='wait' AND l.origin<>'removed')
+        WHERE l.owner=? AND l.kind<>'conflict' AND l.origin<>'removed')
       SELECT 1 FROM follow WHERE node=? LIMIT 1`).get(line.to,this.owner,line.from))
   }
 
   // 在同一次判断、同一个事务内落库。自动来源永远不能修改本人画过或删过的线。
-  infer(edge:TaskLine,origin:'agent'|'reply',event:string,at:number) {
+  infer(edge:TaskLine,origin:'agent'|'reply',event:string,at:number,quote?:string) {
     const line=normalized(edge)
     if(this.cycle(line))return
     const schedule=line.kind==='order' ? this.db.prepare(`SELECT c.data->>'$.signal.dueAt' AS due
@@ -107,12 +126,30 @@ export class TaskLines {
       AND NOT EXISTS(SELECT 1 FROM obligation_actions a WHERE a.owner=r.owner AND a.obligation=c.item
         AND a.payload->>'action'='undo_progress' AND a.payload->>'event'=c.anchor)
       ORDER BY c.data->>'$.signal.at' DESC LIMIT 1`).get(line.from,this.owner)?.due : null
-    this.db.prepare(`INSERT INTO task_lines(owner,predecessor,successor,kind,origin,event,changed_at,scheduled_at)
-      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(owner,predecessor,successor,kind) DO UPDATE SET
-        origin=excluded.origin,event=excluded.event,changed_at=excluded.changed_at,
+    this.db.prepare(`INSERT INTO task_lines(owner,predecessor,successor,kind,origin,event,changed_at,scheduled_at,quote)
+      VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(owner,predecessor,successor,kind) DO UPDATE SET
+        origin=excluded.origin,event=excluded.event,changed_at=excluded.changed_at,quote=excluded.quote,
         scheduled_at=COALESCE(task_lines.scheduled_at,excluded.scheduled_at)
       WHERE task_lines.origin IN ('agent','reply') AND task_lines.changed_at<=excluded.changed_at`)
-      .run(this.owner,line.from,line.to,line.kind,origin,event,at,schedule??null)
+      .run(this.owner,line.from,line.to,line.kind,origin,event,at,schedule??null,quote??null)
+  }
+
+  /** 本人画线。会成环时不写，返回 false。 */
+  draw(edge:TaskLine,at:number,schedule?:string) {
+    const line=normalized(edge)
+    if(this.cycle(line))return false
+    this.put(line,'owner',at,line.kind==='order'?schedule:undefined)
+    return true
+  }
+
+  /** 本人删线。留下记号，自动判断不会再画回来。 */
+  erase(edge:TaskLine,at:number) {this.put(normalized(edge),'removed',at)}
+
+  private put(line:TaskLine,origin:'owner'|'removed',at:number,schedule?:string) {
+    this.db.prepare(`INSERT INTO task_lines(owner,predecessor,successor,kind,origin,event,changed_at,scheduled_at)
+      VALUES(?,?,?,?,?,NULL,?,?) ON CONFLICT(owner,predecessor,successor,kind) DO UPDATE SET
+        origin=excluded.origin,event=NULL,quote=NULL,changed_at=excluded.changed_at,scheduled_at=excluded.scheduled_at`)
+      .run(this.owner,line.from,line.to,line.kind,origin,at,schedule??null)
   }
 
   replay(requestId:string,request:unknown) {
@@ -133,15 +170,13 @@ export class TaskLines {
    * 另一端只是这一次读不到、被忽略或被隐藏时一律拒绝，否则来源一恢复就提前放行。
    */
   private prune(item:string,cards:ReadonlySet<string>,at:number,released:(other:string)=>boolean) {
-    const remove=this.db.prepare(`UPDATE task_lines SET origin='removed',event=NULL,scheduled_at=NULL,changed_at=?
-      WHERE owner=? AND predecessor=? AND successor=? AND kind=?`)
     for(const row of this.list()){
       if(row.origin==='removed')continue
       const other=row.to===item ? row.from : row.kind==='conflict' && row.from===item ? row.to : undefined
       if(other===undefined || cards.has(other))continue
       // 编号本人看不到，错误里也不能出现。
       if(!released(other))throw new CanvasConflict(409,'还不能确认另一件任务已经不在了，等来源连上核实后再清理')
-      remove.run(at,this.owner,row.from,row.to,row.kind)
+      this.erase(row,at)
     }
   }
 
@@ -155,17 +190,15 @@ export class TaskLines {
       if(input.action==='detach'){
         this.db.prepare('INSERT OR IGNORE INTO task_detachments(owner,item,detached_at) VALUES(?,?,?)').run(this.owner,input.card,at)
       }else if(input.action==='prune')this.prune(input.card,cards,at,options.released ?? (()=>false))
-      else this.db.prepare('DELETE FROM task_detachments WHERE owner=? AND item=?').run(this.owner,input.card)
+      else for(const [table,column] of [['task_detachments','item'],['clue_frame_exclusions','item_id']])
+        this.db.prepare(`DELETE FROM ${table} WHERE owner=? AND ${column}=?`).run(this.owner,input.card)
     } else {
       const line=normalized(input)
       // 另一端离开账本后这条线仍然挡着后件，本人必须还能删掉它。
       if(input.action==='link'){check(line.from);check(line.to)}
       else if(!cards.has(line.from) && !cards.has(line.to))check(line.from)
-      if(line.from===line.to || input.action==='link' && this.cycle(line))throw new CanvasConflict(409,'任务不能循环等待')
-      this.db.prepare(`INSERT INTO task_lines(owner,predecessor,successor,kind,origin,event,changed_at,scheduled_at)
-        VALUES(?,?,?,?,?,NULL,?,?) ON CONFLICT(owner,predecessor,successor,kind) DO UPDATE SET
-          origin=excluded.origin,event=NULL,changed_at=excluded.changed_at,scheduled_at=excluded.scheduled_at`)
-        .run(this.owner,line.from,line.to,line.kind,input.action==='link'?'owner':'removed',at,input.action==='link' && line.kind==='order' ? options.schedule??null : null)
+      if(input.action==='unlink')this.erase(line,at)
+      else if(!this.draw(line,at,options.schedule))throw new CanvasConflict(409,'任务不能循环等待')
     }
     this.record(input.requestId,input,at)
   }

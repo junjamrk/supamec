@@ -63,14 +63,6 @@ export interface MatterSimilarityPort {
   score(queryText: string, candidates: readonly { id: string; text: string }[]): Map<string, number>
 }
 
-export interface MatterScheduleShift {
-  readonly fromMatterId: string
-  readonly toMatterId: string
-  readonly previousDueAtMs: number | null
-  readonly currentDueAtMs: number
-  readonly hadPreviousDate: boolean
-}
-
 export const TERMINAL_MATTER_STATUSES: ReadonlySet<MatterStatus> = immutableSet<MatterStatus>([
   'resolved',
   'cancelled',
@@ -138,17 +130,6 @@ export function extractMatterFacets(input: {
     if (clean) facets.add(clean)
   }
   return [...facets].slice(0, 64)
-}
-
-export function normalizeRelation(edge: MatterRelationEdge): MatterRelationEdge {
-  if (edge.kind === 'conflict' && edge.fromMatterId > edge.toMatterId) {
-    return {
-      ...edge,
-      fromMatterId: edge.toMatterId,
-      toMatterId: edge.fromMatterId,
-    }
-  }
-  return edge
 }
 
 /** Syncs a single matter's CJK-bigram + alphanumeric tokens into the `matter_fts` index. */

@@ -83,8 +83,8 @@ export function cancelAttachedToMatter(
   }
 
   const dependents = ledger.db.prepare(`
-    SELECT to_matter_id FROM matter_relations
-    WHERE owner = ? AND from_matter_id = ? AND kind = 'wait' AND origin <> 'removed'
+    SELECT successor AS to_matter_id FROM task_lines
+    WHERE owner = ? AND predecessor = ? AND kind = 'wait' AND origin <> 'removed'
   `).all(owner, matterId) as Array<{ to_matter_id: string }>
   const unblockedMatterIds: string[] = []
   for (const dep of dependents) {

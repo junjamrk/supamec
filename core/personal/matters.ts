@@ -21,6 +21,7 @@ import {
   detachMatterFromClueFrame,
   mergeMatterClueFrames,
 } from './matters-frames.ts'
+import { ClueFrames } from '../perception/clues/clue-frames.ts'
 import {
   extractMatterFacets,
   hasTable,
@@ -30,14 +31,10 @@ import {
   syncMatterFtsRow,
   uniqueStrings,
   type MatterCandidateMatch,
-  type MatterScheduleShift,
   type MatterSimilarityPort,
   type UpsertMatterInput,
 } from './matters-types.ts'
 import {
-  acknowledgeMatterSchedule,
-  confirmMatterReschedule,
-  detectMatterScheduleShifts,
   evaluateMatterReadiness,
   listMatterRelations,
   removeMatterRelation,
@@ -50,7 +47,6 @@ export {
   extractMatterFacets,
   MatterCycleError,
   type MatterCandidateMatch,
-  type MatterScheduleShift,
   type MatterSimilarityPort,
   type UpsertMatterInput,
 }
@@ -131,7 +127,8 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       counterpartRefs: parseJsonArray<Ref | string>(row.counterpart_refs_json),
       entityRefs: parseJsonArray<Ref | string>(row.entity_refs_json),
       clueFrameId: row.clue_frame_id == null ? null : String(row.clue_frame_id),
-      excludedClueFrameIds: parseJsonArray<string>(row.excluded_clue_frame_ids_json),
+      excludedClueFrameIds: this.db.prepare('SELECT frame_id FROM clue_frame_exclusions WHERE owner = ? AND item_id = ? ORDER BY frame_id')
+        .all(owner, matterId).map(r => String(r.frame_id)),
       ...(row.linked_harness_task_id ? { linkedHarnessTaskId: String(row.linked_harness_task_id) } : {}),
       dueAtMs: row.due_at_ms == null ? null : Number(row.due_at_ms),
       snoozedUntilMs: row.snoozed_until_ms == null ? null : Number(row.snoozed_until_ms),
@@ -337,14 +334,14 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
         INSERT INTO matters (
           matter_id, owner, title, summary, status, urgency, category,
           primary_session_id, session_ids_json, source_ids_json, counterpart_refs_json,
-          entity_refs_json, facets_json, clue_frame_id, excluded_clue_frame_ids_json,
+          entity_refs_json, facets_json, clue_frame_id,
           linked_harness_task_id, due_at_ms, snoozed_until_ms, reschedule_json,
           evidence_json, touched_by_untrusted_source, legacy_origin, legacy_id,
           created_at_ms, updated_at_ms, resolved_at_ms, resolution_reason, resume_status
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?, ?
@@ -376,7 +373,7 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       `).run(
         matterId, input.owner, title, summary, status, urgency, category,
         primarySessionId, JSON.stringify(sessionIds), JSON.stringify(sourceIds), JSON.stringify(counterpartRefs),
-        JSON.stringify(entityRefs), JSON.stringify(facets), clueFrameId, JSON.stringify(excludedClueFrameIds),
+        JSON.stringify(entityRefs), JSON.stringify(facets), clueFrameId,
         existing?.linkedHarnessTaskId ?? null, dueAtMs, snoozedUntilMs, reschedule ? JSON.stringify(reschedule) : null,
         JSON.stringify(evidence), touchedByUntrustedSource ? 1 : 0, input.legacyOrigin ?? null, input.legacyId ?? null,
         existing?.createdAtMs ?? now, now, resolvedAtMs, resolutionReason,
@@ -384,6 +381,7 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       )
 
       syncMatterFtsRow(this.db, { matterId, owner: input.owner, title, summary, facets })
+      if (!clueFrameId) new ClueFrames(this.db).refresh(input.owner, [matterId])
 
       // Blocker #7 + Major #6 fix: transitioning to a terminal status via `upsertMatter()` atomically
       // cancels ALL bound timers & pending drafts matching `matterId`, stored `legacy_id`, `input.legacyId`, and `entityRefs`!
@@ -641,8 +639,8 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     })
   }
 
-  upsertRelation(owner: string, edge: MatterRelationEdge, opts?: { readonly syncTaskLines?: boolean }): void {
-    upsertMatterRelation(this, owner, edge, opts)
+  upsertRelation(owner: string, edge: MatterRelationEdge): void {
+    upsertMatterRelation(this, owner, edge)
   }
 
   removeRelation(input: Parameters<typeof removeMatterRelation>[1]): void { removeMatterRelation(this, input) }
@@ -654,9 +652,6 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
   ): MatterReadinessView {
     return evaluateMatterReadiness(this, owner, matterId, opts)
   }
-  detectScheduleShifts(owner: string): readonly MatterScheduleShift[] { return detectMatterScheduleShifts(this, owner) }
-  acknowledgeSchedule(input: Parameters<typeof acknowledgeMatterSchedule>[1]): void { acknowledgeMatterSchedule(this, input) }
-  confirmReschedule(owner: string, matterId: string, nowMs: number): MatterRecord | null { return confirmMatterReschedule(this, owner, matterId, nowMs) }
   assignClueFrame(input: Parameters<typeof assignMatterClueFrame>[1]): MatterRecord { return assignMatterClueFrame(this, input) }
   detachFromClueFrame(input: Parameters<typeof detachMatterFromClueFrame>[1]): MatterRecord { return detachMatterFromClueFrame(this, input) }
   mergeClueFrames(input: Parameters<typeof mergeMatterClueFrames>[1]) { return mergeMatterClueFrames(this, input) }

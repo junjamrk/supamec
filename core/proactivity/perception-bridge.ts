@@ -1,7 +1,7 @@
 import type { SourceFrame } from '../perception/pipeline.ts'
 import { SystemClock, type Clock } from '../clock.ts'
 import type { MatterEvidence } from '../perception/graph/situation-graph.ts'
-import { chatEpisodeId, type ChatEvidence } from '../perception/ingest/disentangler.ts'
+import { chatEpisodeId, type ChatEvidence } from '../perception/episode-ids.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { VoiceMeetingTranscript } from '../pack-ports.ts'
 import type { DatabaseSync } from 'node:sqlite'

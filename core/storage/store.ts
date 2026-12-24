@@ -169,9 +169,12 @@ export class Store {
       this.delegations = new DelegationStore(this.db)
       this.briefings=new BriefingStore(this.db)
       this.personal = new PersonalAgent(this.db, this.claims)
+      const written=(id:string)=>{recordResponsibility(this.db,this.personal,id,loopOptions?.nowMs?.() ?? Date.now())}
+      this.openLoops.responsibilities.written=written
       this.responsibilities = new Responsibilities(this.db,this.openLoops.responsibilities,row=>{
         this.personal.rules.apply(row.owner,ruleItem({...row.data,project:row.project,systemOfRecord:row.capability,entityType:row.type}),row.at)
-      },id=>{recordResponsibility(this.db,this.personal,id,loopOptions?.nowMs?.() ?? Date.now())})
+        written(row.id)
+      })
       this.replies = new ReplyWaits(this.db)
       this.archive = new MessageArchive(this.db, context.sourceHooks)
       this.links=new ChatLinks(this.db)

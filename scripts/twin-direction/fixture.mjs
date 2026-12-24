@@ -9,6 +9,12 @@ import { inject } from '../connect-reading/inject.mjs'
 import { startAt } from '../connect-reading/traffic.mjs'
 
 export const owner = 'session-demo-owner'
+
+/** 脚本直接摆好线索之后，照感知层的做法把归属写进事项账本。 */
+export async function placed(db) {
+  const { ClueFrames } = await import('../../core/perception/clues/clue-frames.ts')
+  new ClueFrames(db).refresh(owner, db.prepare('SELECT matter_id FROM matters WHERE owner=?').all(owner).map(row => row.matter_id))
+}
 export async function cli(root) {
   const write = value => console.log(JSON.stringify(value))
   if (process.argv.includes('--version')) return console.log('codex 2.5.0')

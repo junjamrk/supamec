@@ -482,27 +482,15 @@ export class AttentionEngine {
    * Counts active downstream matters blocked (`wait`/`order`) on `refOrMatterId` for E3 wait-cost ranking.
    */
   countBlockedDownstreamMatters(owner: string, refOrMatterId: string | undefined): number {
-    if (!refOrMatterId || !this.hasTable('matter_relations')) return 0
-    const hasMatters = this.hasTable('matters')
-    if (hasMatters) {
-      const row = this.db.prepare(`
-        SELECT COUNT(DISTINCT r.to_matter_id) AS n
-        FROM matter_relations r
-        JOIN matters m_from ON m_from.owner = r.owner AND m_from.matter_id = r.from_matter_id
-        JOIN matters m_to ON m_to.owner = r.owner AND m_to.matter_id = r.to_matter_id
-        WHERE r.owner = ?
-          AND r.origin <> 'removed'
-          AND r.kind IN ('wait', 'order')
-          AND (m_from.matter_id = ? OR m_from.legacy_id = ?)
-          AND m_to.status NOT IN ('resolved', 'cancelled', 'ignored')
-      `).get(owner, refOrMatterId, refOrMatterId) as { n?: number } | undefined
-      return Number(row?.n ?? 0)
-    }
+    if (!refOrMatterId || !this.hasTable('task_lines')) return 0
     const row = this.db.prepare(`
-      SELECT COUNT(DISTINCT to_matter_id) AS n
-      FROM matter_relations
-      WHERE owner = ? AND from_matter_id = ? AND origin <> 'removed' AND kind IN ('wait', 'order')
-    `).get(owner, refOrMatterId) as { n?: number } | undefined
+      SELECT COUNT(DISTINCT l.successor) AS n FROM task_lines l
+      JOIN matters m_from ON m_from.owner = l.owner AND m_from.matter_id = l.predecessor
+      JOIN matters m_to ON m_to.owner = l.owner AND m_to.matter_id = l.successor
+      WHERE l.owner = ? AND l.origin <> 'removed' AND l.kind IN ('wait', 'order')
+        AND (m_from.matter_id = ? OR m_from.legacy_id = ?)
+        AND m_to.status NOT IN ('resolved', 'cancelled', 'ignored')
+    `).get(owner, refOrMatterId, refOrMatterId) as { n?: number } | undefined
     return Number(row?.n ?? 0)
   }
 

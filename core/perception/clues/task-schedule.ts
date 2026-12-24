@@ -51,7 +51,7 @@ export function acknowledgeScheduleChange(
 export function markChanges(
   cards: Map<string, DatedCard>,
   lines: DisplayLine[],
-  saved: SavedLine[],
+  saved: readonly Pick<SavedLine, 'from' | 'to' | 'kind' | 'scheduledAt'>[],
   opts: { db?: DatabaseSync; owner?: string } = {},
 ): void {
   const next = new Map<string, Set<string>>()

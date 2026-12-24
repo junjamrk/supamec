@@ -207,7 +207,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
             freshness: entry.freshness ?? 'UNVERIFIED',
             dueAt: entry.dueAt ?? null,
             reason: scrubLegacyTierTokens(entry.reason ?? ''),
-            clueFrameId: clueMeta?.clueFrameId ?? (entry.item?.entityKey ? `clue:${entry.item.entityKey}` : null),
+            clueFrameId: clueMeta?.clueFrameId ?? null,
             canStart: clueMeta ? clueMeta.readiness.canStart : true,
             ...(clueMeta?.readiness.pausedBecause ? { pausedBecause: clueMeta.readiness.pausedBecause } : {}),
             ...(entry.candidate?.entityKey ? { entityKey: entry.candidate.entityKey } : {}),

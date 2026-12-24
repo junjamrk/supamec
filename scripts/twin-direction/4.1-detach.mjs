@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { chatEpisodeId } from '../../core/perception/ingest/disentangler.ts'
+import { chatEpisodeId } from '../../core/perception/episode-ids.ts'
 import { until } from '../session-model/demo-driver.mjs'
 import { ClueIndex } from '../../core/perception/clues/clue-index.ts'
 import { TaskLines } from '../../core/storage/task-lines.ts'
-import { demo, owner } from './fixture.mjs'
+import { demo, owner, placed } from './fixture.mjs'
 
 await demo(async ({incoming,configure,db,work,history,api,path,receipts,command})=>{
   configure({labels:{needs_owner:true},reply:'收到'})
@@ -19,6 +19,7 @@ await demo(async ({incoming,configure,db,work,history,api,path,receipts,command}
       VALUES(?,?,'box','im_subthread',?,'direct',?,?,?,'禁止复制整段摘要','hard_anchor',?) ON CONFLICT(episode_id) DO UPDATE SET situation_id='box'`)
       .run(id,owner,stream,now,now,JSON.stringify([event]),now)
   }
+  await placed(db)
   const ask = async (n,text)=>{
     await incoming(text,'dm',6*3600000)
     await until(()=>work()[n]?.deep_at,'相关卡片')

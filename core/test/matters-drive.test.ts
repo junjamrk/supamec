@@ -27,7 +27,7 @@ async function drive(run: (ctx: Demo & {
   card(title: string): Promise<Card>
   say(text: string, labels: Record<string, unknown>, room?: string): Promise<string>
   matter(id: string): Record<string, unknown>
-  until<T>(check: () => T | Promise<T>, label: string, ms?: number): Promise<NonNullable<T>>
+  until<T>(check: () => T | false | undefined | Promise<T | false | undefined>, label: string, ms?: number): Promise<T>
 }) => Promise<void>) {
   const { demo } = await import(fixture)
   const { until } = await import(driver)
@@ -45,7 +45,7 @@ async function drive(run: (ctx: Demo & {
         await ctx.incoming(text, room)
         return until(() => {
           const row = ctx.work()[index]
-          return row && (row.deep_at || row.resolved_at || row.deep_wait) && row.event
+          return row && (row.deep_at || row.resolved_at || row.deep_wait) ? row.event : undefined
         }, 'reading ' + text)
       },
       matter: id => {
@@ -86,6 +86,30 @@ describe('matters through a running Core', { concurrency: false }, () => {
       const drafts = async () => (await api('canvas')).cards.find((c: Card) => c.id === held.id).evidence
         .filter((e: { kind: string }) => e.kind === 'draft')
       await until(async () => (await drafts()).length === 0, 'the dependent draft is withdrawn')
+    })
+  })
+
+  it('the canvas, the ledger, the briefing and the chief agree on a clue the agent joined, and on what the owner took out', async () => {
+    await drive(async ({ api, say, board, card, matter, until }) => {
+      const request = '请核对蓝桥合同的付款条款。', more = '蓝桥合同今天能寄出吗？'
+      await say('<@UDEMO> ' + request, { needs_owner: true }, 'group')
+      await say(more, { needs_owner: true, same_matter: 'A' })
+      const first = (await board()).cards.find(c => c.title.includes(request))!, second = await card(more)
+      const settled = await until(async () => {
+        const seen = await board()
+        return seen.frames.some(f => f.cards.includes(first.id) && f.cards.includes(second.id)) && seen
+      }, 'the two rooms share one box')
+      const box = settled.frames.find(f => f.cards.includes(first.id))!
+      for (const id of [first.id, second.id]) assert.equal(matter(id).clue_frame_id, box.id)
+
+      const out = await api('canvas/actions', 'POST', { action: 'detach', card: second.id, frameId: box.id,
+        requestId: crypto.randomUUID(), baseVersion: settled.version }) as Canvas
+      assert.ok(!out.frames.some(f => f.cards.includes(second.id)))
+      assert.equal(matter(second.id).clue_frame_id, null)
+      const back = await api('canvas/actions', 'POST', { action: 'restore', card: second.id,
+        requestId: crypto.randomUUID(), baseVersion: out.version }) as Canvas
+      assert.ok(back.frames.some(f => f.cards.includes(first.id) && f.cards.includes(second.id)))
+      assert.equal(matter(second.id).clue_frame_id, box.id)
     })
   })
 })

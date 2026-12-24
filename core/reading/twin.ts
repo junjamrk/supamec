@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import { hasSensitiveText } from '../outbound/intent-policy.ts'
 import { TaskLines } from '../storage/task-lines.ts'
-import { artifactEpisodeId } from '../perception/graph/situation-graph.ts'
+import { artifactEpisodeId, chatEpisodeId } from '../perception/episode-ids.ts'
 import type { ChatLane, ChatAccess } from '../derive/chat-cross-room.ts'
 import { refSchema } from '../domain.ts'
 import { artifactSensitivity } from './artifacts.ts'
@@ -13,7 +13,6 @@ import { SessionPreferences } from '../sessions/state.ts'
 import type { Ref } from '../domain.ts'
 import type { KbClaimRecord } from '../knowledge/claims-schema.ts'
 import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
-import { chatEpisodeId } from '../perception/ingest/disentangler.ts'
 import type { Store } from '../storage/store.ts'
 
 const strictness = { normal: 0, unknown: 1, l4: 2 }
@@ -233,7 +232,10 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
     chatEpisodeId(owner, { accountId: l.scope.sessionOwner, stream: l.scope.stream, eventId })
   const roots = alone ? [] : [...groups].flatMap(([target, group]) =>
     [...group.ids].flatMap(id => target.client.projectPerception ? [episode(target, id), artifactEpisodeId(owner, id)] : [episode(target, id)]))
-  const frames = links.frameIds(roots)
+  // 任务在哪条线索里以事项账本为准，本人拖动过的也在其中。还没成为任务的原话才看它自己落在哪里。
+  const items = alone ? [] : [...groups].flatMap(([target, group]) => [...group.ids].flatMap(id =>
+    store.chats.atAnchor(target.key, group.version, id)?.signal.item ?? []))
+  const frames = items.length ? links.framesOf(items) : links.frameIds(roots)
   const siblings = frames.length ? store.rawDb.prepare(`SELECT e.episode_id,e.source_kind,i.scope,i.version,i.event
     FROM situation_episodes e JOIN reading_items i ON i.owner=e.owner AND (i.stream=e.stream_id OR e.source_kind='artifact_event')
       AND i.event=json_extract(e.event_refs_json,'$[0]') AND i.rules IS NULL
@@ -244,7 +246,12 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
     const id = refSchema.parse(row.event)
     if (!other) continue
     const expected = row.source_kind === 'artifact_event' && other.client.projectPerception ? artifactEpisodeId(owner, id) : episode(other, id)
-    if (expected === row.episode_id) include(other, String(row.version), id)
+    const item = store.chats.atAnchor(other.key, String(row.version), id)?.signal.item
+    if (expected === row.episode_id && (!item || links.framesOf([item]).some(frame => frames.includes(frame)))) include(other, String(row.version), id)
+  }
+  for (const row of links.frameRoots(frames)) {
+    const other = sources.readingLane(owner, String(row.scope), String(row.version))
+    if (other) include(other, String(row.version), refSchema.parse(row.event))
   }
 
   const cards: TwinContext['cards'] = []
@@ -286,7 +293,7 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
   }
   const frameCurrent = () => {
     return [...relevant].every(id => links.isDetached(id) === detached.has(id)) &&
-      (!records.length || isDeepStrictEqual(records, links.frameRecords(links.frameIds(roots))))
+      (!records.length || isDeepStrictEqual(records, links.frameRecords(items.length ? links.framesOf(items) : links.frameIds(roots))))
   }
   return { cards, outside, sensitivity, local: groups.get(lane)!.ids, frameCurrent }
 }

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { demo, owner } from './fixture.mjs'
+import { demo, owner, placed } from './fixture.mjs'
 import { TaskLines } from '../../core/storage/task-lines.ts'
 import { inject } from '../connect-reading/inject.mjs'
-import { chatEpisodeId } from '../../core/perception/ingest/disentangler.ts'
+import { chatEpisodeId } from '../../core/perception/episode-ids.ts'
 import { until } from '../session-model/demo-driver.mjs'
 
 await demo(async ({work,api,db,incoming,command,history})=>{
@@ -18,6 +18,7 @@ await demo(async ({work,api,db,incoming,command,history})=>{
   const git=db.prepare("SELECT id,entity FROM responsibility_loops WHERE owner=? AND entity LIKE 'ref:github/%'").get(owner)
   db.prepare(`INSERT INTO artifacts_index(artifact_key,owner,situation_id,artifact_kind,title,summary,audience_scope,sensitivity,created_at,updated_at)
     VALUES(?,?,'launch','review','不传索引','暂存','repo:demo','normal',?,?)`).run(git.entity,owner,now,now)
+  await placed(db)
   if(process.argv.includes('--plan')){
     const trace=[]
     const links=new TaskLines({prepare(sql){

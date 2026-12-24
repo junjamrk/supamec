@@ -27,24 +27,11 @@ export const dispatchReceipt = z.object({
 type Request = z.infer<typeof dispatchRequest>
 type Board = Awaited<ReturnType<typeof taskCanvas>>
 
-function resolveDispatchedCards(board: Board, request: Request, matterLedger?: MatterLedgerPort, owner?: string): string[] {
+function resolveDispatchedCards(board: Board, request: Request): string[] {
   if (request.cards && request.cards.length > 0) return [...request.cards]
   const targetFrameId = request.clueFrameId ?? request.frameId
   if (targetFrameId) {
-    const visibleById = new Set(board.cards.map(c => c.id))
-    const ledgerMatters = matterLedger && owner
-      ? matterLedger.listMatters(owner, { clueFrameId: targetFrameId }).map(m => m.matterId).filter(mid => visibleById.has(mid))
-      : []
-    const matched = ledgerMatters.length > 0
-      ? ledgerMatters
-      : board.cards
-          .filter((c) => {
-            const fc = c as { frameId?: string | null; clueFrameId?: string | null; frame?: string | null }
-            return fc.frameId === targetFrameId
-              || fc.clueFrameId === targetFrameId
-              || fc.frame === targetFrameId
-          })
-          .map(c => c.id)
+    const matched = board.cards.filter(card => card.frameId === targetFrameId).map(card => card.id)
     const actionable = matched.filter((cid) => {
       const card = board.cards.find(c => c.id === cid)
       return card && card.readiness !== 'done' && card.readiness !== 'paused'
@@ -161,7 +148,7 @@ export async function dispatchTasks(store: Store, harness: HarnessEngine, owner:
   const doneAfterBoard = prior()
   if (doneAfterBoard) return doneAfterBoard
 
-  const cards = resolveDispatchedCards(board, request, matterLedger, owner)
+  const cards = resolveDispatchedCards(board, request)
   const byId = new Map(cards.map(cardId => [taskId(cardId), cardId]))
   const receipt = (tasks: string[], sessions: string[]) => {
     if (sessions.length !== cards.length || tasks.length !== cards.length ||

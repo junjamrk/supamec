@@ -211,8 +211,8 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
     insM.run('m-blocker', OWNER, 'Sign NDA', 'pending_owner', 'work', 'sit-work', 1, 100)
     insM.run('m-blocked', OWNER, 'Ship Deck', 'pending_owner', 'work', 'sit-work', 1, 250)
     insM.run('m-secret', OWNER, 'L4 Private', 'pending_owner', 'life', 'sit-l4', 1, 400)
-    store.rawDb.prepare(`INSERT INTO matter_relations(owner,from_matter_id,to_matter_id,kind,origin,updated_at_ms) VALUES(?,?,?,?,?,?)`)
-      .run(OWNER, 'm-blocker', 'm-blocked', 'wait', 'agent', 250)
+    store.rawDb.prepare(`INSERT INTO task_lines(owner,predecessor,successor,kind,origin,changed_at) VALUES(?,?,?,?,?,?)`)
+      .run(OWNER, 'm-blocker', 'm-blocked', 'wait', 'owner', 250)
     const mattersRes = JSON.parse(((await client.callTool({ name: 'list_matters', arguments: { limit: 1 } })).content as Array<{ text: string }>)[0]!.text) as {
       ok: boolean; matters: Array<{ matterId: string; canStart: boolean; waitingOnMatterIds: string[] }>
     }

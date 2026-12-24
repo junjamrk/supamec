@@ -1,6 +1,6 @@
-import { demo, owner } from './fixture.mjs'
+import { demo, owner, placed } from './fixture.mjs'
 import { inject } from '../connect-reading/inject.mjs'
-import { chatEpisodeId } from '../../core/perception/ingest/disentangler.ts'
+import { chatEpisodeId } from '../../core/perception/episode-ids.ts'
 import { until } from '../session-model/demo-driver.mjs'
 import assert from 'node:assert/strict'
 import { setTimeout as pause } from 'node:timers/promises'
@@ -18,6 +18,7 @@ await demo(async ({api,db,incoming,work,history,command,path})=>{
       VALUES(?,?,'same','im_subthread',?,'direct',?,?,?,'待核实文字','hard_anchor',?) ON CONFLICT(episode_id) DO UPDATE SET situation_id='same'`)
       .run(id,owner,stream,now,now,JSON.stringify([event]),now)
   }
+  await placed(db)
   const thread=work()[1].event.match(/(\d{10}\.\d{6})/u)[1]
   const push=async(text,reason)=>{
     const n=work().length

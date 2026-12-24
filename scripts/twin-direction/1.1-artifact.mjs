@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { until } from '../session-model/demo-driver.mjs'
-import { chatEpisodeId } from '../../core/perception/ingest/disentangler.ts'
-import { demo, owner, known } from './fixture.mjs'
+import { chatEpisodeId } from '../../core/perception/episode-ids.ts'
+import { demo, owner, known, placed } from './fixture.mjs'
 
 await demo(async ctx=>{
   const {db,incoming,work,api,configure,history,receipts,deliveries,stateDir}=ctx
@@ -32,6 +32,7 @@ await demo(async ctx=>{
   attach(other[0],'local_private','normal')
   attach(other[1],'group:demo','l4')
   attach(other[2],'group:demo','unknown')
+  await placed(db)
   const read=()=>api('canvas')
   const state=await read()
   const frame=state.frames.find(f=>f.cards.includes(git.id))

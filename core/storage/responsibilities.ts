@@ -21,9 +21,8 @@ export class Responsibilities {
   private db: DatabaseSync
   private loops: ResponsibilityLoops
   private created?: (row: CreatedResponsibility) => void
-  private recorded?: (id: string) => void
-  constructor(db: DatabaseSync, loops: ResponsibilityLoops, created?: (row: CreatedResponsibility) => void, recorded?: (id: string) => void) {
-    this.db = db; this.loops = loops; this.created = created; this.recorded = recorded
+  constructor(db: DatabaseSync, loops: ResponsibilityLoops, created?: (row: CreatedResponsibility) => void) {
+    this.db = db; this.loops = loops; this.created = created
   }
   /** Every item ID ever recorded for this owner and project, including items the owner can no longer view. */
   ids(owner:string, project:string) {
@@ -52,7 +51,6 @@ export class Responsibilities {
       const release=fact.phase==='released' && prev.phase!==fact.phase
       const stored=release ? {...old,history:[...old.history,{state:'released',...entry}]} : old
       this.loops.update(id,{phase:fact.phase,revision:fact.revision,ticket,readId:item.id,data:JSON.stringify(stored)})
-      this.recorded?.(id)
       return
     }
     if (fact.phase==='released') return
@@ -67,7 +65,6 @@ export class Responsibilities {
     // Owner rules see a new item in the same transaction that creates it, before any Watch can remind about it.
     if (!prev && (state==='pending_me' || state==='waiting_other')) this.created?.({owner:scope.owner,project:scope.project,id,
       capability:item.source.capability,type:item.entityType,data,at:Date.parse(item.recorded_at)})
-    this.recorded?.(id)
   }
   restore(binding:string,scope:ReadScope,capability:string,keys:ReadonlySet<string>,grant?:string) {
     const known=this.db.prepare(`SELECT m.entity,m.revision FROM private_discovery_members m WHERE m.binding=? AND m.owner=? AND m.project=?

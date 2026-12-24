@@ -6,8 +6,8 @@ import { until } from '../session-model/demo-driver.mjs'
 import { startAt } from '../connect-reading/traffic.mjs'
 import { inject } from '../connect-reading/inject.mjs'
 import { ClaimsStore } from '../../core/knowledge/claims-store.ts'
-import { chatEpisodeId } from '../../core/perception/ingest/disentangler.ts'
-import { demo, owner } from './fixture.mjs'
+import { chatEpisodeId } from '../../core/perception/episode-ids.ts'
+import { demo, owner, placed } from './fixture.mjs'
 
 await demo(async ({api, path, db, stateDir, history, incoming, configure, command, work, receipts})=>{
   const race=process.argv[2]
@@ -26,6 +26,7 @@ await demo(async ({api, path, db, stateDir, history, incoming, configure, comman
   const git=db.prepare("SELECT id,entity,json_extract(data,'$.conclusion') AS title FROM responsibility_loops WHERE owner=? AND entity LIKE 'ref:github/%'").get(owner)
   db.prepare("INSERT INTO artifacts_index(artifact_key,owner,situation_id,artifact_kind,title,summary,audience_scope,sensitivity,created_at,updated_at) VALUES(?,?,'box','review','禁止复制索引','禁止复制摘要','repo:demo','normal',?,?)")
     .run(git.entity,owner,now,now)
+  await placed(db)
   const thread=seen[1].event.match(/(\d{10}\.\d{6})/u)[1]
   const fact='负责设计'+randomUUID().slice(0,7)
   const claims=new ClaimsStore(db,()=>startAt)

@@ -18,7 +18,8 @@ import type {
 import { canonicalNodePair } from './situation-mappers.ts'
 import { SearchFtsIndex } from '../indexing/cjk-fts.ts'
 import type { PeopleIdentity } from '../../pack-ports.ts'
-import { chatEpisodeId, type ChatEvidence } from '../ingest/disentangler.ts'
+import { artifactEpisodeId, chatEpisodeId, type ChatEvidence } from '../episode-ids.ts'
+import { ClueFrames } from '../clues/clue-frames.ts'
 import type { CrossSourceResolver, SituationMatchDecision } from '../ingest/artifact-resolver.ts'
 import { artifactAnchors } from '../clues/linker.ts'
 import { ClaimEvidence } from './claim-evidence.ts'
@@ -33,10 +34,6 @@ export type MatterEvidence = ChatEvidence | {
   eventId: string
   /** Omitted for label-only decisions. A missing score never qualifies as high confidence. */
   confidence?: number
-}
-
-export function artifactEpisodeId(owner: string, eventId: string): string {
-  return 'ep_art_' + createHash('sha256').update(`${owner}|${eventId}`).digest('hex').slice(0, 16)
 }
 
 export interface GraphAssimilationEvent {
@@ -61,6 +58,8 @@ export class SituationGraph {
   readonly loops: SituationLoops
   readonly ppr: CsrPprGraph
 
+  private readonly frames: ClueFrames
+
   constructor(opts: {
     db: DatabaseSync
     fts: SearchFtsIndex
@@ -73,6 +72,7 @@ export class SituationGraph {
     this.fts = opts.fts
     this.identity = opts.identity
     this.resolver = opts.resolver
+    this.frames = new ClueFrames(opts.db, opts.resolver.clues.index)
     this.claims = new ClaimEvidence(opts.claimsStore)
     this.loops = opts.loops
     this.ppr = new CsrPprGraph(opts.db)
@@ -201,6 +201,7 @@ export class SituationGraph {
     this.db
       .prepare('UPDATE artifacts_index SET situation_id = ? WHERE artifact_key = ? AND owner = ?')
       .run(situation.situationId, event.artifactKey, event.owner)
+    this.frames.placeArtifact(event.owner, event.artifactKey)
 
     this.addEdge({
       owner: event.owner,
@@ -338,6 +339,7 @@ export class SituationGraph {
           this.db
             .prepare('UPDATE situation_episodes SET situation_id = ? WHERE episode_id = ?')
             .run(freshSit.situationId, epId)
+          for (const event of detachedEp.eventRefs) this.frames.placeEvent(owner, event)
         }
       }
     }
@@ -475,17 +477,15 @@ export class SituationGraph {
     const id = from.episode.episodeId
     if (this.resolver.isTombstoned(owner, `ep:${id}`, `sit:${into.situation.situationId}`) ||
         this.resolver.isTombstoned(owner, `ep:${into.episode.episodeId}`, `sit:${from.situation.situationId}`)) return
-    // Respect per-frame owner exclusions ("not in THIS clue", C4/C7) across both
-    // `clue_frame_exclusions` AND `matters.excluded_clue_frame_ids_json`.
-    const canonicalKeep = this.resolver.clues.index.find(owner, keep)
+    // Respect per-frame owner exclusions ("not in THIS clue", C4/C7).
     const hasExclusions = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clue_frame_exclusions'").get(),
     )
     if (hasExclusions && (
       this.db.prepare('SELECT 1 FROM clue_frame_exclusions WHERE owner=? AND item_id IN (?,?) AND frame_id IN (?,?) LIMIT 1')
-        .get(owner, id, source.eventId, keep, canonicalKeep)
+        .get(owner, id, source.eventId, keep, drop)
       || this.db.prepare('SELECT 1 FROM clue_frame_exclusions WHERE owner=? AND item_id IN (?,?) AND frame_id IN (?,?) LIMIT 1')
-        .get(owner, into.episode.episodeId, match.eventId, keep, canonicalKeep)
+        .get(owner, into.episode.episodeId, match.eventId, keep, drop)
     )) return
     const hasMatters = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get(),
@@ -495,14 +495,14 @@ export class SituationGraph {
       WHERE owner = ?
         AND (matter_id IN (?,?,?,?) OR legacy_id IN (?,?,?,?)
              OR EXISTS(SELECT 1 FROM json_each(entity_refs_json) WHERE value IN (?,?,?,?)))
-        AND EXISTS(SELECT 1 FROM json_each(excluded_clue_frame_ids_json) WHERE value IN (?,?))
+        AND EXISTS(SELECT 1 FROM clue_frame_exclusions x WHERE x.owner=matters.owner AND x.item_id=matters.matter_id AND x.frame_id IN (?,?))
       LIMIT 1
     `).get(
       owner,
       id, source.eventId, into.episode.episodeId, match.eventId,
       id, source.eventId, into.episode.episodeId, match.eventId,
       id, source.eventId, into.episode.episodeId, match.eventId,
-      keep, canonicalKeep,
+      keep, drop,
     )) return
     if (keep !== drop) {
       if (!this.resolver.clues.index.union(owner, keep, drop, `same_matter via ${id}`, at)) return
@@ -627,6 +627,7 @@ export class SituationGraph {
         ep.endTs,
       )
     this.fts.upsert(`ep:${ep.episodeId}`, 'episode', ep.owner, ep.streamId, ep.cleanDigest)
+    for (const event of ep.eventRefs) this.frames.placeEvent(ep.owner, event)
   }
 
   private refreshSituationLifecycle(situationId: string, nowMs: number): void {

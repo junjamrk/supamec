@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { Migration } from './runner.ts'
+import { ClueFrames } from '../../perception/clues/clue-frames.ts'
 import { extractSpecificTokens } from '../../perception/indexing/cjk-fts.ts'
 
 function hasTable(db: DatabaseSync, name: string): boolean {
@@ -13,7 +14,7 @@ function hasColumn(db: DatabaseSync, table: string, col: string): boolean {
 
 /**
  * Idempotent schema installer for Migration 099:
- * - Authoritative Unified Matter Ledger (`matters`, `matter_fts`, `matter_timers`, `matter_relations`)
+ * - Authoritative Unified Matter Ledger (`matters`, `matter_fts`, `matter_timers`)
  * - Frame exclusions, frame overrides, and schedule acknowledgments (`clue_frame_exclusions`, `task_frame_assignments`, `task_schedule_acks`)
  * - Independent Out-of-Band Action Reviewer audit log (`outbound_review_audits`)
  * - Readable 1-sentence owner rules (`owner_plaintext_rules`)
@@ -41,7 +42,6 @@ export function ensureUnifiedMattersReviewerSchema(
       entity_refs_json TEXT NOT NULL DEFAULT '[]',
       facets_json TEXT NOT NULL DEFAULT '[]',
       clue_frame_id TEXT,
-      excluded_clue_frame_ids_json TEXT NOT NULL DEFAULT '[]',
       linked_harness_task_id TEXT,
       due_at_ms INTEGER,
       snoozed_until_ms INTEGER,
@@ -101,27 +101,6 @@ export function ensureUnifiedMattersReviewerSchema(
       ON matter_timers(owner, matter_id, status);
     CREATE INDEX IF NOT EXISTS idx_matter_timers_due
       ON matter_timers(owner, status, due_at_ms);
-
-    CREATE TABLE IF NOT EXISTS matter_relations (
-      owner TEXT NOT NULL,
-      from_matter_id TEXT NOT NULL,
-      to_matter_id TEXT NOT NULL,
-      kind TEXT NOT NULL CHECK(kind IN ('wait','order','conflict')),
-      origin TEXT NOT NULL CHECK(origin IN ('agent','owner','reply','removed')),
-      reason_quote TEXT,
-      event_ref TEXT,
-      enforced_on_outbound INTEGER NOT NULL DEFAULT 1,
-      baseline_due_at_ms INTEGER,
-      had_baseline_date INTEGER NOT NULL DEFAULT 0,
-      schedule_acked_at_ms INTEGER,
-      updated_at_ms INTEGER NOT NULL,
-      PRIMARY KEY(owner, from_matter_id, to_matter_id, kind),
-      CHECK(from_matter_id <> to_matter_id),
-      CHECK(kind <> 'conflict' OR from_matter_id < to_matter_id)
-    ) STRICT;
-
-    CREATE INDEX IF NOT EXISTS idx_matter_relations_to
-      ON matter_relations(owner, to_matter_id, kind);
 
     CREATE TABLE IF NOT EXISTS clue_frame_exclusions (
       owner TEXT NOT NULL,
@@ -246,6 +225,8 @@ export function ensureUnifiedMattersReviewerSchema(
       ON session_autonomy_calibrations(owner, session_id, evaluated_at_ms DESC);
   `)
   if (!hasColumn(db, 'matters', 'resume_status')) db.exec('ALTER TABLE matters ADD COLUMN resume_status TEXT')
+  // The line the agent quoted for a relation sits beside the relation, in the one table that holds them.
+  if (hasTable(db, 'task_lines') && !hasColumn(db, 'task_lines', 'quote')) db.exec('ALTER TABLE task_lines ADD COLUMN quote TEXT')
   // Major #9: Run idempotent legacy backfill automatically when `matters` initializes freshly.
   if (isNewMattersTable && !opts.skipAutoBackfill) {
     backfillLegacyLedgersToMatters(db)
@@ -283,10 +264,10 @@ export function backfillLegacyLedgersToMatters(db: DatabaseSync, nowMs = Date.no
     INSERT OR IGNORE INTO matters (
       matter_id, owner, title, summary, status, urgency, category,
       primary_session_id, session_ids_json, source_ids_json, counterpart_refs_json,
-      entity_refs_json, facets_json, clue_frame_id, excluded_clue_frame_ids_json,
+      entity_refs_json, facets_json, clue_frame_id,
       due_at_ms, snoozed_until_ms, evidence_json, touched_by_untrusted_source,
       legacy_origin, legacy_id, created_at_ms, updated_at_ms, resolved_at_ms, resolution_reason
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
   `)
   const insertFts = hasTable(db, 'matter_fts')
     ? db.prepare('INSERT INTO matter_fts (matter_id, owner, title, summary, facets) VALUES (?, ?, ?, ?, ?)')
@@ -650,27 +631,10 @@ export function backfillLegacyLedgersToMatters(db: DatabaseSync, nowMs = Date.no
     }
   }
 
-  // Major #9: Backfill existing `task_lines` into `matter_relations` idempotently.
-  if (hasTable(db, 'task_lines')) {
-    const lineRows = db.prepare(
-      "SELECT owner, predecessor, successor, kind, origin, scheduled_at, changed_at FROM task_lines WHERE origin <> 'removed'",
-    ).all() as Array<{
-      owner: string; predecessor: string; successor: string; kind: string; origin: string
-      scheduled_at: string | null; changed_at: number
-    }>
-    const insertRel = db.prepare(`
-      INSERT OR IGNORE INTO matter_relations (
-        owner, from_matter_id, to_matter_id, kind, origin, enforced_on_outbound,
-        baseline_due_at_ms, had_baseline_date, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
-    `)
-    for (const r of lineRows) {
-      const schedMs = r.scheduled_at && Number.isFinite(Date.parse(r.scheduled_at)) ? Date.parse(r.scheduled_at) : null
-      insertRel.run(
-        String(r.owner), String(r.predecessor), String(r.successor), String(r.kind), String(r.origin),
-        schedMs, schedMs !== null ? 1 : 0, Number(r.changed_at ?? nowMs),
-      )
-    }
+  if (hasTable(db, 'chat_signals') && hasTable(db, 'reading_items') && hasTable(db, 'situation_aliases') && hasTable(db, 'task_detachments')) {
+    const frames = new ClueFrames(db)
+    for (const row of db.prepare('SELECT owner,matter_id FROM matters WHERE clue_frame_id IS NULL').all())
+      frames.refresh(String(row.owner), [String(row.matter_id)])
   }
 
   // Retire dead clue-level BLOCKS/FOLLOWS edges and legacy pending_intent_anchors.

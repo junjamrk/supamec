@@ -101,14 +101,14 @@ export class ClueView {
     }
 
     // Clue-level BLOCKS/FOLLOWS edges in `situation_edges` are retired (§7).
-    // Task-level causal relations are projected across clues from `matter_relations`.
+    // Task-level causal relations are projected across clues from `task_lines`.
     const relations: ClueSummary['relations'] = []
-    if (this.hasTable('matter_relations') && this.hasTable('matters')) {
+    if (this.hasTable('task_lines') && this.hasTable('matters')) {
       const crossClue = this.db.prepare(`
         SELECT r.kind, m1.clue_frame_id AS from_clue, m2.clue_frame_id AS to_clue
-        FROM matter_relations r
-        JOIN matters m1 ON m1.owner=r.owner AND m1.matter_id=r.from_matter_id
-        JOIN matters m2 ON m2.owner=r.owner AND m2.matter_id=r.to_matter_id
+        FROM task_lines r
+        JOIN matters m1 ON m1.owner=r.owner AND m1.matter_id=r.predecessor
+        JOIN matters m2 ON m2.owner=r.owner AND m2.matter_id=r.successor
         WHERE r.owner=? AND r.origin<>'removed' AND r.kind IN ('wait','order')
           AND (m1.clue_frame_id=? OR m2.clue_frame_id=?)
           AND m1.clue_frame_id IS NOT NULL AND m2.clue_frame_id IS NOT NULL

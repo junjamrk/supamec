@@ -18,10 +18,8 @@ import {
 import { taskClosures, type Closure } from './task-closures.ts'
 import { meetingFacts } from './task-facts.ts'
 import { ClueIndex } from './clue-index.ts'
-import { chatEpisodeId } from '../ingest/disentangler.ts'
-import { artifactEpisodeId } from '../graph/situation-graph.ts'
-import { ensureUnifiedMattersReviewerSchema } from '../../storage/migrations/099-unified-matters-reviewer.ts'
-import { MatterCycleError, UnifiedMatterLedger } from '../../personal/matters.ts'
+import { ClueFrames } from './clue-frames.ts'
+import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import { getMatterLegacyOrigin, isSourceBackedMatterOrigin } from '../../personal/matters-projection.ts'
 
 export type CardInput = Obligation & {
@@ -66,91 +64,13 @@ export const extendedCanvasAction = z.union([
 
 export type ExtendedCanvasAction = z.infer<typeof extendedCanvasAction>
 
-function hasTable(db: DatabaseSync, name: string): boolean {
-  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name))
-}
-
-function loadFrameOverrides(db: DatabaseSync, owner: string) {
-  const assignments = new Map<string, string>()
-  const exclusions = new Map<string, Set<string>>()
-  if (hasTable(db, 'task_frame_assignments')) {
-    for (const row of db.prepare('SELECT item_id, frame_id FROM task_frame_assignments WHERE owner=?').all(owner) as Array<{ item_id: string; frame_id: string }>) {
-      assignments.set(String(row.item_id), String(row.frame_id))
-    }
-  }
-  if (hasTable(db, 'clue_frame_exclusions')) {
-    for (const row of db.prepare('SELECT item_id, frame_id FROM clue_frame_exclusions WHERE owner=?').all(owner) as Array<{ item_id: string; frame_id: string }>) {
-      const id = String(row.item_id)
-      const set = exclusions.get(id) ?? new Set<string>()
-      set.add(String(row.frame_id))
-      exclusions.set(id, set)
-    }
-  }
-  return { assignments, exclusions }
-}
-
-function membership(db: DatabaseSync, owner: string, items: CardInput[], detached: Set<string>) {
-  const index = new ClueIndex(db)
-  const byTask = new Map<string, string>()
-  const { assignments, exclusions } = loadFrameOverrides(db, owner)
-
-  const byEvent = db.prepare(`SELECT r.member,r.stream,r.event FROM chat_signals c JOIN reading_items r
-    ON r.scope=c.scope AND r.version=c.version AND r.event=c.root
-    WHERE r.owner=? AND c.item=? AND c.root=c.anchor AND r.rules IS NULL`)
-  const episode = db.prepare(`SELECT situation_id FROM situation_episodes WHERE owner=? AND episode_id IN (?,?)
-    AND json_extract(event_refs_json,'$[0]')=? AND (source_kind='artifact_event' OR stream_id=?)`)
-  const artifact = db.prepare('SELECT situation_id FROM artifacts_index WHERE owner=? AND artifact_key=?')
-  const matterFrame = hasTable(db, 'matters')
-    ? db.prepare('SELECT clue_frame_id FROM matters WHERE owner=? AND (matter_id=? OR legacy_id=?) AND clue_frame_id IS NOT NULL LIMIT 1')
-    : null
-
-  for (const item of items) {
-    // 1. Explicit owner drag-card-into-clue assignment always wins (`C7`).
-    const assigned = assignments.get(item.id)
-    if (assigned) {
-      const canonical = index.find(owner, assigned)
-      if (!exclusions.get(item.id)?.has(canonical)) {
-        byTask.set(item.id, canonical)
-        continue
-      }
-    }
-
-    // Legacy blanket detachment applies only if the item has no per-frame exclusion record.
-    if (detached.has(item.id) && !exclusions.has(item.id)) continue
-
-    // 2. Major #14 fix: Read authoritative `matters.clue_frame_id` directly for unified matters!
-    const mRow = matterFrame?.get(owner, item.id, item.id) as { clue_frame_id?: string | null } | undefined
-    if (mRow?.clue_frame_id) {
-      const canonical = index.find(owner, String(mRow.clue_frame_id))
-      if (!exclusions.get(item.id)?.has(canonical)) {
-        byTask.set(item.id, canonical)
-        continue
-      }
-    }
-
-    let row
-    if (item.systemOfRecord === 'chat') {
-      const root = byEvent.get(owner, item.id)
-      if (!root || !item.evidence.some(e => e.ref === root.event)) continue
-      const stream = String(root.stream), eventId = String(root.event)
-      row = episode.get(
-        owner,
-        chatEpisodeId(owner, { accountId: String(root.member), stream, eventId }),
-        artifactEpisodeId(owner, eventId),
-        eventId,
-        stream,
-      )
-    } else {
-      row = artifact.get(owner, item.entityKey)
-    }
-    if (row?.situation_id) {
-      const canonical = index.find(owner, String(row.situation_id))
-      // C7: Frame-scoped exclusion means "not in THIS clue", NOT "never group anywhere"!
-      if (exclusions.get(item.id)?.has(canonical)) continue
-      byTask.set(item.id, canonical)
-    }
-  }
-  return { byTask, exclusions }
+/** 每张卡片所在的线索，和本人把它拖出过哪几条。归属只读事项账本。 */
+function membership(db: DatabaseSync, owner: string) {
+  const byTask = new Map(db.prepare('SELECT matter_id,clue_frame_id FROM matters WHERE owner=? AND clue_frame_id IS NOT NULL')
+    .all(owner).map(row => [String(row.matter_id), String(row.clue_frame_id)]))
+  const excluded = new Set(db.prepare('SELECT DISTINCT item_id FROM clue_frame_exclusions WHERE owner=?')
+    .all(owner).map(row => String(row.item_id)))
+  return { byTask, excluded }
 }
 
 /** 先让账本验证来源。不得从未授权的线索摘要、未显示的相邻卡片或旧版本拼出标题。 */
@@ -165,91 +85,23 @@ export function projectCanvas(
   const links = new TaskLines(db, owner)
   const detached = links.detached()
   const items = [...visible].sort((a, b) => a.pendingSince.localeCompare(b.pendingSince) || a.id.localeCompare(b.id))
-  const { byTask: group, exclusions } = membership(db, owner, items, detached)
+  const { byTask: group, excluded } = membership(db, owner)
   const boxes = new Map<string, { id: string; title: string; cards: string[] }>()
   const drawing = new Map<string, DisplayLine>()
   const schedule = meetingFacts(db, owner, items, drawing)
   const states = new Map(items.map(item => [item.id, item.state]))
   const titlesById = new Map(items.map(item => [item.id, item.conclusion]))
 
-  const taskSaved = links.list()
-  // Major #13 fix: Merge authoritative `matter_relations` (including agent-origin wait/order/conflict)
-  // alongside `task_lines` so canvas readiness NEVER disagrees with `UnifiedMatterLedger`!
-  const savedByKey = new Map(taskSaved.map(r => [lineKey(r), r]))
-  if (hasTable(db, 'matter_relations')) {
-    const mRels = db.prepare(`
-      SELECT from_matter_id, to_matter_id, kind, origin, baseline_due_at_ms
-      FROM matter_relations
-      WHERE owner = ? AND origin <> 'removed'
-    `).all(owner) as Array<{
-      from_matter_id: string
-      to_matter_id: string
-      kind: 'wait' | 'order' | 'conflict'
-      origin: 'agent' | 'owner' | 'reply'
-      baseline_due_at_ms: number | null
-    }>
-    for (const r of mRels) {
-      const candidate = {
-        from: String(r.from_matter_id),
-        to: String(r.to_matter_id),
-        kind: r.kind,
-        origin: r.origin,
-        event: null as string | null,
-        scheduledAt: r.baseline_due_at_ms != null ? new Date(Number(r.baseline_due_at_ms)).toISOString() : null,
-      }
-      const k = lineKey(candidate)
-      if (!savedByKey.has(k)) savedByKey.set(k, candidate)
-    }
-  }
-  const saved = [...savedByKey.values()]
-  const activeConflictPeers = new Map<string, string[]>()
-  const extraWaitingPredecessors = new Map<string, string[]>()
-  const unverifiedUnifiedHolds = new Set<string>()
-  const hasMattersTable = hasTable(db, 'matters')
-  const isMatterClosedInDb = (matterId: string): boolean => {
-    if (!hasMattersTable) return false
-    const row = db.prepare(
-      'SELECT status FROM matters WHERE owner = ? AND (matter_id = ? OR legacy_id = ?) LIMIT 1',
-    ).get(owner, matterId, matterId) as { status?: string } | undefined
-    // Blocker #11 fix: Align with `taskPermit()` — `'ignored'` predecessors STILL hold until pruned!
-    return row?.status === 'resolved' || row?.status === 'cancelled'
-  }
-  for (const row of saved) {
-    if (row.origin === 'removed') continue
-    if (row.kind === 'wait') {
-      if (states.has(row.from)) {
-        if (states.get(row.from) !== 'done') {
-          extraWaitingPredecessors.set(row.to, [...(extraWaitingPredecessors.get(row.to) ?? []), row.from])
-        }
-      } else if (!isMatterClosedInDb(row.from)) {
-        // Major #15 (M7): Unified-only `matter_relations` wait on an invisible/unauthorized
-        // predecessor surfaces an anonymous hold (`unverifiedWait`) matching `taskPermit()`!
-        unverifiedUnifiedHolds.add(row.to)
-      }
-      continue
-    }
-    if (row.kind !== 'conflict') continue
-    const leftVisible = states.has(row.from)
-    const rightVisible = states.has(row.to)
-    if (leftVisible && rightVisible) {
-      if (states.get(row.from) === 'done' || states.get(row.to) === 'done') continue
-      activeConflictPeers.set(row.from, [...(activeConflictPeers.get(row.from) ?? []), row.to])
-      activeConflictPeers.set(row.to, [...(activeConflictPeers.get(row.to) ?? []), row.from])
-    } else if (leftVisible && !isMatterClosedInDb(row.to)) {
-      unverifiedUnifiedHolds.add(row.from)
-    } else if (rightVisible && !isMatterClosedInDb(row.from)) {
-      unverifiedUnifiedHolds.add(row.to)
-    }
-  }
+  const saved = links.list()
+  // 冲突的双方都看得见、又都没办结，才说得出是和哪一件冲突。
+  const conflicts = saved.filter(row => row.kind === 'conflict' && row.origin !== 'removed' &&
+    [row.from, row.to].every(id => states.has(id) && states.get(id) !== 'done'))
 
   const cards = items.map(item => {
     // 看不见的前件只报一个标记。等待线和冲突线都挡着后件，闸门按同一份前件判断。
-    const waitingFor = [...new Set([
-      ...links.requires(item.id).filter(id => states.has(id) && states.get(id) !== 'done'),
-      ...(extraWaitingPredecessors.get(item.id) ?? []),
-    ])]
-    const unverifiedWait = links.barriers(item.id).some(id => !states.has(id)) || unverifiedUnifiedHolds.has(item.id)
-    const conflictPeers = activeConflictPeers.get(item.id) ?? []
+    const waitingFor = links.requires(item.id).filter(id => states.has(id) && states.get(id) !== 'done')
+    const unverifiedWait = links.barriers(item.id).some(id => !states.has(id))
+    const conflictPeers = conflicts.flatMap(row => row.from === item.id ? [row.to] : row.to === item.id ? [row.from] : [])
     const readiness: 'waiting' | 'ready' | 'paused' | 'done' =
       item.state === 'done' ? 'done'
         : item.state === 'snoozed' ? 'paused'
@@ -278,9 +130,6 @@ export function projectCanvas(
       boxes.set(frame, entry)
     }
 
-    const frameExclusions = exclusions.get(item.id)
-    const isDetached = detached.has(item.id) || (frameExclusions !== undefined && frameExclusions.size > 0 && !frame)
-
     return {
       id: item.id,
       title: item.conclusion,
@@ -302,7 +151,7 @@ export function projectCanvas(
       ...(frame ? { frameId: frame } : {}),
       scheduleChanges: [] as ScheduleChange[],
       scheduledAt: schedule.get(item.id),
-      detached: isDetached,
+      detached: detached.has(item.id) || excluded.has(item.id) && !frame,
     }
   })
 
@@ -360,48 +209,18 @@ export async function taskCanvas(
   const gating = 'kind' in action ? action.kind !== 'order' : action.action === 'prune'
   const edited = store.transaction(() => {
     const db = store.rawDb
-    ensureUnifiedMattersReviewerSchema(db)
     const state = project()
     const links = new TaskLines(db, owner)
     const atMs = now.getTime()
 
     const mattersLedger = new UnifiedMatterLedger(db, { nowMs: () => atMs })
-    // Major #16 (M8): Refresh native matter `.project` (derived from `clue_frame_id`) in `items`
-    // after frame mutations so the returned canvas `version` matches an immediate fresh read!
-    const refreshMatterProjects = () => {
-      for (const item of items) {
-        const m = mattersLedger.getMatter(owner, item.id)
-        if (m && item.systemOfRecord !== 'chat') {
-          item.project = m.clueFrameId ?? 'default'
-        }
-      }
-    }
-
     if (action.action === 'assign_frame') {
       if (links.replay(action.requestId, action)) return state
       if (state.version !== action.baseVersion) throw new CanvasConflict(409, '画布已更新')
       if (!state.cards.some(c => c.id === action.card)) throw new CanvasConflict(404, '未找到卡片')
       const canonical = new ClueIndex(db).find(owner, action.frameId)
-      if (mattersLedger.getMatter(owner, action.card)) {
-        mattersLedger.assignClueFrame({
-          owner,
-          matterId: action.card,
-          clueFrameId: canonical,
-          actor: 'owner',
-          nowMs: atMs,
-        })
-      } else {
-        db.prepare('DELETE FROM clue_frame_exclusions WHERE owner=? AND item_id=? AND frame_id=?')
-          .run(owner, action.card, canonical)
-        db.prepare('DELETE FROM task_detachments WHERE owner=? AND item=?').run(owner, action.card)
-        db.prepare(`
-          INSERT INTO task_frame_assignments(owner, item_id, frame_id, assigned_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(owner, item_id) DO UPDATE SET frame_id = excluded.frame_id, assigned_at = excluded.assigned_at
-        `).run(owner, action.card, canonical, atMs)
-      }
+      mattersLedger.assignClueFrame({ owner, matterId: action.card, clueFrameId: canonical, actor: 'owner', nowMs: atMs })
       links.record(action.requestId, action, atMs)
-      refreshMatterProjects()
       return project()
     }
 
@@ -421,7 +240,6 @@ export async function taskCanvas(
         nowMs: atMs,
       })
       links.record(action.requestId, action, atMs)
-      refreshMatterProjects()
       return project()
     }
 
@@ -432,13 +250,11 @@ export async function taskCanvas(
       const currentDue = action.current ?? predCard?.scheduledAt ?? predCard?.dueAt
       if (!currentDue) throw new CanvasConflict(400, '前件暂无已设定的日期')
       acknowledgeScheduleChange(db, owner, action.from, action.to, currentDue, atMs)
-      mattersLedger.acknowledgeSchedule({ owner, fromMatterId: action.from, toMatterId: action.to, nowMs: atMs })
       links.record(action.requestId, action, atMs)
       return project()
     }
 
-    // C7: Detaching a card from a clue records "not in THIS clue" in ONE transactional path
-    // shared by canvas (`clue_frame_exclusions`) and `UnifiedMatterLedger` (`excluded_clue_frame_ids_json`).
+    // C7: dragging a card out of a clue means "not in THIS clue", not "never group it".
     if (action.action === 'detach') {
       const targetCard = state.cards.find(c => c.id === action.card)
       const frameId = ('frameId' in action && action.frameId) || targetCard?.frameId
@@ -447,30 +263,12 @@ export async function taskCanvas(
         if (state.version !== action.baseVersion) throw new CanvasConflict(409, '画布已更新')
         if (!targetCard) throw new CanvasConflict(404, '未找到卡片')
         const canonical = new ClueIndex(db).find(owner, frameId)
-        if (mattersLedger.getMatter(owner, action.card)) {
-          mattersLedger.detachFromClueFrame({
-            owner,
-            matterId: action.card,
-            clueFrameId: canonical,
-            nowMs: atMs,
-          })
-        } else {
-          db.prepare(`
-            INSERT OR IGNORE INTO clue_frame_exclusions(owner, item_id, frame_id, reason, created_at_ms)
-            VALUES (?, ?, ?, 'owner_detached', ?)
-          `).run(owner, action.card, canonical, atMs)
-          db.prepare('DELETE FROM task_frame_assignments WHERE owner=? AND item_id=? AND frame_id=?')
-            .run(owner, action.card, canonical)
-        }
+        mattersLedger.detachFromClueFrame({ owner, matterId: action.card, clueFrameId: canonical, nowMs: atMs })
         links.record(action.requestId, action, atMs)
-        refreshMatterProjects()
         return project()
       }
     }
 
-    // Major #13 fix: Check idempotent replay BEFORE mutating `matter_relations` so replaying an old
-    // `link` request NEVER resurrects a subsequently unlinked ledger relation!
-    if (links.replay(action.requestId, action)) return state
     const visibleIds = new Set(state.cards.map(c => c.id))
     const isReleased = (other: string): boolean => {
       if (view.ignored.some(item => item.id === other) || view.gone.includes(other)) return true
@@ -484,86 +282,11 @@ export async function taskCanvas(
     }
     const parent = 'from' in action && state.cards.find(c => c.id === action.from)
 
-    // Major #15 (M7): Prune eligible unified-only `matter_relations` holds alongside `task_lines`!
-    if (action.action === 'prune') {
-      if (state.version !== action.baseVersion) throw new CanvasConflict(409, '画布已更新')
-      if (!visibleIds.has(action.card)) throw new CanvasConflict(404, '未找到卡片')
-      const unifiedPrunable = hasTable(db, 'matter_relations')
-        ? (db.prepare(`
-            SELECT from_matter_id, to_matter_id, kind FROM matter_relations
-            WHERE owner = ? AND origin <> 'removed'
-              AND ((kind = 'wait' AND to_matter_id = ?) OR (kind = 'conflict' AND (from_matter_id = ? OR to_matter_id = ?)))
-          `).all(owner, action.card, action.card, action.card) as Array<{ from_matter_id: string; to_matter_id: string; kind: 'wait' | 'conflict' }>)
-            .filter(r => {
-              const other = String(r.from_matter_id) === action.card ? String(r.to_matter_id) : String(r.from_matter_id)
-              return !visibleIds.has(other) && isReleased(other)
-            })
-        : []
-      let prunedViaTaskLines = false
-      try {
-        links.edit(action as CanvasAction, state.version, visibleIds, atMs, { released: isReleased })
-        prunedViaTaskLines = true
-      } catch (err) {
-        if (unifiedPrunable.length === 0) throw err
-      }
-      const removedTaskLines = db.prepare(`
-        SELECT predecessor, successor, kind FROM task_lines
-        WHERE owner = ? AND origin = 'removed' AND (predecessor = ? OR successor = ?)
-          AND kind IN ('wait', 'conflict')
-      `).all(owner, action.card, action.card) as Array<{ predecessor: string; successor: string; kind: 'wait' | 'conflict' }>
-      for (const r of removedTaskLines) {
-        mattersLedger.removeRelation({
-          owner, fromMatterId: String(r.predecessor), toMatterId: String(r.successor),
-          kind: r.kind, actor: 'owner', nowMs: atMs, syncTaskLines: false,
-        })
-      }
-      for (const r of unifiedPrunable) {
-        mattersLedger.removeRelation({
-          owner, fromMatterId: String(r.from_matter_id), toMatterId: String(r.to_matter_id),
-          kind: r.kind, actor: 'owner', nowMs: atMs, syncTaskLines: false,
-        })
-      }
-      if (!prunedViaTaskLines) links.record(action.requestId, action, atMs)
-      if (gating) cancelBlocked(store, owner, atMs)
-      return project()
-    }
-
     links.edit(action as CanvasAction, state.version, visibleIds, atMs, {
       ...(parent ? { schedule: parent.scheduledAt ?? parent.dueAt } : {}),
       released: isReleased,
     })
-    // Major #8 & #13: Synchronize canvas link/unlink mutations (exact `action.kind` only!) onto `matter_relations`.
-    if (action.action === 'link') {
-      try {
-        mattersLedger.upsertRelation(
-          owner,
-          {
-            fromMatterId: action.from,
-            toMatterId: action.to,
-            kind: action.kind,
-            origin: 'owner',
-            enforcedOnOutbound: true,
-            updatedAtMs: atMs,
-          },
-          { syncTaskLines: false },
-        )
-      } catch (error) {
-        if (error instanceof MatterCycleError) {
-          throw new CanvasConflict(409, '连线会形成循环依赖')
-        }
-        throw error
-      }
-    } else if (action.action === 'unlink') {
-      mattersLedger.removeRelation({
-        owner,
-        fromMatterId: action.from,
-        toMatterId: action.to,
-        kind: action.kind,
-        actor: 'owner',
-        nowMs: atMs,
-        syncTaskLines: false,
-      })
-    }
+    if (action.action === 'detach' || action.action === 'restore') new ClueFrames(db).refresh(owner, [action.card])
     if (gating) cancelBlocked(store, owner, atMs)
     return project()
   })

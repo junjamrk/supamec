@@ -61,16 +61,6 @@ function collectVisibleLines(
       })
     }
   }
-  if (hasTable(ctx, 'matter_relations')) {
-    const relRows = ctx.store.rawDb.prepare(
-      "SELECT from_matter_id, to_matter_id, kind, origin FROM matter_relations WHERE owner=? AND origin != 'removed'",
-    ).all(ctx.owner) as Array<{ from_matter_id: string; to_matter_id: string; kind: string; origin: string }>
-    for (const r of relRows) {
-      combined.set(`${r.from_matter_id}\0${r.to_matter_id}\0${r.kind}`, {
-        from: r.from_matter_id, to: r.to_matter_id, kind: r.kind, origin: r.origin,
-      })
-    }
-  }
   return [...combined.values()]
 }
 

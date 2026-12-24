@@ -1,20 +1,7 @@
-import { createHash } from 'node:crypto'
 import type { PeopleIdentity } from '../../pack-ports.ts'
 import { episodeAnchors } from '../clues/linker.ts'
+import { chatEpisodeId, type ChatEvidence } from '../episode-ids.ts'
 import type { ChatPerceptionEvent, EpisodeRecord } from '../types.ts'
-
-export interface ChatEvidence {
-  kind?: 'chat'
-  accountId?: string
-  stream: string
-  eventId: string
-}
-
-/** Native event ids need both the account and room. No message text or inferred identity enters the key. */
-export function chatEpisodeId(owner: string, ref: ChatEvidence): string {
-  const digest = createHash('sha256').update(JSON.stringify([owner, ref.accountId, ref.stream, ref.eventId])).digest('hex')
-  return (ref.accountId || ref.stream.startsWith('ref:') ? 'ep_channel_' : 'ep_') + digest.slice(0, 32)
-}
 
 const IDLE_FLUSH_MS = 25 * 60_000
 

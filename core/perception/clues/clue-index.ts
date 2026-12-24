@@ -134,22 +134,11 @@ export class ClueIndex {
     }
 
     if (this.hasTable('matters')) {
-      const excludedMatters = this.db.prepare(`
-        SELECT matter_id, excluded_clue_frame_ids_json FROM matters
-        WHERE owner=? AND EXISTS(SELECT 1 FROM json_each(excluded_clue_frame_ids_json) WHERE value=?)
-      `).all(owner, drop) as Array<{ matter_id: string; excluded_clue_frame_ids_json: string }>
-      for (const m of excludedMatters) {
-        let list: string[] = []
-        try { list = JSON.parse(String(m.excluded_clue_frame_ids_json)) as string[] } catch { list = [] }
-        if (!list.includes(keep)) list.push(keep)
-        this.db.prepare('UPDATE matters SET excluded_clue_frame_ids_json=?, updated_at_ms=? WHERE owner=? AND matter_id=?')
-          .run(JSON.stringify([...new Set(list)]), atMs, owner, m.matter_id)
-      }
       // Move non-excluded matters from `drop` to `keep`.
       this.db.prepare(`
         UPDATE matters SET clue_frame_id=?, updated_at_ms=?
         WHERE owner=? AND clue_frame_id=?
-          AND NOT EXISTS(SELECT 1 FROM json_each(excluded_clue_frame_ids_json) WHERE value=?)
+          AND NOT EXISTS(SELECT 1 FROM clue_frame_exclusions x WHERE x.owner=matters.owner AND x.item_id=matters.matter_id AND x.frame_id=?)
       `).run(keep, atMs, owner, drop, keep)
       this.db.prepare('UPDATE matters SET clue_frame_id=NULL, updated_at_ms=? WHERE owner=? AND clue_frame_id=?')
         .run(atMs, owner, drop)

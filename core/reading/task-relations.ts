@@ -1,7 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChatLine } from '../derive/chat-intake-types.ts'
 import { TaskLines } from '../storage/task-lines.ts'
-import { MatterCycleError, UnifiedMatterLedger } from '../personal/matters.ts'
 import { verifyEvidenceQuotes, type Answer, type Question } from './decision.ts'
 import type { Candidates, WorkKey } from './work.ts'
 
@@ -43,46 +42,12 @@ export function saveRelation(
     const found = read.all(owner, source.scope, source.version, event)
     return found.length === 1 ? String(found[0]!.item) : undefined
   }
-  const hasMatters = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get())
-  const ledger = hasMatters ? new UnifiedMatterLedger(db, { nowMs: () => at }) : undefined
-
-  const persistInferredEdge = (
-    from: string,
-    to: string,
-    kind: 'wait' | 'order' | 'conflict',
-    origin: 'agent' | 'reply',
-    reasonQuote: string,
-  ) => {
-    if (ledger) {
-      try {
-        // Unified validation rejects direct & transitive wait/order/mixed cycles cleanly.
-        ledger.upsertRelation(
-          owner,
-          {
-            fromMatterId: from,
-            toMatterId: to,
-            kind,
-            origin,
-            reasonQuote: reasonQuote.trim().slice(0, 200),
-            enforcedOnOutbound: true,
-            updatedAtMs: at,
-          },
-          { syncTaskLines: false },
-        )
-      } catch (error) {
-        if (error instanceof MatterCycleError) return
-        throw error
-      }
-    }
-    links.infer({ from, to, kind }, origin, message.id, at)
-  }
-
   const item = unique(job, message.id)
   if (!item) return
   const original = message.replyTo ?? message.thread
   const parent = original && unique(job, original)
   if (parent && parent !== item) {
-    persistInferredEdge(parent, item, 'order', 'reply', message.text)
+    links.infer({ from: parent, to: item, kind: 'order' }, 'reply', message.id, at, message.text.trim().slice(0, 200))
   }
   if (answer?.type !== 'choice' || answer.choice === 'none') return
   // Major #18 (M10): Consequential semantic relation choices (`wait`/`blocks`/`after`/`before`/`conflict`)
@@ -104,5 +69,5 @@ export function saveRelation(
   const kind = verb === 'wait' || verb === 'blocks' ? 'wait' : verb === 'conflict' ? 'conflict' : 'order'
   const from = fromOther ? other : item
   const to = fromOther ? item : other
-  persistInferredEdge(from, to, kind, 'agent', verifiedReasonQuote)
+  links.infer({ from, to, kind }, 'agent', message.id, at, verifiedReasonQuote.trim().slice(0, 200))
 }
