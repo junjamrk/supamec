@@ -148,7 +148,9 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
     await client.connect(clientTransport)
     t.after(async () => { await client.close(); await mcp.close() })
 
-    const names = new Set((await client.listTools()).tools.map(tool => tool.name))
+    const carried = (await client.listTools()).tools.map(tool => tool.name)
+    const { tools: shelf } = JSON.parse(((await client.callTool({ name: 'find_tool', arguments: {} })).content as Array<{ text: string }>)[0]!.text) as { tools: string[] }
+    const names = new Set([...carried, ...shelf.map(line => line.split(': ')[0])])
     for (const req of ['create_draft', 'list_matters', 'list_clue_frames', 'search_events', 'query_kb', 'manage_memory', 'invoke_subagent', 'harness_spawn', 'send_message', 'define_agent']) {
       assert.ok(names.has(req), `Chief MCP must expose '${req}'`)
     }

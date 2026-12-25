@@ -1,3 +1,4 @@
+import { shelveChiefTools } from '../../harness/chief-spec.ts'
 import { chiefTurnLimits } from '../../harness/turn-limits.ts'
 import { carriedConversation, mainQuestion, mainRevision, mainThread } from '../main-conversation.ts'
 import { localTimestamp } from '../../clock.ts'
@@ -397,7 +398,7 @@ export class TurnContextStage {
     const turnToolSpecs = resolvedTools.turnToolSpecs.filter(t => allowed.has(t.name))
     const assembled = this.contextAssembler.assemble({
       question, nonce: durableStore.contextNonce(sessionId), assistantName: spec?.name,
-      toolNames: turnTools.map(t => t.name), skillIndexBlock, subagentsIndexBlock,
+      toolNames: shelveChiefTools(spec, turnTools).carried.map(t => t.name), skillIndexBlock, subagentsIndexBlock,
       fixedContextText: fixedEnvelope.fixedText,
       rawMemoryContext, memoryLines,
       maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts, intentClassification,

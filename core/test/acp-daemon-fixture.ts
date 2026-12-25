@@ -14,10 +14,10 @@ export type StubStep =
   | { op: 'say'; chunks: string[]; ms?: number } | { op: 'sleep'; ms: number }
   | { op: 'native'; kind: string; title?: string; input?: Record<string, unknown>; paths?: string[] }
   | { op: 'write'; path: string; text?: string }
-  | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string; ask?: boolean; as?: 'codex' }
+  | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string; ask?: boolean; as?: 'codex' | 'claude' }
 
 export interface StubLogEntry {
-  pid: number; method?: string; tools?: string[]; prompt?: string; on?: string; session?: string; mcp?: string[]; meta?: Record<string, any>; mode?: string
+  pid: number; method?: string; tools?: string[]; reach?: string[]; definitions?: { name: string; description: string; inputSchema: unknown; _meta?: Record<string, unknown> }[]; prompt?: string; on?: string; session?: string; mcp?: string[]; meta?: Record<string, any>; mode?: string
   call?: string; result?: Record<string, unknown>; isError?: boolean; asked?: string; answer?: string; write?: string; error?: string | null; failed?: string
 }
 

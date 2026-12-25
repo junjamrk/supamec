@@ -118,7 +118,7 @@ func chiefToolLabel(_ raw: String) -> String {
   let name = raw.components(separatedBy: "__").last ?? raw
   let key: String
   switch name {
-  case "ToolSearch": key = "tool_find"
+  case "ToolSearch", "find_tool": key = "tool_find"
   case "list_obligations", "get_entity_status", "list_matters", "list_clue_frames": key = "tool_tasks"
   case "search_events", "get_thread": key = "tool_messages"
   case "query_kb", "query_knowledge_base": key = "tool_brain"

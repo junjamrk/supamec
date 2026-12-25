@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   createChiefTools,
   createExtendedChiefTools,
@@ -9,6 +8,7 @@ import {
 import type { ChiefMcpToolSpec, ChiefToolCategory } from '../../contracts/plan-to-nine.ts'
 import { isSensitivityPermitted } from '../../harness/schema.ts'
 import type { SensitivityLevel, SkillLoaderPort } from '../../tools/registry.ts'
+import { modelSchema } from '../../tools/tool-shelf.ts'
 import { createChiefCanvasTools } from './chief-canvas.ts'
 import { proposeSourceDeclaration } from './chief-source-proposal.ts'
 
@@ -18,12 +18,7 @@ export function toMcpToolSchema(tool: McpShapeTool): {
   required?: string[]
   [key: string]: unknown
 } {
-  const raw = zodToJsonSchema(tool.inputSchema, { $refStrategy: 'none' }) as Record<string, unknown>
-  const { $schema: _ignored, ...rest } = raw
-  return {
-    type: 'object',
-    ...rest,
-  }
+  return { ...modelSchema(tool.inputSchema), type: 'object' }
 }
 
 export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {

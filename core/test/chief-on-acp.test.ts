@@ -8,7 +8,8 @@ import { bootAcpDaemon, OWNER, script } from './acp-daemon-fixture.ts'
 
 type Daemon = Awaited<ReturnType<typeof bootAcpDaemon>>
 
-const lastTools = (d: Daemon) => new Set(d.log().filter(e => e.tools).at(-1)?.tools)
+/** Everything the agent can call, carried or looked up. */
+const lastTools = (d: Daemon) => new Set(d.log().filter(e => e.reach).at(-1)?.reach)
 
 async function approve(d: Daemon, toolName: string, decision = 'approve_once') {
   for (let i = 0; i < 100; i++) {

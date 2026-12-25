@@ -1,7 +1,6 @@
 import { isScopedPage, type BrainFocus } from '../knowledge/scope.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
-import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { Capabilities } from '../capabilities.ts'
 import type { Clock } from '../clock.ts'
 import {
@@ -32,6 +31,7 @@ import type {
   ToolRegistry,
   ToolSandboxRequirement,
 } from '../tools/registry.ts'
+import { modelSchema } from '../tools/tool-shelf.ts'
 import { createClueChiefTools, createDeskChiefTools } from './tools/desk-tools.ts'
 import { wrapDeskToolsWithExplicitRuleProvenance } from './tools/desk-helpers.ts'
 import { createHarnessChiefTools } from './tools/harness-tools.ts'
@@ -368,11 +368,7 @@ export function registerChiefToolsInRegistry(
 }
 
 export function toModelToolSpecs(tools: readonly McpShapeTool[]): ToolDefinitionSpec[] {
-  return tools.map(tool => {
-    const raw = zodToJsonSchema(tool.inputSchema, { $refStrategy: 'none' }) as Record<string, unknown>
-    const { $schema: _ignored, ...parameters } = raw
-    return { name: tool.name, description: tool.description, parameters }
-  })
+  return tools.map(tool => ({ name: tool.name, description: tool.description, parameters: modelSchema(tool.inputSchema) }))
 }
 
 export interface ChiefToolTraceLike {

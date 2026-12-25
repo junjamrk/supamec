@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { DecoupledAgentAuthority } from '../contracts/plan-to-nine.ts'
 import type { ProvidersStoreSnapshot } from '../model/router.ts'
 import { normalizeWorkspacePermission } from '../runtime/types.ts'
+import { immutableSet } from '../sdk/collections.ts'
 import type { RegisteredTool } from '../tools/registry.ts'
 import type { AgentSpec } from './agent-spec.ts'
 import type { HarnessSession } from './schema.ts'
@@ -18,6 +19,23 @@ const FORMERLY_SEEDED_TOOLS: readonly string[] = Object.freeze([
   'harness_status', 'handoff_to_agent', 'wait', 'run_workflow', 'caps_list', 'define_agent', 'delete_agent_spec',
   'propose_app_manifest', 'propose_source_declaration',
 ])
+
+/**
+ * The tools the chief carries on every turn: to-dos and matters, reading and searching chats, drafting,
+ * remembering, looking things up, and sending an assistant. Every other tool it may use, and any tool added
+ * later, is reached with `find_tool` and `use_tool`. Each name here is paid for on every step of every turn.
+ */
+export const CHIEF_CARRIED_TOOLS: ReadonlySet<string> = immutableSet([
+  'list_obligations', 'list_matters', 'search_events', 'get_thread', 'create_draft', 'manage_memory', 'query_kb', 'invoke_subagent',
+])
+
+/** Splits the tools a session may use into the ones it carries and the ones it looks up. An owner's own list is carried whole. */
+export function shelveChiefTools<T extends { name: string }>(
+  spec: Pick<AgentSpec, 'owner' | 'specId' | 'tools'> | null | undefined, tools: readonly T[],
+): { carried: readonly T[]; shelf: readonly T[] } {
+  if (!spec || !usesDefaultChiefTools(spec)) return { carried: tools, shelf: [] }
+  return { carried: tools.filter(tool => CHIEF_CARRIED_TOOLS.has(tool.name)), shelf: tools.filter(tool => !CHIEF_CARRIED_TOOLS.has(tool.name)) }
+}
 
 /** True when the owner has not chosen the chief's tools, so it gets whatever Core offers at the time of the turn. */
 export function usesDefaultChiefTools(spec: Pick<AgentSpec, 'owner' | 'specId' | 'tools'>): boolean {

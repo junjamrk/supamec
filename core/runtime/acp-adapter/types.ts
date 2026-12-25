@@ -5,7 +5,7 @@ import type { UsageLedger } from '../../model/usage.ts'
 import type { AsyncEventQueue, RuntimeEvent, RuntimePermissionBridge, RuntimeSessionHandle } from '../adapter.ts'
 import type { SandboxBinaryResolver } from '../sandbox.ts'
 import type { AcpToolScope, AcpWorkspace } from './client-policy.ts'
-import type { SelectControl } from './protocol.ts'
+import type { SelectControl, ToolCalls } from './protocol.ts'
 
 export interface AcpUsageAttribution {
   readonly provider: string
@@ -69,7 +69,7 @@ export interface AcpTurn {
   readonly permissions: Set<Promise<unknown>>
   readonly toolScopes: Map<string, AcpToolScope>
   /** Calls to Core's own tools and the names of the others; later updates of a call may omit its name. */
-  readonly tools: Map<string, { name: string; core: boolean }>
+  readonly tools: ToolCalls
   readonly writeGrants: Map<string, string>
   /** Snapshot of model & pricing captured when the turn starts so mid-turn switchModel never mixes tariffs. */
   readonly activeModel: string

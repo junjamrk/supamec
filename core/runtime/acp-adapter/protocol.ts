@@ -1,4 +1,5 @@
 import { MCP_SERVER_NAME } from '../../mcp/server/env.ts'
+import { shelfCall, USE_TOOL } from '../../tools/tool-shelf.ts'
 import type {
   McpServer,
   PermissionOption,
@@ -7,6 +8,7 @@ import type {
   SessionConfigOption,
   SessionModeState,
   SessionUpdate,
+  ToolCall,
   ToolCallContent,
   ToolCallLocation,
   ToolCallUpdate,
@@ -49,6 +51,11 @@ const CORE_TOOL = new RegExp(`^mcp__${MCP_SERVER_NAME.replaceAll('-', '[-_]')}__
  * `mcp__<server>__<tool>`, Codex sends the server and tool as input. A command line is never taken for a tool name.
  */
 export function coreToolName(tool: ToolCallUpdate): string | undefined {
+  const name = mountedToolName(tool)
+  return name && (shelfCall(name, mountedToolInput(tool))?.name ?? name)
+}
+
+function mountedToolName(tool: ToolCallUpdate): string | undefined {
   const input = tool.rawInput
   if (tool._meta?.is_mcp_tool_call === true && input && typeof input === 'object' && 'server' in input && 'tool' in input) {
     return input.server === MCP_SERVER_NAME && typeof input.tool === 'string' ? input.tool : undefined
@@ -58,8 +65,44 @@ export function coreToolName(tool: ToolCallUpdate): string | undefined {
 }
 
 function toolInput(tool: ToolCallUpdate): unknown {
+  const input = mountedToolInput(tool)
+  const call = shelfCall(mountedToolName(tool) ?? '', input)
+  return call ? call.arguments : input
+}
+
+function mountedToolInput(tool: ToolCallUpdate): unknown {
   const input = tool.rawInput
   return tool._meta?.is_mcp_tool_call === true && input && typeof input === 'object' && 'arguments' in input ? input.arguments : input
+}
+
+/** The calls of one turn by id. `unnamed` is a call whose real tool the agent has not said yet. */
+export type ToolCalls = Map<string, { name: string; core: boolean; unnamed?: ToolCall }>
+
+/**
+ * Events for one tool update, under the name of the tool that really runs. Claude Code announces a call before its
+ * arguments, so a looked-up tool is announced once the arguments name it.
+ */
+export function toolCallEvents(
+  calls: ToolCalls, update: Extract<SessionUpdate, { sessionUpdate: 'tool_call' | 'tool_call_update' }>, base: EventBase, coreMounted: boolean,
+): RuntimeEvent[] {
+  const id = update.toolCallId
+  const prior = calls.get(id)
+  const unnamed = prior?.unnamed
+  const whole = unnamed ? { ...unnamed, rawInput: update.rawInput ?? unnamed.rawInput } : update
+  const core = coreMounted ? coreToolName(whole) : undefined
+  const name = core ?? (update.name || update.title)
+  const finished = update.status === 'completed' || update.status === 'failed'
+  const held = unnamed ? { ...unnamed, rawInput: whole.rawInput } : update.sessionUpdate === 'tool_call' ? update : undefined
+  if (core === USE_TOOL && held && !finished) {
+    calls.set(id, { name: core, core: true, unnamed: held })
+    return []
+  }
+  if (name && (core || !prior?.core)) calls.set(id, { name, core: Boolean(core) })
+  const toolName = calls.get(id)?.name
+  return [
+    ...(unnamed && held ? mapSessionUpdate({ ...held, sessionUpdate: 'tool_call' }, base, toolName) : []),
+    ...mapSessionUpdate(update, base, toolName),
+  ]
 }
 
 /** Maps one `session/update` to runtime events; updates with no host meaning map to none. */

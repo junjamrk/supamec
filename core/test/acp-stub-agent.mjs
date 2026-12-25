@@ -65,18 +65,25 @@ async function runStep(step, sessionId) {
   const client = await connect()
   try {
     if (step.op === 'tools') {
-      log({ tools: (await client.listTools()).tools.map(tool => tool.name).sort() })
+      const { tools } = await client.listTools()
+      const names = tools.map(tool => tool.name)
+      // What it can still call besides, looked up the way a real agent would.
+      const found = names.includes('find_tool') ? JSON.parse((await client.callTool({ name: 'find_tool', arguments: {} })).content[0].text).tools : []
+      log({ tools: names.sort(), definitions: tools, reach: [...names, ...found.map(line => line.split(': ')[0])].sort() })
       return ''
     }
     // Claude Code reports MCP tools under this title; Codex and Pi use other spellings.
     const title = step.title ?? `mcp__${servers[0].name}__${step.name}`
     const toolCallId = `call-${process.pid}-${++calls}`
     const codex = step.as === 'codex'
+    // Claude Code announces a call first and sends its arguments in the next update.
+    const late = step.as === 'claude'
     const tool = codex
       ? { toolCallId, title: `${servers[0].name}: ${step.name}`, kind: 'execute', status: 'pending',
           rawInput: { server: servers[0].name, tool: step.name, arguments: args }, _meta: { is_mcp_tool_call: true } }
       : { toolCallId, title, kind: 'other', status: 'pending', rawInput: args }
-    update({ sessionUpdate: 'tool_call', ...tool })
+    update({ sessionUpdate: 'tool_call', ...tool, ...(late ? { rawInput: {} } : {}) })
+    if (late) update({ sessionUpdate: 'tool_call_update', toolCallId, rawInput: args })
     if (step.ask) {
       // Codex names the call only in the update above.
       const { outcome } = await request('session/request_permission', { sessionId,

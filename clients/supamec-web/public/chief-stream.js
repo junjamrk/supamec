@@ -49,7 +49,7 @@ function ensureChiefPreviewBridgeInstalled() {
 }
 
 const toolKinds = {
-  ToolSearch: 'find', list_obligations: 'tasks', get_entity_status: 'tasks', list_matters: 'tasks', list_clue_frames: 'tasks',
+  ToolSearch: 'find', find_tool: 'find', list_obligations: 'tasks', get_entity_status: 'tasks', list_matters: 'tasks', list_clue_frames: 'tasks',
   search_events: 'messages', get_thread: 'messages', query_kb: 'brain', query_knowledge_base: 'brain',
   manage_memory: 'remember', write_knowledge_page: 'remember', create_draft: 'draft',
   invoke_subagent: 'assistant', harness_spawn: 'assistant', send_message: 'assistant', handoff_to_agent: 'assistant',

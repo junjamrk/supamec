@@ -1,6 +1,8 @@
 import { resolveToolReplayPolicy, type HarnessLoopTool } from '../harness/agent-loop.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
+import { shelveChiefTools } from '../harness/chief-spec.ts'
+import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, ToolCallItem } from '../ports.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
+import { FIND_TOOL, findTools, shelfCall, shelfTools, toolDefinition, USE_TOOL } from '../tools/tool-shelf.ts'
 import type {
   ChiefAskInput,
   ChiefMeterSnapshot,
@@ -129,6 +131,19 @@ export async function runConcurrentSubtasksWithSlowTailAbort(
   }
 }
 
+/** A looked-up tool is an ordinary call of that tool for the loop, its checks and its record. */
+function directCall(call: ToolCallItem): ToolCallItem {
+  if (call.name !== USE_TOOL) return call
+  let args: unknown
+  try { args = JSON.parse(call.argumentsJson) } catch { return call }
+  const looked = shelfCall(call.name, args)
+  return looked ? { ...call, name: looked.name, argumentsJson: JSON.stringify(looked.arguments) } : call
+}
+
+function directCalls(response: ChatTurnResponse): ChatTurnResponse {
+  return { ...response, toolCalls: response.toolCalls.map(directCall) }
+}
+
 export function createChiefLoopModelPort(
   model: ChatModelPort,
   effectiveModel: string,
@@ -136,13 +151,15 @@ export function createChiefLoopModelPort(
 ): ChatModelPort {
   return {
     model: effectiveModel,
-    turn: req => model.turn(req),
+    turn: async req => directCalls(await model.turn(req)),
     ...(typeof model.streamTurn === 'function'
       ? {
           streamTurn: async function *(this: void, req: ChatTurnRequest) {
             for await (const chunk of model.streamTurn!(req)) {
               if (onChunk && chunk.type === 'reasoning_delta') await onChunk(chunk)
-              yield chunk
+              if (chunk.type === 'tool_call') yield { ...chunk, call: directCall(chunk.call) }
+              else if (chunk.type === 'done' && chunk.response) yield { ...chunk, response: directCalls(chunk.response) }
+              else yield chunk
             }
           },
         }
@@ -162,12 +179,18 @@ export function buildChiefLoopTools(params: {
   const { turn, now, hasCanonicalQueryKb, getActiveTurn, recentToolFailures, failedCallsAndFixes, onToolObserved } = params
   const hasCanonicalDelegation = turn.turnTools.some(t => t.name === 'invoke_subagent')
   const specByName = new Map(turn.turnToolSpecs.map(s => [s.name, s]))
-  return turn.turnTools.map((tool, idx) => ({
+  const { carried, shelf } = shelveChiefTools(turn.dispatch.spec, turn.turnTools)
+  const lookup: HarnessLoopTool[] = shelfTools(shelf).map(tool => ({
+    ...tool, replay: 'safe',
+    // A call that names a tool has become a call of that tool before the loop sees it.
+    execute: args => Promise.resolve(tool.name === FIND_TOOL ? findTools(shelf, args) : { ok: false, error: 'Give the name of the tool to run' }),
+  }))
+  return [...turn.turnTools.map((tool, idx): HarnessLoopTool => ({
     name: tool.name,
     description: tool.description,
     parameters: specByName.get(tool.name)?.parameters ?? turn.turnToolSpecs[idx]?.parameters ?? { type: 'object', properties: {} },
     replay: resolveToolReplayPolicy(tool),
-    ...((tool.name === 'query_knowledge_base' && hasCanonicalQueryKb) || (tool.name === 'harness_spawn' && hasCanonicalDelegation) ? { hiddenFromModel: true } : {}),
+    ...(!carried.includes(tool) || (tool.name === 'query_knowledge_base' && hasCanonicalQueryKb) || (tool.name === 'harness_spawn' && hasCanonicalDelegation) ? { hiddenFromModel: true } : {}),
     execute: async (toolArgs, toolCtx) => {
       const t0 = now()
       const activeTurn = getActiveTurn()
@@ -179,7 +202,8 @@ export function buildChiefLoopTools(params: {
           turn: activeTurn, name: tool.name, args: toolArgs ?? {}, ok: false,
           elapsedMs: Math.max(0, now() - t0), summary: 'invalid args',
         })
-        return { ok: false, error: 'Invalid tool arguments', issues: validated.error.issues.slice(0, 5) }
+        return { ok: false, error: 'Invalid tool arguments', issues: validated.error.issues.slice(0, 5),
+          ...(shelf.includes(tool) ? { definition: toolDefinition(tool) } : {}) }
       }
       try {
         const result = await tool.execute(validated.data, { ...turn.resolvedCtx, ...(toolCtx.signal && { signal: toolCtx.signal }) })
@@ -236,5 +260,5 @@ export function buildChiefLoopTools(params: {
         return { ok: false, error: errMsg }
       }
     },
-  }))
+  })), ...lookup]
 }

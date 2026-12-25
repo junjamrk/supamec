@@ -14,7 +14,7 @@ import { claudeChiefSession } from './acp-adapter/claude-chief.ts'
 import { acpLineDecoder } from './acp-adapter/line-transport.ts'
 import {
   CANCELLED_PERMISSION, chooseSessionMode, coreToolName, mapSessionUpdate, matchModelValue, modeControl,
-  modelControl, readTextWithinRoot, selectPermissionOutcome, toAcpMcpServers, writeTextWithinRoot,
+  modelControl, readTextWithinRoot, selectPermissionOutcome, toAcpMcpServers, toolCallEvents, writeTextWithinRoot,
 } from './acp-adapter/protocol.ts'
 import { promptResult, promptUsage } from './acp-adapter/prompt-receipt.ts'
 import {
@@ -480,14 +480,9 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' && state.turn) state.turn.text += update.content.text
         if (update.sessionUpdate === 'usage_update') state.handle.usedTokens = update.used
         if (update.sessionUpdate === 'config_option_update') state.model = modelControl(update.configOptions, this.modelPrefix)
-        let toolName: string | undefined
-        if (turn && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
-          const core = state.coreMounted ? coreToolName(update) : undefined
-          const name = core ?? (update.name || update.title)
-          if (name && (core || !turn.tools.get(update.toolCallId)?.core)) turn.tools.set(update.toolCallId, { name, core: Boolean(core) })
-          toolName = turn.tools.get(update.toolCallId)?.name
-        }
-        for (const event of mapSessionUpdate(update, this.base(state), toolName)) state.queue.push(event)
+        const events = turn && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+          ? toolCallEvents(turn.tools, update, this.base(state), state.coreMounted) : mapSessionUpdate(update, this.base(state))
+        for (const event of events) state.queue.push(event)
       })
     if (!readOnly) {
       app.onRequest('fs/write_text_file', async ({ params, signal, requestId }) => {

@@ -40,7 +40,7 @@ test('an alert the app declared reaches the chief, who uses the app by name and 
     return (await core.get('/api/sessions/' + encodeURIComponent(id))).body.messages.map((m: { text: string }) => m.text)
   }
 
-  const script = JSON.stringify({ rounds: [[{ op: 'call', name: 'app_desk__close_position', args: { symbol: 'NVDA', amount: 120 } }]] })
+  const script = JSON.stringify({ rounds: [[{ op: 'call', name: 'use_tool', args: { name: 'app_desk__close_position', arguments: { symbol: 'NVDA', amount: 120 } } }]] })
   await tick('price_moved', 'Only stored')
   await tick('stop_loss_crossed', `NVDA fell below 100 @@${script}@@`)
   const answer = await until(async () => (await said()).find(text => text.includes('report')), 'the chief to report', 60_000)

@@ -3,6 +3,7 @@ import { HarnessAgentLoop } from '../../harness/agent-loop.ts'
 import { sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { ChatTurnUsage } from '../../ports.ts'
 import { grantedSkills } from '../../harness/skill-access.ts'
+import { FIND_TOOL } from '../../tools/tool-shelf.ts'
 import type { SkillLoader } from '../../skills/loader.ts'
 import { executeChiefAcpTurn } from '../acp-turn.ts'
 import {
@@ -262,6 +263,8 @@ export class LoopExecutionStage {
         }
       },
       beforeToolCall: async (toolName, args) => {
+        // It only describes tools this session already has.
+        if (toolName === FIND_TOOL) return undefined
         const spec = turn.dispatch.spec
         if (spec) {
           const session = turn.durableStore.getSession(turn.sessionId)

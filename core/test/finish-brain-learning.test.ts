@@ -323,8 +323,9 @@ describe('an agent Chief', () => {
     }
     const { session } = await call('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'chief', version: '1' } })
     const tools = (await call('tools/list', {}, session)).text
-    assert.match(tools, /"name":"read_skill"/u)
-    assert.doesNotMatch(tools, /"name":"run_skill_script"/u)
+    // Both would be looked up, so they would be among the names `find_tool` gives.
+    assert.match(tools, /Names: [^"]*\bread_skill\b/u)
+    assert.doesNotMatch(tools, /run_skill_script/u)
     assert.match((await call('tools/call', { name: 'read_skill', arguments: { name: 'multi-source-research' } }, session)).text, /multi-source-research/u)
     agent.finish(turn.sessionId, 'Here are three options.')
     await asked

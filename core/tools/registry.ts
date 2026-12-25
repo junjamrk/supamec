@@ -1,6 +1,6 @@
 import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
-import { zodToJsonSchema } from 'zod-to-json-schema'
+import { modelSchema } from './tool-shelf.ts'
 import type { Capabilities } from '../capabilities.ts'
 import type { ChiefToolContext, McpShapeTool } from '../chief/tools.ts'
 import type { Clock } from '../clock.ts'
@@ -354,15 +354,6 @@ function isToolPermittedByLists(
   return true
 }
 
-function toJsonSchemaParams(schema: z.ZodType<unknown, z.ZodTypeDef, unknown>): Record<string, unknown> {
-  const raw = zodToJsonSchema(schema, { $refStrategy: 'none' }) as Record<string, unknown>
-  const { $schema: _ignored, ...rest } = raw
-  return {
-    type: 'object',
-    ...rest,
-  }
-}
-
 export class ToolRegistry {
   protected readonly tools = new Map<string, RegisteredTool>()
   protected readonly registeredOriginals = new Set<string>()
@@ -481,7 +472,7 @@ export class ToolRegistry {
     return this.list(filter).map(tool => ({
       name: tool.name,
       description: tool.description,
-      parameters: toJsonSchemaParams(tool.inputSchema),
+      parameters: modelSchema(tool.inputSchema),
     }))
   }
 

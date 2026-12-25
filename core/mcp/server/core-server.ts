@@ -22,6 +22,7 @@ import {
 import { SystemClock, type Clock } from '../../clock.ts'
 import type { Ref } from '../../domain.ts'
 import type { HarnessEngine } from '../../harness/engine.ts'
+import { shelveChiefTools } from '../../harness/chief-spec.ts'
 import { delegationActor, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
@@ -38,6 +39,7 @@ import type {
   SkillLoaderPort,
   UnifiedToolPlane,
 } from '../../tools/registry.ts'
+import { FIND_TOOL, findTools, shelfCall, shelfTools, toolDefinition } from '../../tools/tool-shelf.ts'
 import { MCP_SERVER_NAME, MCP_SERVER_VERSION } from './env.ts'
 import {
   createCoreExtendedMcpTools,
@@ -268,11 +270,21 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     return tools.filter(tool => allowed.has(tool.name))
   }
 
+  /** What the chief carries and what it looks up. Every other session carries all it may use. */
+  function shelved() {
+    const tools = activeTools()
+    const session = binding && harness?.store.getSession(binding.sessionId)
+    return shelveChiefTools(session?.kind === 'chief' ? harness?.store.executionSpec(session) : null, tools)
+  }
+
   server.setRequestHandler(ListToolsRequestSchema, async () => {
     const finish = finishTool()
+    const { carried, shelf } = shelved()
+    // Claude Code keeps the tools of a server back until it searches for them. These few are wanted at once.
+    const atOnce = shelf.length ? { _meta: { 'anthropic/alwaysLoad': true } } : {}
     return {
       tools: [
-        ...activeTools().map(tool => ({
+        ...carried.map(tool => ({
           name: tool.name,
           description: tool.description,
           inputSchema: toMcpToolSchema(tool),
@@ -280,6 +292,13 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
             readOnlyHint: tool.readOnly,
             destructiveHint: !tool.readOnly,
           },
+          ...atOnce,
+        })),
+        ...shelfTools(shelf).map(tool => ({
+          name: tool.name, description: tool.description,
+          inputSchema: { ...tool.parameters, type: 'object' as const },
+          annotations: { readOnlyHint: tool.name === FIND_TOOL, destructiveHint: tool.name !== FIND_TOOL },
+          ...atOnce,
         })),
         ...(finish ? [{
           name: finish.name, description: finish.description,
@@ -296,14 +315,21 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       const result = await finish.execute(request.params.arguments ?? {}, { toolCallId: String(extra.requestId), signal: extra.signal })
       return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: (result as { ok?: boolean })?.ok === false }
     }
-    const tool = activeTools(request.params.name)[0]
-    if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
+    if (request.params.name === FIND_TOOL) {
+      const { shelf } = shelved()
+      if (shelf.length) return { content: [{ type: 'text', text: JSON.stringify(findTools(shelf, request.params.arguments)) }] }
+    }
+    // From here on a looked-up tool is an ordinary call of that tool, with every check below.
+    const looked = shelfCall(request.params.name, request.params.arguments)
+    const { name, arguments: given } = looked ?? request.params
+    const tool = activeTools(name)[0]
+    if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`)
     const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
     if (toolCeiling && !isSensitivityPermitted(toolCeiling, maxSensCeiling)) {
       throw new McpError(ErrorCode.InvalidParams, `Tool sensitivity exceeds ceiling: ${tool.name}`)
     }
 
-    const rawArgs: unknown = request.params.arguments ?? {}
+    const rawArgs: unknown = given ?? {}
     const parsed = tool.inputSchema.safeParse(rawArgs)
     if (!parsed.success) {
       const detail = parsed.error.issues
@@ -312,7 +338,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
         .join('; ')
       throw new McpError(
         ErrorCode.InvalidParams,
-        `Invalid arguments for tool ${tool.name}: ${detail}`,
+        `Invalid arguments for tool ${tool.name}: ${detail}${looked ? `. Definition: ${JSON.stringify(toolDefinition(tool))}` : ''}`,
       )
     }
 
