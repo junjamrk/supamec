@@ -16,7 +16,6 @@ import {
   diffWorktree,
   fileEdit,
   fileRead,
-  gcOrphanWorktrees,
   GitHubForgeProvider,
   gitDiff,
   gitLog,
@@ -257,19 +256,6 @@ describe('ScenarioPack Registry + Feishu / ByteDance / Coding / Research Packs',
     const repoMapTool = customCodingPack.tools.find(tool => tool.name === 'repo_map')!
     const toolMapOut = await repoMapTool.execute({}, {} as never) as { files: unknown[] }
     assert.ok(toolMapOut.files.length >= 2)
-
-    // 4. GC orphan worktrees + stale branches while keeping wt1 intact
-    const gcRes = gcOrphanWorktrees({
-      repoDir,
-      worktreesRoot,
-      activeWorktreePaths: [wt1.worktreePath],
-      branchPrefix: 'coding/',
-    })
-    assert.equal(gcRes.pruned, true)
-    assert.ok(gcRes.removedWorktrees.some(p => p.endsWith('/orphan')))
-    assert.ok(gcRes.removedBranches.includes(wtOrphan.branchName))
-    assert.equal(existsSync(wtOrphan.worktreePath), false)
-    assert.equal(existsSync(wt1.worktreePath), true)
 
     // 5. GitHubForgeProvider: R3 gate + HEAD drift rejection
     const store = new Store(join(dir, 'forge.sqlite'))

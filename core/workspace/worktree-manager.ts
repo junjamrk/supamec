@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync, statSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { runIsolatedGit } from './isolated-git.ts'
 import { migrateWorktreesRoot, migratedWorktreePath, prepareWorkspaceRoot } from './worktree-migration.ts'
@@ -56,20 +56,6 @@ export interface CommitWorktreeResult {
   branch: string
   message: string
   changedFiles: string[]
-}
-
-export interface GcOrphanWorktreesInput {
-  repoDir?: string
-  worktreesRoot?: string
-  activeWorktreePaths?: readonly string[]
-  branchPrefix?: string
-  deleteOrphanBranches?: boolean
-}
-
-export interface GcOrphanWorktreesResult {
-  removedWorktrees: string[]
-  removedBranches: string[]
-  pruned: boolean
 }
 
 function tryGitTrimmed(cwd: string, args: readonly string[]): string | null {
@@ -348,135 +334,6 @@ export function commitWorktree(input: CommitWorktreeInput): CommitWorktreeResult
   }
 }
 
-interface ParsedWorktreeListEntry {
-  path: string
-  branch?: string
-}
-
-function listGitWorktrees(repoDir: string): ParsedWorktreeListEntry[] {
-  const raw = runIsolatedGit(repoDir, ['worktree', 'list', '--porcelain'])
-  const entries: ParsedWorktreeListEntry[] = []
-  let current: ParsedWorktreeListEntry | null = null
-  for (const line of raw.split(/\r?\n/u)) {
-    if (!line.trim()) {
-      if (current) entries.push(current)
-      current = null
-      continue
-    }
-    if (line.startsWith('worktree ')) {
-      current = { path: resolve(line.slice('worktree '.length).trim()) }
-    } else if (current && line.startsWith('branch refs/heads/')) {
-      current.branch = line.slice('branch refs/heads/'.length).trim()
-    }
-  }
-  if (current) entries.push(current)
-  return entries
-}
-
-function canonicalPath(inputPath: string): string {
-  const abs = resolve(migratedWorktreePath(inputPath))
-  if (existsSync(abs)) {
-    try {
-      return realpathSync(abs)
-    } catch {
-      return abs
-    }
-  }
-  const parent = dirname(abs)
-  if (parent !== abs && existsSync(parent)) {
-    try {
-      return join(realpathSync(parent), abs.slice(parent.length + 1))
-    } catch {
-      return abs
-    }
-  }
-  return abs
-}
-
-export function gcOrphanWorktrees(input: GcOrphanWorktreesInput): GcOrphanWorktreesResult {
-  const rawRepoDir = input.repoDir
-  if (!rawRepoDir) {
-    throw new Error('gcOrphanWorktrees failed-closed: repoDir is required when no activeWorkspaceRoot is set')
-  }
-  const repoDir = canonicalPath(rawRepoDir)
-  const mainRoot = canonicalPath(runIsolatedGit(repoDir, ['rev-parse', '--show-toplevel']).trim())
-  const activeSet = new Set<string>([
-    mainRoot,
-    repoDir,
-    ...(input.activeWorktreePaths ?? []).map(p => canonicalPath(p)),
-  ])
-  const worktreesRoot = input.worktreesRoot ? canonicalPath(input.worktreesRoot) : null
-  const removedWorktrees: string[] = []
-  const removedBranches: string[] = []
-  const checkedOutBranches = new Set<string>()
-
-  const registered = listGitWorktrees(repoDir)
-  for (const entry of registered) {
-    const entryPath = canonicalPath(entry.path)
-    const isUnderRoot = worktreesRoot ? entryPath.startsWith(`${worktreesRoot}/`) : true
-    const isProtectedMain = entryPath === mainRoot || entryPath === repoDir
-    if (isProtectedMain || activeSet.has(entryPath) || !isUnderRoot) {
-      if (entry.branch) checkedOutBranches.add(entry.branch)
-      continue
-    }
-    try {
-      runIsolatedGit(repoDir, ['worktree', 'remove', '--force', entryPath])
-    } catch {
-      if (existsSync(entryPath)) {
-        rmSync(entryPath, { recursive: true, force: true })
-      }
-    }
-    removedWorktrees.push(entryPath)
-  }
-
-  if (worktreesRoot && existsSync(worktreesRoot)) {
-    const walkDirs = (dir: string, depth: number) => {
-      if (depth > 2) return
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue
-        const full = canonicalPath(join(dir, entry.name))
-        if (activeSet.has(full)) continue
-        if ([...activeSet].some(a => a.startsWith(`${full}/`))) {
-          walkDirs(full, depth + 1)
-          continue
-        }
-        if (depth >= 1 || existsSync(join(full, '.git'))) {
-          rmSync(full, { recursive: true, force: true })
-          if (!removedWorktrees.includes(full)) removedWorktrees.push(full)
-        }
-      }
-    }
-    walkDirs(worktreesRoot, 0)
-  }
-
-  runIsolatedGit(repoDir, ['worktree', 'prune'])
-
-  if (input.deleteOrphanBranches !== false) {
-    const prefix = input.branchPrefix ?? 'coding/'
-    const currentRegistered = listGitWorktrees(repoDir)
-    for (const entry of currentRegistered) {
-      if (entry.branch) checkedOutBranches.add(entry.branch)
-    }
-    const rawBranches = runIsolatedGit(repoDir, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'])
-    for (const branch of rawBranches.split(/\r?\n/u).map(b => b.trim()).filter(Boolean)) {
-      if (!branch.startsWith(prefix)) continue
-      if (checkedOutBranches.has(branch)) continue
-      try {
-        runIsolatedGit(repoDir, ['branch', '-D', branch])
-        removedBranches.push(branch)
-      } catch {
-        // ignore protected/current branch
-      }
-    }
-  }
-
-  return {
-    removedWorktrees,
-    removedBranches,
-    pruned: true,
-  }
-}
-
 export class WorktreeManager {
   private instanceWorkspaceRoot: string | null
 
@@ -510,13 +367,5 @@ export class WorktreeManager {
 
   commit(input: CommitWorktreeInput): CommitWorktreeResult {
     return commitWorktree(input)
-  }
-
-  gcOrphans(input: GcOrphanWorktreesInput = {}): GcOrphanWorktreesResult {
-    const repoDir = input.repoDir ?? this.getActiveWorkspaceRoot()
-    if (!repoDir) {
-      throw new Error('WorktreeManager.gcOrphans failed-closed: activeWorkspaceRoot or repoDir is required')
-    }
-    return gcOrphanWorktrees({ ...input, repoDir })
   }
 }
