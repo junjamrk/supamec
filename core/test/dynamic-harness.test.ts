@@ -391,7 +391,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         sandboxTier: 'srt',
         cwd: '/tmp',
       })).sessions[0]!
-      engine.attachRuntimeHandle(opencodeSession.sessionId, {
+      ;(engine as unknown as { core: import('../harness/types.ts').HarnessCoreState }).core.runtimeHandles.set(opencodeSession.sessionId, {
         sessionId: opencodeSession.sessionId,
         runId: run.runId,
         runtimeId: 'local:opencode',
@@ -479,7 +479,6 @@ describe('Dynamic Harness Engine (B3)', () => {
       assert.equal(hStore.listDiffNotes('s1', { status: 'pending' }).length, 1)
       assert.equal(hStore.markDiffNotesSent([note.noteId], 200), 1)
       assert.equal(hStore.getDiffNote(note.noteId)!.status, 'sent')
-      assert.equal(hStore.resolveDiffNote(note.noteId)!.status, 'resolved')
 
       // Migration with disableForeignKeys must fail and rollback if PRAGMA foreign_key_check finds violations
       assert.throws(() => {
@@ -839,7 +838,7 @@ describe('Dynamic Harness Engine (B3)', () => {
         sandboxTier: 'seatbelt_ro',
       })).sessions[0]!
 
-      const seqBeforeWait = store.harness.getLatestEventSeq(run.runId)
+      const seqBeforeWait = store.harness.listEvents(run.runId, { limit: 500 }).at(-1)?.seq ?? 0
       const extWaitPromise = engine.wait({
         runId: run.runId,
         forSessionId: extWaiter.sessionId,

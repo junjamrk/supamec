@@ -119,7 +119,6 @@ it('does not adopt a manual spec or custom runtime and keeps program specs out o
   assert.equal(sync.syncFileToDb(path).action, 'skipped')
   assert.equal(sync.syncDbToFile(spec.specId).action, 'unchanged')
   assert.equal(readFileSync(path, 'utf8'), text)
-  assert.throws(() => sync.importSpecMarkdown(text))
   unlinkSync(path)
   assert.equal(sync.syncFileToDb(path).action, 'unchanged')
   assert.deepEqual(find(), spec)

@@ -30,7 +30,7 @@ import {
   type HarnessSession,
   type WorkspaceMode,
 } from '../schema.ts'
-import { type HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store.ts'
 import {
   defaultWorktreePreparer,
   HarnessPolicyError,
@@ -320,7 +320,6 @@ export function createHarnessCoreState(
     workBrainDir: options.workBrainDir,
     defaultLoopTools: options.defaultLoopTools,
     outboundGate: options.outboundGate,
-    outboundExecutor: options.outboundExecutor,
     freezeRunOutboundIntents: options.freezeRunOutboundIntents,
     cancelRunHelpers: options.cancelRunHelpers,
     resolveCwd: ({ owner, cwd, defaultCwd, parentCwd }) => {

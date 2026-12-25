@@ -92,13 +92,6 @@ export class AgentSpecSyncService {
     })
   }
 
-  setRoutineScheduler(scheduler: AgentSpecRoutineSchedulerLike): void {
-    this.routineScheduler = scheduler
-    for (const spec of this.store.listAgentSpecs(undefined, { includeDeleted: false })) {
-      this.syncSpecTriggers(spec)
-    }
-  }
-
   /** Emits compact `<available_subagents>` XML catalog of enabled AgentSpecs. */
   formatAvailableSubagentsPrompt(owner?: string): string {
     const specs = this.store
@@ -152,40 +145,6 @@ export class AgentSpecSyncService {
       return join(this.workspaceAgentsDir, `${specId}.md`)
     }
     return join(this.agentsDir, `${specId}.md`)
-  }
-
-  exportSpecMarkdown(specId: string): string | null {
-    const spec = this.store.getAgentSpec(specId, { includeDeleted: false })
-    return spec ? serializeSpecMarkdown(spec) : null
-  }
-
-  importSpecMarkdown(
-    markdown: string,
-    opts: { fallbackSpecId?: string; writeToFile?: boolean; targetLayer?: 'global' | 'workspace' } = {},
-  ): AgentSpecSyncItemResult {
-    const parsed = parseSpecMarkdown(markdown, {
-      fallbackSpecId: opts.fallbackSpecId,
-      defaultOwner: this.defaultOwner,
-      mtimeMs: this.nowMs(),
-    })
-    if (isChiefSpec(parsed)) {
-      throw new AgentSpecValidationError(parsed.specId, 'Import Chief through owner settings')
-    }
-    if (this.store.isProgramAssistant(parsed.owner, parsed.specId)) {
-      throw new AgentSpecValidationError(parsed.specId, 'Edit program assistants through owner settings')
-    }
-    const layer = opts.targetLayer ?? 'global'
-    const filePath = this.specFilePath(parsed.specId, layer)
-    const saved = this.upsertParsedFileToDb(parsed, opts.writeToFile ? filePath : null)
-    if (opts.writeToFile) {
-      this.writeSpecFile(saved, filePath)
-    }
-    return {
-      specId: saved.specId,
-      action: 'file_to_db',
-      conflict: false,
-      spec: saved,
-    }
   }
 
   private upsertParsedFileToDb(
@@ -645,19 +604,6 @@ export class AgentSpecSyncService {
     }
 
     return { synced, conflicts, errors }
-  }
-
-  listConflictFiles(): string[] {
-    const out: string[] = []
-    for (const dir of [this.workspaceAgentsDir, this.agentsDir]) {
-      if (!dir || !existsSync(dir)) continue
-      for (const e of readdirSync(dir, { withFileTypes: true })) {
-        if (e.isFile() && isAgentSpecConflictFilename(e.name)) {
-          out.push(join(dir, e.name))
-        }
-      }
-    }
-    return out.sort()
   }
 
   setWorkspaceDir(workspaceDir: string | null): AgentSpecSyncReport {

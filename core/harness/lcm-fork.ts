@@ -1,21 +1,13 @@
 import type { ChatTurnMessage } from '../ports.ts'
 import {
   durableToChatTurnMessages,
-  extractSafetyMetadata,
   formatPreservedSafetyMetadataBlock,
-  mergeSafetyMetadata,
   type ExtractedSafetyMetadata,
 } from './lcm/safety-metadata.ts'
-import { isExternalCliRuntime, type DurableTranscriptMessage, type HarnessSession } from './schema.ts'
+import type { DurableTranscriptMessage, HarnessSession } from './schema.ts'
 import type { HarnessStore, SummaryNodeRecord } from './store.ts'
 import {
-  HarnessPolicyError,
-  type ForkBranchSpec,
-  type ForkSessionInput,
-  type ForkSessionResult,
   type HarnessCoreState,
-  type SpawnInput,
-  type SpawnResult,
 } from './types.ts'
 
 export interface LcmForkPrefixSegment {
@@ -206,42 +198,6 @@ export function assembleInheritedLcmPrefix(
   }
 }
 
-export function extractInheritedForkSafetyMetadata(
-  store: HarnessStore,
-  sessionId: string,
-): ExtractedSafetyMetadata {
-  const anchor = resolveLcmForkAnchor(store, sessionId)
-  if (!anchor || anchor.segments.length === 0) {
-    return mergeSafetyMetadata()
-  }
-  const items: Partial<ExtractedSafetyMetadata>[] = []
-  for (const seg of anchor.segments) {
-    for (const nodeId of seg.pinnedSummaryNodeIds) {
-      const node = store.getSummaryNode(nodeId)
-      if (node) {
-        items.push(node.metadata as Partial<ExtractedSafetyMetadata>)
-      }
-    }
-    const tailStart = Math.max(seg.startSeq, seg.maxSummarizedSeq + 1)
-    if (seg.upToSeq >= tailStart) {
-      const rows = store.listTranscriptRange(seg.sourceSessionId, tailStart, seg.upToSeq)
-      const callIds = new Set<string>()
-      for (const m of rows) {
-        items.push(extractSafetyMetadata(m.content, m.toolName))
-        if (m.toolCallId) callIds.add(m.toolCallId)
-      }
-      if (callIds.size > 0) {
-        for (const ckpt of store.listToolCheckpoints(seg.sourceSessionId)) {
-          if (callIds.has(ckpt.toolCallId) && ckpt.resultJson) {
-            items.push(extractSafetyMetadata(ckpt.resultJson, ckpt.toolName))
-          }
-        }
-      }
-    }
-  }
-  return mergeSafetyMetadata(...items)
-}
-
 export function grepForkAwareTranscriptAndSummaries(
   store: HarnessStore,
   sessionId: string,
@@ -288,72 +244,5 @@ export function grepForkAwareTranscriptAndSummaries(
   return {
     summaryMatches: [...own.summaryMatches, ...inheritedSummaries].slice(0, limit),
     transcriptMatches: [...own.transcriptMatches, ...inheritedTranscript].slice(0, limit),
-  }
-}
-
-export async function executeForkSessionOnSpawner(
-  store: HarnessStore,
-  spawnFn: (input: SpawnInput) => Promise<SpawnResult>,
-  input: ForkSessionInput,
-): Promise<ForkSessionResult> {
-  const parent = store.getSession(input.parentSessionId)
-  if (!parent) {
-    throw new HarnessPolicyError('not_found', 'I1', `Parent session not found: ${input.parentSessionId}`)
-  }
-  const runId = input.runId ?? parent.runId
-  const forkUpToSeq = resolveParentMaxSeq(store, parent.sessionId, input.forkUpToSeq)
-  const useZeroCopy = input.zeroCopyLcm !== false && !isExternalCliRuntime(parent.runtimeId)
-
-  const branchSpecs: readonly ForkBranchSpec[] =
-    input.branches && input.branches.length > 0
-      ? input.branches
-      : [
-          {
-            role: input.role,
-            prompt: input.prompt,
-            systemPrompt: input.systemPrompt,
-            summary: input.summary,
-            model: input.model,
-            outputSchema: input.outputSchema,
-            strictOutputSchema: input.strictOutputSchema,
-            budgetTokens: input.budgetTokens,
-          },
-        ]
-
-  // Spawn all fork branches concurrently or sequentially under atomic CAS budget governance
-  const sessions: HarnessSession[] = []
-  for (const branch of branchSpecs) {
-    const spawned = await spawnFn({
-      runId,
-      parentSessionId: parent.sessionId,
-      source: input.source,
-      mode: 'fork',
-      forkUpToSeq,
-      zeroCopyLcm: useZeroCopy,
-      readOnly: input.readOnly,
-      workspaceMode: input.workspaceMode,
-      role: branch.role ?? input.role,
-      model: branch.model ?? input.model,
-      prompt: branch.prompt ?? input.prompt,
-      systemPrompt: branch.systemPrompt ?? input.systemPrompt,
-      summary: branch.summary ?? input.summary,
-      outputSchema: branch.outputSchema ?? input.outputSchema,
-      strictOutputSchema: branch.strictOutputSchema ?? input.strictOutputSchema,
-      budgetTokens: branch.budgetTokens ?? input.budgetTokens,
-      autoStart: input.autoStart,
-      maxTurns: input.maxTurns,
-      postResultToBoard: input.postResultToBoard,
-      timeoutMs: input.timeoutMs,
-    })
-    if (spawned.sessions[0]) {
-      sessions.push(spawned.sessions[0])
-    }
-  }
-
-  return {
-    parentSessionId: parent.sessionId,
-    forkUpToSeq,
-    zeroCopyLcm: useZeroCopy,
-    sessions,
   }
 }

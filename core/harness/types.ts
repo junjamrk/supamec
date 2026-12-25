@@ -19,7 +19,7 @@ import type { SkillLoader } from '../skills/loader.ts'
 import type { Store } from '../storage/store.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { HarnessAgentLoop, HarnessLoopTool } from './agent-loop.ts'
-import type { AgentEffort, AgentSpecEgress, WorkspaceMode as WorkspaceModeV4 } from './agent-spec.ts'
+import type { WorkspaceMode as WorkspaceModeV4 } from './agent-spec.ts'
 import type { CodingExecutorHooks } from './coding-evidence.ts'
 import type { SessionFinishContractState } from './finish-contract.ts'
 import type { SessionStylePlaybookState } from './runner/shared.ts'
@@ -28,12 +28,10 @@ import type { LcmContextManager } from './lcm.ts'
 import {
   type AgentSpec,
   type ForkMode,
-  type HardWriteGateKind,
   type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
   type HarnessState,
-  type HarnessTrustTag,
   type ProviderCeiling,
   type SessionKind,
   type SharedTask,
@@ -155,7 +153,6 @@ export interface EngineToolInvocationContext {
 export interface HarnessEngineLike {
   readonly store: HarnessStore
   spawn(input: SpawnInput): Promise<SpawnResult>
-  forkSession?(input: ForkSessionInput): Promise<ForkSessionResult>
   getFinishedOutput?<T = unknown>(sessionId: string): T | undefined
   postBoard(input: PostBoardInput): ReturnType<HarnessStore['postBoardMessage']>
   readBoard(input: {
@@ -223,46 +220,7 @@ export interface HarnessEngineLike {
   runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult>
   handoffToAgent(input: HandoffInput): Promise<HandoffResult>
   defineAgent(input: Parameters<HarnessStore['upsertAgentSpec']>[0] & { runId?: string; sessionId?: string }, elevation?: AgentSpecElevationCheck): AgentSpec
-  executeExternalAction(input: {
-    runId: string
-    sessionId: string
-    actionKey: string
-    payload: unknown
-    idempotencyKey?: string
-  }): Promise<OutboundDispatchResult>
-  recordReversibleWrite(input: {
-    runId: string
-    sessionId?: string
-    targetPath: string
-    content: string
-    previousSha256?: string | null
-    gateKind?: HardWriteGateKind
-    sourceTrustTag?: HarnessTrustTag
-    ownerApproved?: boolean
-  }): HarnessEvent
 }
-
-export interface OutboundDispatchRequest {
-  runId: string
-  sessionId: string
-  actionKey: string
-  idempotencyKey: string
-  payload: unknown
-}
-
-export interface OutboundDispatchResult {
-  dispatched: boolean
-  idempotencyKey: string
-  receipt?: string
-  requiresHumanApproval?: boolean
-  detail?: string
-}
-
-export type OutboundExecutor = (
-  request: OutboundDispatchRequest,
-  run: HarnessRun,
-  session: HarnessSession,
-) => Promise<OutboundDispatchResult> | OutboundDispatchResult
 
 export interface WorktreePreparationInput {
   repoCwd: string
@@ -295,7 +253,6 @@ export interface HarnessEngineOptions {
   workBrainDir?: string
   defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
   outboundGate?: OutboundGate
-  outboundExecutor?: OutboundExecutor
   freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
   workspace?: { owner: string; root: () => string | undefined; stateDir?: string }
@@ -424,47 +381,6 @@ export interface SpawnResult {
   sessions: HarnessSession[]
   tasks: SharedTask[]
   deduplicated?: boolean
-}
-
-export interface ForkBranchSpec {
-  role?: string
-  prompt?: string
-  systemPrompt?: string
-  summary?: string
-  model?: string
-  outputSchema?: Record<string, unknown>
-  strictOutputSchema?: boolean
-  budgetTokens?: number
-}
-
-export interface ForkSessionInput {
-  runId?: string
-  parentSessionId: string
-  source?: SpawnSource
-  forkUpToSeq?: number
-  zeroCopyLcm?: boolean
-  readOnly?: boolean
-  workspaceMode?: WorkspaceMode | WorkspaceModeV4
-  role?: string
-  prompt?: string
-  systemPrompt?: string
-  summary?: string
-  model?: string
-  outputSchema?: Record<string, unknown>
-  strictOutputSchema?: boolean
-  budgetTokens?: number
-  autoStart?: boolean
-  maxTurns?: number
-  postResultToBoard?: boolean
-  timeoutMs?: number
-  branches?: readonly ForkBranchSpec[]
-}
-
-export interface ForkSessionResult {
-  parentSessionId: string
-  forkUpToSeq: number
-  zeroCopyLcm: boolean
-  sessions: HarnessSession[]
 }
 
 export interface AddressingResolution {
@@ -666,21 +582,6 @@ export interface QueuedSessionLaunch {
   reason: string
 }
 
-export interface SpecEnforcementOverrides {
-  effort?: AgentEffort
-  egress?: AgentSpecEgress | null
-  command?: string | null
-  args?: string[]
-  workspacePermission?: string
-  memoryScope?: string
-  budget?: {
-    maxTokens?: number
-    maxTurns?: number
-    timeoutMs?: number
-    maxCostUsd?: number
-  } | null
-}
-
 export interface HarnessCoreState {
   readonly store: HarnessStore
   readonly bootEpoch: string
@@ -696,7 +597,6 @@ export interface HarnessCoreState {
   readonly workBrainDir?: string
   readonly defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
   readonly outboundGate?: OutboundGate
-  readonly outboundExecutor?: OutboundExecutor
   readonly freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   readonly cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
   readonly resolveCwd: (input: {

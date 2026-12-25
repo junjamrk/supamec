@@ -1,7 +1,7 @@
 import { createFeishuPack } from '../../packs/feishu/index.ts'
 import { DEFAULT_SAFE_ACTION_PROTOCOLS } from '../contract/verdict.ts'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -18,14 +18,7 @@ import {
   legacyInitiativeFromLevel,
   normalizeInitiative,
 } from '../domain.ts'
-import {
-  agentSpecSchema,
-  exportAgentSpecJsonSchema,
-  normalizeAgentSpecFrontmatter,
-  toAgentSpecFrontmatter,
-} from '../harness/agent-spec.ts'
 import { HarnessEngine } from '../harness/engine.ts'
-import { WORKSPACE_MODES as SCHEMA_WORKSPACE_MODES, type AgentSpec as SchemaAgentSpec } from '../harness/schema.ts'
 import { HOOK_EVENT_NAMES, HookBus } from '../hooks/bus.ts'
 import { createApi } from '../api/router.ts'
 import { learningSignalSchema, proposalKindSchema, PROPOSAL_KINDS } from '../knowledge/signals.ts'
@@ -541,54 +534,6 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
-  })
-
-  it('AgentSpec Zod schema stays in exact parity with agent-spec.schema.json & roundtrips YAML frontmatter', () => {
-    assert.ok(SCHEMA_WORKSPACE_MODES.includes('microvm'))
-    const exported = exportAgentSpecJsonSchema()
-    const onDisk = JSON.parse(readFileSync(new URL('../harness/agent-spec.schema.json', import.meta.url), 'utf8'))
-    assert.deepEqual(exported, onDisk)
-
-    const spec: SchemaAgentSpec = agentSpecSchema.parse({
-      specId: 'spec_full_30',
-      owner: 'owner',
-      name: 'Full Agent',
-      role: 'reviewer',
-      runtimeId: 'claude',
-      model: 'claude-sonnet-4-6',
-      sandboxTier: 'microvm',
-      maxSensitivity: 'normal',
-      systemPrompt: 'Review carefully.',
-      tools: ['file_read', 'repo_search'],
-      avatar: 'shield',
-      description: 'Security reviewer',
-      command: 'claude',
-      args: ['--print'],
-      workspaceMode: 'microvm',
-      defaultCwd: '/tmp/repo',
-      workspacePermission: 'read_only',
-      memoryScope: 'work',
-      autonomy: 'observe',
-      budget: { maxTokens: 50000, maxTurns: 10, timeoutMs: 60000 },
-      toolsDeny: ['git_push'],
-      mcpServers: ['github'],
-      skills: ['code-review'],
-      triggers: [{ kind: 'cron', cron: '0 9 * * *' }],
-      dailyCheckins: true,
-      effort: 'high',
-      egress: { allowedDomains: ['api.anthropic.com'], secrets: ['anthropic/api-key'] },
-      contentSha256: 'abc',
-      sourcePath: '/tmp/spec.md',
-      deletedAt: null,
-      createdAt: 1000,
-      updatedAt: 2000,
-    })
-
-    const fm = toAgentSpecFrontmatter(spec)
-    const roundtripped = normalizeAgentSpecFrontmatter(fm, spec.systemPrompt, { nowMs: 2000 })
-    assert.equal(roundtripped.effort, 'high')
-    assert.deepEqual(roundtripped.egress, { allowedDomains: ['api.anthropic.com'], secrets: ['anthropic/api-key'] })
-    assert.equal(roundtripped.workspaceMode, 'microvm')
   })
 
   it('HookBus dispatches all 14 events, mutates/blocks beforeToolCall, and ToolRegistry fails closed', async () => {
