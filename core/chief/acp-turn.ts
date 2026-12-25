@@ -1,6 +1,6 @@
 import { spentTokens } from '../harness/run-controls.ts'
 import { wrapUntrustedData } from './context-assembler.ts'
-import type { ActiveSessionEntry, LoopExecutionOutput, SlowTailConvergenceResult } from './stage-types.ts'
+import type { ActiveSessionEntry, LoopExecutionOutput } from './stage-types.ts'
 import type { LoopExecutionStageInput } from './stages/loop-execution.ts'
 
 async function acpInstructions(turn: LoopExecutionStageInput['turn']): Promise<string> {
@@ -26,7 +26,6 @@ async function acpInstructions(turn: LoopExecutionStageInput['turn']): Promise<s
 export async function executeChiefAcpTurn(
   { input, turn, now, activeSessions }: LoopExecutionStageInput,
   prompt: string,
-  slowTailMeta?: SlowTailConvergenceResult,
 ): Promise<LoopExecutionOutput> {
   const { harness, sessionId, runId, durableStore } = turn
   const previous = durableStore.getSession(sessionId)
@@ -222,6 +221,5 @@ export async function executeChiefAcpTurn(
   }
   return {
     loopRes: result, usage, aborted: wasAborted, failedCallsAndFixes, recentToolFailures,
-    escalationsUsed: 0, slowTailMeta,
   }
 }

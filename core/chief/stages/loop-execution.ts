@@ -15,8 +15,6 @@ import {
   buildChiefLoopTools,
   createChiefLoopModelPort,
   formatTailMeter,
-  isEmptyToolResult,
-  runConcurrentSubtasksWithSlowTailAbort,
   truncateToolOutput,
 } from '../loop-helpers.ts'
 import type {
@@ -25,50 +23,8 @@ import type {
   ChiefAskInput,
   ChiefMeterSnapshot,
   LoopExecutionOutput,
-  SlowTailConvergenceResult,
   TurnContextState,
 } from '../stage-types.ts'
-
-export { isEmptyToolResult, runConcurrentSubtasksWithSlowTailAbort }
-
-export interface FastPathEscalationCheckInput {
-  intentMode: TurnContextState['intentClassification']['mode']
-  consecutiveEmptyRounds: number
-  heterogeneousSourceCount: number
-  escalationsUsed: number
-  maxEscalations?: number
-  totalTokens: number
-  maxTotalTokens: number
-  elapsedMs: number
-  timeoutMs: number
-}
-
-export interface FastPathEscalationDecision {
-  escalate: boolean
-  reason: 'consecutive_misses' | 'heterogeneous_sources' | 'not_fast_path' | 'escalation_cap_reached' | 'insufficient_token_budget' | 'insufficient_time_budget' | 'threshold_not_met'
-}
-
-export function shouldEscalateFastPath(input: FastPathEscalationCheckInput): FastPathEscalationDecision {
-  if (input.intentMode !== 'fast_path') return { escalate: false, reason: 'not_fast_path' }
-  if (input.escalationsUsed >= (input.maxEscalations ?? 1)) {
-    return { escalate: false, reason: 'escalation_cap_reached' }
-  }
-  const triggerReason = input.consecutiveEmptyRounds >= 2
-    ? 'consecutive_misses'
-    : input.heterogeneousSourceCount >= 3
-      ? 'heterogeneous_sources'
-      : null
-  if (!triggerReason) return { escalate: false, reason: 'threshold_not_met' }
-  const remTokenRatio = input.maxTotalTokens > 0
-    ? Math.max(0, input.maxTotalTokens - input.totalTokens) / input.maxTotalTokens
-    : 0
-  if (remTokenRatio < 0.5) return { escalate: false, reason: 'insufficient_token_budget' }
-  const remTimeRatio = input.timeoutMs > 0
-    ? Math.max(0, input.timeoutMs - input.elapsedMs) / input.timeoutMs
-    : 0
-  if (remTimeRatio < 0.5) return { escalate: false, reason: 'insufficient_time_budget' }
-  return { escalate: true, reason: triggerReason }
-}
 
 export interface LoopExecutionStageInput {
   input: ChiefAskInput
@@ -76,15 +32,6 @@ export interface LoopExecutionStageInput {
   plan: AdaptivePlanResult
   now: () => number
   activeSessions: Map<string, ActiveSessionEntry>
-}
-
-export function computeSwarmFanoutTimeoutBudget(remainingTurnMs: number): number {
-  if (remainingTurnMs < 2_000) {
-    return Math.max(100, remainingTurnMs)
-  }
-  // Anthropic Lead-Subagent Effort Scaling: reserve at least 30% (floor 1200ms) for Lead synthesis & Verdict validation.
-  const leadSynthesisReserveMs = Math.max(1_200, Math.floor(remainingTurnMs * 0.30))
-  return Math.max(500, remainingTurnMs - leadSynthesisReserveMs)
 }
 
 export class LoopExecutionStage {
@@ -96,12 +43,6 @@ export class LoopExecutionStage {
     const callArgsById = new Map<string, Record<string, unknown>>()
     let activeTurn = 1
     let approvalBlockedReason: string | undefined
-    let escalationsUsed = 0
-    let consecutiveEmptyRounds = 0
-    let currentTurnToolCount = 0
-    let currentTurnAllEmpty = true
-    const heterogeneousSources = new Set<string>()
-    let slowTailMeta: SlowTailConvergenceResult | undefined
 
     if (input.mainConversation && turn.resolvedCtx.origin === 'owner_local' && !turn.resolvedCtx.summarizingWakeup) {
       const { store, owner } = turn.resolvedCtx
@@ -113,29 +54,12 @@ export class LoopExecutionStage {
           turn.durableStore.appendTranscriptMessage(turn.sessionId, { role:'assistant', content:text }, now())
         })
         return { loopRes: { text, turns:0, stoppedReason:'completed', resumed:turn.shouldResume,
-          replayedTools:[], interruptedTools:[] }, usage, aborted:false, failedCallsAndFixes, recentToolFailures, escalationsUsed }
-      }
-    }
-    let effectivePrompt = turn.question
-    const hasExplicitSwarm = Boolean(input.swarmSubtasks && input.swarmSubtasks.length > 0)
-    if (hasExplicitSwarm || (plan.mode === 'parallel_readonly_swarm' && Boolean(input.readonlyHelperRunner))) {
-      const remForFanout = Math.max(100, turn.timeoutMs - Math.max(0, now() - turn.startedAt))
-      const swarmRes = await plan.fanoutReadonlyHelpers({
-        ...(hasExplicitSwarm ? { subtasks: input.swarmSubtasks } : {}),
-        ...(input.readonlyHelperRunner ? { helperRunner: input.readonlyHelperRunner } : {}),
-        reason: 'parallel_readonly_swarm',
-        timeoutMs: computeSwarmFanoutTimeoutBudget(remForFanout),
-        abortSignal: input.abortSignal,
-      })
-      for (const c of swarmRes.citations) turn.citations.add(c)
-      if (swarmRes.timedOut) slowTailMeta = swarmRes
-      if (swarmRes.evidenceSummaries.length > 0) {
-        effectivePrompt = `${turn.question}\n\n[Read-Only Swarm Evidence]\n${swarmRes.evidenceSummaries.join('\n')}`
+          replayedTools:[], interruptedTools:[] }, usage, aborted:false, failedCallsAndFixes, recentToolFailures }
       }
     }
 
     if (turn.dispatch.kind === 'acp') {
-      let acpOut = await executeChiefAcpTurn(params, effectivePrompt, slowTailMeta)
+      let acpOut = await executeChiefAcpTurn(params, turn.question)
 
       const needsHardGate = () => shouldTriggerHardVerificationGate({
         classification: turn.intentClassification,
@@ -169,7 +93,7 @@ export class LoopExecutionStage {
             '请完成独立核验并拿到通过收据后再输出最终结论。',
           ].join('\n')
           const firstOut = acpOut
-          const repairOut = await executeChiefAcpTurn(params, repairPrompt, slowTailMeta)
+          const repairOut = await executeChiefAcpTurn(params, repairPrompt)
           const combinedText = repairOut.loopRes.text.trim() ? repairOut.loopRes.text : firstOut.loopRes.text
           const combinedUsage = {
             inputTokens: firstOut.usage.inputTokens + repairOut.usage.inputTokens,
@@ -216,11 +140,6 @@ export class LoopExecutionStage {
     const hasCanonicalQueryKb = turn.turnTools.some((t) => t.name === 'query_kb')
     const loopTools = buildChiefLoopTools({
       turn, now, hasCanonicalQueryKb, getActiveTurn: () => activeTurn, recentToolFailures, failedCallsAndFixes,
-      onToolObserved: (toolName, nonEmpty) => {
-        currentTurnToolCount += 1
-        if (nonEmpty) currentTurnAllEmpty = false
-        heterogeneousSources.add(toolName)
-      },
     })
 
     const onChunk = input.onChunk
@@ -293,8 +212,6 @@ export class LoopExecutionStage {
       onEvent: async (ev) => {
         if (ev.type === 'turn_start') {
           activeTurn = ev.turn
-          currentTurnToolCount = 0
-          currentTurnAllEmpty = true
         } else if (ev.type === 'text_delta') {
           await onChunk?.({ type: 'text_delta', delta: ev.delta })
         } else if (ev.type === 'reasoning_delta') {
@@ -320,25 +237,6 @@ export class LoopExecutionStage {
             type: 'usage',
             usage: { inputTokens: ev.usage.input, cachedInputTokens: ev.usage.cachedInput, outputTokens: ev.usage.output, totalTokens: ev.usage.total },
           })
-          if (currentTurnToolCount > 0) consecutiveEmptyRounds = currentTurnAllEmpty ? consecutiveEmptyRounds + 1 : 0
-          const escDecision = shouldEscalateFastPath({
-            intentMode: plan.mode, consecutiveEmptyRounds, heterogeneousSourceCount: heterogeneousSources.size,
-            escalationsUsed, maxEscalations: plan.escalationPolicy.maxEscalations, totalTokens: usage.totalTokens,
-            maxTotalTokens: turn.maxTotalTokens, elapsedMs: Math.max(0, now() - turn.startedAt), timeoutMs: turn.timeoutMs,
-          })
-          if (escDecision.escalate && (input.readonlyHelperRunner || turn.harness.hasExecutionBackend())) {
-            escalationsUsed += 1
-            const remMs = Math.max(100, turn.timeoutMs - Math.max(0, now() - turn.startedAt))
-            const helperRes = await plan.fanoutReadonlyHelpers({
-              helperRunner: input.readonlyHelperRunner, reason: escDecision.reason,
-              sources: [...heterogeneousSources], timeoutMs: computeSwarmFanoutTimeoutBudget(remMs), abortSignal: input.abortSignal,
-            })
-            for (const c of helperRes.citations) turn.citations.add(c)
-            if (helperRes.timedOut) slowTailMeta = helperRes
-            if (helperRes.evidenceSummaries.length > 0) {
-              loop.steer(`[seatbelt_ro Escalation Evidence (${escDecision.reason})]\n${helperRes.evidenceSummaries.join('\n')}`)
-            }
-          }
         } else if (ev.type === 'tool_end') {
           const recordedArgs = callArgsById.get(ev.toolCallId) ?? {}
           callArgsById.delete(ev.toolCallId)
@@ -375,7 +273,7 @@ export class LoopExecutionStage {
 
     let loopRes
     try {
-      loopRes = turn.shouldResume ? await loop.resume() : await loop.run(effectivePrompt)
+      loopRes = turn.shouldResume ? await loop.resume() : await loop.run(turn.question)
       if (
         loopRes.stoppedReason === 'completed'
         && !sessionEntry.aborted
@@ -428,8 +326,7 @@ export class LoopExecutionStage {
     }
 
     return {
-      loopRes, usage, aborted: sessionEntry.aborted, approvalBlockedReason, failedCallsAndFixes, recentToolFailures, escalationsUsed,
-      ...(slowTailMeta ? { slowTailMeta } : {}),
+      loopRes, usage, aborted: sessionEntry.aborted, approvalBlockedReason, failedCallsAndFixes, recentToolFailures,
     }
   }
 }

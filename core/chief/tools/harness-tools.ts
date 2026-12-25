@@ -338,17 +338,8 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       const effectiveToolsDeny = enforceReadOnly
         ? [...new Set([...(input.toolsDeny ?? []), ...READONLY_WORKER_TOOLS_DENY])]
         : input.toolsDeny
-      const autoRequireVerification =
-        (input.mode ?? 'single') === 'tasks' && ctx.intentPlan?.requiresVerification === true
-      const effectiveTasks = input.tasks?.map((t) => {
-        if (t.requiresVerification !== undefined) return t
-        const isVerifierTask = (t.requiredRole ?? effectiveRole).toLowerCase().includes('verif')
-        return autoRequireVerification && !isVerifierTask
-          ? { ...t, requiresVerification: true }
-          : t
-      })
       const spawned = await ctx.harness.spawn({
-        runId, parentSessionId, source: 'agent', mode: input.mode ?? 'single', count: input.count, tasks: effectiveTasks,
+        runId, parentSessionId, source: 'agent', mode: input.mode ?? 'single', count: input.count, tasks: input.tasks,
         ...(requestedSpecId ? { agentSpecId: requestedSpecId } : {}),
         ...(runtimeId ? { runtimeId } : {}),
         model: input.model, role: effectiveRole, workspaceMode: input.workspaceMode, cwd: input.cwd,

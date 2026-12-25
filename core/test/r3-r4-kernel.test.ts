@@ -6,7 +6,6 @@ import { describe, it } from 'node:test'
 import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 import { ChiefAgent } from '../chief/agent.ts'
 import { ContextAssembler } from '../chief/context-assembler.ts'
-import { IntentRouter } from '../chief/intent-router.ts'
 import { createExtendedChiefTools } from '../chief/tools.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Ref } from '../domain.ts'
@@ -106,33 +105,6 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
     assert.ok(out1.dynamicTail.includes(`<<<END_UNTRUSTED_DATA nonce="${out1.nonce}">>>`))
     assert.equal(out1.dynamicTail.includes('<<<END_UNTRUSTED_DATA nonce="deadbeef">>>'), false)
     assert.ok(out1.dynamicTail.includes('[ESCAPED_UNTRUSTED_DATA_CLOSE'))
-  })
-
-  it('R3 IntentRouter classifies fast_path, parallel_readonly_swarm, and generator_verifier_dag accurately', () => {
-    const router = new IntentRouter()
-    const fast = router.classify({ question: '今天有什么未完成待办？' })
-    assert.equal(fast.mode, 'fast_path')
-    assert.equal(fast.requiresVerification, false)
-
-    const quickDraft = router.classify({ question: 'Beta rollout ETA 是什么时候，起草回复给对方' })
-    assert.equal(quickDraft.mode, 'fast_path')
-    assert.equal(quickDraft.requiresVerification, false)
-
-    for (const q of ['我们的发布窗口是什么时候？', '发布单怎么样了？']) {
-      const statusLookup = router.classify({ question: q })
-      assert.equal(statusLookup.mode, 'fast_path', `Expected fast_path for status query '${q}'`)
-      assert.equal(statusLookup.requiresVerification, false)
-    }
-
-    const swarm = router.classify({ question: 'Compare and summarize timeline across Project Alpha, Beta, and Gamma', hasMultiSourceResearch: true })
-    assert.equal(swarm.mode, 'parallel_readonly_swarm')
-    assert.equal(router.recommendHarnessPlan(swarm).readOnlyWorkers, true)
-
-    const dag = router.classify({ question: '实现 TypeScript 鉴权修复并通过测试验证', hasCodeEditIntent: true })
-    assert.equal(dag.mode, 'generator_verifier_dag')
-    assert.equal(dag.requiresVerification, true)
-    assert.equal(router.recommendHarnessPlan(dag).requiresVerification, true)
-    assert.equal(router.recommendHarnessPlan(dag).verifierRole, 'verifier')
   })
 
   it('R3 TaskDagScheduler enforces VerificationReceipt + independent verifier hard gate before status=done', () => {

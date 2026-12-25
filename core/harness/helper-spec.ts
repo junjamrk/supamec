@@ -45,10 +45,6 @@ export function defaultAssistantDescription(spec: {
   return `${spec.name.trim() || '助手'}${about ? `（${about}）` : ''}：${writable ? '可以改文件，只改自己的副本' : '查资料、看文件，不改任何东西'}。`
 }
 
-export function helperSessionLabel(spec: AgentSpec): string {
-  return spec.role.trim() || normalize(spec.name) || 'worker'
-}
-
 export function findHelperSpec(specs: readonly AgentSpec[], role: string): AgentSpec | null {
   const key = normalize(role)
   if (!key || key === 'worker' || key === 'helper' || key === 'assistant') return null

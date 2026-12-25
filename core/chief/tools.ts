@@ -218,7 +218,6 @@ export interface ChiefToolContext {
   readonly evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
   readonly injectedEvolutionRules?: readonly import('../knowledge/evolution/causal-attribution.ts').AppliedRuleSnapshot[]
   readonly perceptionBridge?: import('../proactivity/perception-bridge.ts').PerceptionBridge
-  readonly intentPlan?: import('./intent-router.ts').RecommendedHarnessPlan
   readonly egressBroker?: unknown
   readonly egressSessionToken?: string
   readonly workspaceRoot?: string
