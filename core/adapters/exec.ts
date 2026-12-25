@@ -1,6 +1,5 @@
 import { ScopedBindings } from '../scoped-bindings.ts'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { sanitizeChildEnv } from '../runtime/sandbox.ts'
 import { ReadSlots } from './read-slot.ts'
 
@@ -20,20 +19,10 @@ export class ExecCommands {
     return this.validators.register(command, validator)
   }
 
-  registerCommandEnvAllowlist(env: Readonly<Record<string, string>>): () => void {
-    const releases = Object.entries(env).map(([key, value]) => this.env.register(key, value))
-    return () => { for (const release of releases) release() }
-  }
-
   assertExecCommandAllowed(command: string, args: readonly string[]): void {
     const validator = this.validators.get(command)
     if (!validator) throw Error('Unsupported CLI command: ' + command)
     validator(command, args)
-  }
-
-  execCommandDigest(command: string, args: readonly string[]): string {
-    this.assertExecCommandAllowed(command, args)
-    return createHash('sha256').update(JSON.stringify([command, ...args])).digest('hex')
   }
 
   buildExecChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {

@@ -1,8 +1,7 @@
 import { immutableSet } from '../../sdk/collections.ts'
 import { createHash } from 'node:crypto'
-import { repoPattern } from '../../adapters/command-grammar.ts'
 import { type Block, type Change, type Ref } from '../../domain.ts'
-import { cardBlocks, type CardBlock, type CardDetails, type SeverityHint, type SignalDraft } from './types.ts'
+import { cardBlocks, type CardBlock, type CardDetails, type SignalDraft } from './types.ts'
 
 export type CardView = {
   card: CardBlock
@@ -28,9 +27,6 @@ const baseRouteWords = immutableSet([
 
 export const statusFieldLabel = /^(?:(?:审批|工单|构建|告警|当前|流程)?(?:状态|结果)|status|state|result)$/iu
 export const counterpartyFieldLabel = /^(?:发起人|申请人|提交人|提单人|作者|负责人|创建人|催办人|author|requester|applicant|creator|submitter)$/iu
-export const dueFieldLabel = /^(?:(?:整改|处理|处置)?(?:截止|到期)(?:时间|日期)?|sla|deadline|due(?:[_\s-]*(?:at|date|time))?)$/iu
-export const severityFieldLabel = /^(?:(?:严重|风险)?(?:等级|级别|程度)|severity|risk[_\s-]*level|level|priority)$/iu
-const inlineDatePattern = /(\d{4})[-/](\d{2})[-/](\d{2})[T\s](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?/u
 
 export function collectBlockContent(blocks: readonly Block[], textOut: string[], urlsOut: string[]): void {
   for (const block of blocks) {
@@ -150,15 +146,6 @@ export function parseSafeUrl(raw: string): URL | null {
   }
 }
 
-export function hasPathTraversal(raw: string): boolean {
-  return /(?:^|\/)\.\.(?:\/|$)/u.test(raw) || /%2e%2e/iu.test(raw)
-}
-
-export function isValidHttpsOrigin(origin: string): boolean {
-  const url = parseSafeUrl(origin)
-  return url !== null && url.protocol === 'https:' && url.origin === origin
-}
-
 export function readQueryId(
   url: URL,
   names: readonly string[],
@@ -234,106 +221,6 @@ export function parseCounterparty(views: readonly CardView[]): string | undefine
     }
   }
   return undefined
-}
-
-export function parseIsoInstant(raw: string): string | undefined {
-  const match = inlineDatePattern.exec(raw.trim())
-  if (!match) return undefined
-  const year = Number(match[1])
-  const month = Number(match[2])
-  const day = Number(match[3])
-  const hour = Number(match[4])
-  const minute = Number(match[5])
-  const second = match[6] ? Number(match[6]) : 0
-  const millisecond = match[7] ? Number(match[7].padEnd(3, '0')) : 0
-  const tz = match[8]
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
-    return undefined
-  }
-  const localAsUtc = Date.UTC(year, month - 1, day, hour, minute, second, millisecond)
-  const check = new Date(localAsUtc)
-  if (
-    check.getUTCFullYear() !== year
-    || check.getUTCMonth() !== month - 1
-    || check.getUTCDate() !== day
-    || check.getUTCHours() !== hour
-    || check.getUTCMinutes() !== minute
-    || check.getUTCSeconds() !== second
-  ) {
-    return undefined
-  }
-  let offsetMinutes = 8 * 60
-  if (tz === 'Z') {
-    offsetMinutes = 0
-  } else if (tz) {
-    const sign = tz.startsWith('-') ? -1 : 1
-    const digits = tz.slice(1).replace(':', '')
-    const offHours = Number(digits.slice(0, 2))
-    const offMinutes = Number(digits.slice(2, 4))
-    if (offHours > 23 || offMinutes > 59) return undefined
-    offsetMinutes = sign * (offHours * 60 + offMinutes)
-  }
-  const instant = new Date(localAsUtc - offsetMinutes * 60_000)
-  return Number.isNaN(instant.getTime()) ? undefined : instant.toISOString()
-}
-
-/**
- * D2: Extracts structured ISO due timestamps strictly from declared card fields
- * (retires free-text prose deadline scraping).
- */
-export function parseDueAt(views: readonly CardView[]): string | undefined {
-  for (const view of views) {
-    for (const field of view.card.fields) {
-      if (!dueFieldLabel.test(field.label.trim())) continue
-      const parsed = parseIsoInstant(field.value)
-      if (parsed) return parsed
-    }
-  }
-  return undefined
-}
-
-/**
- * D2: Maps ONLY canonical structured enum / ticket severity codes (`P0-P3`, `S0-S3`,
- * `critical`/`high`/`medium`/`low`). Free-text prose classification belongs to the typed rubric.
- */
-export function mapSeverityToken(raw: string, strictField: boolean): SeverityHint | undefined {
-  const value = raw.trim().toLowerCase()
-  if (!value) return undefined
-  if (strictField) {
-    if (value === 'critical' || value === 'p0' || value === 's0') return 'critical'
-    if (value === 'high' || value === 'p1' || value === 's1') return 'high'
-    if (value === 'medium' || value === 'moderate' || value === 'p2' || value === 's2') return 'medium'
-    if (value === 'low' || value === 'info' || value === 'p3' || value === 's3') return 'low'
-    return undefined
-  }
-  if (/\[(?:critical|p0|s0)\]/iu.test(value)) return 'critical'
-  if (/\[(?:high|p1|s1)\]/iu.test(value)) return 'high'
-  if (/\[(?:medium|p2|s2)\]/iu.test(value)) return 'medium'
-  if (/\[(?:low|p3|s3)\]/iu.test(value)) return 'low'
-  return undefined
-}
-
-export function parseSeverity(views: readonly CardView[]): SeverityHint | undefined {
-  for (const view of views) {
-    for (const field of view.card.fields) {
-      if (!severityFieldLabel.test(field.label.trim())) continue
-      const mapped = mapSeverityToken(field.value, true)
-      if (mapped) return mapped
-    }
-    const fromTitle = mapSeverityToken(view.title, false)
-    if (fromTitle) return fromTitle
-  }
-  return undefined
-}
-
-export function cleanRepo(raw: string): string {
-  const trimmed = raw.trim()
-  if (trimmed.includes('..')) return trimmed
-  return trimmed.replace(/\.git$/iu, '').replace(/\.$/u, '')
-}
-
-export function isValidRepo(value: string): boolean {
-  return repoPattern.test(value) && !value.includes('..')
 }
 
 export function withOptional<T extends SignalDraft>(

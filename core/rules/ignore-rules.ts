@@ -120,11 +120,6 @@ function assertIntegerVersion(value: number): void {
   }
 }
 
-function parseJsonPredicate(raw: SQLOutputValue | undefined): Predicate {
-  const parsed: unknown = JSON.parse(String(raw))
-  return parsePredicate(parsed)
-}
-
 function parseVisibleStatus(raw: SQLOutputValue | undefined): 'active' | 'disabled' {
   const value = String(raw)
   if (value === 'active' || value === 'disabled') {

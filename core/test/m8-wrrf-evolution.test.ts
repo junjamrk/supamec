@@ -310,7 +310,6 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
       undefined,
       undefined,
       undefined,
-      undefined,
       { owner: OWNER, authToken: 'tok-owner', attentionEngine: attention },
     )
     const url = await api.listen(0)

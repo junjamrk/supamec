@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import net, { type Socket } from 'node:net'
@@ -12,10 +11,6 @@ import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import {
   codingPack,
-  createCodingPack,
-  GitHubForgeProvider,
-  prepareWorktree,
-  verifyPushSnapshot,
 } from '../../packs/coding/index.ts'
 import { feishuPack } from '../../packs/feishu/index.ts'
 import { githubPack } from '../../packs/github/index.ts'
@@ -39,7 +34,7 @@ import { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
-import { ensurePolicyAndChannelsSchema, OutboundError, OutboundStore } from '../outbound/intents.ts'
+import { ensurePolicyAndChannelsSchema, OutboundStore } from '../outbound/intents.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
@@ -64,28 +59,6 @@ import { loopbackClient } from './loopback.ts'
 const OWNER = 'owner'
 const TEST_TOKEN = 'owner-secret-token-v3'
 const TEST_SESSION_SECRET = 'session-hmac-secret-v3-min-16'
-
-function isolatedGit(cwd: string, args: readonly string[]): string {
-  return execFileSync('git', ['-C', cwd, ...args], {
-    encoding: 'utf8',
-    env: {
-      ...process.env,
-      GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_CONFIG_NOSYSTEM: '1',
-      GIT_TERMINAL_PROMPT: '0',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim()
-}
-
-function initGitRepo(repoDir: string): string {
-  mkdirSync(repoDir, { recursive: true })
-  isolatedGit(repoDir, ['init', '-b', 'main'])
-  writeFileSync(join(repoDir, 'README.md'), '# Probe Repo\n', 'utf8')
-  isolatedGit(repoDir, ['add', '-A'])
-  isolatedGit(repoDir, ['-c', 'user.name=Probe', '-c', 'user.email=probe@example.com', 'commit', '-m', 'init'])
-  return isolatedGit(repoDir, ['rev-parse', 'HEAD'])
-}
 
 async function canConnectUds(socketPath: string, t: TestContext): Promise<boolean> {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -523,7 +496,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
 
       const caps = new Capabilities([], clock, store, () => {})
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,
@@ -1347,138 +1320,6 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
   // 4. Scenario Packs & R3 Probes
   // =========================================================================
   describe('4. Scenario Packs & R3 Probes', () => {
-    it('packs/coding prepareWorktree fails-closed on invalid ref (never creates empty dir), verifyPushSnapshot rejects HEAD drift, R3 gates push/PR', async (t) => {
-      const dir = mkdtempSync(join(tmpdir(), 'challenger-coding-'))
-      t.after(() => rmSync(dir, { recursive: true, force: true }))
-      const repoDir = join(dir, 'repo')
-      const initSha = initGitRepo(repoDir)
-      const worktreesRoot = join(dir, 'worktrees')
-      const badWtPath = join(worktreesRoot, 'run-bad', 'sess-bad')
-
-      // 1. Invalid ref must fail-closed and NEVER create empty dir
-      assert.throws(() =>
-        prepareWorktree({
-          repoDir,
-          runId: 'run-bad',
-          sessionId: 'sess-bad',
-          worktreePath: badWtPath,
-          baseRef: 'refs/heads/nonexistent-branch-xyz',
-        }),
-      )
-      assert.equal(existsSync(badWtPath), false, 'prepareWorktree must NEVER leave behind an empty directory on invalid ref')
-
-      // 2. Valid worktree + verifyPushSnapshot HEAD drift rejection
-      const wt = prepareWorktree({
-        repoDir,
-        runId: 'run-1',
-        sessionId: 'sess-1',
-        worktreesRoot,
-      })
-      assert.equal(wt.baseSha, initSha)
-      assert.equal(existsSync(join(wt.worktreePath, '.git')), true)
-
-      writeFileSync(join(wt.worktreePath, 'feature.ts'), 'export const x = 1\n', 'utf8')
-      isolatedGit(wt.worktreePath, ['add', 'feature.ts'])
-      isolatedGit(wt.worktreePath, ['-c', 'user.name=Probe', '-c', 'user.email=probe@example.com', 'commit', '-m', 'feat: add x'])
-      const approvedSha = isolatedGit(wt.worktreePath, ['rev-parse', 'HEAD'])
-
-      // Drift HEAD after approval
-      writeFileSync(join(wt.worktreePath, 'feature.ts'), 'export const x = 2\n', 'utf8')
-      isolatedGit(wt.worktreePath, ['add', 'feature.ts'])
-      isolatedGit(wt.worktreePath, ['-c', 'user.name=Probe', '-c', 'user.email=probe@example.com', 'commit', '-m', 'feat: drift x'])
-
-      const snap = verifyPushSnapshot({
-        worktreePath: wt.worktreePath,
-        expectedHeadSha: approvedSha,
-        expectedBranch: wt.branchName,
-        requireClean: true,
-      })
-      assert.equal(snap.ok, false)
-      assert.equal(snap.reason, 'head_sha_drifted')
-
-      // 3. R3 gates push & PR via OutboundGate + executeApprovedWrite
-      const store = new Store(join(dir, 'state.sqlite'))
-      t.after(() => store.close())
-      const db = (store as unknown as { db: DatabaseSync }).db
-      ensurePolicyAndChannelsSchema(db)
-      const clock = new VirtualClock(new Date('2026-12-06T12:00:00Z'))
-      const outStore = new OutboundStore(db)
-      const outGate = new OutboundGate({
-        store: outStore,
-        clock,
-        breaker: new AutoSendBreaker(db),
-        connector: {
-          async write() { return { state: 'confirmed', receipt: 'ref:github/forge/conversation/ok' as Ref } },
-          async reconcile() { return { state: 'unknown' } },
-        },
-      })
-
-      let writeExecutions = 0
-      const forge = new GitHubForgeProvider({
-        async getPullRequest() { throw new Error('unused') },
-        async getPullRequestDiff() { return '' },
-        async getCiLogs() { return { runId: '1', status: 'completed', logs: '' } },
-        async executeWrite() {
-          writeExecutions += 1
-          return { receipt: 'https://github.com/org/repo/pull/1' }
-        },
-      })
-
-      const pushDraft = forge.createPushIntent({
-        owner: OWNER,
-        repo: 'org/repo',
-        branch: wt.branchName,
-        worktreePath: wt.worktreePath,
-        expectedHeadSha: approvedSha,
-        gate: outGate,
-      })
-      const prDraft = forge.createPullRequestIntent({
-        owner: OWNER,
-        repo: 'org/repo',
-        title: 'Add feature',
-        body: 'Summary',
-        headBranch: wt.branchName,
-        baseBranch: 'main',
-        worktreePath: wt.worktreePath,
-        expectedHeadSha: approvedSha,
-        gate: outGate,
-      })
-
-      assert.equal(pushDraft.requiresApproval, true)
-      assert.equal(pushDraft.redLine, 'git_push_or_mr')
-      assert.equal(prDraft.requiresApproval, true)
-      assert.equal(prDraft.redLine, 'git_push_or_mr')
-      assert.equal(pushDraft.outboundIntent?.state, 'draft')
-
-      // Unapproved must fail-closed (403)
-      await assert.rejects(
-        () => forge.executeApprovedWrite({ draft: pushDraft, approved: false }),
-        (err: unknown) => err instanceof OutboundError && err.status === 403,
-      )
-      // Approved flag true while OutboundIntent still 'draft' must fail-closed (409)
-      await assert.rejects(
-        () => forge.executeApprovedWrite({ draft: pushDraft, approved: true }),
-        (err: unknown) => err instanceof OutboundError && err.status === 409,
-      )
-      // Even after OutboundStore approves, drifted HEAD must fail-closed (409 stale_approval)
-      const intent = pushDraft.outboundIntent!
-      outStore.markApproved(OWNER, intent.idempotencyKey, {
-        draftRevision: intent.draftRevision,
-        knowledgeRevisions: intent.knowledgeRevisions,
-        audience: intent.audience,
-        grantVersion: intent.grantVersion,
-      }, clock.now().getTime(), true)
-      pushDraft.outboundIntent = outStore.getIntent(OWNER, intent.idempotencyKey)!
-      await assert.rejects(
-        () => forge.executeApprovedWrite({ draft: pushDraft, approved: true }),
-        (err: unknown) => err instanceof OutboundError && err.code === 'stale_approval',
-      )
-      assert.equal(writeExecutions, 0)
-
-      // Verify coding pack exports cleanly
-      const pack = createCodingPack(wt.worktreePath)
-      assert.equal(pack.id, 'coding')
-    })
 
     it('packs/research offline end-to-end ingest + PageIndex search + digest succeeds with zero network/credentials and zero live Feishu sends', async (t) => {
       const dir = mkdtempSync(join(tmpdir(), 'challenger-research-'))
@@ -1561,7 +1402,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       packRegistry.register(researchPack)
 
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,
@@ -1698,7 +1539,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
 
       const caps = new Capabilities([], clock, store, () => {})
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,
@@ -1749,7 +1590,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       let shouldFail = false
       const caps = new Capabilities([], clock, store, () => {})
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,

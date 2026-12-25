@@ -365,15 +365,6 @@ export class AppChiefBridge {
     this.registeredAppTools.delete(appId)
   }
 
-  syncAllAppTools(toolPlane = this.deps.toolPlane): readonly string[] {
-    if (!toolPlane) return []
-    const all: string[] = []
-    for (const install of this.deps.storage.listInstalls(this.deps.owner)) {
-      all.push(...this.syncAppTools(install.appId, toolPlane))
-    }
-    return all
-  }
-
   /** Exports `ChiefMcpToolSpec` descriptors for all enabled installed apps (`AppHostRpcContract.exportChiefActionTools`). */
   exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[] {
     if (owner !== this.deps.owner) {

@@ -290,7 +290,6 @@ export async function wireCoreSubsystems(params: {
   })
   await memoryRouter.init(ownerForKnowledge)
   store.ownerMemory.attachMemoryRouter(memoryRouter, { retireOwnerMemoryWrites: true })
-  store.personal.attachMemoryRouter(memoryRouter, { retireLegacyKnowledgeWrites: true })
 
   const voicePackEntry = packRegistry.voiceCapability()
   const voiceService: VoiceStreamPort | undefined = voicePackEntry?.createVoiceService({
@@ -330,7 +329,6 @@ export async function wireCoreSubsystems(params: {
   const proposalApplier = new ProposalApplier({ store, dualBrain, skillLoader, policyGate })
 
   const sensorBus = new SensorBus({
-    sourceHooks: store.context.sourceHooks,
     onError: config?.onError,
     clock: options.clock,
     hookBus,

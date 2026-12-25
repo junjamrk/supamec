@@ -8,7 +8,6 @@ import { z } from 'zod'
 import { VirtualClock } from '../clock.ts'
 import {
   accepted,
-  directed,
   intakeEligibility,
   line,
   loadIntakeMemoryContext,
@@ -31,7 +30,6 @@ import {
   hasAiAvatarMarker,
   hashEchoContent,
   hashReplyPrefix4Lines,
-  stripAiAvatarMarker,
 } from '../proactivity/anti-pingpong.ts'
 import { Store } from '../storage/store.ts'
 
@@ -63,7 +61,6 @@ describe('1-hop anti-ping-pong guard', () => {
     try {
       const text = `收到，我下午三点前处理。 ${AI_AVATAR_MARKER}`
       assert.equal(hasAiAvatarMarker(text), true)
-      assert.equal(stripAiAvatarMarker(text), '收到，我下午三点前处理。')
 
       const res = evaluateAntiPingPong({
         owner,
@@ -305,11 +302,9 @@ describe('1-hop anti-ping-pong guard', () => {
     const proofs = new Map<typeof dm, ChatLine>()
 
     assert.equal(intakeEligibility(aiMarkerLine, scope, 'dm', proofs, memCtx), 'suppressed')
-    assert.equal(directed(aiMarkerLine, scope, 'dm', proofs, memCtx), false)
     assert.equal(intakeEligibility(registryEchoLine, scope, 'dm', proofs, memCtx), 'suppressed')
     assert.equal(intakeEligibility(botReplyToEcho, scope, 'dm', proofs, memCtx), 'suppressed')
     assert.equal(intakeEligibility(humanReplyToEcho, scope, 'dm', proofs, memCtx), 'direct')
-    assert.equal(directed(humanReplyToEcho, scope, 'dm', proofs, memCtx), true)
 
     const acceptedSignals = accepted(
       scope,

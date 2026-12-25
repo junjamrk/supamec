@@ -37,8 +37,6 @@ export interface RemotePairing extends PairedDevice {
   url: string | null
 }
 
-export class RemoteAccessUnavailable extends Error {}
-
 export class RemoteAccessService {
   readonly devices: RemoteDevices
   private readonly config: RemoteAccessConfig

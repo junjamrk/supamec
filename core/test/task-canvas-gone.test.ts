@@ -34,7 +34,7 @@ function lab(t: TestContext, chats?: (store: Store) => ChatWorker) {
     },
     responsibility: (_: string, item: { fact: unknown }) => item.fact,
   } as unknown as Capabilities
-  const ledger = new PersonalLedger(store, caps, undefined, chats?.(store))
+  const ledger = new PersonalLedger(store, caps, chats?.(store))
   store.context.services.taskLedger = () => ledger
   const key = (name: string) => 'ref:work/team/entity/' + name
   const put = (name: string, capability = 'review') => {

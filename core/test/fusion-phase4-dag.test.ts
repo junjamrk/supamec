@@ -6,26 +6,19 @@ import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { PerceptionEngine } from '../perception/engine.ts'
 import { createFeishuPack, makeFeishuChannelWriter } from '../../packs/feishu/index.ts'
-import { createOptionalLarkMinutesAdapter, createVoicePack, VoicePackService } from '../../packs/voice/index.ts'
-import { deskCardSchema, harnessRunsResponse } from '../api/schemas.ts'
+import { deskCardSchema } from '../api/schemas.ts'
 import { hasIndependentVerificationReceipt } from '../chief/intent-router.ts'
 import { Capabilities } from '../capabilities.ts'
-import { ChiefAgent } from '../chief/agent.ts'
-import { createExtendedChiefTools } from '../chief/tools.ts'
 import { VirtualClock } from '../clock.ts'
 import { actionIntentSchema, formatRef, type Ref } from '../domain.ts'
 import { precreateGenerateVerifyPair, TaskDagScheduler } from '../harness/dag-scheduler.ts'
 import { HarnessEngine } from '../harness/engine.ts'
-import { createApi } from '../api/router.ts'
 import { handleSuperAgentRoute } from '../api/router.ts'
-import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { bindingOf, OutboundStore } from '../outbound/intents.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
-import type { ChatModelPort } from '../ports.ts'
 import { AI_AVATAR_MARKER, hashEchoContent, hashReplyPrefix4Lines } from '../proactivity/anti-pingpong.ts'
-import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
 import { ensurePolicyAndChannelsSchema } from '../storage/migrations/index.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
@@ -373,173 +366,6 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
     const gatedPreview = await gate.previewIntent(OWNER, created.idempotencyKey)
     assert.equal(gatedPreview.preview?.diff, draftText)
     assert.equal(gatedPreview.preview?.driftWarning?.newValue, '周五上午 10 点发布')
-  })
-
-  it('4. HTTP /api/harness/*, /api/chief/ask (JSON+SSE), and /api/voice/{stream,ingest} surface verificationBadge, slowSourceLabel & MeetingMinutesAdapter calibration parity', async (t) => {
-    const request = await loopbackClient(t)
-    const dir = mkdtempSync(join(tmpdir(), 'm42-api-parity-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-    const clock = new VirtualClock('2026-12-09T10:00:00.000Z')
-    const nowMs = () => clock.now().getTime()
-    const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store, nowMs })
-    const openLoops = new OpenLoopsEngine(store.rawDb, { packKv: store.packKv, nowMs })
-    const harness = new HarnessEngine({ store: store.harness, nowMs })
-
-    const minutesAdapter = createOptionalLarkMinutesAdapter(async (meetingId) => ({
-      meetingId,
-      title: 'M4.2 Calibration Sync',
-      summary: 'Alice will ship the DAG verifier patch.',
-      participants: ['Alice Zhang'],
-      glossary: [{ term: 'TaskDagScheduler', aliases: ['task dag scheduler'] }],
-      segments: [{ startMs: 1000, endMs: 4000, speaker: 'Alice Zhang', text: "I'll ship the TaskDagScheduler patch today." }],
-      actionItems: [{ assignee: 'Alice Zhang', title: 'Ship TaskDagScheduler patch' }],
-    }))
-    const voicePack = createVoicePack({ minutesAdapter })
-    const voiceService = voicePack.createVoiceService!({
-      dualBrain,
-      store,
-      loopLedger: openLoops,
-      nowMs,
-    }) as VoicePackService
-
-    let askRound = 0
-    const mockModel: ChatModelPort = {
-      model: 'internal/test-chief',
-      async turn() {
-        askRound += 1
-        if (askRound === 1) {
-          return {
-            text: '已完成核验。[慢源超时已收敛: calendar]',
-            toolCalls: [],
-            usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 8, totalTokens: 18 },
-            model: 'internal/test-chief',
-            latencyMs: 2,
-          }
-        }
-        return {
-          text: '已由独立 Verifier 核验完成。',
-          toolCalls: [],
-          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 8, totalTokens: 18 },
-          model: 'internal/test-chief',
-          latencyMs: 2,
-        }
-      },
-    }
-    const chief = new ChiefAgent(mockModel, createExtendedChiefTools(), nowMs, 'boot_m42', { harness })
-
-    const voiceEvents: string[] = []
-    const api = createApi(store, [], new Capabilities([], clock, store, () => {}), clock, undefined, undefined, undefined, undefined, {
-      owner: OWNER,
-      authToken: OWNER_TOKEN,
-      harness,
-      chief,
-      dualBrain,
-      openLoops,
-      voiceService,
-      onVoiceIngested: async (tr) => { voiceEvents.push(tr.meetingId) },
-    })
-    const url = await api.listen(0)
-    t.after(() => api.close())
-    const headers = { 'x-mec-token': OWNER_TOKEN, 'content-type': 'application/json' }
-
-    // 4a. Harness task verify route + GET /api/harness/runs schema parity
-    const { run } = harness.startRun({
-      owner: OWNER,
-      title: 'Verified API Run',
-      rootSession: { runtimeId: 'internal', cwd: dir, sandboxTier: 'seatbelt_rw' },
-    })
-    const gen = harness.store.createSession({ runId: run.runId, runtimeId: 'internal', role: 'generator', sandboxTier: 'seatbelt_rw', bootEpoch: 'b1', cwd: dir })
-    const ver = harness.store.createSession({ runId: run.runId, runtimeId: 'internal', role: 'verifier', sandboxTier: 'seatbelt_ro', bootEpoch: 'b1', cwd: dir })
-    const tVer = harness.createTask({ runId: run.runId, title: 'Verify build', requiresVerification: true })
-    const tClaim = harness.claimTask({ runId: run.runId, taskId: tVer.taskId, sessionId: gen.sessionId }).task!
-    const tReady = harness.updateTask({ runId: run.runId, taskId: tVer.taskId, sessionId: gen.sessionId, expectedVersion: tClaim.version, status: 'ready_for_verification', resultSummary: 'Build ok' }).task!
-
-    const verifyRes = await request(`${url}/api/harness/tasks/${tVer.taskId}/verify`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        verifierSessionId: ver.sessionId,
-        decision: 'approve',
-        evidence: 'typecheck_ok',
-        evidenceRefs: ['typecheck_ok'],
-        expectedVersion: tReady.version,
-      }),
-    })
-    assert.equal(verifyRes.status, 200)
-    const verifyBody = await verifyRes.json() as { verificationBadge?: string; task: { status: string; verificationBadge?: string } }
-    assert.equal(verifyBody.task.status, 'done')
-    assert.equal(verifyBody.verificationBadge, 'verifier_independent')
-    assert.equal(verifyBody.task.verificationBadge, 'verifier_independent')
-
-    const runsRes = await request(`${url}/api/harness/runs`, { headers })
-    assert.equal(runsRes.status, 200)
-    const runsBody = await runsRes.json() as { runs: Array<{ runId: string; verificationBadge?: string }>; tasks: Array<{ taskId: string; verificationBadge?: string }> }
-    // Must stay 100% compatible with strict harnessRunsResponse Zod schema
-    assert.doesNotThrow(() => harnessRunsResponse.parse(runsBody))
-    assert.equal(runsBody.runs.find(r => r.runId === run.runId)?.verificationBadge, 'verifier_independent')
-    assert.equal(runsBody.tasks.find(tk => tk.taskId === tVer.taskId)?.verificationBadge, 'verifier_independent')
-
-    // 4b. /api/chief/ask surfaces slow_tail_converged + slowSourceLabel and verifier_independent (JSON & SSE)
-    const slowAskRes = await request(`${url}/api/chief/ask`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ question: '查一下今天日程安排' }),
-    })
-    assert.equal(slowAskRes.status, 200)
-    const slowAskBody = await slowAskRes.json() as { verificationBadge?: string; slowSourceLabel?: string }
-    assert.equal(slowAskBody.verificationBadge, 'slow_tail_converged')
-    assert.equal(slowAskBody.slowSourceLabel, '慢源超时已收敛: calendar')
-
-    const chiefSess = harness.store.createSession({ runId: run.runId, runtimeId: 'internal', kind: 'chief', role: 'chief', sandboxTier: 'seatbelt_rw', bootEpoch: 'boot_m42', cwd: dir, state: 'waiting' })
-    const verifiedAskRes = await request(`${url}/api/chief/ask`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ question: '汇报验证任务结果', sessionId: chiefSess.sessionId }),
-    })
-    assert.equal(verifiedAskRes.status, 200)
-    const verifiedAskBody = await verifiedAskRes.json() as { verificationBadge?: string; runId?: string }
-    assert.equal(verifiedAskBody.runId, run.runId)
-    assert.equal(verifiedAskBody.verificationBadge, 'verifier_independent')
-
-    // SSE stream: true also surfaces verificationBadge on done chunk
-    const sseAskRes = await request(`${url}/api/chief/ask?stream=1`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ question: '汇报验证任务结果 SSE', sessionId: chiefSess.sessionId, stream: true }),
-    })
-    assert.equal(sseAskRes.status, 200)
-    const sseText = await sseAskRes.text()
-    assert.match(sseText, /"verificationBadge":"verifier_independent"/)
-
-    // 4c. /api/voice/stream (isFinal) -> MeetingMinutesAdapter post-meeting ASR calibration + onVoiceIngested parity
-    const streamRes = await request(`${url}/api/voice/stream`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        meetingId: 'mtg_m42_stream',
-        title: 'Raw ASR Stream',
-        track: 'remote',
-        speaker: 'remote',
-        startMs: 1100,
-        endMs: 3900,
-        text: 'I will ship the task dag scheduler patch today.',
-        isFinal: true,
-      }),
-    })
-    assert.equal(streamRes.status, 200)
-    const streamBody = await streamRes.json() as {
-      ok: boolean
-      calibration?: { calibrated: boolean; correctedSpeakersCount: number; correctedTermsCount: number }
-      finalized?: { summaryMarkdown: string; openLoopsCreated: Array<{ title: string }> }
-    }
-    assert.equal(streamBody.ok, true)
-    assert.equal(streamBody.calibration?.calibrated, true)
-    assert.equal(streamBody.calibration?.correctedSpeakersCount, 1)
-    assert.match(streamBody.finalized?.summaryMarkdown ?? '', /TaskDagScheduler/)
-    assert.match(streamBody.finalized?.summaryMarkdown ?? '', /Alice Zhang/)
-    assert.equal(voiceEvents.includes('mtg_m42_stream'), true)
   })
 
   it('5. TaskDagScheduler.updateTask rejects upstream generator collusion & deskCardSchema validates verifier_independent / slow_tail_converged badges on GET /api/desk', async (t) => {

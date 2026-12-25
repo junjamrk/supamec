@@ -160,7 +160,6 @@ export class OutboxScheduler {
   private readonly claimLeaseTtlMs: number
   /** How long to wait before asking again whether the owner can be reached. */
   private readonly reachableRecheckMs = 30_000
-  private readonly lockedOverrides = new Map<string, boolean>()
   private readonly inFlightEntries = new Set<string>()
   private readonly isScreenLockedFn?: (owner: string) => boolean
 
@@ -181,9 +180,8 @@ export class OutboxScheduler {
     this._policy = { ...this._policy, ...patch }
   }
 
-  /** Query screen-lock posture from explicit override, injected callback, or `presence_current.locked`. */
+  /** Query screen-lock posture from injected callback, or `presence_current.locked`. */
   isScreenLocked(owner: string): boolean {
-    if (this.lockedOverrides.has(owner)) return Boolean(this.lockedOverrides.get(owner))
     if (this.isScreenLockedFn) return this.isScreenLockedFn(owner)
     const hasPresence = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='presence_current'").get(),
@@ -191,20 +189,6 @@ export class OutboxScheduler {
     if (!hasPresence) return false
     const row = this.db.prepare('SELECT locked FROM presence_current WHERE owner = ?').get(owner) as { locked?: number } | undefined
     return Number(row?.locked ?? 0) === 1
-  }
-
-  setScreenLocked(owner: string, locked: boolean, nowMs = this.nowMs()): number {
-    if (locked) {
-      this.lockedOverrides.set(owner, true)
-      return 0
-    }
-    // Clear override on unlock so subsequent presence_current / callback lock states remain authoritative (#16).
-    this.lockedOverrides.delete(owner)
-    return this.releaseOnUnlock(owner, nowMs)
-  }
-
-  clearScreenLockOverride(owner: string): void {
-    this.lockedOverrides.delete(owner)
   }
 
   /**
@@ -523,13 +507,5 @@ export class OutboxScheduler {
     }
 
     return { dispatched, heldLocked, heldDnd, throttled, retried, failed }
-  }
-
-  pruneFinished(owner: string, olderThanMs: number): number {
-    const res = this.db.prepare(`
-      DELETE FROM outbox_schedule_queue
-      WHERE owner = ? AND status IN ('dispatched','failed','cancelled') AND updated_at_ms < ?
-    `).run(owner, olderThanMs)
-    return Number(res.changes ?? 0)
   }
 }

@@ -25,7 +25,6 @@ import { SourceRunner, type SourceRunnerOptions } from '../connectors/source-run
 import { extractConnectorMeta } from '../connectors/source-runner-helpers.ts'
 import type { OutboundRuntimeDefaults } from '../outbound/intent-store-channels.ts'
 import type { Store } from '../storage/store.ts'
-import type { CardSource } from '../watch/card-source.ts'
 import { runIsolatedGit } from '../workspace/isolated-git.ts'
 import type { EngineOptions, PersonalWorkerOptions } from './types.ts'
 
@@ -110,12 +109,9 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
   }
 }
 
-export function normalizePersonalCapability(
-  cap: Capability,
-  discoveryManaged: ReadonlySet<string>,
-): Capability {
+export function normalizePersonalCapability(cap: Capability): Capability {
   const aclScope = cap.descriptor.aclScope ?? 'owner'
-  const schedulable = cap.descriptor.schedulable ?? !discoveryManaged.has(cap.descriptor.name)
+  const schedulable = cap.descriptor.schedulable ?? true
   if (cap.descriptor.aclScope === aclScope && cap.descriptor.schedulable === schedulable) {
     return cap
   }
@@ -267,10 +263,9 @@ export function buildPersonalCapabilities(
       }
     }
   }
-  const discoveryManaged = new Set((config?.discoveryBindings ?? []).map(b => b.capability))
   const combinedPersonalCaps = [...(config?.capabilities ?? []), ...packCapabilities]
   return combinedPersonalCaps.length > 0
-    ? combinedPersonalCaps.map(cap => normalizePersonalCapability(cap, discoveryManaged))
+    ? combinedPersonalCaps.map(normalizePersonalCapability)
     : undefined
 }
 
@@ -597,7 +592,6 @@ export function createSourcesAndWorkspaceWatcher(params: {
   runtimeConnectors: Record<string, UserSessionConnector>
   store: Store
   publish: (event: ApiEvent) => void
-  cards: CardSource | undefined
   chats: ChatWorker | undefined
   sensorBus: SensorBus
   hookBus: HookBus
@@ -607,7 +601,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
 }) {
   const {
     options, config, ownerForKnowledge, runtimeConnectors, store, publish,
-    cards, chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
+    chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
   } = params
   const inboxRuntime = bindInboxArrivals({ options, config, owner: ownerForKnowledge, store, runtimeConnectors, chats })
   const unifiedInbox = inboxRuntime.inbox
@@ -674,8 +668,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
     const meta = extractConnectorMeta(connector, name)
     const runner = new SourceRunner(name, connector, options.clock, store, publish,
       (source, member, row, at, version, live) => {
-        // Persist watch receipts and chat work before advancing this account's cursor.
-        if (!connector.projectPerception) cards?.ingest(source, member, row, at)
+        // Persist chat work before advancing this account's cursor.
         chats?.received(source, member, row, at, version)
         store.archive.queueProjection(source, member, version, row, at, live)
         scheduleProjection(source, member, version, row, live, deferLive)

@@ -25,10 +25,8 @@ import {
   compileDisclosureRegex,
   DEMOTION_CONSECUTIVE_REJECTIONS,
   FACTORY_DEFAULTS,
-  initiativeToLevel,
   inspectToolArgs,
   isSafeDisclosurePattern,
-  levelToInitiative,
   matchesPattern,
   normalizeDialInitiative,
   normalizeDialLevel,
@@ -49,7 +47,6 @@ import {
   type PolicyDialRecord,
   type ResolvedDials,
   type ScopeKey,
-  type ToolBatchVerdict,
   type ToolGateVerdict,
   type ToolRuleEffect,
   type ToolRuleRecord,
@@ -59,8 +56,6 @@ import {
 export {
   DEMOTION_CONSECUTIVE_REJECTIONS,
   FACTORY_DEFAULTS,
-  initiativeToLevel,
-  levelToInitiative,
   normalizeDialInitiative,
   normalizeDialLevel,
   UNATTENDED_EXPIRATION_MS,
@@ -80,7 +75,6 @@ export type {
   PolicyDialRecord,
   ResolvedDials,
   ScopeKey,
-  ToolBatchVerdict,
   ToolGateVerdict,
   ToolRuleEffect,
   ToolRuleRecord,
@@ -298,10 +292,6 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     return this.mapToolRule(this.db.prepare('SELECT * FROM tool_rules WHERE rule_id = ?').get(ruleId)!)
   }
 
-  deleteToolRule(owner: string, ruleId: string): boolean {
-    return Number(this.db.prepare('DELETE FROM tool_rules WHERE owner = ? AND rule_id = ?').run(owner, ruleId).changes) > 0
-  }
-
   listToolRules(owner: string, scopeLevel?: ToolRuleScopeLevel): ToolRuleRecord[] {
     const rows = scopeLevel
       ? this.db.prepare('SELECT * FROM tool_rules WHERE owner = ? AND scope_level = ? ORDER BY priority DESC, created_at ASC, rule_id ASC').all(owner, scopeLevel)
@@ -367,17 +357,6 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       return { decision: 'always_allow', reason: 'auto_review_read_only', matchedRules: [], redLines: [], taintNarrowed: false, effectiveLevel, dials }
     }
     return { decision: 'require_approval', reason: 'default_require_approval', matchedRules: [], redLines: [], taintNarrowed: false, effectiveLevel, dials }
-  }
-
-  evaluateToolBatch(inputs: readonly EvaluateToolCallInput[]): ToolBatchVerdict {
-    if (inputs.length === 0) return { decision: 'always_allow', strictestIndex: -1, verdicts: [] }
-    const verdicts = inputs.map(item => this.evaluateToolCall(item))
-    const rank = (d: ToolRuleEffect): number => (d === 'deny' ? 2 : d === 'require_approval' ? 1 : 0)
-    let strictestIndex = 0
-    for (let i = 1; i < verdicts.length; i += 1) {
-      if (rank(verdicts[i]!.decision) > rank(verdicts[strictestIndex]!.decision)) strictestIndex = i
-    }
-    return { decision: verdicts[strictestIndex]!.decision, strictestIndex, verdicts }
   }
 
   upsertDisclosureRule(input: { ruleId?: string; owner: string; scopeKey?: ScopeKey; pattern: string; label: string; action: DisclosureRuleAction; createdAt?: string }): DisclosureRuleRecord {
@@ -502,10 +481,6 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       .map(r => mapLearningProposal(r))
   }
 
-  confirmLearningProposal(owner: string, proposalId: string, nowMs = this.nowMs()): LearningProposalRecord {
-    return this.write(() => resolveProposalRecord(this.db, owner, proposalId, 'accepted', nowMs))
-  }
-
   dismissLearningProposal(owner: string, proposalId: string, nowMs = this.nowMs()): LearningProposalRecord {
     return this.write(() => resolveProposalRecord(this.db, owner, proposalId, 'dismissed', nowMs))
   }
@@ -530,10 +505,6 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     list.push(grant)
     this.pendingSpecElevations.set(owner, list)
     return grant
-  }
-
-  listAgentSpecElevations(owner: string): readonly AgentSpecElevationGrant[] {
-    return [...(this.pendingSpecElevations.get(requireNonEmptyPolicyStr(owner, 'owner')) ?? [])]
   }
 
   consumeAgentSpecElevation(input: {

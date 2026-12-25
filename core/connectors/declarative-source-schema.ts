@@ -9,7 +9,6 @@ import type { ConnectorSetupField } from './manifest.ts'
 import {
   assertSafeLocalSourcePath,
   assertSafeRemoteUrl,
-  isDomainAllowedStrict,
   isSafeRegexPattern,
 } from './network-safety.ts'
 
@@ -105,8 +104,6 @@ export const sourceDeclarationSchema = z.object({
   sessionProjection: sourceSessionProjectionSchema.optional(),
   initialHistoryBudget: initialHistoryBudgetSchema.optional(),
 }).strict()
-
-export const itemLifecycleStatusSchema = z.enum(['new', 'progress', 'progressed', 'resolved'])
 
 export function validateSourceDeclaration(input: unknown): SourceDeclaration {
   const parsed = sourceDeclarationSchema.parse(input)
@@ -224,10 +221,6 @@ export function validateSourceConfig(
     }
   }
   return { config, secrets }
-}
-
-export function isDomainAllowed(hostname: string, allowlist: readonly string[]): boolean {
-  return isDomainAllowedStrict(hostname, allowlist)
 }
 
 /** Deterministic dot/index path resolver (no eval, no prototype traversal). */

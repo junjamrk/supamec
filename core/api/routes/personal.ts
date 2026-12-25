@@ -21,7 +21,7 @@ import { reply, type RouteResponse } from '../contract.ts'
 import { respond } from '../context.ts'
 import {
   actOnObligation, activateRule, correctKnowledge, deleteRule, disableRule, dryRunRule, getAccountFeedStatus, getConversationContext, getDecision,
-  getDecisionObservation, getDecisionReply, getKnowledge, getLedger, getNotification, getObligation, getObligationMessage, getObligationObservation,
+  getDecisionReply, getKnowledge, getLedger, getNotification, getObligation, getObligationMessage, getObligationObservation,
   getObligationRuleProposal, getRule, listAccountChatMessages, listAccountChats, listBriefings, listNotifications, listRules, reserveObligationCalendar,
   ruleChangeRequest,
 } from './personal.contract.ts'
@@ -306,21 +306,13 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
       else respond(res,404,{error:'Not found'})
       return true
     }
-    if (path.length===6 && path[4]==='observations' && /^[1-9]\d*$/.test(path[5]!)) {
-      const view=await visible(id), obs=view?.observation
-      if (view && obs && obs.ref==='observation/private/'+path[5]) reply(res,getDecisionObservation,getDecisionObservation.spec.response.parse({
-        decisionId:id,owner:view.decision.owner,project:view.decision.project,asOf:view.decision.asOf,...obs}))
-      else respond(res,404,{error:'Not found'})
-      return true
-    }
     if (path.length!==4) { respond(res,404,{error:'Not found'}); return true }
     const view=await visible(id)
     // Business-only decisions have no conversation to resolve. Keep the single current ACL check.
     const needsAnchors=view?.decision.evidenceRefs.some(ref=>ref.startsWith('reply-check/') || messageRefSchema.safeParse(ref).success)
     const anchors=view && needsAnchors ? await messages?.anchors(view.decision) : undefined
     const current=needsAnchors ? await visible(id) : view
-    if(current)reply(res,getDecision,getDecision.spec.response.parse({...current.decision,
-      observationRef:current.observation?.ref,discoveryRef:current.discoveryRef,messageAnchors:anchors?.length?anchors:undefined}))
+    if(current)reply(res,getDecision,getDecision.spec.response.parse({...current.decision,messageAnchors:anchors?.length?anchors:undefined}))
     else respond(res,404,{error:'Not found'})
     return true
   }
@@ -355,13 +347,12 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
       cursor = page.nextCursor
     } while (cursor)
     const shown = items.slice(0,limit)
-    const issues=[...(messages?.discoveryIssues() ?? [])]
     const feedIssues=(access.feedStatus?.() ?? []).flatMap(status=>{
       const kind=status.link!=='online' ? 'feed_offline' : !status.ready ? 'feed_catching_up' : status.localVerification ? 'local_unverified' : status.openGaps ? 'history_gap' : null
       return kind ? [{source:status.name,title:{zh:'即时会话',en:'Chat sessions'},kind,...(status.openGaps && {openGaps:status.openGaps})}] : []
     })
     reply(res,listNotifications,listNotifications.spec.response.parse({ items:shown, nextCursor:shown.at(-1)?.id ?? after, hasMore:items.length > limit,
-      sourceIssues:issues.length || feedIssues.length ? [...issues,...feedIssues] : undefined })); return true
+      sourceIssues:feedIssues.length ? feedIssues : undefined })); return true
   }
   respond(res,404,{ error:'Not found' }); return true
 }

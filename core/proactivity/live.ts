@@ -1,4 +1,4 @@
-import { isLegacyProductWindowTitle, readMecEnv } from '../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../bootstrap/legacy-compat.ts'
 import { execFile } from 'node:child_process'
 import {
   normalizePresenceSnapshot,
@@ -35,14 +35,6 @@ export type MacOsNotifier = (title: string, body: string, subtitle?: string) => 
 
 export function isHeadlessOrNonDarwin(): boolean {
   return process.platform !== 'darwin' || readMecEnv(process.env, 'MEC_HEADLESS') === '1'
-}
-
-export function isImOrSupaMecApp(frontApp?: string, patterns: readonly RegExp[] = []): boolean {
-  const trimmed = frontApp?.trim()
-  if (!trimmed) return false
-  if (isLegacyProductWindowTitle(trimmed)) return true
-  if (/\b(?:supamec|slack|discord|telegram|wechat|messages|mail)\b|微信/iu.test(trimmed)) return true
-  return patterns.some((re) => re.test(trimmed))
 }
 
 export interface FrontAppTracker {

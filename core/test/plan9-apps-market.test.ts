@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -31,7 +31,6 @@ import { signRegistryIndex, verifySignedRegistryIndex } from '../extensions/app-
 import { attachDirectoryAppRuntime, DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
 import { AppActionGate } from '../extensions/app-action-gate.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../extensions/app-host-adapters.ts'
-import { AppMarket } from '../extensions/app-market.ts'
 import { handleApps } from '../api/routes/apps.ts'
 import type { ApiRouteContext, SuperAgentApiDeps } from '../api/context.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
@@ -61,8 +60,6 @@ function makeFakeInboxPort() {
     },
     enqueueBatch: (list) => list.map((i) => port.enqueue(i)),
     leaseNextDomainBatch: (): InboxBatchLease | null => null,
-    commitBatch() {},
-    inspectBacklog: () => ({ queuedCount: items.length, leasedCount: 0, activeDomainIds: [], oldestQueuedAtMs: null }),
   }
   return { port, items, get dedupedCount() { return state.dedupedCount } }
 }
@@ -512,14 +509,13 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
         runtime.invokeGatedAction({ owner: 'alice', appId: 'spend-race', actionId: 'normal_capped', caller: 'app_ui', args: { amount: 60 } }),
       ])
       assert.equal([n1, n2].filter((r) => r.outcome === 'executed').length, 1)
-      // #2 & #3: Constructing a second AppActionGate AND calling recoverInterruptedExecutions() never clobber another live gate's executing lease!
+      // #2 & #3: Constructing a second AppActionGate never clobbers another live gate's executing lease!
       const liveExec = runtime.storage.recordAction({
         owner: 'alice', appId: 'spend-race', actionId: 'normal_capped', caller: 'app_ui', outcome: 'executing',
         simulatedPaper: false, involvesMoney: false, amount: 10, day: '2026-12-24', args: {},
         result: { _execLease: { pid: process.pid, gateId: 'live-g', startedAt: clock.now().getTime() } }, nowMs: clock.now().getTime(),
       })
       const secondGate = new AppActionGate({ owner: 'alice', storage: runtime.storage, processHost: runtime.processHost })
-      assert.equal(secondGate.recoverInterruptedExecutions(), 0)
       assert.equal(runtime.storage.getAction('alice', liveExec.actionLogId)?.outcome, 'executing')
       secondGate.close()
       runtime.storage.updateActionOutcome('alice', liveExec.actionLogId, 'denied', { done: true }, { expectedOutcome: 'executing' })
@@ -754,7 +750,6 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
       writeFileSync(join(mountedStock, 'app.json'), JSON.stringify({ ...m, permissions: { ...m.permissions, egressDomains: ['extra.example.com'] } }))
       await assert.rejects(() => loaderB3.loadPack(mountedStock), /unapproved permission growth/i)
       assert.equal(loaderB3.listPacks().length, 1)
-      assert.equal(await loaderB3.unloadPack('stock-desk'), true)
       await loaderB.closeAll(); await loaderB2.closeAll(); await loaderB3.closeAll()
 
       // M10 rollback + M15 Guest SDK ready() rejecting on early tool-input + failed ui/initialize

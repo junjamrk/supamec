@@ -1,4 +1,3 @@
-import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -11,7 +10,6 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
-import { createFrontAppTracker, isImOrSupaMecApp } from '../proactivity/live.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { wireProactivitySubsystems } from '../bootstrap/proactivity.ts'
@@ -22,9 +20,7 @@ import { ScenarioPackRegistry } from '../pack-ports.ts'
 import { Store } from '../storage/store.ts'
 import type { NdjsonSpawnLike } from '../connectors/ndjson-event-stream.ts'
 import { formatRef, type Change } from '../domain.ts'
-import { createFeishuPack } from '../../packs/feishu/index.ts'
 import { FeishuNdjsonEventStreamSource } from '../../packs/feishu/connectors/feishu-cli/stream-source.ts'
-import { createOptionalLarkMinutesAdapter, VoicePackService } from '../../packs/voice/index.ts'
 import { handleSuperAgentRoute } from '../api/router.ts'
 import type { MutableBootRefs } from '../bootstrap/types.ts'
 
@@ -85,7 +81,7 @@ function setupStore(t: { after: (fn: () => void) => void }, prefix = 'phase2-'):
 }
 
 describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & Voice Calibration', () => {
-  it('1. NdjsonEventStreamSource parses stderr ready-marker + NDJSON, falls back <= 500ms on exit/missing-cli with cursor_value backfill & local webhook', async () => {
+  it('1. NdjsonEventStreamSource parses stderr ready-marker + NDJSON, falls back <= 500ms on exit/missing-cli with cursor_value backfill', async () => {
     const proc = new MockSpawnProcess()
     const received: Array<{ events: readonly Change[]; mode: string }> = []
     const cursors = new Map<string, string>()
@@ -126,12 +122,9 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
     })
 
     src.start()
-    assert.equal(src.getMode(), 'stream')
-    assert.equal(src.isReady(), false)
 
     proc.stderr.write('lark-cli event stream ready and subscribed\n')
     await new Promise((r) => setTimeout(r, 20))
-    assert.equal(src.isReady(), true)
 
     proc.stdout.write(
       JSON.stringify({
@@ -150,13 +143,8 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
       }) + '\n',
     )
     await new Promise((r) => setTimeout(r, 25))
-    assert.equal(src.getCursorValue(), 'cursor_live_1')
     assert.equal(received[0]?.mode, 'stream')
     assert.equal(received[0]?.events.length, 1)
-
-    // Local webhook trigger works immediately
-    await src.triggerLocalWebhook({ stream: 'oc_webhook', text: 'Webhook deploy event', cursorValue: 'cursor_wh_1' })
-    assert.equal(received.some((r) => r.mode === 'local_trigger'), true)
 
     // Simulate sudden process exit -> transitions within <= 500ms to fallback_polling + watermark backfill
     const tExit = Date.now()
@@ -167,22 +155,8 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
 
     assert.equal(elapsedFallback < 500, true, `Expected fallback < 500ms, got ${elapsedFallback}ms`)
     assert.equal(backfillCalls >= 1, true)
-    assert.equal(seenCursorsOnBackfill[0], 'cursor_wh_1')
+    assert.equal(seenCursorsOnBackfill[0], 'cursor_live_1')
     assert.equal(received.some((r) => r.mode === 'fallback_polling' && r.events[0]?.id.includes('m_bf_1')), true)
-
-    // Missing binary spawn error -> transitions cleanly within <= 500ms
-    const missingSrc = new FeishuNdjsonEventStreamSource({
-      tenant: 't1',
-      command: 'nonexistent-binary-xyz',
-      fallbackTransitionMs: 40,
-      pollBaseDelayMs: 500,
-      spawnFn: () => { throw new Error('ENOENT') },
-      backfillHandler: async () => ({ events: [], nextCursor: 'cursor_ok' }),
-    })
-    missingSrc.start()
-    await new Promise((r) => setTimeout(r, 120))
-    assert.equal(missingSrc.getMode(), 'fallback_polling')
-    missingSrc.stop()
   })
 
   it('2. PerceptionBridge SAVEPOINT projection, owner_verified dominance, rollback atomicity, all evidence retained without extra model calls', async (t) => {
@@ -428,159 +402,6 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
 
     const oobSse = sseEvents.find((e) => e.event === 'cancelled_oob')
     assert.ok(oobSse)
-  })
-
-  it('4. DEEP_FLOW holds all but P0/Boss-urgent loops + all 4 natural release boundaries', async (t) => {
-    const store = setupStore(t, 'pb-flow-')
-    const owner = 'owner-flow'
-    let now = Date.parse('2026-12-09T06:00:00.000Z')
-    const openLoops = new UnifiedLoopLedger(store.rawDb, { nowMs: () => now })
-    const attentionEngine = new AttentionEngine(store.rawDb, { nowMs: () => now })
-    const sseEvents: Array<{ event: string; data: unknown }> = []
-
-    const bridge = new PerceptionBridge({
-      db: store.rawDb,
-      owner,
-      openLoops,
-      attentionEngine,
-      clockMs: () => now,
-      onSseEvent: (event, data) => sseEvents.push({ event, data }),
-    })
-
-    // Enter DEEP_FLOW in Cursor (12+ min sustained coding session or deep_work focus mode)
-    await bridge.recordPresence({ owner, frontApp: 'Cursor', repoPath: '/repo', gitBranch: 'main', idleSeconds: 5, focusMode: 'deep_work', timestampMs: now })
-    now += 5000
-    const p1 = await bridge.recordPresence({ owner, frontApp: 'Cursor', repoPath: '/repo', gitBranch: 'main', idleSeconds: 5, focusMode: 'deep_work', timestampMs: now })
-    assert.equal(p1.workflowState, 'DEEP_FLOW')
-
-    // Normal message -> held for the digest during DEEP_FLOW
-    now += 1000
-    const normalRes = await bridge.ingestInboundChange({
-      source: 'feishu-cli',
-      at: now,
-      immediateFlush: true,
-      row: makeChatChange({ id: 'df_norm', stream: 'dm_team', author: 'ou_colleague', text: 'Can you review the design doc tomorrow?', mentionRef: owner, atMs: now }),
-    })
-    assert.equal(normalRes.interruptedLoopIds.length, 0)
-
-    // Strict Boss urgent / P0 alert -> breaks through DEEP_FLOW
-    now += 1000
-    const p0Res = await bridge.ingestInboundChange({
-      source: 'feishu-cli',
-      at: now,
-      isBoss: true,
-      isP0: true,
-      immediateFlush: true,
-      row: makeChatChange({ id: 'df_p0', stream: 'dm_boss', author: 'ou_boss', text: 'URGENT P0 production outage Sev0!', mentionRef: owner, atMs: now }),
-    })
-    assert.equal(p0Res.interruptedLoopIds.length >= 1, true)
-    assert.ok(sseEvents.some((e) => e.event === 'perception.urgent_loop'))
-
-    // Boundary 1: window_focus_5s (IDE -> SupaMec/IM < 5s glance does NOT fire; >= 5s fires!)
-    const patterns = createFeishuPack().imAppPatterns
-    assert.equal(isImOrSupaMecApp('飞书', patterns), true)
-    assert.equal(isImOrSupaMecApp('Lark', patterns), true)
-    now += 1000
-    const glance = await bridge.recordPresence({ owner, frontApp: 'SupaMec', idleSeconds: 1, timestampMs: now })
-    assert.equal(glance.triggeredBoundary, null)
-    now += 5500
-    const focusRelease = await bridge.recordPresence({ owner, frontApp: 'SupaMec', idleSeconds: 1, timestampMs: now })
-    assert.equal(focusRelease.triggeredBoundary, 'window_focus_5s')
-
-    // Boundary 2: mic_released_15s (micActive true -> false stable >= 15s)
-    now += 1000
-    await bridge.recordPresence({ owner, frontApp: 'Zoom', micActive: true, inMeeting: true, timestampMs: now })
-    now += 2000
-    const earlyMicOff = await bridge.recordPresence({ owner, frontApp: 'Cursor', micActive: false, timestampMs: now })
-    assert.equal(earlyMicOff.triggeredBoundary, null)
-    now += 16_000
-    const micRelease = await bridge.recordPresence({ owner, frontApp: 'Cursor', micActive: false, timestampMs: now })
-    assert.equal(micRelease.triggeredBoundary, 'mic_released_15s')
-
-    // Boundary 3 & 4: git_commit and agent_completed
-    bridge.onReleaseBoundary('git_commit')
-    assert.equal(bridge.getPerceptionStats(owner).releaseBoundary, 'git_commit')
-    bridge.onReleaseBoundary('agent_completed')
-    assert.equal(bridge.getPerceptionStats(owner).releaseBoundary, 'agent_completed')
-  })
-
-  it('5. MeetingMinutesAdapter timeline-aligned ASR calibration + Linux headless degradation', async (t) => {
-    const store = setupStore(t, 'pb-voice-')
-    const now = Date.parse('2026-12-09T07:00:00.000Z')
-    const dir = mkdtempSync(join(tmpdir(), 'voice-kb-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const dualBrain = new DualBrainKB({ baseDir: dir, store })
-    let calibratedHookCalled = false
-
-    const adapter = createOptionalLarkMinutesAdapter(async (meetingId) => ({
-      meetingId,
-      title: 'Architecture Review — AIU-Spy',
-      summary: 'Alice will finalize the PerceptionBridge migration PR.',
-      participants: ['Alice Zhang', 'Bob Li'],
-      glossary: [{ term: 'AIU-Spy', aliases: ['ai you spy', 'aiu spy'] }],
-      segments: [
-        { startMs: 1000, endMs: 5000, speaker: 'Alice Zhang', text: "I'll ship the PerceptionBridge PR for AIU-Spy today." },
-      ],
-      actionItems: [{ assignee: 'Alice Zhang', title: 'Ship PerceptionBridge PR' }],
-    }))
-
-    const voice = new VoicePackService({
-      dualBrain,
-      store,
-      minutesAdapter: adapter,
-      nowMs: () => now,
-      onCalibrated: async () => { calibratedHookCalled = true },
-    })
-
-    const res = await voice.ingestTranscript({
-      meetingId: 'mtg-900',
-      owner: 'owner-v',
-      title: 'Raw ASR Meeting',
-      selfSpeaker: 'owner-v',
-      startedAtIso: new Date(now).toISOString(),
-      source: 'voice',
-      segments: [
-        { speaker: 'remote', startMs: 1200, endMs: 4800, text: 'I will ship the perception bridge for ai you spy today.' },
-      ],
-    })
-
-    assert.equal(calibratedHookCalled, true)
-    assert.equal(res.calibration?.calibrated, true)
-    assert.equal(res.calibration?.correctedSpeakersCount, 1)
-    assert.match(res.summaryMarkdown, /Alice Zhang/)
-    assert.match(res.summaryMarkdown, /AIU-Spy/)
-    assert.equal(res.openLoopsCreated.length >= 1, true)
-
-    // Graceful no-op when offline / minutes absent
-    const offlineVoice = new VoicePackService({
-      getReadingModels: () => voiceStyleFixture(store, { directions: ['i_owe'] }),
-      dualBrain,
-      store,
-      minutesAdapter: createOptionalLarkMinutesAdapter(async () => { throw new Error('offline') }),
-      nowMs: () => now,
-    })
-    const offRes = await offlineVoice.ingestTranscript({
-      meetingId: 'mtg-offline',
-      owner: 'owner-v',
-      title: 'Offline Meeting',
-      startedAtIso: new Date(now).toISOString(),
-      source: 'voice',
-      segments: [{ speaker: 'Alice', startMs: 0, text: '我来跟进发布清单' }],
-    })
-    assert.equal(offRes.calibration?.calibrated, false)
-    assert.equal(offRes.openLoopsCreated.length >= 1, true)
-
-    // Linux / headless probe graceful degradation
-    const prevHeadless = process.env.MEC_HEADLESS
-    process.env.MEC_HEADLESS = '1'
-    t.after(() => {
-      if (prevHeadless === undefined) delete process.env.MEC_HEADLESS
-      else process.env.MEC_HEADLESS = prevHeadless
-    })
-    const tracker = createFrontAppTracker()
-    assert.equal(tracker.current(), undefined)
-    assert.equal(tracker.isNativeProbeActive(), false)
-    tracker.stop()
   })
 
   it('6. wireProactivitySubsystems + Desk API integration exposes perceptionStats & releaseBoundary cleanly', async (t) => {

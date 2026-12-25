@@ -87,10 +87,6 @@ export class OutboundChannelRouter {
     this.driftDb = opts?.db
   }
 
-  setDriftDb(db?: DatabaseSync): void {
-    this.driftDb = db
-  }
-
   setDefaults(defaults: Partial<ChannelPolicyDefaults>): void {
     this.defaults = { ...this.defaults, ...defaults }
   }

@@ -14,8 +14,6 @@ import { withStoreSavepoint } from '../storage/savepoint.ts'
 import {
   generateSetupForm,
   initialHistoryBudgetSchema,
-  isDomainAllowed,
-  itemLifecycleStatusSchema,
   normalizeDeclaredItem,
   normalizeItemStatus,
   oauth2PkceMetadataSchema,
@@ -35,8 +33,6 @@ import {
 export {
   generateSetupForm,
   initialHistoryBudgetSchema,
-  isDomainAllowed,
-  itemLifecycleStatusSchema,
   normalizeDeclaredItem,
   normalizeItemStatus,
   oauth2PkceMetadataSchema,
@@ -463,32 +459,6 @@ export class DeclarativeSourceRegistry {
     }
   }
 
-  /** Persist grant-bound history baseline, remaining item budget, or completion status (#1/#2/#8). */
-  updateHistoryProgress(
-    owner: string,
-    sourceId: string,
-    patch: {
-      readonly status?: HistoryConsentStatus
-      readonly remainingItems?: number | null
-      readonly baselineAtMs?: number | null
-      readonly grantVersion?: string | null
-    },
-    nowMs = this.nowMs(),
-  ): void {
-    const current = this.get(owner, sourceId)
-    if (!current) return
-    const nextStatus = patch.status ?? current.historyConsentStatus
-    const nextRemaining = patch.remainingItems !== undefined ? patch.remainingItems : current.historyRemainingItems
-    const nextBaseline = patch.baselineAtMs !== undefined ? patch.baselineAtMs : current.historyBaselineAtMs
-    const nextGrant = patch.grantVersion !== undefined ? patch.grantVersion : current.historyGrantVersion
-    this.db.prepare(`
-      UPDATE declared_sources
-      SET history_consent_status = ?, history_remaining_items = ?,
-          history_baseline_at_ms = ?, history_grant_version = ?, updated_at_ms = ?
-      WHERE owner = ? AND source_id = ?
-    `).run(nextStatus, nextRemaining, nextBaseline, nextGrant, nowMs, owner, sourceId)
-  }
-
   remove(owner: string, sourceId: string, vault?: SecretVault): boolean {
     const current = this.get(owner, sourceId)
     if (!current) return false
@@ -580,34 +550,6 @@ export class DeclarativeSourceRegistry {
   linkItem(owner: string, sourceId: string, itemId: string, matterId: string): void {
     this.db.prepare('UPDATE source_items SET matter_id = ? WHERE owner = ? AND source_id = ? AND item_id = ?')
       .run(matterId, owner, sourceId, itemId)
-  }
-
-  listItems(owner: string, sourceId: string, opts: { sessionKey?: string; limit?: number } = {}): readonly PersistedSourceItem[] {
-    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 60)))
-    const rows = this.db.prepare(`
-      SELECT * FROM source_items
-      WHERE owner = ? AND source_id = ? AND (? IS NULL OR session_key = ?)
-      ORDER BY occurred_at_ms DESC, item_id DESC
-      LIMIT ?
-    `).all(owner, sourceId, opts.sessionKey ?? null, opts.sessionKey ?? null, limit) as Array<Record<string, unknown>>
-    return rows.map(r => ({
-      owner: String(r.owner),
-      sourceId: String(r.source_id),
-      id: String(r.item_id),
-      status: String(r.status) as SourceItemLifecycleStatus,
-      ref: String(r.ref),
-      title: String(r.title),
-      ...(r.body != null ? { body: String(r.body) } : {}),
-      sessionKey: String(r.session_key),
-      ...(r.counterpart_ref != null ? { counterpartRef: String(r.counterpart_ref) } : {}),
-      ...(typeof r.cross_refs_json === 'string' ? { crossRefs: JSON.parse(r.cross_refs_json) as string[] } : {}),
-      attributes: JSON.parse(String(r.attributes_json ?? '{}')) as Record<string, unknown>,
-      matterId: r.matter_id == null ? null : String(r.matter_id),
-      contentHash: String(r.content_hash ?? ''),
-      transitionSeq: Number(r.transition_seq ?? 0),
-      occurredAtMs: Number(r.occurred_at_ms),
-      updatedAtMs: Number(r.updated_at_ms),
-    }))
   }
 }
 

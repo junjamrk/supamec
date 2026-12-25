@@ -6,7 +6,8 @@ import {
   refreshCodeIntelWorkspace,
   type CreateCodeIntelToolsOptions,
 } from './code-intel/index.ts'
-import { createGitForgeChannelWriters, verifyPushSnapshot } from './git-forge.ts'
+import { createGitForgeChannelWriters } from './git-forge-transports.ts'
+import { verifyPushSnapshot } from './git-forge-types.ts'
 import {
   createGiteaPullsConnector,
   createGiteaTransport,
@@ -18,7 +19,8 @@ import { createSealedTestGuardHook } from './sealed-test-guard.ts'
 
 export * from '../../core/sdk/worktrees.ts'
 export * from './code-tools.ts'
-export * from './git-forge.ts'
+export { createGitForgeChannelWriters, verifyPushSnapshot }
+export type { GitForgeTransport } from './git-forge-types.ts'
 export * from './gitea.ts'
 export * from './code-intel/index.ts'
 export * from './sealed-test-guard.ts'

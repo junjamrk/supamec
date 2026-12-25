@@ -9,12 +9,10 @@ import { duplexPair } from 'node:stream'
 import { describe, it } from 'node:test'
 import { HookBus } from '../hooks/bus.ts'
 import { VirtualClock } from '../clock.ts'
-import { replyWaitStatusSchema } from '../domain.ts'
 import type { Op, Ref } from '../domain.ts'
 import { createEngine } from '../main.ts'
 import { intentMigration } from '../intents/drafts.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
-import { OutboundEchoRegistry } from '../outbound/echo.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
 import { handleOutboundRoute } from '../outbound/http.ts'
@@ -284,9 +282,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
     assert.equal(untrustedPlan.downgradedReason, 'unverified_memory_trust')
   })
 
-  it('enforces all 6 unified hard red lines R1-R6 and replyWaitStatus answered_unverified', () => {
-    assert.equal(replyWaitStatusSchema.parse('answered_unverified'), 'answered_unverified')
-
+  it('enforces all 6 unified hard red lines R1-R6', () => {
     // R1: sensitive_disclosure ('l4' and 'unknown')
     const r1 = evaluateRedLines({
       target: DM_CHAT_A,
@@ -1111,14 +1107,6 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         })
         assert.equal(redlineTool.decision, 'require_approval')
         assert.ok(redlineTool.redLines.some(r => r.code === 'commitment'))
-
-        // deny wins over everything + batch takes strictest
-        const batch = policyGate.evaluateToolBatch([
-          { owner: OWNER, tool: 'other', category: 'repo_read' },
-          { owner: OWNER, tool: 'rm_rf', category: 'repo_read' },
-        ])
-        assert.equal(batch.decision, 'deny')
-        assert.equal(batch.strictestIndex, 1)
 
         // reset the owner level back to the factory default
         policyGate.resetDial(OWNER, 'owner', 'autonomyLevel')

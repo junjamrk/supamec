@@ -17,7 +17,6 @@ export const automationPlanSchema = z.object({
 }).strict()
 
 export type AutomationPlan = z.infer<typeof automationPlanSchema>
-export type AutomationDelivery = AutomationPlan['resultsTo']
 
 export const automationResultSchema = z.object({
   state: z.enum(['completed', 'idle']),

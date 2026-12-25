@@ -1,12 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
 
-export const P1_INITIATIVE = 0 as const
-export const P1_GATE = 'default' as const
 export const DEFAULT_MAX_CONSECUTIVE_AUTO_SENDS = 2
 export const DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 export const DEFAULT_BREAKER_COOLDOWN_MS = 1_800_000
 export const DEFAULT_BREAKER_STREAM = '_default'
-export const LEGACY_GLOBAL_STREAM = '_legacy_global'
 
 export interface BreakerState {
   consecutiveAuto: number
@@ -63,10 +60,6 @@ function validMax(value: number | undefined, fallback = DEFAULT_MAX_CONSECUTIVE_
     throw new RangeError('maxConsecutiveAutoSends must be a positive safe integer')
   }
   return max
-}
-
-export function initialBreakerState(at = 0): BreakerState {
-  return { consecutiveAuto: 0, trippedAt: null, updatedAt: validTime(at) }
 }
 
 export function evaluateAutoSend(

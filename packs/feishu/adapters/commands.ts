@@ -6,15 +6,13 @@ import {
   type ReadSlots,
   isoPattern,
   type Operands,
-  positiveIdPattern,
-  repoPattern,
   type Result,
   type Runner,
   validCursor,
 } from '../../../core/sdk/index.ts'
 import { approvalCode, chatID, chatMembersParams, exactHistoryParams, pageToken, profileName } from './lark-read-fields.ts'
 
-export { isoPattern, positiveIdPattern, repoPattern, validCursor }
+export { isoPattern, validCursor }
 export type { Command, Operands, Result, Runner }
 
 const rooms = 'lark-cli <profileOption> im +chat-list --types=p2p,group --sort active_time --page-size <chatSize>'

@@ -211,22 +211,6 @@ export class ScenarioPackRuntime {
     }))
   }
 
-  getActiveTools(): ReadonlyMap<string, McpShapeTool> {
-    return new Map(this.activeTools)
-  }
-
-  getActiveRoutines(): ReadonlyMap<string, PackRoutineSeed & { packId: string }> {
-    return new Map(this.activeRoutines)
-  }
-
-  getActiveChannelWriters(): ReadonlyMap<string, ChannelWriter & { packId: string }> {
-    return new Map(this.activeWriters)
-  }
-
-  getActiveWebhookHandlers(): ReadonlyMap<string, NonNullable<ScenarioPack['handleWebhookEvent']>> {
-    return new Map(this.activeWebhookHandlers)
-  }
-
   rememberDynamicChoice(id: string, enabled: boolean) {
     if (enabled) this.db.prepare('DELETE FROM scenario_pack_choices WHERE owner=? AND pack=?').run(this.owner, id)
     else this.saveChoice(id, false)

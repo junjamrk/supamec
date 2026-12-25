@@ -8,8 +8,6 @@ import { CorrectionError } from '../knowledge/correction.ts'
 import { formatDreamBriefSummary } from '../knowledge/dream.ts'
 import type { actionRequest } from '../storage/snoozes.ts'
 import type { z } from 'zod'
-import type { ReplySource } from '../watch/reply-source.ts'
-import type { ReplyBinding } from '../storage/reply-waits.ts'
 import { parseRef,type Obligation } from '../domain.ts'
 
 import type { ChatWorker } from '../derive/chat-worker.ts'
@@ -37,21 +35,18 @@ function applyMatterClosure(closures:ReturnType<typeof loadResolvedMatterStatuse
 export class PersonalLedger {
   readonly store:Store
   private caps:Capabilities
-  private replies?:ReplySource
   readonly chats?:ChatWorker
-  constructor(store:Store,caps:Capabilities,replies?:ReplySource,chats?:ChatWorker) { this.store=store; this.caps=caps; this.replies=replies;this.chats=chats }
+  constructor(store:Store,caps:Capabilities,chats?:ChatWorker) { this.store=store; this.caps=caps; this.chats=chats }
   /** Clean public SQLite accessor for Matter Ledger routes (eliminates private field casts). */
   get rawDb() { return this.store.rawDb }
-  private async targets(item:PrivateObligation,now:Date) {
+  private async targets(item:PrivateObligation) {
     if(item.state!=='pending_me' && item.state!=='waiting_other')return []
-    if(item.systemOfRecord==='chat')return (await this.chats?.targets(item.owner,item.id)) ?? []
-    if(!this.replies)return []
-    return this.replies.targets({id:item.id,project:item.project,entity:item.entityKey,capability:item.systemOfRecord},now.getTime())
+    return item.systemOfRecord==='chat' ? (await this.chats?.targets(item.owner,item.id)) ?? [] : []
   }
   async inspect(owner:string,id:string,clock:()=>Date) {
     const {detail}=await this.read(owner,clock(),id)
     if(!detail)return
-    const offers=await this.targets(detail,clock())
+    const offers=await this.targets(detail)
     if(!offers.length)return detail
     const current=(await this.read(owner,clock(),id)).detail
     if(current?.actionVersion!==detail.actionVersion)return current
@@ -260,24 +255,13 @@ export class PersonalLedger {
     const {detail,verificationIncomplete}=await this.read(owner,clock(),id)
     if(!detail)throw new CorrectionError(verificationIncomplete?503:404,verificationIncomplete?'Verification temporarily unavailable':'Not found')
     if(detail.systemOfRecord==='chat' && this.chats)return this.chats.act(owner,id,input)
-    let enrollment:{binding:ReplyBinding,head:number}|undefined
-    if(input.action==='snooze' && 'token' in input.until && !this.store.personal.snoozes.replay(owner,id,input)) {
-      const token=input.until.token
-      const target=(await this.targets(detail,clock())).find(t=>t.token===token)
-      if(!target)throw new CorrectionError(409,'Reply target no longer available')
-      const verified=(await this.read(owner,clock(),id)).detail
-      if(!verified)throw new CorrectionError(404,'Not found')
-      if(verified.actionVersion!==input.baseVersion)throw new CorrectionError(409,'Item changed')
-      const head=await this.replies?.enroll(target.binding,detail.entityKey)
-      if(head==null)throw new CorrectionError(409,'Conversation could not be verified')
-      enrollment={binding:target.binding,head}
-    }
+    if(input.action==='snooze' && 'token' in input.until && !this.store.personal.snoozes.replay(owner,id,input))
+      throw new CorrectionError(409,'Reply target no longer available')
     return this.store.transaction(()=>{
       const now=clock(), row=this.store.responsibilities.candidates(owner,now.toISOString(),id)[0]
       if(!row)throw new CorrectionError(404,'Not found')
       const snoozes=this.store.personal.snoozes
       if(snoozes.apply(owner,row.data,input,now.getTime())) {
-        if(enrollment)this.store.replies.save(owner,id,input.requestId,enrollment.binding,enrollment.head)
         recordResponsibility(this.store.rawDb,this.store.personal,id,now.getTime())
         this.store.personal.obligationChanged(owner,row.project,row.entity,id,input.requestId,now.getTime())
       }

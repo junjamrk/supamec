@@ -48,15 +48,6 @@ export class NdjsonEventStreamSource<TEvent> {
     this.spawnFn = opts.spawnFn ?? ((cmd, args, o) => spawn(cmd, [...args], { stdio: ['ignore', 'pipe', 'pipe'], env: o.env }) as ChildProcess)
   }
 
-  getMode(): StreamDeliveryMode { return this.mode }
-  getCursorValue(): string | null { return this.cursorValue }
-  isReady(): boolean { return this.ready }
-
-  async triggerLocalSignal(event: TEvent, cursorValue?: string): Promise<void> {
-    if (this.stopped) return
-    if (cursorValue) this.cursorValue = cursorValue
-    await this.opts.onEvents([event], 'local_trigger')
-  }
 
   private setTimer(key: keyof typeof this.timers, delayMs: number, fn: () => void): void {
     this.clearTimer(key)

@@ -147,18 +147,6 @@ export function intakeEligibility(
   return 'unaddressed'
 }
 
-/** True when a line is directly aimed at the owner or is an `@all` / `@所有人` broadcast (or fallback card). */
-export function directed(
-  l: ChatLine,
-  scope: ChatScope,
-  roomKind: string,
-  proofs: Map<Ref, ChatLine>,
-  memory?: IntakeMemoryContext,
-): boolean {
-  const elig = intakeEligibility(l, scope, roomKind, proofs, memory)
-  return elig === 'direct' || elig === 'broadcast'
-}
-
 // Major #16 (D2): Keep ONLY objective control-char / corrupted-JSON checks (never reject real
 // human prose containing phrases like "仅供参考" or "需要进一步确认").
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u

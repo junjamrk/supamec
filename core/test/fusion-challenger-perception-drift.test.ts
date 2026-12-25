@@ -25,7 +25,7 @@ import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
-import { NdjsonEventStreamSource, type NdjsonSpawnLike } from '../connectors/ndjson-event-stream.ts'
+import { type NdjsonSpawnLike } from '../connectors/ndjson-event-stream.ts'
 import { migrate } from '../storage/migrate.ts'
 import { Store } from '../storage/store.ts'
 import { FeishuNdjsonEventStreamSource, parseFeishuNdjsonLine } from '../../packs/feishu/connectors/feishu-cli/stream-source.ts'
@@ -213,23 +213,6 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
     await new Promise((r) => setTimeout(r, 300))
     src.stop()
     assert.equal(received.length, 2, 'Trailing NDJSON line without newline must be flushed on stream end/exit')
-
-    // Default stalled ready-marker must transition to fallback_polling within <= 500ms
-    const stallProc = new MockSpawnProcess()
-    const stallSrc = new NdjsonEventStreamSource<unknown>({
-      command: 'lark-cli',
-      args: ['event', 'consume'],
-      readyMarker: /ready/i,
-      spawnFn: () => stallProc,
-      parseLine: () => null,
-      onEvents: () => {},
-      backfillFromWatermark: async () => ({ events: [] }),
-    })
-    stallSrc.start()
-    await new Promise((r) => setTimeout(r, 500))
-    const modeAt500 = stallSrc.getMode()
-    stallSrc.stop()
-    assert.equal(modeAt500, 'fallback_polling', `Expected fallback_polling within <= 500ms on stalled ready-marker, got ${modeAt500}`)
   })
 
   it('4. DEEP_FLOW blocks non-boss urgent-keyword spoofing & non-urgent boss DMs, allows non-boss P0 production alerts, and ignores locked window_focus_5s', async (t) => {

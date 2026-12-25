@@ -188,10 +188,6 @@ export class ScenarioLoader implements ScenarioLoaderPort {
     return true
   }
 
-  unloadPack(id: string) {
-    return this.enqueue(() => this.remove(id, true))
-  }
-
   disablePack(id: string) {
     return this.enqueue(async () => {
       this.disabled.add(id)

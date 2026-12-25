@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,44 +9,12 @@ import { VirtualClock } from '../clock.ts'
 import { createApi } from '../api/router.ts'
 import { createSuperAgentDaemon } from '../main.ts'
 import { TASK_STATUSES } from '../harness/schema.ts'
-import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
 import { migrate } from '../storage/migrate.ts'
 import { applyUnifiedSchemaModules } from '../storage/migrations/index.ts'
 import { migrateLegacyStateDir } from '../storage/legacy-state-migration.ts'
 import { resolveMecPaths } from '../storage/paths.ts'
 import { MIGRATIONS, Store } from '../storage/store.ts'
-import { createWebhookAndCliPack } from '../../packs/templates/webhook-cli.ts'
 import { loopbackClient } from './loopback.ts'
-
-const NESTED_SEATBELT = (() => {
-  if (process.platform !== 'darwin' || !existsSync('/usr/bin/sandbox-exec')) return false
-  const probe = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  return probe.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(probe.stderr ?? '')
-})()
-
-const nestedSandboxRunner: SandboxCommandRunner | undefined = NESTED_SEATBELT
-  ? async (cmd, args, opts) => {
-      const inner = cmd.endsWith('sandbox-exec') && args[0] === '-f'
-        ? { bin: args[2]!, argv: args.slice(3) }
-        : { bin: cmd, argv: [...args] }
-      const res = spawnSync(inner.bin, inner.argv, {
-        cwd: opts.cwd,
-        env: opts.env,
-        encoding: 'utf8',
-        timeout: opts.timeoutMs,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
-      return {
-        exitCode: res.status ?? (res.error ? 1 : 0),
-        stdout: res.stdout ?? '',
-        stderr: res.stderr ?? '',
-        timedOut: false,
-      }
-    }
-  : undefined
 
 describe('M1: Canonical Paths, Unified Migrations 039, PackKVStore & Templates', () => {
   it('resolves canonical ~/.mec/ paths while preserving work-brain and private-brain', () => {
@@ -161,7 +128,7 @@ describe('M1: Canonical Paths, Unified Migrations 039, PackKVStore & Templates',
     t.after(() => store.close())
     const clock = new VirtualClock('2026-12-07T00:00:00Z')
     const caps = new Capabilities([], clock, store, () => {})
-    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, undefined, { paths })
+    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, { paths })
     const baseUrl = await api.listen(0)
     t.after(() => api.close())
 
@@ -216,64 +183,6 @@ describe('M1: Canonical Paths, Unified Migrations 039, PackKVStore & Templates',
     assert.equal(store.packKv.list('owner', 'research', 'watch:100%').length, 1)
     assert.equal(store.packKv.delete('owner', 'research', 'watch:aiu-spy'), true)
     assert.equal(store.packKv.get('owner', 'research', 'watch:aiu-spy'), null)
-  })
-
-  it('creates a working WebhookAndCliPack that enforces cliAllowlist, PackKVStore, and LoopLedgerPort', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'm1-pack-tmpl-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-
-    const upserted: Array<{ title: string; sourceRef?: string }> = []
-    const pack = createWebhookAndCliPack({
-      id: 'ci-monitor',
-      name: 'CI Monitor',
-      cliAllowlist: ['node'],
-      ...(nestedSandboxRunner ? { commandRunner: nestedSandboxRunner } : {}),
-      webhookValidator(payload) {
-        const p = payload as { id?: string; type?: string; title?: string } | null
-        if (!p?.id || !p?.title) return { ok: false, reason: 'missing_fields' }
-        return { ok: true, eventId: p.id, eventType: p.type ?? 'ci.failed', data: p }
-      },
-      mapEventToLoop(event, owner) {
-        const d = event.data as { title: string }
-        return {
-          owner,
-          kind: 'follow_up',
-          title: d.title,
-          sourceRef: `ci:${event.eventId}`,
-        }
-      },
-    })
-
-    await assert.rejects(() => pack.runAllowlistedCli('sh', ['-c', 'echo pwned']), /not in cliAllowlist/i)
-    const cliOut = await pack.runAllowlistedCli('node', ['-e', 'process.stdout.write("ok-cli")'])
-    assert.equal(cliOut.ok, true)
-    assert.equal(cliOut.stdout, 'ok-cli')
-
-    const rejected = pack.handleWebhookEvent({}, { owner: 'owner', packKv: store.packKv })
-    assert.equal(rejected.accepted, false)
-
-    const accepted = pack.handleWebhookEvent(
-      { id: 'build_42', title: 'Fix flaky CI test' },
-      {
-        owner: 'owner',
-        packKv: store.packKv,
-        loopLedger: {
-          upsertLoop(input) {
-            upserted.push({ title: input.title, sourceRef: input.sourceRef })
-            return { loopId: 'loop_42', status: 'pending_me' }
-          },
-          resolveLoop: () => true,
-          listOpenLoops: () => [],
-        },
-        nowMs: 1234,
-      },
-    )
-    assert.equal(accepted.accepted, true)
-    assert.equal(accepted.loop?.loopId, 'loop_42')
-    assert.equal(upserted[0]?.title, 'Fix flaky CI test')
-    assert.ok(store.packKv.get('owner', 'ci-monitor', 'webhook:build_42'))
   })
 
   it('exposes authoritative paths on GET /api/status when booted via createSuperAgentDaemon', async (t) => {

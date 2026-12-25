@@ -1,4 +1,3 @@
-import type { DatabaseSync } from 'node:sqlite'
 import type { ExtensibleSendChannel, Op } from '../domain.ts'
 import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
@@ -10,8 +9,8 @@ import { MemoryAttributionLedger } from '../knowledge/memory/attribution.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
-import { DEFAULT_BREAKER_STREAM, P1_GATE, P1_INITIATIVE } from './breaker.ts'
-import type { BreakerState, StreamBreakerDetails } from './breaker.ts'
+import { DEFAULT_BREAKER_STREAM } from './breaker.ts'
+import type { StreamBreakerDetails } from './breaker.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
 import { OutboundEchoRegistry } from './echo.ts'
 import { buildAndSaveDraftFlow, parseDraftOperation, prepareDraft } from './gate-drafts.ts'
@@ -60,8 +59,6 @@ import { applyAiCloneSuffix, DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPl
 
 export {
   type UndoStatus,
-  P1_GATE,
-  P1_INITIATIVE,
   RECOVERY_APPROVAL_TTL_MS,
   type AppliedRuleProvenance,
   type AppliedRuleSnapshot,
@@ -711,10 +708,6 @@ export class OutboundGate {
 
   confirmedToday(owner: string, dayStartMs: number, dayEndMs: number): number {
     return this.ctx.store.confirmedCountInWindow(owner, dayStartMs, dayEndMs)
-  }
-
-  getBreakerState(owner: string, stream = DEFAULT_BREAKER_STREAM): BreakerState {
-    return this.ctx.breaker.getState(owner, stream)
   }
 
   getBreakerDetails(owner: string, stream = DEFAULT_BREAKER_STREAM): StreamBreakerDetails {

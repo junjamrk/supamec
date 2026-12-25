@@ -97,7 +97,6 @@ export interface ScenarioLoaderPort {
   readonly pluginsDir: string
   loadAll(): Promise<{ loaded: string[]; failed: Array<{ id: string; error: string }> }>
   loadPack(scenarioDir: string): Promise<ScenarioLoaderStatus>
-  unloadPack(packId: string): Promise<boolean>
   enablePack(packId: string, approvedDigest?: string): Promise<ScenarioLoaderStatus | null>
   disablePack(packId: string): Promise<ScenarioLoaderStatus | null>
   listPacks(): ScenarioLoaderStatus[]

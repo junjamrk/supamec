@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
-import { DeclarativeSourceRegistry, generateSetupForm, normalizeDeclaredItem, validateSourceConfig, validateSourceDeclaration } from '../connectors/declarative-source.ts'
+import { generateSetupForm, normalizeDeclaredItem, validateSourceConfig, validateSourceDeclaration } from '../connectors/declarative-source.ts'
 import { GenericSourceDrivers, httpPollSourceDeclaration } from '../connectors/generic-sources.ts'
 import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { InboxWorker } from '../connectors/inbox-worker.ts'
@@ -19,12 +19,12 @@ import { SourceService } from '../connectors/source-service.ts'
 import { SourceStore } from '../connectors/source-store.ts'
 import { UnifiedInbox } from '../connectors/unified-inbox.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
-import type { McpSourceMapping, SourceDeclaration, TrustDomain, WarmAgentSessionDescriptor } from '../contracts/plan-to-nine.ts'
+import type { McpSourceMapping, SourceDeclaration, TrustDomain } from '../contracts/plan-to-nine.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
 import { formatRef, type Change } from '../domain.ts'
 import { UsageLedger } from '../model/usage.ts'
 import type { UserSessionConnector } from '../ports.ts'
-import { pendingSleepCatchUps, seedAutomations } from '../proactivity/automation-catalog.ts'
+import { seedAutomations } from '../proactivity/automation-catalog.ts'
 import { evaluateCronCatchUp } from '../proactivity/scheduler/cron.ts'
 import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import { OutboxScheduler, parseQuietHoursSpec } from '../proactivity/scheduler/outbox-scheduler.ts'
@@ -32,7 +32,7 @@ import { runFullRetentionPass } from '../proactivity/scheduler/retention-bridge.
 import { TimerService } from '../proactivity/scheduler/timers.ts'
 import { RoutineScheduler } from '../proactivity/routines.ts'
 import { readingPolicy } from '../reading/policy.ts'
-import { isImmediateWakeReason, wakePlan } from '../reading/wake.ts'
+import { wakeReason } from '../reading/wake.ts'
 import { ReadingWork } from '../reading/work.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { sessionMessageDigests, sessionMessages, sessionStreams } from '../sessions/streams.ts'
@@ -51,7 +51,7 @@ import { createLarkCliSource } from '../../packs/office-sources/lark-cli.ts'
 import { createHimalayaMailTransport, createJmapMailTransport, createMailSource, MailReadConnector, type MailMessageItem } from '../../packs/office-sources/mail.ts'
 import { createSlackSetup } from '../../packs/slack/setup.ts'
 import { TelegramUserConnector } from '../../packs/telegram/connector.ts'
-import { hasTelegramRuntime, telegramRuntimeStatus } from '../../packs/telegram/index.ts'
+import { hasTelegramRuntime } from '../../packs/telegram/index.ts'
 import type { TelegramApi } from '../../packs/telegram/api.ts'
 
 const OWNER = 'owner'
@@ -66,12 +66,6 @@ const msgText = (text: string) => ({ blocks: [{ type: 'text' as const, spans: [{
 const mailItem = (id: string, threadId: string, ms: number, o: Partial<MailMessageItem> = {}): MailMessageItem => ({
   id, threadId, subject: `Subj ${id}`, from: `${id}@x.com`, to: [], snippet: id,
   receivedAtIso: new Date(ms).toISOString(), unread: true, replied: false, archived: false, lifecycleStatus: 'new', ...o,
-})
-const warmDescriptor = (td: TrustDomain, now: number): WarmAgentSessionDescriptor => ({
-  warmSessionId: `w:${td.domainId}`, owner: OWNER, role: 'inbox_worker', lane: 'fast_cached_wire_rpc',
-  runtimeId: 'test', nativeSessionId: null, trustDomainId: td.domainId, state: 'warm_idle',
-  authority: { workspacePermission: 'read_only', canDelegate: false, maxDelegatedWorkspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal' },
-  createdAtMs: now, lastTurnAtMs: null,
 })
 
 describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers, Outbox, Retention & Sleep Catch-Up', () => {
@@ -100,7 +94,6 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       const peerReply = inbox.enqueueChatChange({ owner: OWNER, sourceId: 'feishu', ownerRef, change: { id: bobMsg, stream: grpRef, kind: 'message.created', author: bobRef, authorKind: 'human', isSelf: false, occurredAt: new Date(BASE_MS + 500).toISOString(), conversationKind: 'group', replyTo: aliceMsg, content: msgText('sure!') } })
       assert.equal(peerReply.entry.payload.kind === 'chat_change' && peerReply.entry.payload.mentionsOrRepliesToOwner, false)
       assert.deepEqual([first.deduplicated, dup.deduplicated, noColA.deduplicated, noColB.deduplicated, appEv.deduplicated, timerEv.deduplicated], [false, true, false, false, false, false])
-      assert.equal(inbox.inspectBacklog(OWNER).queuedCount, 6)
 
       // Monotonic + CAS equal-watermark cursor.
       const c1 = inbox.advanceCursor({ owner: OWNER, sourceId: 'mcp.jira', cursor: 'page1', watermarkMs: BASE_MS + 5_000, nowMs: BASE_MS })
@@ -161,11 +154,9 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
         lastMsgId = msgId
         const ts = BASE_MS + i * 500, tsIso = new Date(ts).toISOString(), text = `哈哈中午吃什么 #${i}`
         store.ingest('feishu-cli', { id: msgId, stream: groupStream, kind: 'message.created', author: peer, authorKind: 'human', isSelf: false, occurredAt: tsIso, conversationKind: 'group', content: msgText(text) }, groupStream, true, tsIso, me)
-        const plan = wakePlan(store, { owner: OWNER, stream: groupStream, session: 'feishu:group:noisy', text, at: tsIso, now: ts, own: false, direct: false, mentions: [], account: me, author: peer, replyToOwner: false })
-        assert.equal(plan.reason, 'open')
-        assert.equal(plan.immediate, false)
-        assert.equal(isImmediateWakeReason(plan.reason), false)
-        work.put(lane, 'v1', msgId, '', tsIso, ts, true, false, plan.reason)
+        const reason = wakeReason(store, { owner: OWNER, stream: groupStream, session: 'feishu:group:noisy', text, at: tsIso, now: ts, own: false, direct: false, mentions: [], account: me, author: peer, replyToOwner: false })
+        assert.equal(reason, 'open')
+        work.put(lane, 'v1', msgId, '', tsIso, ts, true, false, reason)
       }
 
       const jobs = work.next({ scope: lane.key, version: 'v1' }, { size: 10, idleMs: 0 }, BASE_MS + 15 * 60_000)
@@ -190,8 +181,8 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       assert.ok(store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(ownerMsg))
       // Time words in a group message never decide by themselves; the agent reads them with the window.
       const tzAt = '2026-12-23T10:15:00+08:00'
-      const wk = (text: string) => wakePlan(store, { owner: OWNER, stream: groupStream, text, at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false })
-      assert.deepEqual(['10:30前发我', '18:00前发我', '10分钟前已经发了', '2026-12-24T10:30:00+08:00 之前提交'].map(t => wk(t).immediate), [false, false, false, false])
+      const wk = (text: string) => wakeReason(store, { owner: OWNER, stream: groupStream, text, at: tzAt, now: Date.parse(tzAt), timeZone: 'Asia/Shanghai', own: false, direct: false, mentions: [], account: me, replyToOwner: false })
+      assert.deepEqual(['10:30前发我', '18:00前发我', '10分钟前已经发了', '2026-12-24T10:30:00+08:00 之前提交'].map(wk), ['open', 'open', 'open', 'open'])
     } finally { store.close() }
   })
 
@@ -232,7 +223,7 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       isoInbox.enqueue({ owner: OWNER, sourceId: 'slack.user', externalId: 'iso-b', revision: '1', trustDomain: { domainId: 'chat:slack:dm1', trusted: true, localOnly: true, sensitivity: 'l4', sourceId: 'slack.user' }, batchWindowKey: 'win:1', occurredAtMs: now + 1, receivedAtMs: now + 1, priority: 0, payload: { kind: 'poll_item', itemId: 'ib', status: 'new', ref: 'r:ib', title: 'Local' } })
       const isoLease = isoInbox.leaseNextDomainBatch({ owner: OWNER, nowMs: now, bypassCoalesce: true })!
       assert.equal(isoLease.entries.length, 1, 'lease must never mix localOnly=true and localOnly=false (#3)')
-      isoInbox.commitBatch({ leaseId: isoLease.leaseId, processedEntryIds: isoLease.entries.map(e => e.inboxId), completedAtMs: now })
+      isoInbox.commitBatchFenced({ leaseId: isoLease.leaseId, processedEntryIds: isoLease.entries.map(e => e.inboxId), completedAtMs: now })
 
       // Shared singleton + #7 explicit requeue without wake audit & renewSourceSubscription error + #9 auto wake timer!
       const servicesBag: Record<string, unknown> = {}
@@ -332,7 +323,6 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
 
       const wakeMs = Date.parse('2026-12-23T11:30:00.000Z')
       outboxNow = wakeMs
-      assert.ok(pendingSleepCatchUps(scheduler, OWNER, wakeMs).some(c => c.builtin === 'dream' && c.coalescedMissCount >= 3))
       assert.equal((await scheduler.runCronTick(OWNER, wakeMs, { timeZone: 'UTC', onTrigger: () => ({ state: 'completed', result: 'ok' }) })).filter(t => t.executed && t.catchUp).length, 3)
       assert.equal((await scheduler.runCronTick(OWNER, wakeMs + 60_000, { timeZone: 'UTC', onTrigger: () => ({ state: 'completed', result: 'ok' }) })).filter(t => t.executed).length, 0)
 
@@ -351,7 +341,7 @@ describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers,
       assert.equal((await outbox.drainReady(OWNER, async () => ({ ok: true }), wakeMs)).heldLocked.length, 2)
 
       screenLocked = false
-      outbox.setScreenLocked(OWNER, false, wakeMs + 5_000)
+      outbox.releaseOnUnlock(OWNER, wakeMs + 5_000)
       outboxNow = wakeMs + 5_000
       let releaseSlowDeliver!: () => void
       const slowDeliverGate = new Promise<void>(resolve => { releaseSlowDeliver = resolve })
@@ -750,7 +740,7 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
       const truncTgApi: TelegramApi = { me: async () => ({ id: '100', label: '@owner' }), dialogs: async () => [{ id: '-200', kind: 'group', title: 'TG' }], members: async () => ({ members: [{ id: '100', kind: 'user', title: 'Owner' }], complete: false }), history: async () => [], messages: async () => [], send: async () => undefined, async *updates() {}, close: async () => {} }
       const tgConn = new TelegramUserConnector({ installation: { format: 'mtcute', apiId: 1, apiHash: 'a'.repeat(32), session: 'sess', userId: '100', label: '@owner' }, config: { excludePeers: [], includeBroadcastChannels: false }, api: truncTgApi, owner: OWNER, writeEnabled: true, isCurrent: () => true, now: () => BASE_MS })
       assert.equal((await tgConn.probe((await tgConn.streams()).items[0]!, { audience: true })).groupMembers, undefined)
-      assert.deepEqual([hasTelegramRuntime(), telegramRuntimeStatus().installed], [true, true])
+      assert.equal(hasTelegramRuntime(), true)
 
       // #134 + #135.1: SourceService observe<->live toggle keeps stable grantVersion, mounts/retires router writer cleanly & enforces writeCapable=false!
       const ownerMem = formatRef({ platform: 'slack', tenant: 'T1', kind: 'participant', nativeId: 'U123' })
@@ -773,7 +763,7 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
       const roSvc = new SourceService({ owner: OWNER, store: new SourceStore(store.rawDb, OWNER), clock, vault, router, live: true, writeEnabled: false, writeCapable: false, adapters: [{ ...demoAdapter, id: 'fail.src', connectorId: 'fail', connect: async () => ({ ...await demoAdapter.connect({ writeEnabled: false }), me: async () => { throw new Error('me_boom') } }) }], mount: () => ({ start: async () => {}, ready: () => true, stop: async () => {} }), erase: () => {} })
       await assert.rejects(roSvc.install('fail.src', {}))
       assert.equal(runtime.registry.get(OWNER, 'fail.src')?.enabled ?? false, false, 'failed initial open leaves no enabled phantom declaration (#137)')
-      await roSvc.setWriteEnabled(true); assert.equal(roSvc.isWriteEnabled(), false)
+      await roSvc.setWriteEnabled(true)
       await roSvc.close()
       await runtime.stop()
     } finally { store.close() }

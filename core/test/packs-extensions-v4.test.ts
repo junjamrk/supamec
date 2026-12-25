@@ -1,8 +1,7 @@
-import { voiceStyleFixture } from './voice-style-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -10,28 +9,20 @@ import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { codingPack } from '../../packs/coding/index.ts'
-import { feishuPack, FEISHU_DOMAIN_EXCLUSIONS } from '../../packs/feishu/index.ts'
+import { feishuPack } from '../../packs/feishu/index.ts'
 import {
   createGitHubPack,
   GitHubCapability,
   itemToObservation,
-  githubPack,
   projectGitHubObligation,
 } from '../../packs/github/index.ts'
 import { researchPack } from '../../packs/research/index.ts'
 import { ScenarioPackRegistry } from '../../packs/types.ts'
-import {
-  createOptionalLarkMinutesAdapter,
-  createVoicePack,
-  voicePack,
-  VoicePackService,
-} from '../../packs/voice/index.ts'
 import { VirtualClock } from '../clock.ts'
 import { createSuperAgentDaemon } from '../main.ts'
 import { runToolInitWizard } from '../tools/init.ts'
 import { actionIntentSchema, formatRef } from '../domain.ts'
 import { HookBus } from '../hooks/bus.ts'
-import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { EgressBroker } from '../security/egress-broker.ts'
 import { buildMcpStdioSpawnSpec, McpClientHub, parseMcpHubConfig } from '../mcp/client-hub.ts'
 import {
@@ -41,7 +32,6 @@ import {
 } from '../../packs/scenario-loader-security.ts'
 import { ScenarioLoader } from '../../packs/scenario-loader.ts'
 import { loopbackClient } from './loopback.ts'
-import { Store } from '../storage/store.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 
 const scenarioFields = {
@@ -223,71 +213,6 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Scenario Loa
     assert.equal((await ghWriter.write(prIntent, '')).state, 'denied')
     assert.equal((await ghWriter.write(prIntent, 'grant-gh')).state, 'confirmed')
     assert.equal(writeCount, 1)
-  })
-
-  it('packs/voice (R8) ingests local ASR transcripts + optional lark-vc summary into work-brain and open_loops', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'voice-pack-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-    const clock = new VirtualClock('2026-12-06T16:00:00.000Z')
-    const nowMs = clock.now().getTime()
-    const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store, nowMs: () => nowMs })
-    t.after(() => dualBrain.close())
-
-    const transcript = {
-      meetingId: 'mtg_arch_01',
-      title: 'v4 Architecture Sync',
-      owner: 'owner',
-      selfSpeaker: 'Alex',
-      startedAtIso: '2026-12-06T15:00:00.000Z',
-      source: 'macos_coreaudio_tap' as const,
-      participants: ['Alex', 'Mia'],
-      segments: [
-        { speaker: 'Mia', startMs: 1000, text: 'Can you share the benchmark report tomorrow?' },
-        { speaker: 'Alex', startMs: 5000, text: 'I will publish the v4 benchmark summary tonight.' },
-        { speaker: 'Mia', startMs: 9000, text: '我来确认下周五的发布窗口。' },
-      ],
-    }
-
-    const getReadingModels = () => voiceStyleFixture(store, { directions: ['i_owe', 'i_owe', 'owed_to_me'] })
-    const { openLoops: previewLoops } = await new VoicePackService({ getReadingModels }).preview(transcript)
-    assert.ok(previewLoops.some(l => l.direction === 'i_owe'))
-    assert.ok(previewLoops.some(l => l.direction === 'owed_to_me'))
-
-    const minutesAdapter = createOptionalLarkMinutesAdapter(async (meetingId) => ({
-      meetingId,
-      summary: 'Aligned on v4 rollout.',
-      actionItems: [{ assignee: 'Alex', title: 'Tag release candidate', quote: 'Tag RC after tests' }],
-    }))
-
-    const svc = new VoicePackService({ getReadingModels, dualBrain, store, minutesAdapter, nowMs: () => nowMs })
-    const ingested = await svc.ingestTranscript(transcript)
-    assert.equal(ingested.page?.brain, 'work')
-    assert.equal(ingested.page?.slug, 'meetings/mtg_arch_01')
-    assert.ok(ingested.openLoopsCreated.length >= 3)
-
-    // Verify open_loops & entity_links rows persisted in SQLite
-    const loopCount = store.rawDb.prepare('SELECT COUNT(*) AS c FROM open_loops').get() as { c: number }
-    const linkCount = store.rawDb.prepare('SELECT COUNT(*) AS c FROM entity_links').get() as { c: number }
-    assert.ok(loopCount.c >= 3)
-    assert.ok(linkCount.c >= 6)
-
-    // Private brain untouched
-    assert.equal(dualBrain.readPage('private', 'meetings/mtg_arch_01', 'owner'), null)
-
-    // Voice pack tools work
-    const vPack = createVoicePack({ getReadingModels, dualBrain, store })
-    const extractTool = vPack.tools.find(tool => tool.name === 'voice_extract_open_loops')!
-    const toolOut = await extractTool.execute({
-      meetingId: 'mtg_2',
-      title: 'Quick Sync',
-      selfSpeaker: 'Alex',
-      startedAtIso: '2026-12-06T16:00:00.000Z',
-      segments: [{ speaker: 'Alex', startMs: 0, text: 'I will update docs' }],
-    }, { owner: 'owner' } as never) as { ok: boolean; count: number }
-    assert.equal(toolOut.ok, true)
-    assert.equal(toolOut.count, 1)
   })
 
   it('ScenarioLoader enforces semver, SHA-256 integrity, permissions, untrusted MCP sandboxing, and HookBus bridging', async t => {
@@ -544,100 +469,6 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Scenario Loa
     assert.deepEqual(loader.listPacks(), [])
   })
 
-  it('ScenarioPackRegistry.unregister supports clean hot-reload and ChannelWriter previewDiff/redlineCheck hooks', async () => {
-    const registry = new ScenarioPackRegistry()
-    const { z } = await import('zod')
-
-    const makeTestPack = (version: string, toolName: string) => ({
-      id: 'hot-pack',
-      displayName: 'Hot Pack',
-      version,
-      channels: [{ channelId: 'hot_ch', kind: 'im', displayName: 'Hot Channel', requiresRedlineCheck: true }],
-      channelWriters: [{
-        channelId: 'hot_ch',
-        async previewDiff(intent: { target: string }) {
-          return { summary: `Preview ${version} -> ${intent.target}`, diff: '+ line' }
-        },
-        async redlineCheck(intent: { payload?: Record<string, unknown> }) {
-          const text = String(intent.payload?.text ?? '')
-          return text.includes('FORBIDDEN')
-            ? { blocked: true, redLines: ['forbidden_keyword'], reason: 'Blocked by pack redline' }
-            : { blocked: false, redLines: [] }
-        },
-        async write() {
-          return {
-            state: 'confirmed' as const,
-            receipt: formatRef({ platform: 'feishu', tenant: 't1', kind: 'message', nativeId: version }),
-          }
-        },
-        async reconcile() {
-          return {
-            state: 'confirmed' as const,
-            receipt: formatRef({ platform: 'feishu', tenant: 't1', kind: 'message', nativeId: version }),
-          }
-        },
-      }],
-      categories: [{ id: 'general' as const, label: 'General' }],
-      recognizers: [{
-        id: 'hot_rec',
-        match: () => false,
-        extract: () => [],
-      }],
-      capabilities: [],
-      connectors: [],
-      tools: [{
-        name: toolName,
-        description: `Tool ${version}`,
-        inputSchema: z.object({}).strict(),
-        readOnly: true,
-        execute: () => ({ version }),
-      }],
-      agentPresets: [{
-        specId: 'hot-agent',
-        name: 'Hot Agent',
-        role: 'worker',
-        runtimeId: 'internal',
-        model: '',
-        sandboxTier: 'seatbelt_ro' as const,
-        maxSensitivity: 'normal' as const,
-        systemPrompt: '',
-        tools: [],
-      }],
-      uiLabels: { hot_label: version },
-    })
-
-    registry.register(makeTestPack('1.0.0', 'hot_tool_v1'))
-    assert.throws(() => registry.register(makeTestPack('1.0.1', 'hot_tool_v1')), /Duplicate ScenarioPack id/)
-    assert.equal(registry.allTools().some(t => t.name === 'hot_tool_v1'), true)
-    assert.equal(registry.allAgentPresets().some(p => p.specId === 'hot-agent'), true)
-
-    const writer = registry.allChannelWriters().find(w => w.channelId === 'hot_ch')!
-    const preview = await writer.previewDiff!(actionIntentSchema.parse({ channel: 'hot_ch', kind: 'send', target: 'room_1' }))
-    assert.equal(preview.summary, 'Preview 1.0.0 -> room_1')
-    const redline = await writer.redlineCheck!(actionIntentSchema.parse({
-      channel: 'hot_ch',
-      kind: 'send',
-      target: 'room_1',
-      payload: { text: 'FORBIDDEN secret' },
-    }))
-    assert.equal(redline.blocked, true)
-    assert.deepEqual(redline.redLines, ['forbidden_keyword'])
-
-    // Unregister removes pack, tools, channels, recognizers, and presets cleanly for hot-reload
-    assert.equal(registry.unregister('hot-pack'), true)
-    assert.equal(registry.unregister('hot-pack'), false)
-    assert.equal(registry.get('hot-pack'), undefined)
-    assert.equal(registry.allTools().length, 0)
-    assert.equal(registry.allChannels().length, 0)
-    assert.equal(registry.allRecognizers().length, 0)
-    assert.equal(registry.allAgentPresets().length, 0)
-
-    // Re-registering new version succeeds without duplicate ID error
-    registry.register(makeTestPack('2.0.0', 'hot_tool_v2'))
-    assert.deepEqual(registry.allTools().map(t => t.name), ['hot_tool_v2'])
-    assert.equal(registry.mergedUiLabels().hot_label, '2.0.0')
-  })
-
   it('ScenarioLoader registers untrusted plugins into shared McpClientHub and UnifiedToolPlane and cleans up on unload', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'shared-hub-plugins-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -762,7 +593,7 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Scenario Loa
     assert.equal(betaDesc?.defaultPolicy, 'require_approval')
 
     // Unloading untrusted-alpha removes ONLY alpha from sharedHub & toolPlane, keeping existing & beta intact
-    assert.equal(await packRegistry.unloadDynamicPack('untrusted-alpha'), true)
+    assert.equal((await packRegistry.disableDynamicPack('untrusted-alpha'))?.loaded, false)
     assert.equal(sharedHub.get('mcp.plugin_untrusted-alpha.alpha_ping'), undefined)
     assert.equal(toolPlane.getDescriptor('mcp.plugin_untrusted-alpha.alpha_ping'), undefined)
     assert.ok(sharedHub.get('mcp.plugin_untrusted-beta.beta_ping'))

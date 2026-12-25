@@ -67,10 +67,6 @@ export function hasAiAvatarMarker(text: string): boolean {
   return AI_AVATAR_MARKER_TEST_REGEX.test(text)
 }
 
-export function stripAiAvatarMarker(text: string): string {
-  return normalizeEchoText(text)
-}
-
 export function hashEchoContent(text: string): string {
   return createHash('sha256').update(normalizeEchoMultiline(text), 'utf8').digest('hex')
 }

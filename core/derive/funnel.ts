@@ -7,21 +7,6 @@ export type { ConfidenceLevel, FunnelTier, UrgencyLevel }
 export type FunnelStage = 'S0' | 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7'
 export type FunnelDisposition = 'suppress' | 'brief' | 'ledger' | 'interrupt'
 
-export const STAGE_TO_DISPOSITION: Record<FunnelStage, FunnelDisposition> = {
-  S0: 'suppress',
-  S1: 'suppress',
-  S2: 'brief',
-  S3: 'brief',
-  S4: 'ledger',
-  S5: 'ledger',
-  S6: 'interrupt',
-  S7: 'interrupt',
-}
-
-export function stageToDisposition(stage: FunnelStage): FunnelDisposition {
-  return STAGE_TO_DISPOSITION[stage]
-}
-
 export function tierToDisposition(tier: FunnelTier): FunnelDisposition {
   switch (tier) {
     case 'L0': return 'suppress'
@@ -114,10 +99,6 @@ export function classifyFunnelStage(input: FunnelClassificationInput): { stage: 
     return { stage: 'S4', disposition: 'ledger' }
   }
   return { stage: 'S5', disposition: 'ledger' }
-}
-
-export function classifyFunnelDisposition(input: FunnelClassificationInput): FunnelDisposition {
-  return classifyFunnelStage(input).disposition
 }
 
 /** Internal tier adapter preserved for existing internal callers (`L0`=`suppress`, `L1`=`interrupt`, `L2`=`ledger`, `L3`=`brief`). */

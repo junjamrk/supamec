@@ -1,7 +1,6 @@
 import {
   type Block,
   type Change,
-  instantSchema,
   parseRef,
   plainText,
   type Ref,
@@ -35,14 +34,6 @@ export interface CrossSpaceReconciliation {
   uniqueOfficial: Change[]
   ambiguousOfficial: Change[]
   unmappedOfficial: Change[]
-}
-
-export interface AtMeCoverageDiff {
-  window: { from: string, to: string }
-  nativeCount: number
-  officialCount: number
-  delta: number
-  hasGap: boolean
 }
 
 function sha256(value: string): string {
@@ -231,20 +222,6 @@ export interface BidirectionalStreamAliases {
   numericToOc: Map<Ref, Ref>
 }
 
-export interface StreamAliasFingerprint {
-  stream: Ref
-  canonicalStream: Ref
-  pairedStream: Ref | null
-  fingerprint: string
-}
-
-export interface StreamAliasCandidate {
-  officialStream: Ref
-  numericStream: Ref
-  matchedFingerprints: number
-  sampleDigests: string[]
-}
-
 export interface PreIngestReconciliation {
   toIngest: Array<{ change: Change, canonicalStream: Ref }>
   skippedDuplicates: CrossSpaceMatch[]
@@ -283,84 +260,6 @@ export function buildBidirectionalStreamAliases(confirmedAliases: StreamAliasMap
   return { ocToNumeric, numericToOc }
 }
 
-export function resolveBidirectionalStreamAlias(
-  stream: Ref,
-  confirmedAliases: StreamAliasMap,
-): { canonicalStream: Ref, pairedStream: Ref | null, direction: 'oc_to_numeric' | 'numeric_to_oc' | 'unmapped' } {
-  const index = buildBidirectionalStreamAliases(confirmedAliases)
-  const numeric = index.ocToNumeric.get(stream)
-  if (numeric) return { canonicalStream: numeric, pairedStream: numeric, direction: 'oc_to_numeric' }
-  const oc = index.numericToOc.get(stream)
-  if (oc) return { canonicalStream: stream, pairedStream: oc, direction: 'numeric_to_oc' }
-  return { canonicalStream: stream, pairedStream: null, direction: 'unmapped' }
-}
-
-export function streamAliasFingerprint(
-  stream: Ref,
-  confirmedAliases: StreamAliasMap = new Map(),
-): StreamAliasFingerprint {
-  const resolved = resolveBidirectionalStreamAlias(stream, confirmedAliases)
-  const pair = resolved.pairedStream
-    ? [stream, resolved.pairedStream].sort()
-    : [resolved.canonicalStream]
-  return {
-    stream,
-    canonicalStream: resolved.canonicalStream,
-    pairedStream: resolved.pairedStream,
-    fingerprint: sha256(JSON.stringify(pair)),
-  }
-}
-
-export function fingerprintStreamCandidates(
-  nativeChanges: readonly Change[],
-  officialChanges: readonly Change[],
-): StreamAliasCandidate[] {
-  const nativeBySig = new Map<string, Set<Ref>>()
-  for (const change of nativeChanges) {
-    try {
-      const parts = parseRef(change.stream)
-      if (parts.kind !== 'conversation' || !numericChatId.test(parts.nativeId)) continue
-      const fp = messageFingerprint(change)
-      if (!fp) continue
-      const sig = JSON.stringify([parts.platform, parts.tenant, fp.second, fp.kind, fp.contentKind, fp.textDigest])
-      const set = nativeBySig.get(sig) ?? new Set<Ref>()
-      set.add(change.stream)
-      nativeBySig.set(sig, set)
-    } catch {
-      continue
-    }
-  }
-
-  const pairCounts = new Map<string, { officialStream: Ref, numericStream: Ref, digests: Set<string> }>()
-  for (const change of officialChanges) {
-    try {
-      const parts = parseRef(change.stream)
-      if (parts.kind !== 'conversation' || !chatID.safeParse(parts.nativeId).success) continue
-      const fp = messageFingerprint(change)
-      if (!fp) continue
-      const sig = JSON.stringify([parts.platform, parts.tenant, fp.second, fp.kind, fp.contentKind, fp.textDigest])
-      const matchedStreams = nativeBySig.get(sig)
-      if (!matchedStreams || matchedStreams.size !== 1) continue
-      const numericStream = [...matchedStreams][0]!
-      const pairKey = `${change.stream}\0${numericStream}`
-      const entry = pairCounts.get(pairKey) ?? { officialStream: change.stream, numericStream, digests: new Set<string>() }
-      entry.digests.add(fp.textDigest)
-      pairCounts.set(pairKey, entry)
-    } catch {
-      continue
-    }
-  }
-
-  return [...pairCounts.values()]
-    .map(entry => ({
-      officialStream: entry.officialStream,
-      numericStream: entry.numericStream,
-      matchedFingerprints: entry.digests.size,
-      sampleDigests: [...entry.digests].slice(0, 5),
-    }))
-    .sort((a, b) => b.matchedFingerprints - a.matchedFingerprints || a.officialStream.localeCompare(b.officialStream))
-}
-
 export function reconcileBeforeIngest(
   nativeChanges: readonly Change[],
   incomingChanges: readonly Change[],
@@ -382,33 +281,6 @@ export function reconcileBeforeIngest(
     toIngest,
     skippedDuplicates: reconciliation.matches,
     reconciliation,
-  }
-}
-
-function assertNonNegativeCount(value: number, label: string): void {
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new RangeError(`${label} must be a non-negative safe integer`)
-  }
-}
-
-export function computeAtMeCoverageDiff(
-  nativeAtMeCount: number,
-  officialAtMeCount: number,
-  window: { from: string, to: string },
-): AtMeCoverageDiff {
-  assertNonNegativeCount(nativeAtMeCount, 'nativeAtMeCount')
-  assertNonNegativeCount(officialAtMeCount, 'officialAtMeCount')
-  instantSchema.parse(window.from)
-  instantSchema.parse(window.to)
-  if (Date.parse(window.from) > Date.parse(window.to)) {
-    throw new RangeError('Invalid coverage window: from is after to')
-  }
-  return {
-    window: { from: window.from, to: window.to },
-    nativeCount: nativeAtMeCount,
-    officialCount: officialAtMeCount,
-    delta: officialAtMeCount - nativeAtMeCount,
-    hasGap: officialAtMeCount > nativeAtMeCount,
   }
 }
 

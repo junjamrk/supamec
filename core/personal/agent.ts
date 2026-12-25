@@ -5,22 +5,6 @@ import { ClaimsStore } from '../knowledge/claims-store.ts'
 import type { ProjectClaims } from '../knowledge/claims-store/project.ts'
 import { type Claim } from '../knowledge/select.ts'
 
-export interface LegacyMemoryWriterPort {
-  write?(input: {
-    owner: string
-    brain: 'private' | 'work'
-    subjectId: string
-    predicate: string
-    qualifier?: string
-    value: unknown
-    sourceRef: string
-    sourceQuote?: string
-    trustTag?: string
-    sensitivity?: string
-    at?: number
-  }): unknown
-  listCompatMemory?(owner: string, opts?: Record<string, unknown>): unknown[]
-}
 import { buildCorrection, CorrectionError, revisionRef, type OwnerEdit } from '../knowledge/correction.ts'
 import { DraftRepository } from '../intents/drafts.ts'
 import { OwnerInbox } from '../notifications/inbox.ts'
@@ -66,7 +50,6 @@ export class PersonalAgent {
   private listeners = new Set<() => void>()
   private conflictListener?: (event: KnowledgeConflictEvent) => void
   private db: DatabaseSync
-  private legacyKnowledgeWritesRetired = false
   /** `claims` is the Store's shared instance; the standalone default is for tools and tests. */
   constructor(db: DatabaseSync, claims: ClaimsStore = ClaimsStore.open(db)) {
     this.db = db
@@ -79,19 +62,6 @@ export class PersonalAgent {
   }
   private hasTable(name: string): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=? LIMIT 1").get(name))
-  }
-  attachMemoryRouter(router: LegacyMemoryWriterPort | null, options: { retireLegacyKnowledgeWrites?: boolean } = {}) {
-    if (options.retireLegacyKnowledgeWrites !== undefined) {
-      this.legacyKnowledgeWritesRetired = options.retireLegacyKnowledgeWrites
-    } else if (router) {
-      this.legacyKnowledgeWritesRetired = true
-    }
-  }
-  retireLegacyKnowledgeWrites(retired = true) {
-    this.legacyKnowledgeWritesRetired = retired
-  }
-  isLegacyKnowledgeWritesRetired(): boolean {
-    return this.legacyKnowledgeWritesRetired
   }
   setConflictListener(listener: ((event: KnowledgeConflictEvent) => void) | undefined) {
     this.conflictListener = listener

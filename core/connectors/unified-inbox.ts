@@ -323,14 +323,6 @@ export class UnifiedInbox implements InboxPort {
     })
   }
 
-  /**
-   * Commit a batch lease with affected-row fencing (`WHERE lease_id = ?`).
-   * Requeues `mergeToNextWindowIds` with `eligible_at_ms > completedAtMs` so they wait for the next window cleanly.
-   */
-  commitBatch(input: InboxBatchCommitInput): void {
-    this.commitBatchFenced(input)
-  }
-
   commitBatchFenced(input: InboxBatchCommitInput & { readonly nextWindowDelayMs?: number }): {
     readonly affectedRows: number
     readonly leaseStillOwned: boolean
@@ -393,49 +385,9 @@ export class UnifiedInbox implements InboxPort {
     })
   }
 
-  inspectBacklog(owner: string): {
-    readonly queuedCount: number
-    readonly leasedCount: number
-    readonly activeDomainIds: readonly string[]
-    readonly oldestQueuedAtMs: number | null
-  } {
-    const counts = this.db.prepare(`
-      SELECT
-        SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued_count,
-        SUM(CASE WHEN status = 'leased' THEN 1 ELSE 0 END) AS leased_count,
-        MIN(CASE WHEN status = 'queued' THEN received_at_ms ELSE NULL END) AS oldest_queued
-      FROM inbox_entries
-      WHERE owner = ?
-    `).get(owner) as { queued_count: number | null; leased_count: number | null; oldest_queued: number | null } | undefined
-    const domains = this.db.prepare(`
-      SELECT DISTINCT trust_domain_id FROM inbox_entries
-      WHERE owner = ? AND status = 'leased'
-      ORDER BY trust_domain_id ASC
-    `).all(owner) as Array<{ trust_domain_id: string }>
-    return {
-      queuedCount: Number(counts?.queued_count ?? 0),
-      leasedCount: Number(counts?.leased_count ?? 0),
-      activeDomainIds: domains.map(d => String(d.trust_domain_id)),
-      oldestQueuedAtMs: counts?.oldest_queued == null ? null : Number(counts.oldest_queued),
-    }
-  }
-
   getEntry(inboxId: string): InboxEntry | null {
     const row = this.db.prepare('SELECT * FROM inbox_entries WHERE inbox_id = ?').get(inboxId) as Record<string, unknown> | undefined
     return row ? rowToEntry(row) : null
-  }
-
-  listEntries(owner: string, opts: { status?: InboxEntryStatus; sourceId?: string; limit?: number } = {}): readonly InboxEntry[] {
-    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 100)))
-    const rows = this.db.prepare(`
-      SELECT * FROM inbox_entries
-      WHERE owner = ?
-        AND (? IS NULL OR status = ?)
-        AND (? IS NULL OR source_id = ?)
-      ORDER BY received_at_ms DESC, inbox_id DESC
-      LIMIT ?
-    `).all(owner, opts.status ?? null, opts.status ?? null, opts.sourceId ?? null, opts.sourceId ?? null, limit) as Array<Record<string, unknown>>
-    return rows.map(rowToEntry)
   }
 
   /** Return the earliest timestamp (ms) when any queued batch becomes eligible past coalesce/retry windows (#9). */
@@ -554,16 +506,6 @@ export class UnifiedInbox implements InboxPort {
           updated_at_ms = CASE WHEN excluded.watermark_ms >= inbox_cursors.watermark_ms THEN excluded.updated_at_ms ELSE inbox_cursors.updated_at_ms END
       `).run(input.owner, input.sourceId, streamKey, nextCursor, nextWatermark, nextGen, now)
       return this.getCursor(input.owner, input.sourceId, streamKey)!
-    })
-  }
-
-  pruneCompleted(owner: string, olderThanMs: number): number {
-    return withStoreSavepoint(this.db, () => {
-      const res = this.db.prepare(`
-        DELETE FROM inbox_entries
-        WHERE owner = ? AND status IN ('processed','skipped_silent','failed') AND updated_at_ms < ?
-      `).run(owner, olderThanMs)
-      return Number(res.changes ?? 0)
     })
   }
 

@@ -137,18 +137,6 @@ export function buildPersonalWorkerConfig(params: {
     capabilities: syncCapabilities,
     triageModel,
     chatIntake: assembled?.personalWorker.chatIntake ?? fullProfileChatIntake,
-    ...((assembled?.personalWorker.documents ?? cfg.documents)
-      ? { documents: assembled?.personalWorker.documents ?? cfg.documents }
-      : {}),
-    ...((assembled?.personalWorker.discoveryIntervalMs ?? cfg.discoveryIntervalMs) !== undefined
-      ? { discoveryIntervalMs: assembled?.personalWorker.discoveryIntervalMs ?? cfg.discoveryIntervalMs }
-      : {}),
-    ...((assembled?.personalWorker.discoveryBindings ?? cfg.discoveryBindings)
-      ? { discoveryBindings: assembled?.personalWorker.discoveryBindings ?? cfg.discoveryBindings }
-      : {}),
-    ...((assembled?.personalWorker.cardBindings ?? cfg.cardBindings)
-      ? { cardBindings: assembled?.personalWorker.cardBindings ?? cfg.cardBindings }
-      : {}),
     ...alerts,
     policy: assembled?.personalWorker.policy ?? {
       knowledgeEnabled: true,

@@ -46,7 +46,6 @@ import type { SensorBus } from '../connectors/sensor-bus.ts'
 import { Store } from '../storage/store.ts'
 import { initTools } from '../tools/init.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import { CardSource } from '../watch/card-source.ts'
 import type { SourceSnapshot, Watch } from '../watch/decide.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 import {
@@ -88,7 +87,6 @@ export function createEngine(configured: EngineOptions) {
       verifyBriefing: undefined,
       chats: undefined,
       documents: undefined,
-      discovery: undefined,
       dualBrain: undefined,
       tempBrainsDir: undefined,
       tempAgentsDir: undefined,
@@ -143,8 +141,8 @@ export function createEngine(configured: EngineOptions) {
     lifecycle.defer('personal_worker', async () => {
       await refs.worker?.stop()
     })
-    lifecycle.defer('documents_discovery_chats', async () => {
-      await Promise.all([refs.documents?.stop(), refs.discovery?.stop(), refs.chats?.stop()])
+    lifecycle.defer('documents_chats', async () => {
+      await Promise.all([refs.documents?.stop(), refs.chats?.stop()])
     })
     lifecycle.defer('harness_and_mcp', async () => {
       ;(deferredAgencyRef ?? active.activeDeferredAgency)?.dispose()
@@ -257,8 +255,8 @@ export function createEngine(configured: EngineOptions) {
         store,
         config?.owner ?? access?.owner ?? '',
         options.clock,
-        config?.documents ?? [],
-        config?.documentRefreshMs ?? 300_000,
+        [],
+        300_000,
         config?.onError ?? (error => console.error('Project document refresh failed', error)),
       )
       refs.documents = bound
@@ -360,15 +358,6 @@ export function createEngine(configured: EngineOptions) {
       })
       refs.caps = caps
 
-      const cards = config && (config.cardBindings?.length || config.discoveryBindings?.length)
-        ? new CardSource(config.cardBindings ?? [], config.owner, runtimeConnectors, caps, store, options.clock, config.discoveryBindings)
-        : undefined
-      if (cards && config?.discoveryBindings?.length) {
-        refs.discovery = cards.scheduleDiscovery(
-          config.discoveryIntervalMs,
-          config.onError ?? (error => console.error('Private business discovery failed', error)),
-        )
-      }
       reading.bindChatReader(runtimeConnectors)
 
       if (config?.cardRouter) {
@@ -387,12 +376,6 @@ export function createEngine(configured: EngineOptions) {
           owner: config.owner,
           registry: effectiveRecognizerRegistry,
           cardHandlers: effectiveCardHandlers,
-          onWakeDiscovery: (signal) => {
-            config.cardRouter?.onWakeDiscovery?.(signal)
-            if (refs.discovery) {
-              void refs.discovery.refresh().catch(error => (config.onError ?? (err => console.error('Private business discovery failed', err)))(error))
-            }
-          },
         })
         active.activeCardRouter = cardRouter
       }
@@ -521,7 +504,6 @@ export function createEngine(configured: EngineOptions) {
         runtimeConnectors,
         store,
         publish,
-        cards,
         chats: refs.chats,
         sensorBus,
         hookBus,
@@ -537,8 +519,8 @@ export function createEngine(configured: EngineOptions) {
         const policy = { ...config.policy, canRead: (claim: Claim) => bound.permits(claim) && config.policy.canRead(claim) }
         store.personal.refreshDeliveryPolicy(config.owner, policy, options.clock.now().getTime())
         const source: CheckedWatchSource = {
-          read: async watch => (watch.chatBinding ? refs.chats?.observation(watch) : cards?.read(watch)) ?? null,
-          canDeliver: async (watch, prior) => (watch.chatBinding ? refs.chats?.canDeliver(watch, prior) : cards?.canDeliver(watch, prior)) ?? false,
+          read: async watch => (watch.chatBinding ? refs.chats?.observation(watch) : undefined) ?? null,
+          canDeliver: async (watch, prior) => (watch.chatBinding ? refs.chats?.canDeliver(watch, prior) : undefined) ?? false,
           current: (watch, prior) => !watch.chatBinding || refs.chats?.locallyCurrent(watch, prior) === true,
         }
         refs.verifyBriefing = id => store.personal.checkDigest(config.owner, id, policy, () => options.clock.now().getTime(), source)
@@ -596,7 +578,6 @@ export function createEngine(configured: EngineOptions) {
         ownerForKnowledge,
         restricted,
         caps,
-        cards,
         outboundGate,
         cardRouter,
         chief,
@@ -668,9 +649,8 @@ export function createEngine(configured: EngineOptions) {
       await Promise.all([
         caps.start(),
         ...refs.sources.filter(source => !source.isPrivate).map(source => source.start()),
-        refs.discovery ? undefined : refs.worker?.start(),
+        refs.worker?.start(),
       ])
-      if (refs.discovery) { await refs.discovery.refresh(); await refs.worker?.start() }
       const observations=new ObservationRuntime({
         publishVerified,
         localWorkflow:options.localWorkflow,
@@ -696,8 +676,6 @@ export function createEngine(configured: EngineOptions) {
       void refs.sourceService?.restore().catch(() => config?.onError?.(Error('Source restoration failed')))
       if (refs.worker) {
         active.activePersonal = store.personal
-        active.activeDocuments = bound
-        active.activeDiscovery = refs.discovery
       }
       return address
     } catch (error) { await shutdown(); shutdown = undefined; throw error }
@@ -707,14 +685,6 @@ export function createEngine(configured: EngineOptions) {
     // Local trusted adapters supply normalized, verified inputs. A pushed observation is
     // stamped on receipt. Only the worker's readSource port can produce a checked read.
     personalInputs: {
-      refreshDiscovery() {
-        if (!active.activeDiscovery || stopping) throw Error('Private discovery is not running')
-        return active.activeDiscovery.refresh()
-      },
-      refreshDocuments() {
-        if (!active.activeDocuments || stopping) throw Error('Personal worker is not running')
-        return active.activeDocuments.refresh()
-      },
       create(watch: Watch) { personal(watch.owner).create(watch, options.clock.now().getTime()) },
       remember(claim: Omit<Claim, 'recordedAt'>) { return personal(claim.owner).remember(claim, options.clock.now().getTime()) },
       observe(snapshot: Omit<SourceSnapshot, 'recordedAt' | 'checkedAt'>) {

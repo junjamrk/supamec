@@ -270,9 +270,4 @@ export class DecisionLogStore implements DecisionLogPort {
       totalCostUsd: Number(agg?.total_cost ?? 0),
     }
   }
-
-  pruneOlderThan(owner: string, cutoffMs: number): number {
-    const res = this.db.prepare('DELETE FROM decision_logs WHERE owner = ? AND occurred_at_ms < ?').run(owner, cutoffMs)
-    return Number(res.changes ?? 0)
-  }
 }

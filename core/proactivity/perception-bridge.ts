@@ -8,7 +8,6 @@ import type { DatabaseSync } from 'node:sqlite'
 import { PerceptionEngine, type IngestResult } from '../perception/engine.ts'
 import type {
   AudienceScope,
-  FeedbackSignal,
   SituationClaimRecord,
   WorkflowStateKind,
 } from '../perception/types.ts'
@@ -219,11 +218,6 @@ export class PerceptionBridge {
     }
   }
 
-  /** Explicit flush: closes every open sub-thread (shutdown, tests, owner-triggered refresh). */
-  flushMicroBatch(owner = this.owner): Promise<BridgeIngestResult> {
-    return this.runFlush(owner)
-  }
-
   private runFlush(owner: string): Promise<BridgeIngestResult> {
     this.pendingTimers.get(owner)?.()
     this.pendingTimers.delete(owner)
@@ -401,10 +395,6 @@ export class PerceptionBridge {
   /** A natural break in the owner's work (commit, agent done, focus change); shown in the perception stats. */
   onReleaseBoundary(boundary: ReleaseBoundaryKind): void {
     this.lastReleaseBoundary = boundary
-  }
-
-  recordFeedback(signal: FeedbackSignal): void {
-    this.engine.recordFeedback(signal)
   }
 
   getPerceptionStats(owner = this.owner): PerceptionStatsSnapshot {

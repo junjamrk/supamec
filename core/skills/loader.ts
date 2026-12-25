@@ -21,7 +21,6 @@ import { executeSandboxedSkillScript } from './script-runner.ts'
 import { createSkillTools, registerSkillTools } from './tools.ts'
 import type {
   SkillActivation,
-  SkillEntry,
   SkillLoaderOptions,
   PackSkill,
   SkillRoot,
@@ -40,7 +39,6 @@ export {
 }
 export type {
   SkillActivation,
-  SkillEntry,
   SkillLoaderOptions,
   PackSkill,
   SkillRoot,

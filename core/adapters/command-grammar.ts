@@ -6,8 +6,6 @@ export type Operands = Record<string, string>
 export type { Result, Runner }
 
 export const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?\+08:00$/
-export const repoPattern = /^[A-Za-z0-9][\w.-]*(?:\/[A-Za-z0-9][\w.-]*)+$/u
-export const positiveIdPattern = /^[1-9]\d{0,31}$/u
 
 export function validCursor(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 8192

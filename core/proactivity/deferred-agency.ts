@@ -39,8 +39,6 @@ export const DEFAULT_PRE_RESEARCH_BUDGET_TOKENS = 12_000
 export const DEFAULT_PRE_RESEARCH_TIMEOUT_MS = 15_000
 export const DEFAULT_PRE_RESEARCH_MIN_BATTERY_PERCENT = 20
 
-export type ReadOnlyPreResearchTool = (typeof READ_ONLY_PRE_RESEARCH_TOOLS)[number]
-
 export interface BoundedResearchWorkerContext {
   owner: string
   conversationKey: string
@@ -95,10 +93,6 @@ export function stableCardId(owner: string, conversationKey: string): string {
   return `da_${createHash('sha256').update(`${owner}|${conversationKey}`).digest('hex').slice(0, 20)}`
 }
 
-export function isReadOnlyPreResearchTool(toolName: string): boolean {
-  return (READ_ONLY_PRE_RESEARCH_TOOLS as readonly string[]).includes(toolName)
-}
-
 function toDeferredCard(s: StoredDeferredAgencyCard): DeferredAgencyCard {
   return {
     cardId: s.cardId, owner: s.owner, conversationKey: s.conversationKey, conversationId: s.conversationId, stream: s.stream, anchorId: s.anchorId,
@@ -137,10 +131,6 @@ export class DeferredAgencyCoordinator {
     this.defaultBudgetTokens = Math.max(1_000, options.defaultBudgetTokens ?? DEFAULT_PRE_RESEARCH_BUDGET_TOKENS)
     this.defaultTimeoutMs = Math.max(100, options.defaultTimeoutMs ?? DEFAULT_PRE_RESEARCH_TIMEOUT_MS)
     this.shouldSkipPreResearch = options.shouldSkipPreResearch
-  }
-
-  get activePreResearchCount(): number {
-    return this.inflightAborts.size
   }
 
   private convKey(owner: string, conversationKey: string): string {
@@ -221,11 +211,6 @@ export class DeferredAgencyCoordinator {
       return hydrated
     }
     return null
-  }
-
-  listActiveCardsForConversation(owner: string, conversationKey: string): DeferredAgencyCard[] {
-    const active = this.getActiveCard(owner, conversationKey)
-    return active ? [active] : []
   }
 
   updateCardStatus(owner: string, conversationKeyOrCardId: string, status: DeferredAgencyCardStatus, nowMs = Date.now()): boolean {
@@ -402,4 +387,3 @@ export class DeferredAgencyCoordinator {
   }
 }
 
-export const DeferredAgency = DeferredAgencyCoordinator

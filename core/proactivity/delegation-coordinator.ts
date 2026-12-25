@@ -441,10 +441,6 @@ export class DelegationCoordinator {
     return { ok: true, record, runCancelled: Boolean(cancelRun), tokensRevoked: Boolean(revokeTokens) }
   }
 
-  invalidateStaleRevisions(owner: string, logicalEventKey: string, newSourceRevision: string, nowMs = this.nowMs()): DelegationRecord[] {
-    return this.delegations.invalidateBySourceRevision(owner, logicalEventKey, newSourceRevision, nowMs)
-  }
-
   resolveCrossSourceLoops(input: ResolveCrossSourceLoopsInput): string[] {
     return resolveCrossSourceLoopsFlow(this.openLoops, input, input.nowMs ?? this.nowMs())
   }

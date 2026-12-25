@@ -1,10 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
 import type {
-  AppDataSseFrame,
-  AppHostRpcContract,
   AppPermissionManifest,
   AppProcessState,
   AppPublishAuditReport,
@@ -15,10 +12,6 @@ import type {
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
-import type { UsageLedger } from '../model/usage.ts'
-import type { OutboundGate } from '../outbound/gate.ts'
-import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
-import type { EgressBroker } from '../security/egress-broker.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { AppActionGate, type InvokeDirectoryAppActionResult } from './app-action-gate.ts'
 import { AppAgentBridge, type AppScopedAgentRunner } from './app-agent-bridge.ts'
@@ -29,7 +22,6 @@ import {
   type CreateAppInput,
   type ModifyAppInput,
 } from './app-builder.ts'
-import type { AppBuild, AppCodingAgentRunner } from './app-builds.ts'
 import {
   AppChiefBridge,
   registerMultiOwnerBuilderTools,
@@ -440,22 +432,6 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     return this.processHost.stopIdleAppProcess(appId)
   }
 
-  async subscribeDataStream(input: {
-    readonly owner: string; readonly appId: string; readonly topic: string
-    readonly params?: Readonly<Record<string, unknown>>
-    readonly onFrame: (frame: AppDataSseFrame) => void; readonly signal?: AbortSignal
-  }): Promise<void> {
-    this.assertOwner(input.owner)
-    const unsub = this.processHost.subscribeData(input.appId, input.topic || null, input.onFrame)
-    const install = this.storage.getInstall(input.owner, input.appId)
-    if (install?.enabled && install.manifest.workerEntryPath) {
-      await this.processHost.wakeAppProcess(input.appId, 'open_ui')
-    }
-    if (!input.signal) return
-    if (input.signal.aborted) { unsub(); return }
-    await new Promise<void>((res) => { input.signal!.addEventListener('abort', () => { unsub(); res() }, { once: true }) })
-  }
-
   subscribeAllEvents(appId: string, topic: string | null, onEvent: (ev: AppStreamEvent) => void): () => void {
     let set = this.streamListeners.get(appId)
     if (!set) { set = new Set(); this.streamListeners.set(appId, set) }
@@ -580,16 +556,6 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   }
 
   exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[] { this.assertOwner(owner); return this.chiefBridge.exportChiefActionTools(owner) }
-
-  asRpcContract(): AppHostRpcContract {
-    return {
-      registerOrReloadDirectoryApp: (i) => this.registerOrReloadDirectoryApp(i), wakeAppProcess: (id, t) => this.wakeAppProcess(id, t),
-      stopIdleAppProcess: (id) => this.stopIdleAppProcess(id), subscribeDataStream: (i) => this.subscribeDataStream(i),
-      storage: (i) => this.storageOp(i), invokeGatedAction: (i) => this.invokeGatedAction(i),
-      invokeScopedAgent: (i) => this.invokeScopedAgent(i), requestPermissions: (i) => this.requestPermissions(i),
-      exportChiefActionTools: (o) => this.exportChiefActionTools(o),
-    }
-  }
 
   listApps(): DirectoryAppListEntry[] {
     return this.storage.listInstalls(this.owner).map((install) => {
@@ -726,7 +692,6 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   modifyApp(input: ModifyAppInput) { return this.builder.modifyApp(input) }
   previewApp(appId: string, tabId?: string, grantId?: string): AppInlinePreviewPayload { return this.builder.previewApp(appId, tabId, grantId) }
   listNotifications(limit = 50, appId?: string): readonly AppNotice[] { return this.storage.listNotices(this.owner, { limit, appId }) }
-  listDiagnostics(limit = 50): ReadonlyArray<{ context: string; error: string; atMs: number }> { return this.diagnostics.slice(0, limit) }
   listInboxEmissions(appId?: string, limit = 50): readonly AppChiefInboxRecord[] { return this.chiefBridge.listRecentEmissions(appId, limit) }
   listActionHistory(appId: string, limit = 100): AppActionLedgerEntry[] { return this.storage.listActions(this.owner, appId, limit) }
 

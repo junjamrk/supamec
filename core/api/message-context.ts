@@ -3,7 +3,6 @@ import type { PersonalAccess } from './routes/personal.ts'
 import type { Store } from '../storage/store.ts'
 import type { ContextGrant } from '../storage/message-context.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
-import type { CardSource } from '../watch/card-source.ts'
 import type { SavedDecision } from '../watch/repository.ts'
 import { parseRevisionRef } from '../knowledge/correction.ts'
 import { privateReadId } from '../capability-evidence.ts'
@@ -17,17 +16,15 @@ export interface MessageAccess {
 export class MessageContextAPI {
   private store: Store
   private access: PersonalAccess
-  private cards?: CardSource
   private chats?: ChatWorker
-  constructor(store: Store, access: PersonalAccess, cards?: CardSource,chats?:ChatWorker) {
-    this.store=store; this.access=access; this.cards=cards; this.chats=chats
+  constructor(store: Store, access: PersonalAccess, chats?:ChatWorker) {
+    this.store=store; this.access=access; this.chats=chats
   }
-  discoveryIssues() { return this.cards?.discoveryIssues() ?? [] }
   async decisionView(id: number) {
     const decision=this.store.personal.watches.byId(this.access.owner,id), trace=this.store.personal.trace(id,this.access.owner)
     if (!decision || !trace || !this.access.canView(decision,trace)) return null
     const sourceWatch = this.store.personal.watch(decision.watchId)
-    if (sourceWatch?.cardBinding && this.store.privateArchive() && !await this.cards?.canReadSource(sourceWatch)) return null
+    if (sourceWatch?.cardBinding && this.store.privateArchive()) return null
     if(sourceWatch?.chatBinding) {
       for(const ref of decision.evidenceRefs.filter(r=>r.startsWith('reply-check/')))if(!await this.replyEvidence(decision,ref))return null
       const refs=decision.evidenceRefs.filter(ref=>!ref.startsWith('reply-check/') && !this.store.personal.snoozes.chatActionEvidence(sourceWatch,ref,decision.asOf))
@@ -36,24 +33,18 @@ export class MessageContextAPI {
         const row=this.store.archive.forAccount(ref as Ref,grant)
         return row && this.mayRead(row)
       }))return null
-      return {decision,observation:null,discoveryRef:undefined}
+      return {decision}
     }
     const snapshot=trace.observation
     const readId=snapshot && privateReadId(snapshot.ref)
-    if (!snapshot || readId===null || !this.store.hasEvidence(readId)) {
-      if (this.store.personal.watch(decision.watchId)?.discoveryBinding) return null
-      return {decision,observation:null,discoveryRef:undefined}
-    }
-    const watch=this.store.personal.watch(decision.watchId)
-    const inspection=watch && await this.cards?.inspect(watch,snapshot)
-    if (!inspection || !this.access.canView(decision,trace)) return null
-    const observation=decision.evidenceRefs.includes(inspection.ref) ? inspection : null
-    return {decision,observation,discoveryRef:watch?.discoveryBinding && decision.evidenceRefs.includes(watch.goalRef) ? watch.goalRef : undefined}
+    // Nothing can re-check a private business read behind an older decision, so that decision stays closed.
+    if (snapshot && readId!==null && this.store.hasEvidence(readId)) return null
+    return sourceWatch?.discoveryBinding ? null : {decision}
   }
   private mayRead = (event: Change) => this.access.messages?.mayRead?.(event) ?? true
   private async permission(event: Change, decision?: SavedDecision) {
     const watch=decision && this.store.personal.watch(decision.watchId)
-    let grant: ContextGrant | null = null, legacy = false
+    let grant: ContextGrant | null = null
     try {
       if(!decision)grant=await this.chats?.messageGrant(this.access.owner,event) ?? null
       if(watch?.chatBinding) {
@@ -61,12 +52,7 @@ export class MessageContextAPI {
         if(scope?.stream!==event.stream)return null
         grant=scope
       }
-      if (watch?.cardBinding) {
-        grant=await this.cards?.contextGrant(watch,event.stream) ?? null
-        if (!grant) return null
-        // Older releases atomically saved this exact signed-in card's signal and Watch, before per-event receipts existed.
-        legacy=watch.goalRef===event.id && this.store.signalsForEvent(event.id).some(s=>s.entityKey===watch.entity)
-      }
+      if (watch?.cardBinding) return null
       if (this.access.messages?.resolve) {
         const current=await this.access.messages.resolve(event.stream)
         if (!current || (grant && (current.connector!==grant.connector || current.sessionOwner!==grant.sessionOwner))) return null
@@ -74,16 +60,16 @@ export class MessageContextAPI {
       }
     } catch { return null }
     if (!grant || (decision && !await this.decisionView(decision.id))) return null
-    const scoped=this.store.archive.forAccount(event.id,grant,legacy)
+    const scoped=this.store.archive.forAccount(event.id,grant)
     if (!scoped || scoped.stream!==event.stream || !this.mayRead(scoped)) return null
-    return {grant,legacy}
+    return {grant}
   }
   private async replyEvidence(decision:SavedDecision,ref:string) {
     const watch=this.store.personal.watch(decision.watchId)
     const snapshot=this.store.personal.trace(decision.id,this.access.owner)?.observation
     const seq=Number(ref.slice('reply-check/'.length))
     if(!watch || !snapshot || !/^reply-check\/[1-9]\d*$/.test(ref) || !Number.isSafeInteger(seq) || !decision.evidenceRefs.includes(ref))return null
-    const proof=watch.chatBinding?await this.chats?.replyEvidence(watch,seq,this.mayRead):await this.cards?.replies.evidence(watch,snapshot.ref,seq,this.mayRead)
+    const proof=watch.chatBinding?await this.chats?.replyEvidence(watch,seq,this.mayRead):undefined
     if(!proof)return null
     const policy=this.access.messages
     try {
@@ -140,15 +126,15 @@ export class MessageContextAPI {
     if (!permission) return null
     const at=now()
     // The original citation remains the authority boundary when moving through a long transcript.
-    const cited=this.store.archive.forAccount(ref,permission.grant,permission.legacy)
+    const cited=this.store.archive.forAccount(ref,permission.grant)
     if (!cited || cited.stream!==canonical || !this.mayRead(cited)) return null
-    const window=this.store.archive.window(event.stream,around,permission.grant,this.mayRead,radius,around===ref && permission.legacy)
+    const window=this.store.archive.window(event.stream,around,permission.grant,this.mayRead,radius)
     if (!window) return null
     const confirm=this.access.messages?.confirm
     if (confirm) {
       const ids=new Set([ref,around,...window.items.map(item=>item.id),window.before,window.after].filter((id):id is Ref=>!!id))
       const candidates=[...ids].flatMap(id=>{
-        const row=this.store.archive.forAccount(id,permission.grant,permission.legacy && id===ref)
+        const row=this.store.archive.forAccount(id,permission.grant)
         return row && row.stream===canonical && this.mayRead(row) ? [row] : []
       })
       const allowed=await confirm(permission.grant,candidates)

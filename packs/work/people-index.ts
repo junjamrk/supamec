@@ -283,19 +283,6 @@ export class PeopleIndex implements PeopleDirectory {
     return person
   }
 
-  findByNameOrAlias(owner: string, query: string, accountId?: string) {
-    return this.scanQuery(owner, query, accountId)
-  }
-
-  resolveByOpenId(owner: string, id: string) {
-    if (owner !== this.owner || this.stopped || !/^ou_[\w-]+$/u.test(id)) return null
-    const row = readKnownPerson(this.db, owner, id)
-    if (!row) return null
-    const person = this.entry(row)
-    if (!this.ownsPage(person.pageSlug, owner)) return null
-    return { ...person, page: this.host.dualBrain.readPage('work', person.pageSlug, 'owner') }
-  }
-
   resolveByIdentity(owner: string, network: string, externalId: string, accountId?: string) {
     if (owner !== this.owner || this.stopped) return null
     const row = readParticipant(this.db, owner, { network, externalId, accountId })

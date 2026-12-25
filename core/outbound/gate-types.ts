@@ -12,7 +12,7 @@ import type { ScopeKey, UnifiedPolicyGate } from '../policy/gate.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
 import type { ConversationTurnSample } from '../proactivity/anti-pingpong.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
-import { P1_GATE, P1_INITIATIVE, type AutoSendBreaker } from './breaker.ts'
+import { type AutoSendBreaker } from './breaker.ts'
 import type { OutboundEchoRegistry } from './echo.ts'
 import type {
   ApprovalBinding,
@@ -25,7 +25,6 @@ import type {
 import type { OutboundChannelRouter } from './router.ts'
 import type { SendTransportPlan } from './send-plan.ts'
 
-export { P1_GATE, P1_INITIATIVE }
 export const RECOVERY_APPROVAL_TTL_MS = 300_000
 
 export type OutboundConnector = Pick<UserSessionConnector, 'write' | 'reconcile'>

@@ -7,8 +7,7 @@ import { test } from 'node:test'
 import { SystemClock } from '../clock.ts'
 import { ChiefAgent, isLocalActionGroundedTurn } from '../chief/agent.ts'
 import { createExtendedChiefTools } from '../chief/tools.ts'
-import { createLazyLarkxOutboundConnector, createLazyLarkxReadConnector } from '../../packs/feishu/connectors/feishu/live.ts'
-import { createEchoHub } from '../../packs/feishu/connectors/feishu/write.ts'
+import { createLazyLarkxReadConnector } from '../../packs/feishu/connectors/feishu/live.ts'
 import { createEngine } from '../main.ts'
 import { formatRef } from '../domain.ts'
 import type { Ref } from '../domain.ts'
@@ -27,7 +26,7 @@ import { CjkFtsIndex } from '../knowledge/cjk-fts.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { createSuperAgentDaemon, parseCoreCliArgs } from '../main.ts'
 import type { ChatModelPort, ChatTurnResponse } from '../ports.ts'
-import { ProactiveDecisionDispatcher, sanitizeNotificationText } from '../proactivity/live.ts'
+import { sanitizeNotificationText } from '../proactivity/live.ts'
 import {
   AsyncEventQueue,
   RuntimeRegistry,
@@ -407,64 +406,6 @@ test('MemoryRouter & CjkFtsIndex retrieve CJK and code identifiers without embed
   })
 })
 
-test('Lazy larkx connector degrades fail-closed offline and unclassified candidates cannot generate native notifications', async () => {
-  const echoHub = createEchoHub()
-  const offlineConn = createLazyLarkxReadConnector({
-    tenant: 'feishu',
-    account: 'work',
-    home: '/nonexistent',
-    python: '/nonexistent',
-    echoHub,
-    client: {
-      async me() { return { account: 'work', region: 'feishu', hasLogin: false, userId: null } },
-      async chats() { return [] },
-      async history() { return [] },
-      async messages() { return [] },
-      async *listen() {},
-    },
-    lease: () => () => {},
-  })
-  assert.deepEqual(await offlineConn.status(), { link: 'offline' })
-  const streamed: unknown[] = []
-  for await (const c of offlineConn.watch()) streamed.push(c)
-  assert.equal(streamed.length, 0)
-
-  const outConn = createLazyLarkxOutboundConnector({
-    tenant: 'feishu',
-    ownerId: '1001',
-    account: 'work',
-    home: '/nonexistent',
-    python: '/nonexistent',
-    grantVersion: () => 'v1',
-    clock: new SystemClock(),
-    sdkFactory: () => ({
-      async me() { return { account: 'work', region: 'feishu', hasLogin: false, userId: null } },
-      async send() { return { messageId: '1', chatId: '1' } },
-      async reply() { return { messageId: '1', chatId: '1' } },
-      async recall() {},
-      async messages() { return [] },
-    }),
-  })
-  const writeRes = await outConn.write('ref:feishu/feishu/conversation/1' as Ref, { kind: 'send', text: 'hi' }, 'k1', 'v1')
-  assert.equal(writeRes.state, 'unsupported')
-
-  const delivered: Array<{ title: string, body: string }> = []
-  const dispatcher = new ProactiveDecisionDispatcher({
-    macosNotifications: true,
-    notifier: (title, body) => delivered.push({ title, body }),
-  })
-  dispatcher.handle(
-    { action: 'notify_now', level: 2, burstCount: 1, mergedRefs: ['r1'], reason: 'immediate' },
-    { kind: 'candidate', ref: 'r1', title: 'P0 Oncall Alert' },
-  )
-  dispatcher.handle(
-    { action: 'defer_to_digest', level: 1, reason: 'quiet_hours' },
-    { kind: 'candidate', ref: 'r2', title: 'FYI Note' },
-  )
-  assert.deepEqual(delivered, [])
-  assert.equal(dispatcher.recent().length, 2)
-})
-
 test('P0-2: Chief L4 private-brain read blocks external codex spawn (Loophole 2) while clean normal turn still spawns', async () => {
   await withTempDir(async (dir) => {
     const store = new Store(':memory:')
@@ -708,7 +649,7 @@ test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, gro
     true,
   )
 
-  // P1-5: revoke() racing client.me() fails closed; outbound reconcile() hydrates single-flight on boot
+  // P1-5: revoke() racing client.me() fails closed
   let releaseMe!: () => void
   const meGate = new Promise<void>(r => { releaseMe = r })
   const racingRead = createLazyLarkxReadConnector({
@@ -723,29 +664,6 @@ test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, gro
   await racingRead.revoke()
   releaseMe()
   await assert.rejects(() => meCall, /revoked/)
-
-  let sdkBuilds = 0
-  const bootOut = createLazyLarkxOutboundConnector({
-    tenant: 'feishu', ownerId: '1001', account: 'work', home: '/nonexistent', python: '/nonexistent',
-    grantVersion: () => 'v1', clock: new SystemClock(),
-    sdkFactory: () => {
-      sdkBuilds += 1
-      return {
-        async me() {
-          await new Promise(r => setTimeout(r, 15))
-          return { account: 'work', region: 'feishu', hasLogin: true, userId: '1001' }
-        },
-        async send() { return { messageId: '1', chatId: '1' } },
-        async reply() { return { messageId: '1', chatId: '1' } },
-        async recall() {},
-        async messages() { return [] },
-      }
-    },
-  })
-  const [rec1, rec2] = await Promise.all([bootOut.reconcile('idem-1'), bootOut.reconcile('idem-2')])
-  assert.equal(sdkBuilds, 1, 'concurrent reconcile() calls must single-flight hydrate writer')
-  assert.equal(rec1.state, 'unknown')
-  assert.equal(rec2.state, 'unknown')
 
   // P2-3: sanitizeNotificationText strips NUL/control chars and slices by code point without trailing backslash
   const nasty = `${'a'.repeat(239)}"\u0000\u0007\nworld`

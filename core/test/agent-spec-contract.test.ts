@@ -243,7 +243,6 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
       { owner: OWNER, token: OWNER_TOKEN, canView: () => true },
       undefined,
       undefined,
-      undefined,
       {
         owner: OWNER,
         authToken: OWNER_TOKEN,
@@ -360,7 +359,6 @@ describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () =
       caps2,
       clock,
       { owner: OWNER, token: OWNER_TOKEN, canView: () => true },
-      undefined,
       undefined,
       undefined,
       { owner: OWNER, authToken: OWNER_TOKEN, harness: harness2, specSync: specSync2 },

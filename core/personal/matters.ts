@@ -37,7 +37,6 @@ import {
 import {
   evaluateMatterReadiness,
   listMatterRelations,
-  removeMatterRelation,
   upsertMatterRelation,
 } from './matters-relations.ts'
 import { cancelAttachedToMatter } from './matters-closure.ts'
@@ -644,7 +643,6 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     upsertMatterRelation(this, owner, edge)
   }
 
-  removeRelation(input: Parameters<typeof removeMatterRelation>[1]): void { removeMatterRelation(this, input) }
   listRelations(owner: string, filter?: { readonly clueFrameId?: string; readonly matterId?: string }): readonly MatterRelationEdge[] { return listMatterRelations(this, owner, filter) }
   evaluateReadiness(
     owner: string,

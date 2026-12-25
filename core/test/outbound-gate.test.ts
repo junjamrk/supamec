@@ -24,10 +24,9 @@ import {
   applyAutoSend,
   applyHumanIntervention,
   evaluateAutoSend,
-  initialBreakerState,
 } from '../outbound/breaker.ts'
 import { OutboundEchoRegistry } from '../outbound/echo.ts'
-import { OutboundGate, P1_GATE, P1_INITIATIVE, RECOVERY_APPROVAL_TTL_MS } from '../outbound/gate.ts'
+import { OutboundGate, RECOVERY_APPROVAL_TTL_MS } from '../outbound/gate.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
 import { handleOutboundRoute } from '../outbound/http.ts'
 import type { OutboundAccess } from '../outbound/http.ts'
@@ -202,9 +201,6 @@ async function withHttpServer(
 
 describe('PR E1 outbound gate', () => {
   it('enforces P1 manual-only draft policy and deterministic idempotency keys', async () => {
-    assert.equal(P1_INITIATIVE, 0)
-    assert.equal(P1_GATE, 'default')
-
     await withTempDbPath(dbPath => {
       const db = openMigratedDb(dbPath)
       try {
@@ -886,7 +882,7 @@ describe('PR E1 outbound gate', () => {
 
   it('trips dormant AutoSendBreaker after 2 consecutive auto-sends, resets on human intervention, and stays blocked in P1', async () => {
     // Pure transitions
-    const s0 = initialBreakerState(100)
+    const s0 = { consecutiveAuto: 0, trippedAt: null, updatedAt: 100 }
     assert.deepEqual(evaluateAutoSend(s0), { allowed: false, reason: 'p1_manual_only', state: s0 })
     assert.deepEqual(evaluateAutoSend(s0, { autoSendEnabled: true }), { allowed: true, remaining: 2 })
     const s1 = applyAutoSend(s0, 200)

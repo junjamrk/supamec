@@ -60,11 +60,6 @@ export type RecognizeResult = {
   unrecognizedTemplates: string[]
 }
 
-export type BotEventEntry = {
-  change: Change
-  author: Participant
-}
-
 export function createRecognizerRegistry(
   recognizers: readonly Recognizer[] = [],
 ): RecognizerRegistry {
@@ -207,22 +202,3 @@ export function recognizeBotEvent(
   return { signals, matched: false, unrecognizedTemplates }
 }
 
-export function recognizeBatch(
-  entries: Iterable<BotEventEntry>,
-  context: RecognizerContext,
-  options: RecognizeOptions = {},
-): RecognizedSignal[] {
-  const byId = new Map<string, RecognizedSignal>()
-  const perEventOptions: RecognizeOptions = options.registry ? { registry: options.registry } : {}
-  for (const { change, author } of entries) {
-    const { signals } = recognizeBotEvent(change, author, context, perEventOptions)
-    for (const signal of signals) {
-      if (byId.has(signal.id)) continue
-      byId.set(signal.id, signal)
-      if (signal.via.recognizer === 'unrecognized' && signal.template !== undefined) {
-        options.tracker?.record(signal.template, signal.event)
-      }
-    }
-  }
-  return [...byId.values()]
-}

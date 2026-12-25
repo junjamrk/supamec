@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { VirtualClock } from '../clock.ts'
+import { AppActionGate } from '../extensions/app-action-gate.ts'
 import { DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
 import { validateAppDirectory } from '../extensions/directory-app-manifest.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
@@ -181,7 +181,7 @@ test('an order nobody can confirm counts as spent and is not repeated until the 
     owner: 'alice', appId: 'trader', actionId: 'buy', caller: 'chief', outcome: 'executing', simulatedPaper: false, involvesMoney: true,
     currency: 'USD', amount: 30, day: '2026-12-24', args: {}, result: { _sentWrite: { method: 'POST', host: 'api.broker.test', path: '/orders' } },
   })
-  runtime.actionGate.recoverInterruptedExecutions()
+  new AppActionGate({ owner: 'alice', storage: runtime.storage, processHost: runtime.processHost }).close()
   assert.equal(runtime.storage.getAction('alice', row.actionLogId)?.outcome, 'unknown', 'Core stopped after the request had left')
 })
 

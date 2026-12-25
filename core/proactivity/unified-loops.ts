@@ -1,16 +1,12 @@
-import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { PackKVStore } from '../pack-ports.ts'
-import { ClaimsStore, type KbClaimRecord } from '../knowledge/claims-store.ts'
-import { ensureOpenLoopsSchema as ensureOpenLoopsSchemaMigration } from '../storage/migrations/index.ts'
+import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {
-  directionToKind,
   STALE_SOURCE_REFUSAL_MS,
   stableCardIdForStream,
   LoopRecords,
   type EntityLinkRecord,
   type OpenLoopRecord,
-  type OpenLoopState,
   type UnifiedLoopRecord,
 } from './loop-ledger/records.ts'
 
@@ -21,19 +17,16 @@ import { SituationLoops } from './loop-ledger/situations.ts'
 import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { NOT_RESPONSIBILITY_SQL } from '../storage/migrations/064-responsibility-loops.ts'
-import type { ActiveLoopCard, CommitmentExtractorFn, ExtractionResult,
+import type { ActiveLoopCard,
   SourceFreshnessReport, SourceFreshnessStatus, ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
 export * from './loop-ledger/records.ts'
 export * from './loop-ledger/thread-classification.ts'
-
-export function ensureOpenLoopsSchema(db: DatabaseSync): void { ensureOpenLoopsSchemaMigration(db) }
 
 export class UnifiedLoopLedger extends LoopRecords {
   readonly situations: SituationLoops
   /** Obligations established by reading a system of record; written only by `Responsibilities`. */
   readonly responsibilities: ResponsibilityLoops
   private readonly claims?: ClaimsStore
-  private readonly processedRevs = new Map<string, string>()
 
   constructor(db: DatabaseSync, opts: { nowMs?: () => number; claims?: ClaimsStore; packKv?: PackKVStore } = {}) {
     super(db, opts)
@@ -461,83 +454,6 @@ export class UnifiedLoopLedger extends LoopRecords {
       return result
     })
   }
-
-  async extractCommitmentsWithRevDedupe(input: {
-    owner: string; stream: string; rev: string
-    messages: ReadonlyArray<{ messageId: string; text: string; ts: number; isSelf: boolean }>
-    extractor: CommitmentExtractorFn; nowMs?: number
-  }): Promise<ExtractionResult> {
-    const now = input.nowMs ?? this.nowMs()
-    const revKey = `${input.owner}\0${input.stream}`
-    const durable = this.hasTable('triage_checkpoints')
-    const isRecorded = () => durable
-      ? this.db.prepare('SELECT last_cursor FROM triage_checkpoints WHERE owner=? AND stream=?')
-          .get(input.owner, 'open_loops_rev:' + input.stream)?.last_cursor === input.rev
-      : this.processedRevs.get(revKey) === input.rev
-    const skipped: ExtractionResult = { dedupedByRev: true, rev: input.rev, openLoops: [], claims: [], edges: [], rejectedMissingQuote: 0 }
-    if (isRecorded()) return skipped
-    const candidates = await input.extractor({ owner: input.owner, stream: input.stream, rev: input.rev, messages: input.messages })
-    const latestMsgTs = input.messages.reduce((max, m) => Math.max(max, m.ts), now)
-    const openLoops: OpenLoopRecord[] = [], claims: KbClaimRecord[] = [], edges: EntityLinkRecord[] = []
-    let rejectedMissingQuote = 0
-    const applied = this.withTx(() => {
-      if (isRecorded()) return false
-      for (const c of candidates) {
-        const quote = typeof c.quote === 'string' ? c.quote.trim() : ''
-        if (!quote) { rejectedMissingQuote += 1; continue }
-        const dedupeKey = c.dedupeKey?.trim() || `cmt:${input.owner}:${input.stream}:${createHash('sha256').update(`${c.direction}|${c.title}|${quote}`).digest('hex').slice(0, 16)}`
-        const state: OpenLoopState = c.direction === 'i_owe' ? 'pending_me' : 'waiting_other'
-        const previous = this.getUnifiedByDedupeKey(dedupeKey)
-        const loop = this.upsertRecord({
-          owner: input.owner, stream: input.stream, dedupeKey, state: previous?.state ?? state,
-          unifiedState: previous?.unifiedState ?? state, kind: previous?.kind ?? directionToKind(c.direction),
-          direction: previous?.direction ?? c.direction, title: c.title.trim(), triggerMsgTs: latestMsgTs, sourceQuote: quote,
-          staleAfterMs: c.staleAfterMs ?? null, dueAt: c.dueAtIso ? Date.parse(c.dueAtIso) || null : null,
-          openedAt: latestMsgTs, nowMs: now, entityKeys: c.entityKeys, linkKind: c.linkKind ?? 'commitment_evidence',
-        })
-        openLoops.push(loop)
-        for (const ek of c.entityKeys ?? []) edges.push(this.linkEntity(loop.loopId, ek.trim(), c.linkKind ?? 'commitment_evidence', now))
-        if (this.claims) {
-          const claimRes = this.claims.reconcileClaim({
-            owner: input.owner, brain: 'work', subjectId: c.subjectId?.trim() || input.stream, predicate: 'commitment',
-            qualifier: c.qualifier?.trim() || loop.loopId, value: c.title.trim(), effect: 'changes',
-            trustTag: c.trustTag ?? 'owner_verified', sensitivity: 'normal', occurredAt: new Date(latestMsgTs).toISOString(),
-            recordedAt: new Date(now).toISOString(), sourceRef: `open_loop:${loop.loopId}`, sourceQuote: quote, confidence: c.confidence ?? 0.85,
-          })
-          if (claimRes.claim) { claims.push(claimRes.claim); edges.push(this.linkEntity(loop.loopId, `claim:${claimRes.claim.claimId}`, 'commitment_claim', now)) }
-        }
-      }
-      if (durable) {
-        this.db.prepare("INSERT INTO triage_checkpoints(owner, stream, last_cursor, last_run_at, model_used) VALUES (?, ?, ?, ?, 'open_loops_extractor') ON CONFLICT(owner, stream) DO UPDATE SET last_cursor = excluded.last_cursor, last_run_at = excluded.last_run_at").run(input.owner, `open_loops_rev:${input.stream}`, input.rev, now)
-      }
-      return true
-    })
-    if (!applied) return skipped
-    if (!durable && !this.db.isTransaction) this.processedRevs.set(revKey, input.rev)
-    return { dedupedByRev: false, rev: input.rev, openLoops, claims, edges, rejectedMissingQuote }
-  }
-
-  foldCausalLoops(input: { owner: string; stream: string; primaryLoopId: string; foldedLoopIds: readonly string[]; evidenceLinks?: ReadonlyArray<{ entityKey: string; linkKind: string }>; nowMs?: number }): ActiveLoopCard | null {
-    const now = input.nowMs ?? this.nowMs()
-    const primary = this.getLoop(input.primaryLoopId)
-    if (!primary || primary.owner !== input.owner) return null
-    const cardId = primary.stableCardId ?? stableCardIdForStream(input.owner, input.stream)
-    this.withTx(() => {
-      this.db.prepare('UPDATE open_loops SET stable_card_id = ?, stream = COALESCE(stream, ?), updated_at = ? WHERE loop_id = ?').run(cardId, input.stream, now, primary.loopId)
-      for (const foldedId of input.foldedLoopIds) {
-        if (foldedId === primary.loopId) continue
-        const child = this.getLoop(foldedId)
-        if (!child || child.owner !== input.owner) continue
-        for (const link of this.listEntityLinks(foldedId)) this.linkEntity(primary.loopId, link.entityKey, `folded:${link.linkKind}`, now)
-        this.linkEntity(primary.loopId, `loop:${foldedId}`, 'supersedes', now)
-        this.db.prepare('UPDATE open_loops SET superseded_by_id = ?, stable_card_id = ?, updated_at = ? WHERE loop_id = ?').run(primary.loopId, cardId, now, foldedId)
-      }
-      for (const ev of input.evidenceLinks ?? []) if (ev.entityKey.trim()) this.linkEntity(primary.loopId, ev.entityKey.trim(), ev.linkKind, now)
-    })
-    return this.getActiveCardForStream(input.owner, input.stream)
-  }
-
-  getActiveCardForStream(owner: string, stream: string): ActiveLoopCard | null { return this.listActiveCards(owner, { stream })[0] ?? null }
 
   listActiveCards(owner: string, opts: { stream?: string } = {}): ActiveLoopCard[] {
     const rows = this.db.prepare(`SELECT * FROM open_loops WHERE owner = ? AND state IN ('pending_me', 'waiting_other', 'snoozed') AND (? IS NULL OR stream = ?)

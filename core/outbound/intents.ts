@@ -30,7 +30,6 @@ import {
   validTime,
 } from './intent-policy.ts'
 import {
-  assertChannelRegisteredDb,
   decodeIntent,
   getAllowRiskAutoSendDb,
   getChannelDb,
@@ -159,10 +158,6 @@ export class OutboundStore {
     requiresRedlineCheck?: boolean
   }): ChannelRecord {
     return registerChannelDb(this.db, input)
-  }
-
-  assertChannelRegistered(channelId: string): ChannelRecord {
-    return assertChannelRegisteredDb(this.db, channelId)
   }
 
   private write<T>(work: () => T): T {

@@ -171,14 +171,6 @@ export class HookBus {
     return () => this.unregister(hook.event, hook.id)
   }
 
-  registerChecked<E extends AnyHookEventName>(hook: HookRegistration<E>): Promise<() => void>
-  registerChecked(hook: AnyHookRegistration): Promise<() => void>
-  async registerChecked(hook: AnyHookRegistration): Promise<() => void> {
-    if (hook.kind === 'http') {
-      await assertSafeHttpUrl(hook.url, { allowLoopback: hook.allowLoopback, dnsResolver: hook.dnsResolver })
-    }
-    return this.register(hook)
-  }
 
   unregister(event: AnyHookEventName, hookId: string): boolean {
     const list = this.hooksByEvent.get(event)

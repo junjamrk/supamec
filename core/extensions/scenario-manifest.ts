@@ -147,7 +147,6 @@ export const scenarioManifestSchema = z.discriminatedUnion('trust', [
 })
 
 export type ScenarioManifest = z.infer<typeof scenarioManifestSchema>
-export type ScenarioAction = z.infer<typeof scenarioActionSchema>
 export type CatalogScenario = Extract<ScenarioManifest, { trust: 'data' | 'sandboxed-ui' | 'declarative' }> & {
   sources: { observation: z.infer<typeof observation> }
 }

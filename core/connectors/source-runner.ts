@@ -1,4 +1,3 @@
-import type { SourceHooks } from './source-hooks.ts'
 import type { InboxSourceRuntime } from './inbox-runtime.ts'
 import type { UnifiedInbox } from './unified-inbox.ts'
 import {
@@ -43,7 +42,6 @@ export type {
 } from './source-runner-helpers.ts'
 import { ConnectorSetupError } from './manifest.ts'
 import type { SensorBus } from './sensor-bus.ts'
-import type { DatabaseSync } from 'node:sqlite'
 import type { HookBus } from '../hooks/bus.ts'
 import { withdrawal } from '../storage/message-context.ts'
 import type { EventMailboxStore, IngestMailboxEventInput } from '../storage/event-mailbox.ts'
@@ -196,9 +194,6 @@ export class SourceRunner {
       if (bySession && bySession.status !== 'failed') return true
     }
     return false
-  }
-  setHookBus(hookBus?: HookBus) {
-    this.hookBus = hookBus
   }
   private persistCursorV2(streamKey: Ref, cursor: { watermark: string, cursor?: string }, updatedAtMs: number) {
     persistCursorV2(this.store.rawDb, this.cursorSource, streamKey, cursor, updatedAtMs)

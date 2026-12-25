@@ -514,7 +514,6 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
       undefined,
       undefined,
       undefined,
-      undefined,
       { owner: OWNER, authToken: 'tok-owner', sessionTokenSecret: 'sess-secret', policyGate, memoryRouter: router },
     )
     const baseUrl = await api.listen(0)

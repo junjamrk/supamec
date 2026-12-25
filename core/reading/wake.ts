@@ -65,25 +65,3 @@ export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'cl
 
 export type WakeReason = ReturnType<typeof wakeReason>
 
-/**
- * Only direct messages, mentions, replies, explicit watches, and imminent deadlines wake the immediate
- * per-message LLM judge. Group messages waking solely for an open matter (`open` / `clue`) or `briefing`
- * are coalesced and read once per window — guaranteeing 0 immediate LLM calls on irrelevant group chatter (B2).
- */
-export function isImmediateWakeReason(reason: WakeReason | null | undefined): boolean {
-  return reason === 'direct' || reason === 'mention' || reason === 'reply' || reason === 'watch' || reason === 'deadline'
-}
-
-export function isWindowedWakeReason(reason: WakeReason | null | undefined): boolean {
-  return reason === 'briefing' || reason === 'open' || reason === 'clue'
-}
-
-export function wakePlan(store: Store, row: Arrival, open?: () => 'open' | 'clue' | undefined): {
-  readonly reason: WakeReason
-  readonly immediate: boolean
-  readonly windowScoped: boolean
-} {
-  const reason = wakeReason(store, row, open)
-  const immediate = isImmediateWakeReason(reason)
-  return { reason, immediate, windowScoped: !immediate }
-}

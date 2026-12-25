@@ -16,12 +16,9 @@ import { assertAllowedWorkspaceRoot, resolveSafeRepoPath } from '../code-tools.t
 import { detectCodeLanguage } from './code-trigram-index.ts'
 import {
   decodeScipProtobuf,
-  encodeScipProtobuf,
   parseScipIndex,
   SCIP_ROLE_DEFINITION,
   SCIP_ROLE_IMPORT,
-  SCIP_ROLE_READ_ACCESS,
-  SCIP_ROLE_WRITE_ACCESS,
   type ScipDocument,
   type ScipIndex,
   type ScipOccurrence,
@@ -31,12 +28,9 @@ import {
 
 export {
   decodeScipProtobuf,
-  encodeScipProtobuf,
   parseScipIndex,
   SCIP_ROLE_DEFINITION,
   SCIP_ROLE_IMPORT,
-  SCIP_ROLE_READ_ACCESS,
-  SCIP_ROLE_WRITE_ACCESS,
   type ScipDocument,
   type ScipIndex,
   type ScipOccurrence,
