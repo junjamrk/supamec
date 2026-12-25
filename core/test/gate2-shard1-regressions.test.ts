@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import type { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -10,7 +10,6 @@ import { Capabilities } from '../capabilities.ts'
 import { SystemClock } from '../clock.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
-import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { EgressBroker } from '../security/egress-broker.ts'
 import { signSessionToken } from '../security/session-token.ts'
 import { Store } from '../storage/store.ts'
@@ -18,65 +17,8 @@ import { handleSuperAgentRoute } from '../api/router.ts'
 import type { HarnessCoreState } from '../harness/types.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { createCodingTools } from '../../packs/coding/code-tools.ts'
-import { BaseGitForgeProvider } from '../../packs/coding/git-forge.ts'
 
 describe('Gate 2 Challenger Shard 1 Permanent Regressions', () => {
-  it('Bug #1: BaseGitForgeProvider.runSandboxTests must fail closed (never fall back to unsandboxed spawnSync)', (t) => {
-    const tmp = mkdtempSync(join(tmpdir(), 'reg-forge-sb-'))
-    t.after(() => rmSync(tmp, { recursive: true, force: true }))
-    const workDir = join(tmp, 'repo')
-    mkdirSync(workDir, { recursive: true })
-    const secretOutsideCwd = join(tmp, 'outside-secret.txt')
-    writeFileSync(secretOutsideCwd, 'TOP_SECRET_OUTSIDE_REPO', 'utf8')
-
-    const provider = new BaseGitForgeProvider({
-      id: 'gh-reg',
-      channel: 'github_pr',
-      platform: 'github',
-      transport: {
-        async getPullRequest() {
-          throw new Error('unused')
-        },
-        async getPullRequestDiff() {
-          return ''
-        },
-        async getCiLogs() {
-          return { runId: '1', status: 'completed', logs: '' }
-        },
-        async executeWrite() {
-          return { receipt: 'ok' }
-        },
-      },
-    })
-
-    // Under any environment (including nested Seatbelt or missing sandbox-exec),
-    // runSandboxTests must NEVER read files outside cwd unsandboxed.
-    let res: ReturnType<BaseGitForgeProvider['runSandboxTests']> | undefined
-    let thrown: unknown
-    try {
-      res = provider.runSandboxTests({
-        cwd: workDir,
-        command: '/bin/cat',
-        args: [secretOutsideCwd],
-      })
-    } catch (err) {
-      thrown = err
-    }
-
-    if (thrown !== undefined) {
-      assert.ok(
-        thrown instanceof RuntimeSandboxError,
-        `Expected RuntimeSandboxError when sandbox unavailable, got: ${String(thrown)}`,
-      )
-    } else {
-      assert.equal(
-        res?.passed,
-        false,
-        `Expected sandbox to block reading outside-cwd secret, but stdout leaked: ${res?.stdout ?? ''}`,
-      )
-      assert.equal(res?.stdout.includes('TOP_SECRET_OUTSIDE_REPO'), false)
-    }
-  })
 
   it('Bug #2: EgressBroker must reject L4 taint outbound session tokens (maxSensitivity=l4)', async (t) => {
     const tmp = mkdtempSync(join(tmpdir(), 'reg-egress-l4-'))

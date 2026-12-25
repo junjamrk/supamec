@@ -44,19 +44,6 @@ export function hasTelegramRuntime() {
   } catch { return false }
 }
 
-/** F8: Structured `@mtcute/node` setup helper reporting install status and non-terminal install guidance. */
-export function telegramRuntimeStatus() {
-  const installed = hasTelegramRuntime()
-  return {
-    packageName: '@mtcute/node',
-    installed,
-    installCommand: 'npm install --no-save @mtcute/node',
-    hint: installed
-      ? 'Telegram runtime (@mtcute/node) is ready.'
-      : 'Install optional dependency @mtcute/node to enable native Telegram user sessions.',
-  }
-}
-
 export const TELEGRAM_SOURCE_DECLARATION: NonNullable<SourceAdapter['declaration']> = {
   id: 'telegram.user',
   platform: 'telegram',

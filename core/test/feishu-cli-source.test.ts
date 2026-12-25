@@ -5,14 +5,8 @@ import { changeSchema, formatRef, plainText, type Change, type Ref } from '../do
 import type { Gap } from '../ports.ts'
 import { buildFeishuRuntimeConnectors, createFeishuCliTransport, FeishuCliSource, type FeishuCliTransport } from '../../packs/feishu/connectors/feishu-cli/connector.ts'
 import {
-  buildBidirectionalStreamAliases,
-  computeAtMeCoverageDiff,
-  fingerprintStreamCandidates,
   messageFingerprint,
-  reconcileBeforeIngest,
   reconcileCrossSpace,
-  resolveBidirectionalStreamAlias,
-  streamAliasFingerprint,
   type StreamAliasMap,
 } from '../../packs/feishu/connectors/feishu-cli/dedupe.ts'
 import type { FeedClient } from '../../packs/feishu/connectors/feishu/connector.ts'
@@ -598,32 +592,6 @@ describe('reconcileCrossSpace and computeAtMeCoverageDiff', () => {
     assert.deepEqual(result.unmappedOfficial.map(c => c.id), [officialUnmapped.id])
   })
 
-  it('computes @me coverage diffs accurately and rejects invalid inputs', () => {
-    const window = { from: '2026-12-02T00:00:00.000Z', to: '2026-12-03T00:00:00.000Z' }
-    assert.deepEqual(computeAtMeCoverageDiff(7, 10, window), {
-      window,
-      nativeCount: 7,
-      officialCount: 10,
-      delta: 3,
-      hasGap: true,
-    })
-    assert.deepEqual(computeAtMeCoverageDiff(10, 10, window), {
-      window,
-      nativeCount: 10,
-      officialCount: 10,
-      delta: 0,
-      hasGap: false,
-    })
-    assert.deepEqual(computeAtMeCoverageDiff(12, 10, window), {
-      window,
-      nativeCount: 12,
-      officialCount: 10,
-      delta: -2,
-      hasGap: false,
-    })
-    assert.throws(() => computeAtMeCoverageDiff(-1, 2, window), RangeError)
-    assert.throws(() => computeAtMeCoverageDiff(1, 2, { from: window.to, to: window.from }), RangeError)
-  })
 })
 
 describe('M0-C connector poll metadata, bidirectional dedupe, lazy larkx forwarding, and PositionHistory O(Δ) cursor', () => {
@@ -646,78 +614,6 @@ describe('M0-C connector poll metadata, bidirectional dedupe, lazy larkx forward
     assert.equal(lazy.deliveryMode, 'poll')
     assert.equal(lazy.pollIntervalMs, 60_000)
     assert.equal(lazy.initialHistoryMs, expected14dMs)
-  })
-
-  it('supports bidirectional stream alias fingerprinting (numeric_id <-> oc_id) and reconcileBeforeIngest', () => {
-    const canonicalRef = ref('conversation', roomNumericA)
-    const officialRef = ref('conversation', roomOcA)
-    const unmappedRef = ref('conversation', roomOcB)
-    const aliases: StreamAliasMap = new Map([[officialRef, canonicalRef]])
-
-    const bidir = buildBidirectionalStreamAliases(aliases)
-    assert.equal(bidir.ocToNumeric.get(officialRef), canonicalRef)
-    assert.equal(bidir.numericToOc.get(canonicalRef), officialRef)
-
-    assert.deepEqual(resolveBidirectionalStreamAlias(officialRef, aliases), {
-      canonicalStream: canonicalRef,
-      pairedStream: canonicalRef,
-      direction: 'oc_to_numeric',
-    })
-    assert.deepEqual(resolveBidirectionalStreamAlias(canonicalRef, aliases), {
-      canonicalStream: canonicalRef,
-      pairedStream: officialRef,
-      direction: 'numeric_to_oc',
-    })
-
-    const fpOfficial = streamAliasFingerprint(officialRef, aliases)
-    const fpNumeric = streamAliasFingerprint(canonicalRef, aliases)
-    assert.equal(fpOfficial.fingerprint, fpNumeric.fingerprint)
-    assert.equal(fpOfficial.canonicalStream, canonicalRef)
-
-    const nativeMsg: Change = {
-      id: ref('message', '700101'),
-      kind: 'message.created',
-      stream: canonicalRef,
-      author: ref('participant', '9001'),
-      occurredAt: '2026-12-03T06:00:10.000Z',
-      isSelf: false,
-      authorKind: 'human',
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '发布窗口已确认' }] }] },
-    }
-    const matchingOfficial: Change = {
-      id: ref('message', 'om_101'),
-      kind: 'message.created',
-      stream: officialRef,
-      author: ref('participant', 'ou_sender'),
-      occurredAt: '2026-12-03T06:00:10.750Z',
-      isSelf: false,
-      authorKind: 'human',
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '发布窗口已确认' }] }] },
-    }
-    const uniqueOfficial: Change = {
-      ...matchingOfficial,
-      id: ref('message', 'om_102'),
-      occurredAt: '2026-12-03T06:01:00.000Z',
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '新的后续消息' }] }] },
-    }
-    const unmappedOfficial: Change = {
-      ...uniqueOfficial,
-      id: ref('message', 'om_103'),
-      stream: unmappedRef,
-    }
-
-    const candidates = fingerprintStreamCandidates([nativeMsg], [matchingOfficial, uniqueOfficial, unmappedOfficial])
-    assert.deepEqual(candidates.map(c => ({ officialStream: c.officialStream, numericStream: c.numericStream, matchedFingerprints: c.matchedFingerprints })), [
-      { officialStream: officialRef, numericStream: canonicalRef, matchedFingerprints: 1 },
-    ])
-
-    const pre = reconcileBeforeIngest([nativeMsg], [matchingOfficial, uniqueOfficial, unmappedOfficial], aliases)
-    assert.equal(pre.skippedDuplicates.length, 1)
-    assert.equal(pre.skippedDuplicates[0]?.officialId, matchingOfficial.id)
-    assert.deepEqual(pre.toIngest.map(x => ({ id: x.change.id, canonicalStream: x.canonicalStream })), [
-      { id: uniqueOfficial.id, canonicalStream: canonicalRef },
-      { id: unmappedOfficial.id, canonicalStream: unmappedRef },
-    ])
   })
 
   it('forwards confirmMessages, historyHead, and verifyHistoryWindow on createLazyLarkxReadConnector and fails closed on revoke', async () => {

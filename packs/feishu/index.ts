@@ -36,14 +36,12 @@ import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
 import { assertReadOnly, commandFor, describe, registerFeishuReadCommands, type Operation } from './adapters/commands.ts'
 import {
   FeishuReadConnector,
-  type FeedClient,
   type FeedLease,
 } from './connectors/feishu/connector.ts'
 import {
   buildFeishuPackRuntimeConnectors,
   createLazyLarkxReadConnector,
   createStreamingFeishuConnector,
-  hasLocalLarkxRuntime,
   type LarkxStreamTransport,
   type StreamingFeishuConnectorOptions,
 } from './connectors/feishu/live.ts'
@@ -55,7 +53,6 @@ import {
 } from './connectors/feishu/write.ts'
 import {
   buildFeishuRuntimeConnectors,
-  createFeishuCliTransport,
   FeishuCliSource,
   type FeishuCliSourceConfig,
   type FeishuCliTransport,
@@ -71,7 +68,6 @@ export {
   FeishuCliSource,
   FeishuReadConnector,
   FeishuWriter,
-  hasLocalLarkxRuntime,
   outboundKey as feishuKey,
   ReplayConnector,
 }
@@ -91,11 +87,6 @@ export const FEISHU_DOMAIN_EXCLUSIONS: readonly string[] = [
 ]
 
 export const FEISHU_ALLOWED_ACTION_PROTOCOLS: readonly string[] = ['lark:']
-
-const FEISHU_READ_OPS: readonly Operation[] = [
-  'chat', 'mentions', 'discoverChats', 'approvals', 'instance',
-  'larkStatus', 'larkInstance', 'larkPending', 'larkRooms', 'larkHistory', 'larkExactHistory',
-]
 
 const feishuReadOperationSchema = z.enum([
   'chat', 'mentions', 'discoverChats', 'approvals', 'instance',
@@ -347,31 +338,6 @@ export function createFeishuPackTools(executorOpts?: FeishuReadExecutorOptions):
   }
 
   return [feishuRead as McpShapeTool, describeLarkCommand as McpShapeTool]
-}
-
-export function createFeishuReadConnectorFromPack(
-  tenant: string,
-  settings: { account: string; region: 'feishu' | 'lark'; userId: string; roomIds: 'all' | [string, ...string[]] },
-  client: FeedClient,
-  lease: FeedLease,
-): FeishuReadConnector {
-  return new FeishuReadConnector(tenant, settings, client, lease)
-}
-
-export function createFeishuCliConnectorFromPack(
-  config: FeishuCliSourceConfig,
-  transport?: FeishuCliTransport,
-): FeishuCliSource {
-  if (!config || typeof config !== 'object') {
-    throw new TypeError('createFeishuCliConnectorFromPack requires a FeishuCliSourceConfig object')
-  }
-  return new FeishuCliSource(config, transport ?? createFeishuCliTransport(config.profile))
-}
-
-export function createFeishuWriterFromPack(
-  config: FeishuWriterConfig,
-): FeishuWriter {
-  return new FeishuWriter(config)
 }
 
 function resolveOpFromIntent(intent: ActionIntent): Op | null {
@@ -751,5 +717,4 @@ export function createFeishuPack(opts?: CreateFeishuPackOptions): BuiltinScenari
   }
 }
 
-export const createPack = createFeishuPack
 export const feishuPack: BuiltinScenarioPack = createFeishuPack()

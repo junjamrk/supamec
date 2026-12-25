@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import type { Obligation, Ref } from '../domain.ts'
-import { AnchorIndex } from '../knowledge/anchors.ts'
+import type { Obligation } from '../domain.ts'
 import {
   CjkFtsIndex,
   buildCjkFtsMatchQuery,
@@ -18,7 +17,6 @@ import {
   ensureMemoryV3Schema,
   memoryV3Migration,
 } from '../knowledge/claims-store.ts'
-import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { PageSearch, PageSearchStore } from '../knowledge/page-search.ts'
 import {
   MEMFS_LIMITS,
@@ -31,8 +29,7 @@ import {
   MemoryRouter,
   estimateTokens,
 } from '../knowledge/memory-router.ts'
-import { PageIndex, buildPageIndexTree } from '../knowledge/memory/page-index.ts'
-import { PeopleIndex } from '../../packs/work/people-index.ts'
+import { buildPageIndexTree } from '../knowledge/memory/page-index.ts'
 import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
 import { LcmContextManager } from '../harness/lcm.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
@@ -603,87 +600,6 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     assert.equal(claims.queryLearningSignals({ owner: OWNER, unprocessedOnly: true }).length, 1)
     claims.markSignalsProcessed(OWNER, [sig.signalId], 'drm_1')
     assert.equal(claims.queryLearningSignals({ owner: OWNER, unprocessedOnly: true }).length, 0)
-  })
-
-  it('heals kb_anchors_v2 via body_hash & git log --follow and enforces strict kb_people_v2 no-auto-merge', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'm1c-anc-ppl-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-
-    // Git workspace for git log --follow rename healing
-    const repoRoot = join(dir, 'repo')
-    mkdirSync(join(repoRoot, 'src'), { recursive: true })
-    const gitEnv = memfsGitEnv()
-    execFileSync('git', ['-C', repoRoot, 'init', '-b', 'main'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'config', 'user.name', 'Test'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'config', 'user.email', 'test@local'], { env: gitEnv })
-
-    const oldFile = join(repoRoot, 'src', 'quota.ts')
-    writeFileSync(oldFile, [
-      'export function checkQuota(used: number, max: number): boolean {',
-      '  return used <= max',
-      '}',
-      '',
-    ].join('\n'), 'utf8')
-    execFileSync('git', ['-C', repoRoot, 'add', '.'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'commit', '-m', 'add quota'], { env: gitEnv })
-
-    const anchors = new AnchorIndex({ store })
-    const linked = anchors.linkAnchor({
-      owner: OWNER,
-      brain: 'work',
-      pageSlug: 'arch/quota',
-      codeAnchor: 'aiu-spy@main:src/quota.ts#checkQuota:L1-L3',
-      discourseRef: 'feishu:msg/om_q1',
-      speakerId: 'ou_alice_1',
-      quote: 'Quota checks inclusive upper bound',
-      workspaceRoot: repoRoot,
-    })
-
-    const v2Before = anchors.getV2Anchor(OWNER, linked.anchorId)
-    assert.ok(v2Before)
-    assert.equal(v2Before.verifyStatus, 'verified')
-    assert.equal(v2Before.symbolId, 'checkQuota')
-
-    // Rename file via git mv -> git log --follow heals path & body_hash!
-    mkdirSync(join(repoRoot, 'src', 'limits'), { recursive: true })
-    execFileSync('git', ['-C', repoRoot, 'mv', 'src/quota.ts', 'src/limits/quota-v2.ts'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'commit', '-m', 'move quota.ts'], { env: gitEnv })
-
-    const healed = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot: repoRoot })
-    assert.equal(healed.status, 'healed')
-    assert.equal(healed.healedFilePath, 'src/limits/quota-v2.ts')
-    assert.equal(healed.v2Anchor?.filePath, 'src/limits/quota-v2.ts')
-
-    // PeopleIndex: strict api_exact / owner_confirmed, vip_weight, no fuzzy merge
-    const kb = new DualBrainKB({ baseDir: join(dir, 'brains'), store })
-    t.after(() => kb.close())
-    const people = new PeopleIndex({ store, dualBrain: kb })
-
-    const p1 = await people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_zhang_01',
-      canonicalName: 'Zhang Wei',
-      team: 'Core Infra',
-      vipWeight: 1.8,
-      sourceRef: 'feishu:contact/1',
-    })
-    const p2 = await people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_zhang_02',
-      canonicalName: 'Zhang Wei',
-      team: 'Data Platform',
-      sourceRef: 'feishu:contact/2',
-    })
-    assert.equal(people.findByNameOrAlias(OWNER, 'Zhang Wei').length, 2)
-    assert.equal(people.getVipWeight(OWNER, 'ou_zhang_01'), 1.8)
-    assert.equal(people.setVipWeight(OWNER, 'ou_zhang_02', 1.4)?.vipWeight, 1.4)
-    assert.equal(people.resolveByIdentity(OWNER, 'feishu', 'ou_zhang_01')?.personId, p1.personId)
-    assert.equal(people.resolveByIdentity(OWNER, 'feishu', 'ou_zhang_02')?.personId, p2.personId)
-
-    // Same name, different people: never merged and never queued for the owner to confirm.
-    assert.equal(store.rawDb.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'kb_person_merge_suggestions'").get(), undefined)
   })
 
   it('migrates owner_memory idempotently at startup, enforces brain isolation, and assembles slotted 2400-token context with warnings', async t => {

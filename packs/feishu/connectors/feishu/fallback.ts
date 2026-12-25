@@ -181,9 +181,3 @@ export async function submitFallbackWrite(
   return { result, receiptId }
 }
 
-export async function executeFallbackWrite(
-  client: FeishuFallbackClient,
-  input: FallbackWriteInput,
-): Promise<WriteResult> {
-  return (await submitFallbackWrite(client, input)).result
-}

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
-import { DeclarativeSourceRegistry, generateSetupForm, normalizeDeclaredItem, validateSourceConfig, validateSourceDeclaration } from '../connectors/declarative-source.ts'
+import { generateSetupForm, normalizeDeclaredItem, validateSourceConfig, validateSourceDeclaration } from '../connectors/declarative-source.ts'
 import { GenericSourceDrivers, httpPollSourceDeclaration } from '../connectors/generic-sources.ts'
 import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { InboxWorker } from '../connectors/inbox-worker.ts'
@@ -19,7 +19,7 @@ import { SourceService } from '../connectors/source-service.ts'
 import { SourceStore } from '../connectors/source-store.ts'
 import { UnifiedInbox } from '../connectors/unified-inbox.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
-import type { McpSourceMapping, SourceDeclaration, TrustDomain, WarmAgentSessionDescriptor } from '../contracts/plan-to-nine.ts'
+import type { McpSourceMapping, SourceDeclaration, TrustDomain } from '../contracts/plan-to-nine.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
 import { formatRef, type Change } from '../domain.ts'
 import { UsageLedger } from '../model/usage.ts'
@@ -51,7 +51,7 @@ import { createLarkCliSource } from '../../packs/office-sources/lark-cli.ts'
 import { createHimalayaMailTransport, createJmapMailTransport, createMailSource, MailReadConnector, type MailMessageItem } from '../../packs/office-sources/mail.ts'
 import { createSlackSetup } from '../../packs/slack/setup.ts'
 import { TelegramUserConnector } from '../../packs/telegram/connector.ts'
-import { hasTelegramRuntime, telegramRuntimeStatus } from '../../packs/telegram/index.ts'
+import { hasTelegramRuntime } from '../../packs/telegram/index.ts'
 import type { TelegramApi } from '../../packs/telegram/api.ts'
 
 const OWNER = 'owner'
@@ -66,12 +66,6 @@ const msgText = (text: string) => ({ blocks: [{ type: 'text' as const, spans: [{
 const mailItem = (id: string, threadId: string, ms: number, o: Partial<MailMessageItem> = {}): MailMessageItem => ({
   id, threadId, subject: `Subj ${id}`, from: `${id}@x.com`, to: [], snippet: id,
   receivedAtIso: new Date(ms).toISOString(), unread: true, replied: false, archived: false, lifecycleStatus: 'new', ...o,
-})
-const warmDescriptor = (td: TrustDomain, now: number): WarmAgentSessionDescriptor => ({
-  warmSessionId: `w:${td.domainId}`, owner: OWNER, role: 'inbox_worker', lane: 'fast_cached_wire_rpc',
-  runtimeId: 'test', nativeSessionId: null, trustDomainId: td.domainId, state: 'warm_idle',
-  authority: { workspacePermission: 'read_only', canDelegate: false, maxDelegatedWorkspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal' },
-  createdAtMs: now, lastTurnAtMs: null,
 })
 
 describe('Track B: Unified Inbox, Trust-Isolated Pool, Zero-LLM Chatter, Timers, Outbox, Retention & Sleep Catch-Up', () => {
@@ -750,7 +744,7 @@ describe('Track F: Security Hardening, Declarative & MCP Sources, Generalized Se
       const truncTgApi: TelegramApi = { me: async () => ({ id: '100', label: '@owner' }), dialogs: async () => [{ id: '-200', kind: 'group', title: 'TG' }], members: async () => ({ members: [{ id: '100', kind: 'user', title: 'Owner' }], complete: false }), history: async () => [], messages: async () => [], send: async () => undefined, async *updates() {}, close: async () => {} }
       const tgConn = new TelegramUserConnector({ installation: { format: 'mtcute', apiId: 1, apiHash: 'a'.repeat(32), session: 'sess', userId: '100', label: '@owner' }, config: { excludePeers: [], includeBroadcastChannels: false }, api: truncTgApi, owner: OWNER, writeEnabled: true, isCurrent: () => true, now: () => BASE_MS })
       assert.equal((await tgConn.probe((await tgConn.streams()).items[0]!, { audience: true })).groupMembers, undefined)
-      assert.deepEqual([hasTelegramRuntime(), telegramRuntimeStatus().installed], [true, true])
+      assert.equal(hasTelegramRuntime(), true)
 
       // #134 + #135.1: SourceService observe<->live toggle keeps stable grantVersion, mounts/retires router writer cleanly & enforces writeCapable=false!
       const ownerMem = formatRef({ platform: 'slack', tenant: 'T1', kind: 'participant', nativeId: 'U123' })

@@ -289,10 +289,6 @@ export class VoicePackService {
     this.onTranscript = opts.onTranscript
   }
 
-  setMinutesAdapter(adapter: MeetingMinutesAdapter | undefined): void {
-    this.minutesAdapter = adapter
-  }
-
   private bufferKey(owner: string, meetingId: string): string {
     return `${owner}\0${meetingId}`
   }
@@ -489,10 +485,6 @@ export class VoicePackService {
       ...(decisions.waiting ? { waiting: decisions.waiting } : {}),
     }
   }
-}
-
-export function createOptionalLarkMinutesAdapter(fetcher: (meetingId: string) => Promise<MeetingMinutesSummary | null>): MeetingMinutesAdapter {
-  return { id: 'lark-vc-minutes', fetchSummary: fetcher }
 }
 
 type VoicePackTool<I, O> = McpShapeTool<I, O> &

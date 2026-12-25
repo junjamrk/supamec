@@ -1,17 +1,13 @@
 import { explicitlyConfigured } from '../../../optional-messaging.ts'
 import { createFeishuCommands } from '../../adapters/commands.ts'
-import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { loadAccountClient, type Lark } from './transport.ts'
 import type {
   Change,
-  Clock,
   ReadSlots,
   Runner,
   Link,
   Op,
-  OutboundConnector,
   Page,
   Probe,
   Ref,
@@ -22,12 +18,10 @@ import type { PackRuntimeConnectorContext, PackRuntimeConnectorResult } from '..
 import { FeishuReadConnector, type FeedClient, type FeedLease } from './connector.ts'
 import { readTransport, acquireAccountFeed } from './transport.ts'
 import {
-  createEchoHub,
   createLarkCliFallbackClient,
   createLarkCliWriteTransport,
   FeishuWriter,
   type EchoHub,
-  type FeishuWriteTransport,
 } from './write.ts'
 import {
   buildFeishuRuntimeConnectors,
@@ -47,13 +41,6 @@ export interface LarkxRuntimeSettings {
   client?: FeedClient
   lease?: FeedLease
   echoHub?: EchoHub
-}
-
-/** LarkAgentX keeps the default account in LARKX_HOME itself and others under accounts/<id>. */
-export function hasLocalLarkxRuntime(settings: Pick<LarkxRuntimeSettings, 'account' | 'home' | 'python'>): boolean {
-  const accountDir = settings.account === 'default' ? settings.home : join(settings.home, 'accounts', settings.account)
-  const pythonFound = !settings.python.includes('/') || existsSync(settings.python)
-  return existsSync(join(accountDir, 'credentials.json')) && pythonFound
 }
 
 /**
@@ -352,106 +339,6 @@ export function createStreamingFeishuConnector(
       revoked = true
       await primary.revoke?.()
       await fallback?.revoke?.()
-    },
-  }
-}
-
-export function createLarkxWriteTransport(sdk: Pick<Lark, 'send' | 'reply' | 'recall' | 'messages'>): FeishuWriteTransport {
-  return {
-    async send(chatId, body, sendOpts) {
-      const mentions = sendOpts.mentions?.map(userId => ({ userId, name: userId }))
-      const receipt = await sdk.send(chatId, { markdown: body.markdown }, mentions?.length ? { mentions } : undefined)
-      return { messageId: receipt.messageId }
-    },
-    async reply(chatId, messageId, body, replyOpts) {
-      const mentions = replyOpts.mentions?.map(userId => ({ userId, name: userId }))
-      const receipt = await sdk.reply(chatId, messageId, { markdown: body.markdown }, {
-        ...(replyOpts.inThread !== undefined ? { inThread: replyOpts.inThread } : {}),
-        ...(mentions?.length ? { mentions } : {}),
-      })
-      return { messageId: receipt.messageId }
-    },
-    async recall(_chatId, messageId) {
-      await sdk.recall(messageId)
-      return { messageId, recalled: true }
-    },
-    async messages(chatId, msgOpts) {
-      const rows = await sdk.messages(chatId, { limit: msgOpts.limit })
-      return rows.map(row => ({
-        messageId: row.msg_id,
-        chatId: row.chat_id,
-        authorId: row.sender_id,
-        text: row.content,
-      }))
-    },
-  }
-}
-
-/**
- * LarkAgentX transport for host-authorized delivery with a minimum 3000ms jitter.
- * Starts the LarkAgentX bridge only if an approved write actually routes here.
- */
-export function createLazyLarkxOutboundConnector(options: {
-  tenant: string
-  ownerId: string
-  account: string
-  home: string
-  python: string
-  grantVersion: () => string
-  clock: Clock
-  echoHub?: EchoHub
-  sdkFactory?: () => Pick<Lark, 'me' | 'send' | 'reply' | 'recall' | 'messages'>
-}): OutboundConnector {
-  let writer: FeishuWriter | null = null
-  let hydratingWriter: Promise<FeishuWriter> | null = null
-  const echoHub = options.echoHub ?? createEchoHub()
-
-  async function ensureWriter(): Promise<FeishuWriter> {
-    if (writer) return writer
-    if (!hydratingWriter) {
-      hydratingWriter = (async () => {
-        const sdk = options.sdkFactory
-          ? options.sdkFactory()
-          : await loadAccountClient({ account: options.account, home: options.home, python: options.python })
-        const me = await sdk.me()
-        if (!me.hasLogin || !me.userId) {
-          throw new Error('Feishu larkx outbound session is offline')
-        }
-        writer = new FeishuWriter({
-          tenant: options.tenant,
-          ownerId: me.userId || options.ownerId,
-          grantVersion: options.grantVersion,
-          link: () => 'online',
-          isRevoked: () => false,
-          transport: createLarkxWriteTransport(sdk),
-          echoHub,
-          clock: options.clock,
-          echoTimeoutMs: 0,
-        })
-        return writer
-      })().finally(() => {
-        hydratingWriter = null
-      })
-    }
-    return hydratingWriter
-  }
-
-  return {
-    async write(target, op, idempotencyKey, grant) {
-      try {
-        const w = await ensureWriter()
-        return await w.write(target, op, idempotencyKey, grant)
-      } catch {
-        return { state: 'unsupported' }
-      }
-    },
-    async reconcile(idempotencyKey) {
-      try {
-        const w = await ensureWriter()
-        return await w.reconcile(idempotencyKey)
-      } catch {
-        return { state: 'unknown' }
-      }
     },
   }
 }

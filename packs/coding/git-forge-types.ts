@@ -1,12 +1,8 @@
 import {
   type ActionIntent,
-  actionIntentSchema,
   formatRef,
   migratedWorktreePath,
-  type OutboundGate,
-  type OutboundIntentRecord,
   type Ref,
-  type SandboxBinaryResolver,
 } from '../../core/sdk/index.ts'
 import { resolve } from 'node:path'
 import { runIsolatedGit } from '../../core/sdk/worktrees.ts'
@@ -28,13 +24,6 @@ export interface CiLogResult {
   status: string
   conclusion?: string
   logs: string
-}
-
-export interface SandboxTestResult {
-  exitCode: number
-  passed: boolean
-  stdout: string
-  stderr: string
 }
 
 export interface PushSnapshotVerification {
@@ -140,95 +129,6 @@ export function verifyPushSnapshot(input: {
   }
 }
 
-export interface GitForgeWriteDraft {
-  actionIntent: ActionIntent
-  requiresApproval: true
-  redLine: 'git_push_or_mr'
-  snapshot: {
-    worktreePath: string
-    expectedHeadSha: string
-    expectedBranch: string
-  }
-  outboundIntent?: OutboundIntentRecord
-}
-
-export type SyncSandboxCommandRunner = (
-  command: string,
-  args: readonly string[],
-  opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs?: number },
-) => { exitCode: number | null; stdout: string; stderr: string; error?: Error }
-
-export interface GitForgeProvider {
-  readonly id: string
-  readonly channel: 'github_pr'
-  getPullRequest(repo: string, number: number): Promise<PullRequestSummary>
-  getPullRequestDiff(repo: string, number: number): Promise<string>
-  getCiLogs(repo: string, runId: string): Promise<CiLogResult>
-  runSandboxTests(input: {
-    cwd: string
-    command: string
-    args?: readonly string[]
-    timeoutMs?: number
-    readOnly?: boolean
-    allowNetwork?: boolean
-    commandRunner?: SyncSandboxCommandRunner
-    binaryResolver?: SandboxBinaryResolver
-  }): SandboxTestResult
-  createPushIntent(input: {
-    owner: string
-    repo: string
-    remote?: string
-    branch: string
-    worktreePath: string
-    expectedHeadSha: string
-    gate?: OutboundGate
-    project?: string
-    sourceRef?: string
-  }): GitForgeWriteDraft
-  createPullRequestIntent(input: {
-    owner: string
-    repo: string
-    title: string
-    body: string
-    headBranch: string
-    baseBranch: string
-    worktreePath: string
-    expectedHeadSha: string
-    gate?: OutboundGate
-    project?: string
-    sourceRef?: string
-  }): GitForgeWriteDraft
-  createCommentIntent(input: {
-    owner: string
-    repo: string
-    number: number
-    body: string
-    worktreePath: string
-    expectedHeadSha: string
-    expectedBranch?: string
-    gate?: OutboundGate
-    project?: string
-    sourceRef?: string
-  }): GitForgeWriteDraft
-  createMergeIntent(input: {
-    owner: string
-    repo: string
-    number: number
-    method?: 'merge' | 'squash' | 'rebase'
-    worktreePath: string
-    expectedHeadSha: string
-    expectedBranch?: string
-    gate?: OutboundGate
-    project?: string
-    sourceRef?: string
-  }): GitForgeWriteDraft
-  executeApprovedWrite(input: {
-    draft: GitForgeWriteDraft
-    approved: boolean
-    requireClean?: boolean
-  }): Promise<{ ok: true; executed: true; receipt: string; verification: PushSnapshotVerification }>
-}
-
 export interface GitForgeTransport {
   getPullRequest(repo: string, number: number): Promise<PullRequestSummary>
   getPullRequestDiff(repo: string, number: number): Promise<string>
@@ -243,71 +143,6 @@ export function forgeTargetStream(platform: string, repo: string): Ref {
     kind: 'entity',
     nativeId: repo,
   })
-}
-
-export function buildWriteDraft(
-  channel: 'github_pr',
-  platform: string,
-  params: {
-    owner: string
-    repo: string
-    kind: string
-    summaryText: string
-    payload: Record<string, unknown>
-    worktreePath: string
-    expectedHeadSha: string
-    expectedBranch: string
-    gate?: OutboundGate
-    project?: string
-    sourceRef?: string
-  },
-): GitForgeWriteDraft {
-  const resolvedWorktreePath = resolve(migratedWorktreePath(params.worktreePath))
-  const actionIntent = actionIntentSchema.parse({
-    channel,
-    kind: params.kind,
-    target: params.repo,
-    payload: {
-      ...params.payload,
-      summary: params.summaryText,
-      worktreePath: resolvedWorktreePath,
-      headSha: params.expectedHeadSha,
-      expectedHeadSha: params.expectedHeadSha,
-      expectedBranch: params.expectedBranch,
-    },
-    redLines: ['git_push_or_mr'],
-  })
-
-  let outboundIntent: OutboundIntentRecord | undefined
-  if (params.gate) {
-    outboundIntent = params.gate.createDraft({
-      owner: params.owner,
-      initiatedBy: 'owner',
-      project: params.project ?? 'coding',
-      sourceRef: params.sourceRef ?? `forge:${params.repo}`,
-      target: forgeTargetStream(platform, params.repo),
-      knowledgeRevisions: [],
-      audience: [],
-      grantVersion: 'coding-r3-v1',
-      actionKind: 'git_push_or_mr',
-      sendChannel: channel,
-      actionIntent,
-      isChildSession: true,
-      requestedLevel: 'observe',
-    })
-  }
-
-  return {
-    actionIntent,
-    requiresApproval: true,
-    redLine: 'git_push_or_mr',
-    snapshot: {
-      worktreePath: resolve(migratedWorktreePath(params.worktreePath)),
-      expectedHeadSha: params.expectedHeadSha,
-      expectedBranch: params.expectedBranch,
-    },
-    ...(outboundIntent ? { outboundIntent } : {}),
-  }
 }
 
 export function assertSafeForgeArg(value: string, label: string): string {

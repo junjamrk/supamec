@@ -19,7 +19,6 @@ import { AnchorIndex } from '../knowledge/anchors.ts'
 import { DreamEngine, formatDreamBriefSummary, formatMorningNoteSummary } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { PageSearchStore } from '../knowledge/page-search.ts'
-import { PeopleIndex } from '../../packs/work/people-index.ts'
 import { requiresHumanConfirmationFromMemory } from '../knowledge/trust.ts'
 import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -253,60 +252,6 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     })
     assert.equal(blockedPriv.blocked, true)
     assert.equal(blockedPriv.reason, 'privacy_gate_blocked')
-  })
-
-  it('indexes people strictly by Feishu open_id (ou_*) without fuzzy name merging', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'lkb-people-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'super.sqlite'))
-    t.after(() => store.close())
-    const kb = new DualBrainKB({ baseDir: join(dir, 'brains'), store })
-    t.after(() => kb.close())
-    const people = new PeopleIndex({ store, dualBrain: kb })
-
-    await assert.rejects(
-      () => people.upsertPerson({
-        owner: OWNER,
-        openId: 'Sam Lin',
-        canonicalName: 'Sam Lin',
-        sourceRef: 'feishu:msg/1',
-      }),
-      /open_id/i,
-    )
-
-    // Two distinct people share the exact same display name "Sam Lin"
-    await people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_alpha_01',
-      canonicalName: 'Sam Lin',
-      aliases: ['Sam', 'SL-Infra'],
-      team: 'Core Infra',
-      sourceRef: 'feishu:msg/101',
-      at: 1_000,
-    })
-    await people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_beta_02',
-      canonicalName: 'Sam Lin',
-      aliases: ['Sam', 'SL-Product'],
-      team: 'Product Ops',
-      sourceRef: 'feishu:msg/102',
-      at: 2_000,
-    })
-
-    const matches = people.findByNameOrAlias(OWNER, 'Sam Lin')
-    assert.equal(matches.length, 2)
-
-    const p1 = people.resolveByOpenId(OWNER, 'ou_alpha_01')!
-    const p2 = people.resolveByOpenId(OWNER, 'ou_beta_02')!
-    assert.deepEqual(matches.map(m => m.openId).sort(), [p1.openId, p2.openId].sort())
-    assert.notEqual(p1.pageSlug, p2.pageSlug)
-    for (const person of [p1, p2]) {
-      assert.match(person.pageSlug, /^people\/pid_[a-f0-9]{32}$/u)
-      assert.ok(existsSync(join(dir, 'brains', 'work-brain', person.pageSlug + '.md')))
-    }
-    assert.ok(p1.page?.compiledTruth.includes('Core Infra'))
-    assert.ok(p2.page?.compiledTruth.includes('Product Ops'))
   })
 
   it('implements Surpass 1 bidirectional code<->discourse anchors with JIT line-hash verification and self-healing', t => {

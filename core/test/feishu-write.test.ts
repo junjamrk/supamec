@@ -9,8 +9,8 @@ import { probeSchema, writeResultSchema } from '../ports.ts'
 import type { Link } from '../ports.ts'
 import {
   buildFallbackSendCommand,
-  executeFallbackWrite,
   feishuChatDeeplink,
+  submitFallbackWrite,
 } from '../../packs/feishu/connectors/feishu/fallback.ts'
 import type { FallbackMessage, FallbackSendInput, FeishuFallbackClient } from '../../packs/feishu/connectors/feishu/fallback.ts'
 import {
@@ -574,7 +574,7 @@ describe('Feishu offline degraded fallback and argv guard', () => {
       degraded: true,
     })
 
-    const missingId = await executeFallbackWrite(
+    const { result: missingId } = await submitFallbackWrite(
       {
         async send() { return {} },
         async recentMessages() { return [{ messageId: 'om_any', isSelf: true, text: 'hi' }] },
@@ -583,7 +583,7 @@ describe('Feishu offline degraded fallback and argv guard', () => {
     )
     assert.deepEqual(missingId, { state: 'unknown', degraded: true })
 
-    const denied = await executeFallbackWrite(
+    const { result: denied } = await submitFallbackWrite(
       {
         async send() { throw { code: 'permission_denied' } },
         async recentMessages() { return [] },

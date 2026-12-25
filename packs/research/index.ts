@@ -335,16 +335,6 @@ export class ResearchPackService {
   }
 }
 
-export async function runWatchDiffRoutine(
-  service: ResearchPackService,
-  opts: { nowMs?: number } = {},
-): Promise<{ changed: boolean; baselineHash: string; checked: number; updatedCount: number; updated: Array<{ id: string; slug: string; contentSha256: string }> }> {
-  const report = await service.pollWatchedSources(opts.nowMs)
-  const sources = service.listWatchedSources()
-  const baselineHash = sha256Hex(sources.map(s => `${s.id}:${s.lastContentSha256 ?? 'null'}`).sort().join('\n'))
-  return { changed: report.updated.length > 0, baselineHash, checked: report.checked, updatedCount: report.updated.length, updated: report.updated }
-}
-
 export function createResearchDigestChannelWriter(dualBrain?: Pick<DualBrainKB, 'writePage' | 'publishWorkPage'>): ChannelWriter {
   return digestWriter(dualBrain ? input => dualBrain.publishWorkPage(input) : undefined)
 }
