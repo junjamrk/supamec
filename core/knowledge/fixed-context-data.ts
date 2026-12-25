@@ -397,6 +397,21 @@ function summarizeFrames(cards: readonly ClueFrameCardSummary[]) {
   }))
 }
 
+/**
+ * Characters each block may take in every turn, however much the owner has. An agent keeps each turn it was sent,
+ * so whatever goes over is paid for again at every later step. The rest is reached with the tool named where it is cut.
+ */
+const BLOCK_CHARS = { aboutOwner: 1_500, counterpart: 1_200, matters: 1_800, messages: 2_400, documents: 1_600 } as const
+
+/** Whole lines up to `max` characters, then how to get the rest. */
+function capLines(lines: readonly string[], max: number, rest: (left: number) => string): string {
+  let used = 0
+  const kept = lines.findIndex(line => (used += line.length + 1) > max)
+  if (kept < 0) return lines.join('\n')
+  const shown = kept === 0 ? [lines[0]!.slice(0, max)] : lines.slice(0, kept)
+  return [...shown, `[${rest(lines.length - shown.length)}]`].join('\n')
+}
+
 export function buildChiefFixedTurnContextEnvelope(params: {
   owner: string
   store: Store
@@ -444,7 +459,7 @@ export function buildChiefFixedTurnContextEnvelope(params: {
       })
 
   const clueView = inspectClueFramesAndReadiness(store, owner, params.now, access)
-  const mattersAndClues = clueView.cards.slice(0, 16)
+  const mattersAndClues = clueView.cards.filter(card => card.status !== 'resolved' && card.status !== 'ignored')
 
   const recentMessages: Array<FixedTurnContextEnvelope['recentMessages'][number]> = []
   let activeStreamPermitted = true
@@ -490,7 +505,7 @@ export function buildChiefFixedTurnContextEnvelope(params: {
         dualBrain.workAdapter.getDatabase(),
         owner,
         params.activeSessionId,
-        3_200,
+        BLOCK_CHARS.documents,
       )
     } catch {
       attachedDocsPrompt = ''
@@ -515,25 +530,27 @@ export function formatChiefFixedTurnContextPrompt(
 ): string {
   const blocks: string[] = []
   if (envelope.aboutOwnerMarkdown.trim()) {
-    blocks.push(`[Block 1 · About You]\n${envelope.aboutOwnerMarkdown.trim()}`)
+    blocks.push(`[Block 1 · About You]\n${capLines(envelope.aboutOwnerMarkdown.trim().split('\n'), BLOCK_CHARS.aboutOwner,
+      () => 'Shortened. The whole page: memory_read, brain work, slug system/about-you')}`)
   }
   if (envelope.counterpartMarkdown?.trim()) {
-    blocks.push(`[Block 2 · Counterparty]\n${envelope.counterpartMarkdown.trim()}`)
+    blocks.push(`[Block 2 · Counterparty]\n${capLines(envelope.counterpartMarkdown.trim().split('\n'), BLOCK_CHARS.counterpart,
+      () => 'Shortened. More about this person: query_kb')}`)
   }
   if (envelope.mattersAndClues.length > 0) {
     const lines = envelope.mattersAndClues.map((m) => {
       const ready = m.readiness.canStart ? 'canStart=true' : `canStart=false (${m.readiness.pausedBecause ?? 'blocked'})`
       const frame = m.clueFrameId ? ` frame=${m.clueFrameId}` : ''
-      return `- [${m.matterId}] ${m.title} | status=${m.status}${frame} | ${ready}`
+      return `- [${m.matterId}] ${m.title.length > 80 ? `${m.title.slice(0, 79)}…` : m.title} | status=${m.status}${frame} | ${ready}`
     })
-    blocks.push(`[Block 3 · Matters & Clue Frames]\n${lines.join('\n')}`)
+    blocks.push(`[Block 3 · Matters & Clue Frames]\n${capLines(lines, BLOCK_CHARS.matters, left => `${left} more open: list_matters`)}`)
   }
   if (envelope.recentMessages.length > 0 || attachedDocsPrompt.trim()) {
     const msgLines = envelope.recentMessages.map(
       m => `- (${m.occurredAtIso}) ${m.isOwner ? '[You]' : m.authorLabel} [${m.ref}]: ${m.text}`,
     )
     const parts = [
-      ...(msgLines.length > 0 ? [msgLines.join('\n')] : []),
+      ...(msgLines.length > 0 ? [capLines(msgLines, BLOCK_CHARS.messages, () => 'Earlier messages: get_thread')] : []),
       ...(attachedDocsPrompt.trim() ? [`[Session-Attached Documents]\n${attachedDocsPrompt.trim()}`] : []),
     ]
     blocks.push(`[Block 4 · Recent Messages & Session Attachments]\n${parts.join('\n\n')}`)
