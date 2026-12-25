@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { WakeupQueueItem } from '../harness/store.ts'
 import type { ChatModelPort } from '../ports.ts'
 import {
-  buildChiefInstructions,
   buildToolFreeSynthesisMessages,
   ContextAssembler,
   createSanitizedChunkForwarder,
@@ -32,16 +31,13 @@ import { TurnContextStage } from './stages/turn-context.ts'
 import { VerifyAndLearnStage } from './stages/verify-and-learn.ts'
 import {
   createChiefTools,
-  isLocalActionGroundedTurn,
   toModelToolSpecs,
   type ChiefToolContext,
   type McpShapeTool,
 } from './tools.ts'
 
 export {
-  buildChiefInstructions,
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
-  isLocalActionGroundedTurn,
   type ChiefAgentOptions,
   type ChiefAnswerValidation,
   type ChiefAskInput,

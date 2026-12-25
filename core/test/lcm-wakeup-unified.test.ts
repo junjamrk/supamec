@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { z } from 'zod'
-import { ChiefAgent, buildChiefInstructions } from '../chief/agent.ts'
+import { ChiefAgent } from '../chief/agent.ts'
 import { createExtendedChiefTools, registerChiefToolsInRegistry } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
 import { HarnessAgentLoop } from '../harness/agent-loop.ts'
@@ -34,7 +34,6 @@ import type { LearningSignal } from '../knowledge/signals.ts'
 import { ModelBudgetError, ModelRouter } from '../model/router.ts'
 import { UsageLedger } from '../model/usage.ts'
 import { randomBytes } from 'node:crypto'
-import { estimateTokens } from '../model/tokens.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, StreamChunk } from '../ports.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent, type RuntimeSessionHandle } from '../runtime/adapter.ts'
@@ -588,13 +587,6 @@ test('R5 Chief-as-Root Session: P0-10 budget tail, ToolRegistry dedup query_kb, 
   await withTempDir(async (dir) => {
     const store = new Store(join(dir, 'chief-unified.sqlite'))
     try {
-      // 1. P0-10: Oversized v3 memory block fills remaining budget via per-line / truncateToTokenBudget at the tail instead of silent discard
-      const hugeV3Block = Array.from({ length: 40 }, (_, i) => `V3-Memory-Line-${i}: important context snippet ${i}`).join('\n')
-      const instr = buildChiefInstructions(['[user/p1] tz: UTC+8', hugeV3Block], 120, ['query_kb', 'query_knowledge_base'])
-      assert.ok(instr.includes('可用工具：query_kb。'), 'Duplicate query_knowledge_base must be deduplicated when query_kb present')
-      assert.ok(instr.includes('V3-Memory-Line-0'), 'Partial v3 block must be retained under tight token budget')
-      assert.ok(estimateTokens(instr.split('已确认的本人长期记忆（只作偏好与背景参考）：')[1] ?? '') <= 150)
-
       // 2. Single ToolRegistry dedup
       const registry = new ToolRegistry()
       registerChiefToolsInRegistry(registry, createExtendedChiefTools())

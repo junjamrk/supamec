@@ -12,13 +12,11 @@ import {
   evaluateChiefBeforeToolCall,
   formatParameterizedTrajectorySteps,
 } from './intent-helpers.ts'
-import { estimateSemanticQueryUnits } from './lexicon-match.ts'
 
 export {
   buildChiefTurnContext,
   collectChiefHostFacts,
   emitChiefPostTurnSignals,
-  estimateSemanticQueryUnits,
   evaluateChiefBeforeToolCall,
   formatParameterizedTrajectorySteps,
   hasIndependentVerificationReceipt,

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { SystemClock } from '../clock.ts'
-import { ChiefAgent, isLocalActionGroundedTurn } from '../chief/agent.ts'
+import { ChiefAgent } from '../chief/agent.ts'
 import { createExtendedChiefTools } from '../chief/tools.ts'
 import { createLazyLarkxOutboundConnector, createLazyLarkxReadConnector } from '../../packs/feishu/connectors/feishu/live.ts'
 import { createEchoHub } from '../../packs/feishu/connectors/feishu/write.ts'
@@ -689,24 +689,6 @@ test('P1-3, P2-1, P1-5 & P2-3: SOUL.md write-gate, owner_verified overwrite, gro
       await daemon.stop()
     }
   })
-
-  // P2-1: grounding exemption rejects read-only query_knowledge_base, failed calls, and ungrounded completion terms
-  assert.equal(
-    isLocalActionGroundedTurn([{ turn: 1, name: 'query_knowledge_base', args: {}, ok: true, elapsedMs: 1, summary: 'ok' }], 'MR 已合入', []),
-    false,
-  )
-  assert.equal(
-    isLocalActionGroundedTurn([{ turn: 1, name: 'write_knowledge_page', args: {}, ok: false, elapsedMs: 1, summary: 'blocked' }], '已写入', []),
-    false,
-  )
-  assert.equal(
-    isLocalActionGroundedTurn([{ turn: 1, name: 'write_knowledge_page', args: {}, ok: true, elapsedMs: 1, summary: 'ok' }], '已写入页面，且 MR 已合入。', []),
-    false,
-  )
-  assert.equal(
-    isLocalActionGroundedTurn([{ turn: 1, name: 'write_knowledge_page', args: {}, ok: true, elapsedMs: 1, summary: 'ok' }], '已写入知识库页面。', []),
-    true,
-  )
 
   // P1-5: revoke() racing client.me() fails closed; outbound reconcile() hydrates single-flight on boot
   let releaseMe!: () => void

@@ -256,7 +256,6 @@ describe('Architectural Invariants', () => {
       'core/chief/agent.ts',
       'core/chief/host-facts.ts',
       'core/chief/intent-router.ts',
-      'core/chief/lexicon-match.ts',
       'core/chief/stage-types.ts',
       'core/chief/tools.ts',
       'core/chief/tools/antigravity-delegation-tools.ts',

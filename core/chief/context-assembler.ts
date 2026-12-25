@@ -341,31 +341,6 @@ export interface ContextAssemblyOutput {
 const DEFAULT_TOOL_LIST =
   'search_events、get_thread、list_obligations、get_entity_status、manage_memory、create_draft'
 
-export function buildChiefInstructions(
-  memoryLines: readonly string[],
-  maxMemoryTokens = DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
-  toolNames?: readonly string[],
-  skillIndexBlock?: string,
-  extra?: {
-    rawMemoryContext?: string
-    subagentsIndexBlock?: string
-  },
-): string {
-  const assembler = new ContextAssembler()
-  const stablePrefix = assembler.buildStablePrefix({
-    toolNames,
-    skillIndexBlock,
-    subagentsIndexBlock: extra?.subagentsIndexBlock,
-  })
-  const tailParts: string[] = []
-  if (extra?.rawMemoryContext && extra.rawMemoryContext.trim().length > 0) {
-    tailParts.push(extra.rawMemoryContext.trim())
-  }
-  const budgeted = formatBudgetedMemoryLines(memoryLines, maxMemoryTokens)
-  if (budgeted) tailParts.push(budgeted)
-  return tailParts.length > 0 ? `${stablePrefix}\n${tailParts.join('\n')}` : stablePrefix
-}
-
 export function formatBudgetedMemoryLines(
   memoryLines: readonly string[],
   maxMemoryTokens = DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,

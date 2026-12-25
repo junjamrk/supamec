@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
-import { ChiefAgent, buildChiefInstructions } from '../chief/agent.ts'
+import { ChiefAgent } from '../chief/agent.ts'
 import { createChiefTools, registerChiefToolsInRegistry, toModelToolSpecs } from '../chief/tools.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
@@ -1004,16 +1004,8 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   assert.deepEqual(triageRes.affectedLoops, [])
   assert.equal(loops.getLoop(seeded.loopId)?.state, 'pending_me')
 
-  // 3. buildChiefInstructions embeds verbatim <memory_ctx_...> and <available_subagents> without line-by-line "- " truncation
   const rawMemoryCtx = '<memory_ctx_abc>\n## Work Context\nLine 1\nLine 2\n</memory_ctx_abc>'
   const subagentsXml = '<available_subagents>\n  <subagent id="coder" role="coder"/>\n</available_subagents>'
-  const instr = buildChiefInstructions([], 2000, ['search_events'], '', {
-    rawMemoryContext: rawMemoryCtx,
-    subagentsIndexBlock: subagentsXml,
-  })
-  assert.ok(instr.includes(rawMemoryCtx))
-  assert.ok(!instr.includes('- <memory_ctx_abc>'))
-  assert.ok(instr.includes(subagentsXml))
 
   // 4. ChiefAgent: ConversationalEvidenceContract preserves code/JSON + emits verbal_correction + semantic patternSlug + continueFromWakeup
   const seenSignals: Array<{ kind: string; payload: Record<string, unknown> }> = []
