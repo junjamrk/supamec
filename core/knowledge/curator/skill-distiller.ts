@@ -6,14 +6,13 @@ import type { SkillReplayEpisode } from '../../learning/skill-gate.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import { isExternalCliRuntime } from '../../harness/runtime-ids.ts'
 import { matchesAllowedToolPattern } from '../../skills/loader.ts'
-import type { SkillCandidateReplayEpisode } from '../../tools/eval/eval-harness-v3.ts'
 import { isVerifiedTrajectory } from '../signals.ts'
 import type { ClaimsStore, LearningSignalRecord } from '../claims-store.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind } from '../trust.ts'
 import { PRIVILEGE_ESCALATION_RE, SKILL_CANDIDATE_MIN_RUNS, type SkillCandidateResult } from './schemas.ts'
 import { slugifySkillName, isNonSemanticPatternId, normalizeTrajectoryPatternSlug, nameWorkflowWithModel } from './pattern-slug.ts'
-import { refineDistilledCandidatesWithHarness2 } from './harness2-distiller.ts'
+import { refineDistilledCandidatesWithHarness2, type SkillCandidateReplayEpisode } from '../skill-variants.ts'
 
 // ---- `SKILL.md` Candidate Distillation (Strictly Candidate-Producing; Promotion via ReplayCoordinator) ----
 

@@ -70,7 +70,7 @@ export {
   refineDistilledCandidatesWithHarness2,
   type RefineDistilledCandidatesWithHarness2Options,
   type RefineDistilledCandidatesWithHarness2Output,
-} from './curator/harness2-distiller.ts'
+} from './skill-variants.ts'
 
 export {
   reflectSignalsDeterministically,

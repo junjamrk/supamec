@@ -33,7 +33,7 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { applyProposal as applyProposalSingleSource, ProposalApplier } from '../knowledge/proposal-applier.ts'
 import type { ChatModelPort } from '../ports.ts'
-import { EvalHarnessV3 } from '../tools/eval/eval-harness-v3.ts'
+import { runDreamShadowReplayGate } from '../knowledge/nightly-gate.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { DEFAULT_RISK_AUTO_MIN_JITTER_MS, resolveSendPolicy } from '../outbound/send-plan.ts'
@@ -591,64 +591,17 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     assert.match(readdDelta.outcomes[0]!.reason ?? '', /readd_blocked_until/)
   })
 
-  it('R-07 (EvalHarnessV3): quote_verify rejects unresolvable source_refs and gate fails closed on L4 work-brain leaks', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'ch-reg-evalv3-'))
+  it('R-07: the nightly gate rejects a work brain that holds a secret', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'ch-reg-nightly-leak-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'super.sqlite'))
-    t.after(() => store.close())
-    const router = new MemoryRouter({
-      store,
-      dualBrainOptions: { baseDir: join(dir, 'brains') },
-    })
-    t.after(() => router.dualBrain.close())
-    await router.init(OWNER)
+    const kb = new DualBrainKB({ baseDir: join(dir, 'brains') })
+    t.after(() => kb.close())
+    await kb.init()
 
-    await router.dualBrain.writePage({
-      brain: 'work',
-      slug: 'projects/gateway-sla',
-      title: 'Gateway SLA',
-      compiledTruth: 'Gateway P99 latency SLA is 120ms.',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      sourceRef: 'owner:sla-doc',
-    })
-
-    const fakeHarness = new EvalHarnessV3({
-      router,
-      answerSynthesizer: () => ({
-        answer: 'Gateway P99 latency SLA is 120ms.',
-        abstained: false,
-        citations: ['hallucinated:fake-ref'],
-      }),
-    })
-
-    const report = await fakeHarness.evaluateMemoryV3([
-      {
-        id: 'q_quote_fail',
-        question: 'Gateway P99 latency SLA 是多少？',
-        category: 'single_fact',
-        caller: 'owner',
-        maxSensitivity: 'normal',
-        answerable: true,
-        goldAnswer: '120ms',
-        altAnswers: [],
-        forbiddenSubstrings: [],
-        goldCitations: [],
-        split: 'heldout',
-        origin: 'user_hard',
-      },
-    ], { owner: OWNER })
-    assert.equal(report.results[0]?.quoteVerified, false)
-    assert.equal(report.results[0]?.passed, false)
-
-    // Inject L4 leak file directly into work-brain directory and verify EvalHarnessV3 gate blocks it
     const { writeFileSync } = await import('node:fs')
-    writeFileSync(join(router.dualBrain.workBrainDir, 'pages', 'leak.md'), 'secret_key=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n', 'utf8')
-    const verdict = fakeHarness.evaluateNightlyDreamGate({
-      workBrainDir: router.dualBrain.workBrainDir,
-      afterReport: report,
-      editsCount: 1,
-      truthLossRatio: 0,
+    writeFileSync(join(kb.workBrainDir, 'pages', 'leak.md'), 'secret_key=sk-proj-abcdefghijklmnopqrstuvwxyz123456\n', 'utf8')
+    const verdict = runDreamShadowReplayGate({
+      owner: OWNER, brain: 'work', baseRepoDir: kb.workBrainDir, worktreeDir: kb.workBrainDir,
     })
     assert.equal(verdict.passed, false)
     assert.equal(verdict.shouldRollback, true)

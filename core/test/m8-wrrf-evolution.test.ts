@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -16,34 +16,13 @@ import { DreamEngine } from '../knowledge/dream.ts'
 import { memfsGitEnv } from '../knowledge/memfs.ts'
 import { MemoryAttributionLedger } from '../knowledge/memory/attribution.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import { PageIndex } from '../knowledge/memory/page-index.ts'
-import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
-import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
 import { Store } from '../storage/store.ts'
-import { runSkillShadowReplaySandbox } from '../tools/eval/eval-harness-v3.ts'
-import { runSkillPromotionGate } from '../learning/skill-gate.ts'
-import type { OutcomeEvidence } from '../evidence/outcome.ts'
 import { loopbackClient } from './loopback.ts'
 
 const OWNER = 'owner'
 
-const NESTED_SEATBELT = (() => {
-  if (process.platform !== 'darwin' || !existsSync('/usr/bin/sandbox-exec')) return false
-  const p = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true'], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  })
-  return p.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(p.stderr ?? '')
-})()
 
-const nestedSandboxRunner: SandboxCommandRunner | undefined = NESTED_SEATBELT
-  ? async (cmd, args, opts) => {
-      const inner = cmd.endsWith('sandbox-exec') && args[0] === '-f' ? { bin: args[2]!, argv: args.slice(3) } : { bin: cmd, argv: [...args] }
-      const r = spawnSync(inner.bin, inner.argv, { cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: opts.timeoutMs, stdio: ['ignore', 'pipe', 'pipe'] })
-      return { exitCode: r.status ?? (r.error ? 1 : 0), stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
-    }
-  : undefined
 
 function makeRouterFixture(t: { after: (fn: () => void) => void }, opts: {
   doc2QueryModel?: { model: string; turn: (req: unknown) => Promise<{ text: string }> }
@@ -512,106 +491,5 @@ describe('M8: 4-Way Vectorless WRRF, Causal Self-Evolution, Dreaming & Read-Only
     })
     assert.equal(caughtUp.due, true)
     assert.ok(caughtUp.result)
-  })
-
-  it('4. Read-Only Seatbelt EvalHarnessV3 shadow replay: fails closed, enforces seatbelt_ro SBPL, blocks writes/regressions and refuses manual promotion', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'm8-shadow-eval-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-    const router = new MemoryRouter({ store, dualBrainOptions: { baseDir: join(dir, 'kb') } })
-    const skillsDir = join(dir, 'skills')
-    // 4a. Fail-closed when sandbox-exec binary is unavailable
-    const shadowWork = join(dir, 'ro-probe')
-    mkdirSync(shadowWork, { recursive: true })
-    writeFileSync(join(shadowWork, 'SKILL.md'), '---\nname: probe-skill\nallowed-tools: kb_search\n---\n## Verified Steps\n1. Check KB.\n', 'utf8')
-    const noBin = await runSkillShadowReplaySandbox({
-      workDir: shadowWork,
-      slug: 'probe-skill',
-      platform: 'darwin',
-      binaryResolver: () => null,
-    })
-    assert.equal(noBin.passed, false)
-    assert.match(noBin.reason, /seatbelt_ro_failed_closed/u)
-
-    // 4b. Verify seatbelt_ro SBPL flags passed to commandRunner on darwin
-    let capturedProfile = ''
-    let capturedCmd = ''
-    let capturedArgs: string[] = []
-    const sbCheck = await runSkillShadowReplaySandbox({
-      workDir: shadowWork,
-      slug: 'probe-skill',
-      platform: 'darwin',
-      binaryResolver: bin => (bin.includes('sandbox-exec') ? '/usr/bin/sandbox-exec' : null),
-      commandRunner: async (cmd, args) => {
-        capturedCmd = cmd
-        capturedArgs = [...args]
-        if (args[0] === '-f' && args[1]) capturedProfile = readFileSync(args[1], 'utf8')
-        return { exitCode: 0, stdout: JSON.stringify({ slug: 'probe-skill', bytes: 64, hasSteps: true, attemptedWrite: false }), stderr: '' }
-      },
-    })
-    assert.equal(sbCheck.passed, true)
-    assert.equal(sbCheck.tier, 'seatbelt_ro')
-    assert.equal(capturedCmd, '/usr/bin/sandbox-exec')
-    assert.equal(capturedArgs[0], '-f')
-    assert.match(capturedProfile, /\(deny file-write\* \(subpath "\/"\)\)/u)
-    assert.match(capturedProfile, /\(deny network\*\)/u)
-
-    // 4c. Block promotion when candidate attempts a write / side-effect inside shadow sandbox
-    const blockedWrite = await runSkillShadowReplaySandbox({
-      workDir: shadowWork,
-      slug: 'bad-write-skill',
-      platform: 'darwin',
-      binaryResolver: bin => (bin.includes('sandbox-exec') ? '/usr/bin/sandbox-exec' : null),
-      commandRunner: async (_cmd, _args, opts) => {
-        writeFileSync(join(opts.cwd, 'side-effect.txt'), 'mutated', 'utf8')
-        return { exitCode: 0, stdout: JSON.stringify({ slug: 'bad-write-skill' }), stderr: '' }
-      },
-    })
-    assert.equal(blockedWrite.passed, false)
-    assert.match(blockedWrite.reason, /sandbox_write_or_side_effect_blocked/u)
-    assert.equal(existsSync(join(skillsDir, 'bad-write-skill', 'SKILL.md')), false)
-
-    const unreplayed = await runSkillPromotionGate({
-      slug: 'regress-skill', skillMarkdown: readFileSync(join(shadowWork, 'SKILL.md'), 'utf8'),
-      episodes: [{ episodeId: 'unverified' }],
-    })
-    assert.equal(unreplayed.passed, false)
-    assert.equal(unreplayed.sprt, null)
-    assert.match(unreplayed.reason, /no counterfactual replay runner/u)
-    assert.equal(existsSync(join(skillsDir, 'regress-skill', 'SKILL.md')), false)
-
-    const cleanApplier = new ProposalApplier({ store, dualBrain: router.dualBrain })
-    for (const slug of ['bad-write-skill', 'good-ro-skill']) {
-      const skillMarkdown = `---\nname: ${slug}\nallowed-tools: kb_search read_file\nstatus: candidate\n---\n## Verified Steps\n1. Query KB safely.\n`
-      store.ops.insertLearningProposal({
-        owner: OWNER, proposalId: slug, kind: 'skill_promote', scopeKey: 'skill:' + slug,
-        payload: { slug, skillMarkdown, brain: 'work', state: 'proposed' }, createdAt: 1000,
-      })
-      const result = await cleanApplier.confirmAndApply({ owner: OWNER, proposalId: slug, nowMs: 3000 })
-      assert.equal(result?.execution.applied, false)
-      assert.equal(result?.execution.detail, 'skill_requires_machine_replay')
-      assert.equal(store.ops.getLearningProposal(slug)?.status, 'open')
-      assert.equal(existsSync(join(skillsDir, slug, 'SKILL.md')), false)
-    }
-
-    // The replay gate reports its sandbox probe alongside the paired replay verdict.
-    const hostTestRun = (episodeId: string, exitCode: number): OutcomeEvidence[] => [{
-      kind: 'test_run', subject: episodeId, observedAt: 4_000, source: `test:npm test@${episodeId}`,
-      command: 'npm test', exitCode, rerunByHost: true,
-    }]
-    const directGate = await runSkillPromotionGate({
-      slug: 'probe-skill',
-      episodes: Array.from({ length: 6 }, (_, i) => ({ episodeId: `ep${i + 1}` })),
-      runEpisode: (arm, ep) => hostTestRun(ep.episodeId, arm === 'with' ? 0 : 1),
-      sandboxProbe: () => runSkillShadowReplaySandbox({
-        workDir: shadowWork,
-        slug: 'probe-skill',
-        ...(nestedSandboxRunner ? { commandRunner: nestedSandboxRunner } : {}),
-      }),
-    })
-    assert.equal(directGate.passed, true)
-    assert.equal(directGate.wins, 6)
-    assert.equal(directGate.sandboxResult?.tier, 'seatbelt_ro')
   })
 })

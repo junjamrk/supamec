@@ -13,7 +13,7 @@ import {
   detectOwnerVerifiedClaimContradictions,
   detectRevertedSemanticBypasses,
   scanWorkBrainForL4Leaks,
-} from '../../tools/eval/eval-harness-v3.ts'
+} from '../nightly-gate.ts'
 import {
   runSkillPromotionGate,
   type SkillEpisodeRunner,

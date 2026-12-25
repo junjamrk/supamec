@@ -3,7 +3,7 @@ import type { Ref } from '../domain.ts'
 import type { ChatModelPort } from '../ports.ts'
 import type { ReadingModels } from '../reading/models.ts'
 import type { KbDreamRunRecord, KbDreamTriggerKind } from '../storage/knowledge-journal.ts'
-import type { ShadowReplayGateResult } from '../tools/eval/eval-harness-v3.ts'
+import type { ShadowReplayGateResult } from './nightly-gate.ts'
 import type {
   AceApplyResult,
   AceDeltaOperation,
