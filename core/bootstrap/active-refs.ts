@@ -3,8 +3,6 @@ import type { EngineActiveRefs } from './types.ts'
 export function createEmptyActiveRefs(): EngineActiveRefs {
   return {
     activePersonal: undefined,
-    activeDocuments: undefined,
-    activeDiscovery: undefined,
     activeOutboundGate: undefined,
     activeCardRouter: undefined,
     activeHarness: undefined,

@@ -31,7 +31,6 @@ import { bindPackWebhooks } from './pack-webhooks.ts'
 import type { SensorBus } from '../connectors/sensor-bus.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
-import type { CardSource } from '../watch/card-source.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 import { RemoteAccessService } from '../remote/service.ts'
@@ -44,7 +43,6 @@ export function assembleEngineHttpApi(params: {
   ownerForKnowledge: string
   restricted: PersonalAccess | undefined
   caps: Capabilities
-  cards: CardSource | undefined
   outboundGate: OutboundGate | undefined
   cardRouter: CardRouter | undefined
   chief: ChiefAgent | undefined
@@ -83,7 +81,6 @@ export function assembleEngineHttpApi(params: {
     ownerForKnowledge,
     restricted,
     caps,
-    cards,
     outboundGate,
     cardRouter,
     chief,
@@ -132,7 +129,7 @@ export function assembleEngineHttpApi(params: {
     },
     nowMs: () => options.clock.now().getTime(),
   })
-  const api = createApi(store, refs.sources, caps, options.clock, restricted, cards, refs.chats, refs.verifyBriefing, {
+  const api = createApi(store, refs.sources, caps, options.clock, restricted, refs.chats, refs.verifyBriefing, {
     owner: ownerForKnowledge,
     remoteAccess,
     appMarket: options.appMarket,

@@ -128,7 +128,7 @@ describe('M1: Canonical Paths, Unified Migrations 039, PackKVStore & Templates',
     t.after(() => store.close())
     const clock = new VirtualClock('2026-12-07T00:00:00Z')
     const caps = new Capabilities([], clock, store, () => {})
-    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, undefined, { paths })
+    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, { paths })
     const baseUrl = await api.listen(0)
     t.after(() => api.close())
 

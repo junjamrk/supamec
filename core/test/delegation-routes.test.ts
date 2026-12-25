@@ -194,7 +194,7 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
 
   const api = createApi(
     fx.store, [], new Capabilities([], new SystemClock(), fx.store, () => {}), new SystemClock(),
-    { owner, token: ownerToken, canView: () => true }, undefined, undefined, undefined,
+    { owner, token: ownerToken, canView: () => true }, undefined, undefined,
     { owner, authToken: ownerToken, sessionTokenSecret: secret, harness: fx.harness, policyGate: fx.policyGate, toolRegistry: fx.plane },
   )
   const apiBase = await api.listen(0)

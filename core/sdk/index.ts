@@ -153,9 +153,7 @@ export {
   ToolPolicyBlockedError,
   type UnifiedToolPlane,
 } from '../tools/registry.ts'
-export { argusCardTitle } from '../watch/card-input.ts'
 export { managedWorktreeDirs, migratedWorktreePath } from '../workspace/worktree-migration.ts'
-export type { CardWatchBinding, DiscoveryWatchBinding } from '../watch/card-source.ts'
 
 export type { ResearchRetrievalPort } from '../pack-ports.ts'
 

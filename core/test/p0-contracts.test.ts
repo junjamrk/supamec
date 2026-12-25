@@ -61,7 +61,6 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
       { owner: OWNER, token: OWNER_TOKEN, canView: () => true },
       undefined,
       undefined,
-      undefined,
       {
         owner: OWNER,
         authToken: OWNER_TOKEN,
@@ -285,7 +284,6 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
       caps,
       clock,
       { owner: OWNER, token: OWNER_TOKEN, canView: () => true },
-      undefined,
       undefined,
       undefined,
       { owner: OWNER, authToken: OWNER_TOKEN, harness },

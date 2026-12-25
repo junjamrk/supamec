@@ -49,7 +49,7 @@ it('authenticates old and current owner headers on Core and session headers on s
   const clock = new VirtualClock('2026-12-10T00:00:00Z')
   const token = 'owner-test-only'
   const caps = new Capabilities([], clock, store, () => {})
-  const api = createApi(store, [], caps, clock, undefined, undefined, undefined, undefined, { authToken: token })
+  const api = createApi(store, [], caps, clock, undefined, undefined, undefined, { authToken: token })
   const mcp = createCoreMcpHttpHandler({ owner: 'fixture', store, clock, token: 'session-test-only' })
   t.after(async () => { await api.close(); await mcp.close(); store.close() })
   const url = await api.listen(0)

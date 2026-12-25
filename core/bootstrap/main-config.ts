@@ -12,7 +12,6 @@ import type { CardRouterOptions } from '../derive/card-router.ts'
 import type { Ref } from '../domain.ts'
 import type { EngineOptions } from './types.ts'
 import type { HarnessEngineOptions } from '../harness/engine.ts'
-import type { ProjectDocument } from '../knowledge/project-document.ts'
 import type { Claim } from '../knowledge/select.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { ModelFailure } from '../model/structured.ts'
@@ -25,7 +24,6 @@ import type { AcpAgentConfig } from '../runtime/acp-adapter.ts'
 import { acpLaunchSchema } from '../runtime/acp-launch.ts'
 import type { CredentialRule } from '../security/egress-broker.ts'
 import { expandHome as expandMecHome, resolveMecPaths } from '../storage/paths.ts'
-import type { CardWatchBinding, DiscoveryWatchBinding } from '../watch/card-source.ts'
 import type { SavedDecision } from '../watch/repository.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 
@@ -138,10 +136,6 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
     port: z.number().int().min(1).max(65535).default(8767),
     allowedOrigins: z.array(z.string().trim().regex(/^https?:\/\/[^/\s]+$/u, 'Expected an origin like https://app.example.com')).default([]),
   }).strict().default({}),
-  cardBindings: z.array(z.custom<CardWatchBinding>()).optional(),
-  discoveryBindings: z.array(z.custom<DiscoveryWatchBinding>()).optional(),
-  discoveryIntervalMs: z.number().int().positive().optional(),
-  documents: z.array(z.custom<ProjectDocument>()).optional(),
 }).passthrough()
 
 export type CoreMainConfig = z.infer<ReturnType<typeof createMainConfigSchema>>

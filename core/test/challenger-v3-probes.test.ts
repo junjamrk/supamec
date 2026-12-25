@@ -496,7 +496,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
 
       const caps = new Capabilities([], clock, store, () => {})
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,
@@ -1402,7 +1402,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       packRegistry.register(researchPack)
 
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,
@@ -1539,7 +1539,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
 
       const caps = new Capabilities([], clock, store, () => {})
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,
@@ -1590,7 +1590,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       let shouldFail = false
       const caps = new Capabilities([], clock, store, () => {})
       const fetch = await loopbackClient(t)
-      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, undefined, {
+      const api = createApi(store, [], caps, clock, makeTestPersonalAccess(), undefined, undefined, {
         owner: OWNER,
         authToken: TEST_TOKEN,
         sessionTokenSecret: TEST_SESSION_SECRET,

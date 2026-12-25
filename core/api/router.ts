@@ -25,7 +25,6 @@ import {
   type CoreMcpHttpHandler,
 } from '../mcp/server.ts'
 import { MessageContextAPI } from './message-context.ts'
-import type { CardSource } from '../watch/card-source.ts'
 import { SessionEvents } from './session-events.ts'
 import { InboxEvents } from '../notifications/events.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../security/http-csrf.ts'
@@ -68,11 +67,11 @@ function frame(event: ApiEvent) {
   return sseFrame(apiEventSchema.parse(event))
 }
 
-export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource,chats?:ChatWorker,
+export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, chats?: ChatWorker,
   verifyBriefing?:(id:number)=>ReturnType<PersonalAgent["checkDigest"]>,
   superAgent?: Omit<SuperAgentApiDeps, 'store' | 'clock' | 'caps' | 'ledger'> & { readonly paths?: MecPaths }) {
-  const ledger=personal && new PersonalLedger(store,caps,cards?.replies,chats)
-  const messages = personal && new MessageContextAPI(store,personal,cards,chats)
+  const ledger=personal && new PersonalLedger(store,caps,chats)
+  const messages = personal && new MessageContextAPI(store,personal,chats)
   const superDeps: SuperAgentApiDeps = { store, clock, caps, ledger, ...superAgent }
   const checkBriefing=async(id:number)=>{
     try {

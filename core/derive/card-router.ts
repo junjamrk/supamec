@@ -33,7 +33,6 @@ export interface CardRouterOptions {
   /** When true, skips FK-bound `signals` table writes if the event was not archived in `events`. */
   persistSignals?: boolean
   onWatchRepo?: (repo: string, atMs: number) => void
-  onWakeDiscovery?: (signal: RecognizedSignal) => void
 }
 
 export type CardRecognition =
@@ -95,7 +94,6 @@ export class CardRouter {
   private readonly observeOnly: boolean
   private readonly persistSignals: boolean
   private readonly onWatchRepo?: (repo: string, atMs: number) => void
-  private readonly onWakeDiscovery?: (signal: RecognizedSignal) => void
 
   constructor(options: CardRouterOptions) {
     this.store = options.store
@@ -109,7 +107,6 @@ export class CardRouter {
     this.observeOnly = options.observeOnly === true
     this.persistSignals = options.persistSignals !== false
     this.onWatchRepo = options.onWatchRepo
-    this.onWakeDiscovery = options.onWakeDiscovery
   }
 
   recognize(row: Change, author?: Participant): CardRecognition {
@@ -469,7 +466,6 @@ export class CardRouter {
       }
 
       if (sig.watchRepo) this.onWatchRepo?.(sig.watchRepo, atMs)
-      if (sig.wakeDiscovery) this.onWakeDiscovery?.(sig)
 
       if (sig.entityKey) {
         this.store.funnel.bumpContextRev(this.owner, sig.entityKey, row.id, atMs)

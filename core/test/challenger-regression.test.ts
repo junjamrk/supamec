@@ -714,7 +714,6 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       { owner: OWNER, token: 'ch-reg-owner-tok', canView: () => true },
       undefined,
       undefined,
-      undefined,
       { owner: OWNER, authToken: 'ch-reg-owner-tok', sessionTokenSecret: secret, memoryRouter: router },
     )
     const baseUrl = await api.listen(0)
@@ -778,7 +777,6 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       caps,
       clock,
       { owner: OWNER, token: 'ch-reg-owner-tok', canView: () => true },
-      undefined,
       undefined,
       undefined,
       { owner: OWNER, authToken: 'ch-reg-owner-tok', sessionTokenSecret: secret, harness },
@@ -888,7 +886,6 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
       caps,
       clock,
       { owner: OWNER, token: 'ch-reg-owner-tok', canView: () => true },
-      undefined,
       undefined,
       undefined,
       { owner: OWNER, authToken: 'ch-reg-owner-tok', sessionTokenSecret: secret, harness },

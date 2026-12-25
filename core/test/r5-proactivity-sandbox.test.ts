@@ -280,7 +280,7 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     })
 
     const apiFetch = await loopbackClient(t)
-    const api = createApi(store, [], new Capabilities([], clock, store, () => {}), clock, undefined, undefined, undefined, undefined, {
+    const api = createApi(store, [], new Capabilities([], clock, store, () => {}), clock, undefined, undefined, undefined, {
       authToken: OWNER_TOKEN,
       owner: OWNER,
       policyGate,

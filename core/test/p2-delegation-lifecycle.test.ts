@@ -40,7 +40,7 @@ test('owner publication, stale edits, pinned execution after reopen and rollback
     const harness = new HarnessFacade({ store: store.harness, wakeupCoalesceMs: 0,
       modelPort: { model: response.model, async turn(req) { prompts.push(req.instructions); return response } } })
     const api = createApi(store, [], new Capabilities([], clock, store, () => {}), clock,
-      { owner, token, canView: () => true }, undefined, undefined, undefined, { owner, authToken: token, harness })
+      { owner, token, canView: () => true }, undefined, undefined, { owner, authToken: token, harness })
     return { store, harness, api }
   }
   let host = open()

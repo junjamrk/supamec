@@ -502,7 +502,7 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     assert.equal(routers.judge.resolveForRole('judge')[0]?.model, 'acme-judge-1')
 
     const caps = new Capabilities([], clock, store, () => {})
-    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, undefined, {
+    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, {
       owner: OWNER, authToken: OWNER_TOKEN, sessionTokenSecret: SESSION_SECRET,
       paths: resolveMecPaths({ stateDir: dir }),
       modelRouters: routers,
@@ -605,7 +605,7 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     })
     t.after(() => wsManager.close())
 
-    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, undefined, {
+    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, {
       owner: OWNER, authToken: OWNER_TOKEN, harness, specSync, skillLoader, workspaceContextManager: wsManager,
     })
     const url = await api.listen(0)
@@ -688,7 +688,7 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
       }],
     })
 
-    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, undefined, {
+    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, {
       owner: OWNER, authToken: OWNER_TOKEN, harness, policyGate, modelRouter,
     })
     const url = await api.listen(0)
