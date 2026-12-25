@@ -9,10 +9,9 @@ import { StringDecoder } from 'node:string_decoder'
 import {
   AsyncEventQueue, normalizeWorkspacePermission, terminateProcessGroup, type RuntimeAdapter, type RuntimeCapabilities,
   type RuntimeEvent, type RuntimeProbeInput, type RuntimeProbeResult, type RuntimeSessionHandle,
-  type RuntimeStartInput, type RuntimeSteerInput, type SandboxTier,
+  type RuntimeStartInput, type RuntimeSteerInput,
 } from './adapter.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
-import type { NftEgressPolicyOptions } from './nft-rules.ts'
 import {
   assertSensitivityAllowed, buildHomeReadBlocklist, defaultBinaryResolver, defaultSandboxCommandRunner,
   sanitizeChildEnv, validateNegativeCanaryResult, type SandboxBinaryResolver, type SandboxCommandRunner,
@@ -29,6 +28,25 @@ export interface AppleContainerCliTransport {
   remove?(opts: { containerName: string; timeoutMs?: number }): Promise<void>
 }
 
+export interface NftEgressPolicyOptions {
+  tableName?: string
+  chainName?: string
+  isolated?: boolean
+  allowLoopback?: boolean
+  allowDns?: boolean
+  allowedDnsServersV4?: readonly string[]
+  allowedDnsServersV6?: readonly string[]
+  allowedCidrsV4?: readonly string[]
+  allowedCidrsV6?: readonly string[]
+  allowedDomains?: readonly string[]
+  extraBlockedCidrsV4?: readonly string[]
+  extraBlockedCidrsV6?: readonly string[]
+  isolatedDomainExclusions?: readonly string[]
+  extraBlockedDomains?: readonly string[]
+  resolvedDomainIps?: Readonly<Record<string, readonly string[]>>
+  runtimeId?: string
+}
+
 export interface MicroVmRuntimeAdapterOptions {
   id?: string; containerCommand?: string; containerTransport?: AppleContainerCliTransport
   defaultImage?: string; defaultCommand?: string; defaultArgs?: readonly string[]
@@ -37,12 +55,6 @@ export interface MicroVmRuntimeAdapterOptions {
   spawnFn?: MicroVmSpawnFn; binaryResolver?: SandboxBinaryResolver; probeRunner?: SandboxCommandRunner
 }
 
-export interface SandboxFallbackInput {
-  runtimeId: string; preferredTier?: SandboxTier; readOnly?: boolean; env?: NodeJS.ProcessEnv; binaryResolver?: SandboxBinaryResolver
-}
-export interface SandboxFallbackResolution {
-  tier: SandboxTier; degraded: boolean; reason?: string; available: boolean; missingDependencies: string[]
-}
 
 function canonicalOrResolve(targetPath: string): string {
   const abs = resolve(targetPath)
@@ -53,28 +65,6 @@ function isInsideDir(candidatePath: string, parentDir: string): boolean {
   return cand === parent || cand.startsWith(`${parent}/`)
 }
 function containsPrivateBrain(targetPath: string): boolean { return /(?:^|[/\\])private-brain(?:[/\\]|$)/i.test(targetPath) }
-
-export function resolvePreferredSandboxFallback(input: SandboxFallbackInput): SandboxFallbackResolution {
-  const resolver = input.binaryResolver ?? defaultBinaryResolver
-  const env = input.env ?? process.env
-  const runtimeLower = input.runtimeId.trim().toLowerCase()
-  const preferred = input.preferredTier ?? 'microvm'
-  const containerBin = resolver('container', env)
-  if (preferred === 'microvm' && containerBin) {
-    return { tier: 'microvm', degraded: false, available: true, missingDependencies: [] }
-  }
-  const degraded = preferred === 'microvm' && !containerBin
-  const reason = degraded ? 'Apple container CLI is not installed; degrading to tiered host sandbox' : undefined
-  if (runtimeLower === 'pty' || runtimeLower === 'opencode') {
-    const srtBin = resolver('srt', env)
-    return { tier: 'srt', degraded, reason, available: Boolean(srtBin), missingDependencies: srtBin ? [] : ['srt'] }
-  }
-  const seatbeltBin = resolver('/usr/bin/sandbox-exec', env) ?? resolver('sandbox-exec', env)
-  return {
-    tier: input.readOnly ? 'seatbelt_ro' : 'seatbelt_rw',
-    degraded, reason, available: Boolean(seatbeltBin), missingDependencies: seatbeltBin ? [] : ['sandbox-exec'],
-  }
-}
 
 interface VsockEgressBridge { port: number; vsockPort: number; close(): Promise<void> }
 

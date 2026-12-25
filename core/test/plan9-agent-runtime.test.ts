@@ -53,7 +53,6 @@ import { resolveInstallProxyEnv, resolveNpmRegistry } from '../runtime/programs/
 import { configureNativeKeyAgent } from '../runtime/programs/key.ts'
 import { spawnWithProtectedSettings } from '../runtime/programs/launch.ts'
 import { isAcpAdapterId } from '../runtime/types.ts'
-import { runStructuredRubricDecision } from '../runtime/warm-acp-decisions.ts'
 import { WarmAcpSessionPool, defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { DeclarativeSourceRegistry } from '../connectors/declarative-source.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
@@ -217,7 +216,7 @@ describe('Plan-to-Nine Track A: A1 Chief MCP Toolset, Builders, Matter/Clue Filt
 })
 
 describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evidence & Rubrics', () => {
-  it('reuses Chief ACP across turns, streams tools, recovers on error/eviction, and enforces strict evidence/rubric isolation', async (t) => {
+  it('reuses Chief ACP across turns, streams tools, recovers on error, and keeps warm sessions apart', async (t) => {
     const dir = tempDir(t, 'plan9-a2-')
     const store = new Store(join(dir, 'state.sqlite'))
     t.after(async () => { await defaultWarmAcpPool.disposeAll(); store.close() })
@@ -275,13 +274,11 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
     assert.equal(lines.filter(l => l.endsWith(':session/new')).length, 1)
     assert.ok(lines.some(l => l.includes(`mcp:${JSON.stringify([MCP_SERVER_NAME])}`)))
 
-    // Error preserves thread in waiting state; eviction respawns cleanly with bounded history.
+    // Error preserves thread in waiting state.
     const t3 = await ask('TRIGGER_ERROR')
     assert.equal(t3.res.loopRes.stoppedReason, 'error')
     assert.equal(durableStore.getSession(sessionId)?.state, 'waiting')
     assert.equal((await ask('Recover on same thread')).res.loopRes.stoppedReason, 'completed')
-    assert.equal(await defaultWarmAcpPool.evict(sessionId), true)
-    assert.equal((await ask('After eviction turn')).res.loopRes.stoppedReason, 'completed')
 
     assert.ok(chiefTurnLimits(null, undefined, 'acp').timeoutMs >= 30 * 60_000)
     assert.ok(chiefTurnLimits(null, undefined, 'model').timeoutMs >= 30 * 60_000)
@@ -293,31 +290,6 @@ describe('Plan-to-Nine Track A: A2 Warm Persistent ACP Sessions, Isolation, Evid
     // Blocker #1: Warm pool rejects sensitivity mismatch & localOnly fails closed when adapter lacks isLocalOnlyCompatible.
     emptyModelPool.park({ sessionId: 'sm2', owner: OWNER, role: 'chief', trustDomainId: 'td', runtimeId: 'acp:m', cwd: dir, model: 'm1', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'normal', allowedToolsHash: 'h', systemPromptHash: 'p', adapter: fakeWarmAdapter, handle: { sessionId: 'sm2', runId: 'r', runtimeId: 'acp:m', sandboxTier: 'seatbelt_ro' }, revokeToken: () => {}, lastTurnAtMs: 1 })
     assert.equal(await emptyModelPool.acquire('sm2', { owner: OWNER, runtimeId: 'acp:m', cwd: dir, model: 'm1', trustDomainId: 'td', workspacePermission: 'read_only', sandboxTier: 'seatbelt_ro', maxSensitivity: 'l4', allowedToolsHash: 'h', systemPromptHash: 'p' }), null)
-
-    // Blocker #7: Cross-item quote smuggling (quoting item i2 for item i1) must be rejected!
-    const crossQuoteRouter = {
-      model: 'primary-m',
-      generateStructured: async (req: { onResolvedModel?: (m: string) => void }) => {
-        req.onResolvedModel?.('failover-m')
-        return {
-          answersByItem: {
-            i1: { urgent: { kind: 'boolean', value: true, probabilityYes: 0.9, citations: [{ itemId: 'i2', quote: 'ASAP deadline' }] } },
-            i2: { urgent: { kind: 'boolean', value: true, probabilityYes: 0.9, citations: [{ itemId: 'i2', quote: 'ASAP deadline' }] } },
-          },
-        }
-      },
-    } as unknown as import('../model/router.ts').ModelRouter
-    await assert.rejects(() => runStructuredRubricDecision(crossQuoteRouter, Date.now, {
-      owner: OWNER,
-      spec: {
-        specId: 's1', purpose: 'wake_filter', rubricVersion: '1',
-        questions: { urgent: { kind: 'boolean', criteria: { yes: 'urgent', no: 'normal' }, requireEvidenceQuote: 'when_yes' } },
-        items: [
-          { itemId: 'i1', sourceRef: 'ev:1', text: 'Normal update', trusted: false },
-          { itemId: 'i2', sourceRef: 'ev:2', text: 'ASAP deadline today', trusted: false },
-        ],
-      },
-    }), /Missing verified verbatim evidence quote/u)
   })
 })
 

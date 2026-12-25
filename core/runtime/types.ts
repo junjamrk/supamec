@@ -138,19 +138,3 @@ export interface RuntimeStartInput {
   /** Answers the agent's permission prompts; without it every prompt is rejected. */
   permissionBridge?: RuntimePermissionBridge
 }
-
-export interface SandboxBuildOptions {
-  homeDir?: string
-  workBrainDir?: string
-  readOnly?: boolean
-  writableRoots?: readonly string[]
-  extraReadAllowlist?: readonly string[]
-  isolatedDomainExclusions?: readonly string[]
-  allowedDomains?: readonly string[]
-  udsProxySocketPath?: string
-  loopbackProxyPort?: number
-  caCertPath?: string
-  allowLoopback?: boolean
-  allowNetwork?: boolean
-  workspacePermission?: WorkspacePermission
-}

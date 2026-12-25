@@ -18,5 +18,3 @@ export const acpLaunchSchema = z.object({
   env: z.record(z.string(), z.string()).default({}),
   mode: z.string().trim().min(1).optional(),
 }).strict()
-
-export type AcpLaunchConfig = z.input<typeof acpLaunchSchema>

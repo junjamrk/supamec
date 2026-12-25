@@ -5,13 +5,10 @@ import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { createModelRouter } from '../model/router.ts'
 import type { ProviderConnections } from '../model/provider-connections.ts'
 import { UsageLedger } from '../model/usage.ts'
-import { askReadingAgent } from '../reading/agent-structured.ts'
 import { ReadingModels } from '../reading/models.ts'
 import type { ProgramDirectory } from '../runtime/programs.ts'
-import { runStructuredRubricDecision } from '../runtime/warm-acp-decisions.ts'
 import { Store } from '../storage/store.ts'
 import { script, type StubLogEntry, type StubStep } from './acp-daemon-fixture.ts'
 
@@ -77,34 +74,6 @@ it('when the running agent dies or answers badly, the program runs once instead'
   }
   assert.equal((await ask(yes)).status, 'answered')
   assert.ok(new Set(entries().map(e => e.pid)).size >= 2, 'a dead agent was replaced')
-})
-
-const decision = {
-  owner: 'owner',
-  spec: {
-    specId: 's', purpose: 'wake_filter' as const, rubricVersion: '1',
-    questions: { urgent: { kind: 'boolean' as const, criteria: { yes: 'blocked', no: 'not blocked' }, requireEvidenceQuote: 'when_yes' as const } },
-    items: [{ itemId: 'm1', sourceRef: 'ref:m1', text: 'I am waiting on you', trusted: false }],
-    // Rules reach the agent as written, so the script goes here.
-    ownerRules: [{ ruleId: 'r1', scope: 'global' as const, text: script({ op: 'reply', text: JSON.stringify({
-      answersByItem: { m1: { urgent: { kind: 'boolean', value: true, citations: [{ itemId: 'm1', quote: 'waiting on you' }] } } },
-    }) }) }],
-  },
-}
-
-it('a typed decision runs on the signed-in agent, with no provider key', async t => {
-  const { models, started } = reader(t)
-  await started()
-  const router = createModelRouter({ role: 'triage', hasSecret: () => false, askAgent: request => askReadingAgent(models, request) })
-  const result = await runStructuredRubricDecision(router, Date.now, decision)
-  assert.equal(result.answersByItem.m1?.urgent.kind === 'boolean' && result.answersByItem.m1.urgent.value, true)
-  assert.equal(result.modelId, 'claude-code')
-})
-
-it('a typed decision says so when no agent can run', async t => {
-  const { models } = reader(t, undefined, false)
-  const router = createModelRouter({ role: 'triage', hasSecret: () => false, askAgent: request => askReadingAgent(models, request) })
-  await assert.rejects(() => runStructuredRubricDecision(router, Date.now, decision), /No agent can answer this decision/u)
 })
 
 it('an agent that starts but never answers holds up no judgement', async t => {

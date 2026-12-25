@@ -295,19 +295,6 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     this.runTurn(state, [{ type: 'text', text: input.prompt }])
   }
 
-  /** Cooperatively cancels the active turn while keeping the warm ACP process alive for follow-ups. */
-  async cancelTurnKeepingWarm(handle: RuntimeSessionHandle, reason = 'cancelled'): Promise<boolean> {
-    const state = this.sessions.get(handle.sessionId)
-    if (!state || state.disposed || state.closing || state.exited) return false
-    if (!state.turn) return true
-    const settled = await this.endTurn(state, 'abort', reason)
-    if (settled && !state.exited && !state.connection.signal.aborted) {
-      this.parkWarm(handle)
-      return true
-    }
-    return false
-  }
-
   private setProcessRef(state: AcpSessionState, active: boolean): void {
     type Refable = { ref?: () => void; unref?: () => void }
     const method = active ? 'ref' : 'unref'
