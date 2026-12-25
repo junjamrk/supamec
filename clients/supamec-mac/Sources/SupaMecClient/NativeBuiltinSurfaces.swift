@@ -3,8 +3,7 @@ import SupaMecAPI
 import SwiftUI
 
 /// Production generic `builtin:table` and `builtin:board` SwiftUI renderer (`F4`, `H4`),
-/// plus live `.connection` `builtin:feed` and `builtin:conversation` renderer (`#20`),
-/// graduating `prototype/release.js` with ZERO hardcoded mock data.
+/// plus live `.connection` `builtin:feed` and `builtin:conversation` renderer (`#20`).
 @MainActor
 public struct NativeBuiltinSurfacesView: View {
   private enum ViewMode: String { case table, board }

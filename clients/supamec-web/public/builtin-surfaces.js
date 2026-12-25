@@ -1,8 +1,7 @@
 import { isEn, t } from './i18n.js'
 
 /**
- * Production generic `builtin:table` and `builtin:board` renderers (`F4`, `H4`),
- * graduating `prototype/release.js` with ZERO hardcoded mock data.
+ * Production generic `builtin:table` and `builtin:board` renderers (`F4`, `H4`).
  * Renders real declarative source / app session items with Table <-> Kanban Board toggle,
  * sorting, owner/source filtering, and detail inspection dialog.
  */
