@@ -38,7 +38,6 @@ import { createHarnessChiefTools } from './tools/harness-tools.ts'
 import { createOwnerChiefTools } from './tools/owner-tools.ts'
 import { createKbChiefTools } from './tools/kb-tools.ts'
 import { collectToolGrounding, rehydrateChiefStateFromPersistedTools } from './tools/rehydrate.ts'
-import { containsAnyAsciiWord, containsAnyPhrase } from './lexicon-match.ts'
 
 export { collectToolGrounding, rehydrateChiefStateFromPersistedTools }
 
@@ -218,7 +217,6 @@ export interface ChiefToolContext {
   readonly evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
   readonly injectedEvolutionRules?: readonly import('../knowledge/evolution/causal-attribution.ts').AppliedRuleSnapshot[]
   readonly perceptionBridge?: import('../proactivity/perception-bridge.ts').PerceptionBridge
-  readonly intentPlan?: import('./intent-router.ts').RecommendedHarnessPlan
   readonly egressBroker?: unknown
   readonly egressSessionToken?: string
   readonly workspaceRoot?: string
@@ -387,34 +385,6 @@ export interface ChiefAnswerValidationLike {
   violations: VerdictViolation[]
 }
 
-const LOCAL_ACTION_ONLY_TOOLS = immutableSet([
-  'write_knowledge_page', 'manage_memory', 'owner_rules', 'adjust_alerts', 'watch_name',
-  'invoke_subagent', 'send_message', 'run_workflow',
-  'harness_spawn', 'harness_board',
-  'harness_control', 'define_agent', 'delete_agent_spec', 'handoff_to_agent',
-])
-const UNEXEMPT_BUSINESS_COMPLETION_PHRASES = [
-  '已发送', '已代发', '消息已发', '已回复', '审批已通过', '已审批',
-  '已拒绝', '已合入', '已合并', '已解决', '已关闭', '构建成功', '流水线通过',
-] as const
-const UNEXEMPT_BUSINESS_COMPLETION_WORDS = [
-  'merged', 'approved', 'rejected', 'resolved', 'closed', 'deployed', 'sent',
-] as const
-
-export function isLocalActionGroundedTurn(
-  toolCalls: readonly ChiefToolTraceLike[],
-  answer: string,
-  draftKeys: readonly string[],
-): boolean {
-  if (draftKeys.length > 0 || toolCalls.length === 0) return false
-  const hasOkLocal = toolCalls.some(t => t.ok && LOCAL_ACTION_ONLY_TOOLS.has(t.name))
-  if (!hasOkLocal || toolCalls.some(t => !LOCAL_ACTION_ONLY_TOOLS.has(t.name))) return false
-  const lower = answer.toLowerCase()
-  return (
-    !containsAnyPhrase(lower, UNEXEMPT_BUSINESS_COMPLETION_PHRASES) &&
-    !containsAnyAsciiWord(lower, UNEXEMPT_BUSINESS_COMPLETION_WORDS)
-  )
-}
 
 export function toContractGroundingReceipts(
   planeReceipts: readonly GroundingReceipt[],

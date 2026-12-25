@@ -5,7 +5,6 @@ import type { DurableTranscriptMessage } from './schema.ts'
 import type { HarnessStore, SummaryNodeRecord } from './store.ts'
 import {
   assembleInheritedLcmPrefix,
-  extractInheritedForkSafetyMetadata,
   resolveLcmForkAnchor,
 } from './lcm-fork.ts'
 import {
@@ -361,20 +360,5 @@ export class LcmContextManager {
       }
     }
     return mergeSafetyMetadata(...collected)
-  }
-
-  getAggregatedPersistedSafetyMetadata(): ExtractedSafetyMetadata {
-    const items: Partial<ExtractedSafetyMetadata>[] = [
-      extractInheritedForkSafetyMetadata(this.store, this.sessionId),
-    ]
-    for (const node of this.store.listSummaryNodes(this.sessionId)) {
-      items.push(node.metadata as Partial<ExtractedSafetyMetadata>)
-    }
-    for (const ckpt of this.store.listToolCheckpoints(this.sessionId)) {
-      if (ckpt.resultJson) {
-        items.push(extractSafetyMetadata(ckpt.resultJson, ckpt.toolName))
-      }
-    }
-    return mergeSafetyMetadata(...items)
   }
 }

@@ -10,11 +10,6 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { Capabilities } from '../capabilities.ts'
 import { VirtualClock } from '../clock.ts'
 import {
-  agentSpecHttpPatchSchema,
-  agentSpecHttpUpsertSchema,
-  agentSpecSchema,
-  defineAgentToolSchema,
-  exportAgentSpecJsonSchema,
   type AgentSpec,
 } from '../harness/agent-spec.ts'
 import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
@@ -54,39 +49,6 @@ function initGitRepo(repoDir: string): void {
 }
 
 describe('AgentSpec Single-Source-of-Truth & 30-Field End-to-End Contract', () => {
-  it('keeps agentSpecSchema, agent-spec.schema.json, HTTP schemas, and define_agent aligned', () => {
-    const schemaKeys = Object.keys(agentSpecSchema.shape).sort()
-    const committedJson = JSON.parse(
-      readFileSync(join(process.cwd(), 'core', 'harness', 'agent-spec.schema.json'), 'utf8'),
-    ) as { definitions?: { AgentSpec?: { properties?: Record<string, unknown> } } }
-    const exportedJson = exportAgentSpecJsonSchema() as {
-      definitions?: { AgentSpec?: { properties?: Record<string, unknown> } }
-    }
-
-    assert.deepEqual(exportedJson, committedJson)
-    const jsonKeys = Object.keys(committedJson.definitions?.AgentSpec?.properties ?? {}).sort()
-    assert.deepEqual(jsonKeys, schemaKeys)
-
-    // Verify all 30+ canonical fields are present in agentSpecSchema
-    for (const expectedKey of [
-      'specId', 'owner', 'name', 'role', 'runtimeId', 'model', 'sandboxTier',
-      'maxSensitivity', 'systemPrompt', 'tools', 'avatar', 'description',
-      'command', 'args', 'workspaceMode', 'defaultCwd', 'workspacePermission',
-      'memoryScope', 'autonomy', 'budget', 'toolsDeny', 'mcpServers', 'skills',
-      'triggers', 'dailyCheckins', 'effort', 'egress', 'contentSha256',
-      'sourcePath', 'deletedAt', 'createdAt', 'updatedAt',
-    ]) {
-      assert.ok(schemaKeys.includes(expectedKey), `Missing canonical field ${expectedKey}`)
-    }
-
-    // HTTP upsert/patch and define_agent tool schemas expose all configurable fields
-    for (const key of ['effort', 'egress', 'workspaceMode', 'workspacePermission', 'memoryScope', 'dailyCheckins']) {
-      assert.ok(key in agentSpecHttpPatchSchema.shape, `Missing ${key} in agentSpecHttpPatchSchema`)
-      assert.ok(key in defineAgentToolSchema.shape, `Missing ${key} in defineAgentToolSchema`)
-    }
-    assert.equal(agentSpecHttpUpsertSchema.safeParse({ name: 'N', role: 'r', runtimeId: 'internal', effort: 'high' }).success, true)
-  })
-
   it('persists ALL AgentSpec fields across POST/PATCH/export/import -> SQLite + .md -> fresh reload -> spawn()/Runner enforcement', async (t) => {
     const request = await loopbackClient(t)
     const dir = mkdtempSync(join(tmpdir(), 'agent-spec-e2e-'))
@@ -721,18 +683,17 @@ Disabled prompt.
     )
 
     // Disabling an active spec pauses its synced routines (including dailyCheckins); toggling daily_checkins off deletes it
-    sync.importSpecMarkdown(
-      sync.exportSpecMarkdown('enabled-coder')!.replace('enabled: true', 'enabled: false'),
-      { fallbackSpecId: 'enabled-coder', writeToFile: true },
-    )
+    const coderFile = join(globalDir, 'enabled-coder.md')
+    const editCoder = (edit: (text: string) => string) => {
+      writeFileSync(coderFile, edit(readFileSync(coderFile, 'utf8')))
+      sync.syncFileToDb(coderFile)
+    }
+    editCoder(text => text.replace('enabled: true', 'enabled: false'))
     assert.equal(routines.getRoutine('routine_spec_enabled-coder_0')?.state, 'paused')
     assert.equal(routines.getRoutine('routine_spec_enabled-coder_1')?.state, 'paused')
     assert.equal(routines.getRoutine('routine_spec_enabled-coder_daily_checkin')?.state, 'paused')
 
-    sync.importSpecMarkdown(
-      sync.exportSpecMarkdown('enabled-coder')!.replace('enabled: false', 'enabled: true').replace('daily_checkins: true', 'daily_checkins: false'),
-      { fallbackSpecId: 'enabled-coder', writeToFile: true },
-    )
+    editCoder(text => text.replace('enabled: false', 'enabled: true').replace('daily_checkins: true', 'daily_checkins: false'))
     assert.equal(routines.getRoutine('routine_spec_enabled-coder_daily_checkin'), null)
 
     assert.equal(sync.deleteSpec('enabled-coder', { soft: true }), true)

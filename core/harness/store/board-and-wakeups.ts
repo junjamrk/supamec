@@ -4,7 +4,6 @@ import {
   normalizeTaintTags,
   orchestrationMessageKindSchema,
   type BoardMessage,
-  type BoardMessageAck,
   type HarnessTrustTag,
 } from '../schema.ts'
 import {
@@ -171,20 +170,6 @@ export class BoardAndWakeupsStore {
     const ts = sessionIdOrNowMs ?? Date.now()
     this.db.prepare('UPDATE board_messages SET acked_at = COALESCE(acked_at, ?) WHERE msg_id = ?').run(ts, msgId)
     return this.getBoardMessage(msgId)
-  }
-
-  listBoardMessageAcks(msgId: string): BoardMessageAck[] {
-    const rows = this.db.prepare(`
-      SELECT msg_id, session_id, acked_at
-      FROM board_message_acks
-      WHERE msg_id = ?
-      ORDER BY acked_at ASC, session_id ASC
-    `).all(msgId)
-    return rows.map((r) => ({
-      msgId: String(r.msg_id),
-      sessionId: String(r.session_id),
-      ackedAt: Number(r.acked_at),
-    }))
   }
 
   // ---- Durable Wakeup Queue (MailboxRouter) ----

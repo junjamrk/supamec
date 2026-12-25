@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import { zodToJsonSchema } from 'zod-to-json-schema'
 import { agentSessionLevelSchema, parseAgentSessionLevel } from '../policy/autonomy.ts'
 import { isExternalCliRuntime } from './runtime-ids.ts'
 import {
@@ -94,8 +93,7 @@ export type AgentSpecEgress = z.infer<typeof agentSpecEgressSchema>
 
 /**
  * Single Zod source of truth for AgentSpec (all 30 fields including v4 `effort` and `egress`).
- * Generates HTTP POST/PATCH schemas, `define_agent` tool params, YAML frontmatter normalization,
- * and `core/harness/agent-spec.schema.json`.
+ * Generates HTTP POST/PATCH schemas, `define_agent` tool params, and YAML frontmatter normalization.
  */
 export const agentSpecSchema = z.object({
   specId: z.string().min(1),
@@ -387,24 +385,4 @@ export function toAgentSpecFrontmatter(spec: AgentSpec): Record<string, unknown>
   }
   if (spec.deletedAt != null) fm.deleted_at = new Date(spec.deletedAt).toISOString()
   return fm
-}
-
-function sortJsonKeys(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortJsonKeys)
-  if (value && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      out[key] = sortJsonKeys((value as Record<string, unknown>)[key])
-    }
-    return out
-  }
-  return value
-}
-
-export function exportAgentSpecJsonSchema(): Record<string, unknown> {
-  const raw = zodToJsonSchema(agentSpecSchema, {
-    name: 'AgentSpec',
-    $refStrategy: 'none',
-  }) as Record<string, unknown>
-  return sortJsonKeys(raw) as Record<string, unknown>
 }

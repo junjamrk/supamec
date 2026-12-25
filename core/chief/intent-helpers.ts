@@ -12,7 +12,6 @@ import { learningSignalSchema, type LearningSignal } from '../knowledge/signals.
 import type { TrustTag } from '../knowledge/trust.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import type { RecommendedHarnessPlan } from './intent-router.ts'
 import type { PostTurnEvolutionPayload } from './stage-types.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from './tools.ts'
 
@@ -301,7 +300,6 @@ export function buildChiefTurnContext(params: {
   hookBus?: import('../hooks/bus.ts').HookBus
   toolRegistry: ToolRegistry
   workspaceSensor?: { getLatest(owner: string): unknown }
-  intentPlan?: RecommendedHarnessPlan
   citations: Set<string>
   retrievedAttributionTargets?: Array<{ brain: 'work' | 'private'; sourceKind: 'claim' | 'page'; sourceId: string; evidenceSnippet?: string }>
   draftKeys: string[]
@@ -316,7 +314,7 @@ export function buildChiefTurnContext(params: {
   getTurnSensitivity: () => SensitivityLevel
   recordTurnTaint: (level: SensitivityLevel, tags?: readonly string[]) => void
 }): ChiefToolContext {
-  const { baseCtx, runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor, intentPlan } = params
+  const { baseCtx, runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor } = params
   return {
     ...baseCtx,
     runId,
@@ -326,7 +324,6 @@ export function buildChiefTurnContext(params: {
     hookBus,
     toolRegistry,
     ...(workspaceSensor ? { workspaceSensor } : {}),
-    ...(intentPlan ? { intentPlan } : {}),
     onMemoryCitation: citation => {
       params.citedTrustTags.add(citation.trustTag)
       const brain: 'work' | 'private' = citation.brain === 'private' ? 'private' : 'work'

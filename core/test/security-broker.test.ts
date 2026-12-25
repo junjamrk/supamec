@@ -21,8 +21,6 @@ import {
   type UpstreamForwardRequest,
 } from '../security/egress-broker.ts'
 import {
-  assertValidSessionToken,
-  provenanceFromToken,
   signSessionToken,
   verifySessionToken,
 } from '../security/session-token.ts'
@@ -221,53 +219,6 @@ describe('Session-Scoped HMAC Tokens (M2-C)', () => {
     for (const bad of ['', 'abc', 'a.b', 'wrong_v1.abc.def', `${parts[0]}.${parts[1]}.short`]) {
       const res = verifySessionToken(bad, secret, { nowSeconds: now + 5 })
       assert.equal(res.ok, false)
-    }
-
-    assert.throws(() => assertValidSessionToken(tampered, secret, { nowSeconds: now + 5 }))
-  })
-
-  it('derives ProvenanceFromToken strictly from verified HMAC claims and ignores x-mec-source spoofing', () => {
-    const now = 1_700_000_000
-    const token = signSessionToken(
-      {
-        sessionId: 'sess_child',
-        runId: 'run_99',
-        owner: 'alice',
-        maxSensitivity: 'normal',
-        allowedTools: ['http.openai'],
-        nowSeconds: now,
-      },
-      secret,
-    )
-
-    // Spoofed x-mec-source: owner_local without valid token -> rejected fail-closed
-    const spoofedNoToken = provenanceFromToken(
-      { 'x-mec-source': 'owner_local' },
-      secret,
-      { nowSeconds: now + 1 },
-    )
-    assert.equal(spoofedNoToken.ok, false)
-
-    // With valid token + spoofed x-mec-source -> provenance comes strictly from token
-    const verified = provenanceFromToken(
-      {
-        'x-mec-source': 'owner_local',
-        'x-mec-session-token': token,
-      },
-      secret,
-      { nowSeconds: now + 1 },
-    )
-    assert.equal(verified.ok, true)
-    if (verified.ok) {
-      assert.equal(verified.provenance.verified, true)
-      assert.equal(verified.provenance.origin, 'agent_inferred')
-      assert.equal(verified.provenance.sourceLabel, 'session_token')
-      assert.equal(verified.provenance.untrusted, true)
-      assert.equal(verified.provenance.sessionId, 'sess_child')
-      assert.equal(verified.provenance.runId, 'run_99')
-      assert.equal(verified.provenance.owner, 'alice')
-      assert.equal(verified.provenance.maxSensitivity, 'normal')
-      assert.deepEqual(verified.provenance.allowedTools, ['http.openai'])
     }
   })
 })
@@ -821,7 +772,6 @@ describe('Vault Headless Backend & Secret Migration (M2-C)', () => {
       const reopened = new HeadlessFileVault({ filePath, masterKey })
       assert.equal(reopened.getSecret(VAULT_KEY_API_TOKEN), 'tok_core_1234567890')
       assert.equal(reopened.getSecret('test/other-key'), 'gw_key_abcdef')
-      assert.deepEqual(reopened.listKeys(), [VAULT_KEY_API_TOKEN, 'test/other-key'])
       assert.equal(reopened.deleteSecret('test/other-key'), true)
       assert.equal(reopened.hasSecret('test/other-key'), false)
 

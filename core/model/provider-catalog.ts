@@ -561,15 +561,6 @@ export function isLocalEndpoint(input: string): boolean {
   return endpoint(input)?.local === true
 }
 
-export function isPrivateLanEndpoint(input: string): boolean {
-  return endpoint(input)?.privateLan === true
-}
-
-export function isLocalOrLanEndpoint(input: string): boolean {
-  const parsed = endpoint(input)
-  return Boolean(parsed && (parsed.local || parsed.privateLan))
-}
-
 const ollama: LocalService = { name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1', wireApi: 'chat' }
 const knownEndpoints = [
   ...providerPresets.flatMap(preset => preset.endpoints).filter(service => !service.baseUrl.includes('{endpoint}')),

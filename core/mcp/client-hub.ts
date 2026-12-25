@@ -7,12 +7,11 @@ import { ToolListChangedNotificationSchema, type Tool as McpRemoteTool } from '@
 import type { McpShapeTool } from '../chief/tools.ts'
 import type { HarnessLoopTool } from '../harness/agent-loop.ts'
 import { isSensitivityPermitted, type AgentSpec, type ToolReplayPolicy } from '../harness/schema.ts'
-import type { HarnessTool } from '../harness/tools.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import type { SandboxBinaryResolver } from '../runtime/sandbox.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
 import type { SecretVault } from '../security/vault.ts'
-import type { CanonicalToolDescriptor, RegisteredTool, UnifiedToolPlane } from '../tools/registry.ts'
+import type { CanonicalToolDescriptor, UnifiedToolPlane } from '../tools/registry.ts'
 import {
   DEFAULT_MCP_HUB_CONFIG_PATH,
   loadMcpHubConfig,
@@ -35,12 +34,8 @@ import {
   parseMcpToolResult,
 } from './client-hub/security-and-schema.ts'
 import {
-  buildCodemodeLoopTools,
   mapMcpToChiefTools,
-  mapMcpToHarnessTools,
   mapMcpToLoopTools,
-  mapMcpToRegisteredTools,
-  registerMcpToolsIntoToolset,
 } from './client-hub/tool-adapters.ts'
 import type {
   AgentMcpServerFilter,
@@ -58,21 +53,18 @@ export {
   loadMcpHubConfig,
   mcpHttpServerConfigSchema,
   mcpOAuthConfigSchema,
-  mcpServerConfigEntrySchema,
   mcpStdioServerConfigSchema,
   parseMcpHubConfig,
   resolveMcpConfigPath,
   writeMcpHubConfigAtomic,
   type McpHubConfig,
   type McpOAuthConfig,
-  type McpServerConfigEntry,
   type NormalizedMcpHttpServerConfig,
   type NormalizedMcpServerConfig,
   type NormalizedMcpStdioServerConfig,
 } from './client-hub/config.ts'
 export { buildMcpStdioSpawnSpec, type McpStdioSpawnSpec } from './client-hub/sandbox-spawn.ts'
 export { assertSafeMcpHttpUrl, jsonSchemaToZod } from './client-hub/security-and-schema.ts'
-export { registerMcpToolsIntoToolset } from './client-hub/tool-adapters.ts'
 export type {
   AgentMcpServerFilter,
   McpClientHubOptions,
@@ -602,18 +594,6 @@ export class McpClientHub implements McpToolRegistry {
 
   toChiefTools(filter?: readonly RegisteredMcpTool[]): McpShapeTool[] {
     return mapMcpToChiefTools(filter ?? this.list())
-  }
-
-  toHarnessTools(filter?: readonly RegisteredMcpTool[]): HarnessTool[] {
-    return mapMcpToHarnessTools(filter ?? this.list())
-  }
-
-  toRegisteredTools(filter?: readonly RegisteredMcpTool[]): RegisteredTool[] {
-    return mapMcpToRegisteredTools(filter ?? this.list())
-  }
-
-  toCodemodeLoopTools(source: readonly RegisteredMcpTool[], opts: McpToolLoopOptions = {}): HarnessLoopTool[] {
-    return buildCodemodeLoopTools(source, opts)
   }
 
   toLoopTools(filter?: readonly RegisteredMcpTool[], opts?: McpToolLoopOptions): HarnessLoopTool[] {

@@ -258,10 +258,6 @@ describe('Gate 2 R4 Regressions: Budget Slice Conservation, stylePlaybook Dedup/
       })).sessions[0]!
       assert.equal(child.budgetTokens, 650)
       assert.equal(engine.store.getRun(run.runId)!.budgetTokensRemaining, 0)
-
-      // addSessionTokens clamps >= 0 without going negative
-      engine.store.addSessionTokens(rootSession!.sessionId, 50, 1_005)
-      assert.equal(engine.store.getRun(run.runId)!.budgetTokensRemaining, 0)
     } finally {
       store.close()
     }

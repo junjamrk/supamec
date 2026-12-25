@@ -14,7 +14,6 @@ export interface WarmCapableRuntimeAdapter extends RuntimeAdapter {
     handle: RuntimeSessionHandle,
     input: { prompt: string; timeoutMs?: number; permissionBridge?: RuntimePermissionBridge },
   ): Promise<void>
-  cancelTurnKeepingWarm?(handle: RuntimeSessionHandle, reason?: string): Promise<boolean>
   credentialFingerprint?(): string | undefined
   isLocalOnlyCompatible?(): boolean
 }
@@ -126,27 +125,6 @@ export class WarmAcpSessionPool {
     return this.parked.size
   }
 
-  hasWarm(sessionId: string, namespace?: string): boolean {
-    if (namespace !== undefined) {
-      const entry = this.parked.get(this.mapKey(namespace, sessionId))
-      return Boolean(entry && entry.adapter.isSessionWarm(sessionId))
-    }
-    for (const entry of this.parked.values()) {
-      if (entry.sessionId === sessionId && entry.adapter.isSessionWarm(sessionId)) return true
-    }
-    return false
-  }
-
-  listParked(owner?: string): readonly Omit<ParkedWarmAcpEntry, 'adapter' | 'revokeToken' | 'idleTimer'>[] {
-    const out: Array<Omit<ParkedWarmAcpEntry, 'adapter' | 'revokeToken' | 'idleTimer'>> = []
-    for (const entry of this.parked.values()) {
-      if (owner && entry.owner !== owner) continue
-      const { adapter: _a, revokeToken: _r, idleTimer: _t, ...view } = entry
-      out.push(view)
-    }
-    return out
-  }
-
   /**
    * Acquires a warm parked ACP session if it is still alive and matches the exact namespace,
    * owner, runtime, workspace, permission, sandbox tier, tool/instruction hashes, model,
@@ -240,22 +218,8 @@ export class WarmAcpSessionPool {
     return true
   }
 
-  async evict(sessionId: string, namespace?: string): Promise<boolean> {
-    if (namespace !== undefined) return this.evictKey(this.mapKey(namespace, sessionId))
-    const keys = [...this.parked.entries()].filter(([, e]) => e.sessionId === sessionId).map(([k]) => k)
-    if (keys.length === 0) return false
-    await Promise.all(keys.map(k => this.evictKey(k)))
-    return true
-  }
-
   async evictRuntime(runtimeId: string): Promise<number> {
     const keys = [...this.parked.entries()].filter(([, e]) => e.runtimeId === runtimeId).map(([k]) => k)
-    await Promise.all(keys.map(k => this.evictKey(k)))
-    return keys.length
-  }
-
-  async disposeNamespace(namespace: string): Promise<number> {
-    const keys = [...this.parked.entries()].filter(([, e]) => e.namespace === namespace).map(([k]) => k)
     await Promise.all(keys.map(k => this.evictKey(k)))
     return keys.length
   }

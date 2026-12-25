@@ -13,8 +13,6 @@ import {
   DYNAMIC_HARNESS_SQL,
   dynamicHarnessMigration,
   ensureAgentSpecsSchema as ensureAgentSpecsSchemaMigration,
-  ensureDurableAgentLoopSchema as ensureDurableAgentLoopSchemaMigration,
-  ensureDynamicHarnessSchema as ensureDynamicHarnessSchemaMigration,
   ensureHarnessV3Schema as ensureHarnessV3SchemaMigration,
   ensureHarnessV4Schema as ensureHarnessV4SchemaMigration,
   HARNESS_V3_FIXES_SQL,
@@ -99,13 +97,6 @@ export const WORKFLOW_MODES = ['parallel', 'pipeline'] as const
 export type WorkflowMode = (typeof WORKFLOW_MODES)[number]
 export const workflowModeSchema = z.enum(WORKFLOW_MODES)
 
-export const WRITE_GATE_KINDS = [
-  'third_party_rule_instruction',
-  'soul_or_send_policy',
-  'privilege_escalation',
-] as const
-export type HardWriteGateKind = (typeof WRITE_GATE_KINDS)[number]
-export const hardWriteGateKindSchema = z.enum(WRITE_GATE_KINDS)
 
 export const SPAWN_SOURCES = ['agent', 'owner_ui', 'system'] as const
 export type SpawnSource = (typeof SPAWN_SOURCES)[number]
@@ -422,12 +413,6 @@ export const sharedTaskSchema = z.object({
 })
 export type SharedTask = z.infer<typeof sharedTaskSchema>
 
-export const boardMessageAckSchema = z.object({
-  msgId: z.string().min(1),
-  sessionId: z.string().min(1),
-  ackedAt: z.number().int(),
-})
-export type BoardMessageAck = z.infer<typeof boardMessageAckSchema>
 
 export const diffNoteSchema = z.object({
   noteId: z.string().min(1),
@@ -527,14 +512,6 @@ export {
 
 export function ensureHarnessV3Schema(db: DatabaseSync | { exec(sql: string): unknown }): void {
   ensureHarnessV3SchemaMigration(db)
-}
-
-export function ensureDurableAgentLoopSchema(db: { exec(sql: string): unknown }): void {
-  ensureDurableAgentLoopSchemaMigration(db)
-}
-
-export function ensureDynamicHarnessSchema(db: DatabaseSync | { exec(sql: string): unknown }): void {
-  ensureDynamicHarnessSchemaMigration(db)
 }
 
 export function ensureAgentSpecsSchema(db: DatabaseSync | { exec(sql: string): unknown }): void {

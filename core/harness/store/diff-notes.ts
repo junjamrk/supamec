@@ -62,11 +62,6 @@ export class DiffNoteStore {
     })
   }
 
-  resolveDiffNote(noteId: string): DiffNote | null {
-    this.db.prepare("UPDATE diff_notes SET status = 'resolved' WHERE note_id = ?").run(noteId)
-    return this.getDiffNote(noteId)
-  }
-
   private mapDiffNote(row: Record<string, unknown>): DiffNote {
     return {
       noteId: String(row.note_id),

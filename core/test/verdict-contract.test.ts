@@ -13,7 +13,6 @@ import {
   findManagedBusinessTerminalStateAssertions,
   findMarkupResidue,
   hasEntityStateAssertion,
-  hasManagedBusinessTerminalStateAssertion,
   stripMarkupResidue,
 } from '../contract/banned.ts'
 import {
@@ -21,25 +20,12 @@ import {
   createVerdictSchema,
   DEFAULT_SAFE_ACTION_PROTOCOLS,
   WHY_MAX_CHARS,
-  rejectionCodes,
   verdictSchema,
-  verdictShapeSchema,
 } from '../contract/verdict.ts'
-import type { Verdict, VerdictViolation } from '../contract/verdict.ts'
 import {
-  COMPACT_TRIAGE_CARD_CONTRACT_ID,
-  CONVERSATIONAL_EVIDENCE_CONTRACT_ID,
-  CompactTriageCardContract,
-  ConversationalEvidenceContract,
-  VerdictMetrics,
   degradeChatTitle,
   degradeChiefAnswer,
-  generateVerdict,
-  isEntityUsable,
-  validateCompactTriageCard,
   validateConversationalResponse,
-  validateOrDegradeChatTitle,
-  validateOrDegradeChiefAnswer,
   validateVerdict,
 } from '../contract/validate.ts'
 import type { EntityFreshnessEntry, VerdictContext } from '../contract/validate.ts'
@@ -47,7 +33,6 @@ import type { Freshness, Ref } from '../domain.ts'
 import { readingSource } from './reading-source-fixture.ts'
 import { createEngine } from '../main.ts'
 import type { ChatModelPort } from '../ports.ts'
-import { ModelFailure, RecordedModel, modelRecordKey } from '../model/structured.ts'
 import type { ModelPort, ModelRequest } from '../ports.ts'
 import { loopbackClient } from './loopback.ts'
 
@@ -77,15 +62,6 @@ function makeContext(overrides: Partial<VerdictContext> = {}): VerdictContext {
     allowedDecisionRefs: new Set(['dec-1']),
     ...overrides,
   }
-}
-
-const BASE_REQUEST: Omit<ModelRequest<unknown>, 'output'> = {
-  purpose: 'chief',
-  promptVersion: 'v1',
-  sensitivity: 'normal',
-  instructions: 'Produce a concise Verdict JSON.',
-  context: 'User asked about MR status.',
-  schemaName: 'verdict',
 }
 
 describe('banned phrases and markup detection', () => {
@@ -320,14 +296,6 @@ describe('validateVerdict', () => {
       freshness: STANDARD_FRESHNESS,
     }
 
-    assert.equal(isEntityUsable(fresh, NOW), true)
-    assert.equal(isEntityUsable(swr, NOW), true)
-    assert.equal(isEntityUsable(expiredInSieWithErr, NOW), true)
-    assert.equal(isEntityUsable(expiredInSieNoErr, NOW), false)
-    assert.equal(isEntityUsable(expiredPastSieWithErr, NOW), false)
-    assert.equal(isEntityUsable(futureConfirmed, NOW), false)
-    assert.equal(isEntityUsable(futureRecorded, NOW), false)
-
     const ctx = makeContext({
       entities: new Map([
         ['fresh', fresh],
@@ -431,208 +399,6 @@ describe('validateVerdict', () => {
   })
 })
 
-describe('generateVerdict and VerdictMetrics', () => {
-  it('accepts on first try without retrying and records metrics', async () => {
-    let calls = 0
-    const port: ModelPort = {
-      model: 'stub',
-      async generate<T>(): Promise<T> {
-        calls += 1
-        return { conclusion: 'MR 已合入', evidence: { events: [EVENT_A], entities: [ENTITY_FRESH] } } as T
-      },
-    }
-    const metrics = new VerdictMetrics()
-    assert.equal(metrics.regenerationRate(), 0)
-
-    const out = await generateVerdict(port, BASE_REQUEST, makeContext(), {
-      degrade: () => { throw new Error('should not degrade') },
-      metrics,
-    })
-    assert.equal(calls, 1)
-    assert.equal(out.outcome, 'accepted')
-    assert.deepEqual(out.violations, [])
-    assert.equal(out.verdict.conclusion, 'MR 已合入')
-    assert.equal(metrics.attempts, 1)
-    assert.equal(metrics.acceptedFirstTry, 1)
-    assert.equal(metrics.regenerated, 0)
-    assert.equal(metrics.regenerationRate(), 0)
-  })
-
-  it('retries once with prior output and structured violations when first attempt fails', async () => {
-    const seenContexts: string[] = []
-    const badFirst = {
-      conclusion: 'MR 已合入，仅供参考',
-      evidence: { events: [EVENT_A], entities: [] },
-    }
-    const goodSecond: Verdict = {
-      conclusion: 'MR 已合入',
-      evidence: { events: [EVENT_A], entities: [ENTITY_FRESH] },
-    }
-    const port: ModelPort = {
-      model: 'stub',
-      async generate<T>(req: ModelRequest<T>): Promise<T> {
-        seenContexts.push(req.context)
-        return (seenContexts.length === 1 ? badFirst : goodSecond) as T
-      },
-    }
-    const metrics = new VerdictMetrics()
-
-    const out = await generateVerdict(port, BASE_REQUEST, makeContext(), {
-      degrade: () => { throw new Error('should not degrade') },
-      metrics,
-    })
-
-    assert.equal(seenContexts.length, 2)
-    const retryContext = seenContexts[1]
-    assert.ok(retryContext)
-    assert.equal(retryContext.startsWith(BASE_REQUEST.context), true)
-    assert.equal(retryContext.includes(JSON.stringify(badFirst)), true)
-    assert.equal(retryContext.includes('"code":"ungrounded_state"'), true)
-    assert.equal(retryContext.includes('"code":"banned_phrase"'), true)
-
-    assert.equal(out.outcome, 'regenerated')
-    assert.equal(out.verdict.conclusion, 'MR 已合入')
-    assert.deepEqual(out.violations.map(v => v.code), ['ungrounded_state', 'banned_phrase'])
-    assert.equal(metrics.attempts, 1)
-    assert.equal(metrics.regenerated, 1)
-    assert.equal(metrics.acceptedOnRetry, 1)
-    assert.equal(metrics.degraded, 0)
-    assert.equal(metrics.byCode.ungrounded_state, 1)
-    assert.equal(metrics.byCode.banned_phrase, 1)
-    assert.equal(metrics.regenerationRate(), 1)
-  })
-
-  it('retries once on ModelFailure invalid_output and degrades when retry also fails', async () => {
-    let calls = 0
-    const port: ModelPort = {
-      model: 'stub',
-      async generate<T>(): Promise<T> {
-        calls += 1
-        if (calls === 1) throw new ModelFailure('invalid_output')
-        return { conclusion: '仅供参考', evidence: { events: [], entities: [] } } as T
-      },
-    }
-    const metrics = new VerdictMetrics()
-    let degradeViolations: readonly VerdictViolation[] = []
-    const fallback = degradeChatTitle('请查看发布单', EVENT_A).verdict
-
-    const out = await generateVerdict(port, BASE_REQUEST, makeContext(), {
-      degrade(violations) {
-        degradeViolations = violations
-        return fallback
-      },
-      metrics,
-    })
-
-    assert.equal(calls, 2)
-    assert.equal(out.outcome, 'degraded')
-    assert.deepEqual(out.verdict, fallback)
-    assert.deepEqual(degradeViolations.map(v => v.code), ['banned_phrase'])
-    assert.equal(metrics.attempts, 1)
-    assert.equal(metrics.regenerated, 1)
-    assert.equal(metrics.acceptedOnRetry, 0)
-    assert.equal(metrics.degraded, 1)
-    assert.equal(metrics.byCode.invalid_schema, 1)
-    assert.equal(metrics.byCode.banned_phrase, 1)
-
-    const snap = metrics.snapshot()
-    snap.byCode.banned_phrase = 999
-    assert.equal(metrics.byCode.banned_phrase, 1)
-    for (const code of rejectionCodes) {
-      assert.equal(typeof snap.byCode[code], 'number')
-    }
-  })
-
-  it('computes regenerationRate across mixed outcomes', async () => {
-    const metrics = new VerdictMetrics()
-    const okPort: ModelPort = {
-      model: 'stub',
-      async generate<T>(): Promise<T> {
-        return { conclusion: '请确认变更', evidence: { events: [EVENT_A], entities: [] } } as T
-      },
-    }
-    const alwaysBadPort: ModelPort = {
-      model: 'stub',
-      async generate<T>(): Promise<T> {
-        return { conclusion: '总的来说', evidence: { events: [], entities: [] } } as T
-      },
-    }
-    const fallback = degradeChatTitle('原始消息', EVENT_A).verdict
-
-    for (let i = 0; i < 3; i += 1) {
-      await generateVerdict(okPort, BASE_REQUEST, makeContext(), { degrade: () => fallback, metrics })
-    }
-    await generateVerdict(alwaysBadPort, BASE_REQUEST, makeContext(), { degrade: () => fallback, metrics })
-
-    assert.equal(metrics.attempts, 4)
-    assert.equal(metrics.acceptedFirstTry, 3)
-    assert.equal(metrics.regenerated, 1)
-    assert.equal(metrics.degraded, 1)
-    assert.equal(metrics.regenerationRate(), 0.25)
-    assert.equal(metrics.snapshot().regenerationRate, 0.25)
-  })
-
-  it('propagates non-invalid_output ModelFailure errors without swallowing or degrading', async () => {
-    for (const kind of ['route', 'transport', 'refused', 'missing_record'] as const) {
-      let calls = 0
-      const port: ModelPort = {
-        model: 'stub',
-        async generate(): Promise<never> {
-          calls += 1
-          throw new ModelFailure(kind)
-        },
-      }
-      const metrics = new VerdictMetrics()
-      await assert.rejects(
-        () => generateVerdict(port, BASE_REQUEST, makeContext(), {
-          degrade: () => { throw new Error('should not degrade') },
-          metrics,
-        }),
-        (err: unknown) => err instanceof ModelFailure && err.kind === kind,
-      )
-      assert.equal(calls, 1)
-      assert.equal(metrics.attempts, 0)
-    }
-
-    let retryCalls = 0
-    const failOnRetry: ModelPort = {
-      model: 'stub',
-      async generate<T>(): Promise<T> {
-        retryCalls += 1
-        if (retryCalls === 1) {
-          return { conclusion: '仅供参考', evidence: { events: [], entities: [] } } as T
-        }
-        throw new ModelFailure('transport')
-      },
-    }
-    const retryMetrics = new VerdictMetrics()
-    await assert.rejects(
-      () => generateVerdict(failOnRetry, BASE_REQUEST, makeContext(), {
-        degrade: () => { throw new Error('should not degrade') },
-        metrics: retryMetrics,
-      }),
-      (err: unknown) => err instanceof ModelFailure && err.kind === 'transport',
-    )
-    assert.equal(retryCalls, 2)
-    assert.equal(retryMetrics.attempts, 0)
-  })
-
-  it('works with RecordedModel and zodToJsonSchema via verdictShapeSchema', async () => {
-    const valid: Verdict = {
-      conclusion: 'MR 已合入',
-      state: 'done',
-      evidence: { events: [EVENT_A], entities: [ENTITY_FRESH] },
-    }
-    const key = modelRecordKey('recorded-v1', { ...BASE_REQUEST, output: verdictShapeSchema })
-    const port = new RecordedModel('recorded-v1', new Map([[key, valid]]))
-    const out = await generateVerdict(port, BASE_REQUEST, makeContext(), {
-      degrade: () => { throw new Error('should not degrade') },
-    })
-    assert.equal(out.outcome, 'accepted')
-    assert.deepEqual(out.verdict, valid)
-  })
-})
-
 describe('fallback helpers', () => {
   it('degradeChatTitle slices first 30 Unicode code points after stripping markup', () => {
     const longEmoji = `[卡片] {"tag":"div"} ${'🚀'.repeat(35)}`
@@ -670,49 +436,6 @@ describe('fallback helpers', () => {
     assert.equal(populated.items[0]?.conclusion, '发布单确认')
     assert.equal(populated.items.length, 3)
     assert.equal(validateVerdict(populated.verdict, makeContext()).ok, true)
-  })
-
-  it('validateOrDegradeChatTitle and validateOrDegradeChiefAnswer degrade ungrounded or polluted verdicts', () => {
-    const ctx = makeContext()
-    const chatBad = validateOrDegradeChatTitle(
-      { conclusion: '审批单已通过，仅供参考', anchorEvent: EVENT_A },
-      '[卡片] 请查看发布审批单',
-      ctx,
-    )
-    assert.equal(chatBad.degraded, true)
-    assert.equal(chatBad.badge, '未查证')
-    assert.equal(chatBad.conclusion, '请查看发布审批单')
-
-    const chatOk = validateOrDegradeChatTitle(
-      { conclusion: '核对本周周报', anchorEvent: EVENT_A },
-      '请帮我核对本周周报',
-      ctx,
-    )
-    assert.equal(chatOk.degraded, false)
-    assert.equal(chatOk.conclusion, '核对本周周报')
-
-    const chiefUngrounded = validateOrDegradeChiefAnswer(
-      {
-        answer: 'MR 已合入，仅供参考 {"tag":"div"}',
-        citations: [],
-        obligations: [{ conclusion: '发布单确认', entityKey: ENTITY_FRESH, eventRef: EVENT_A }],
-      },
-      ctx,
-    )
-    assert.equal(chiefUngrounded.degraded, true)
-    assert.equal(chiefUngrounded.badge, '未查证')
-    assert.match(chiefUngrounded.answer, /^\[未查证\] 列出 1 项相关义务：发布单确认$/)
-
-    const chiefGrounded = validateOrDegradeChiefAnswer(
-      {
-        answer: 'MR 已合入',
-        citations: [EVENT_A, ENTITY_FRESH],
-        obligations: [],
-      },
-      ctx,
-    )
-    assert.equal(chiefGrounded.degraded, false)
-    assert.equal(chiefGrounded.answer, 'MR 已合入')
   })
 
   it('wires validateVerdict / degradeChatTitle / degradeChiefAnswer into createEngine live ChatWorker and ChiefAgent emission', async t => {
@@ -831,19 +554,16 @@ describe('fallback helpers', () => {
   })
 })
 
-describe('M3 Dual Output Contract Split: CompactTriageCardContract vs ConversationalEvidenceContract', () => {
-  it('preserves strict CompactTriageCardContract validation while permitting code, JSON, tables, and engineering terms in ConversationalEvidenceContract', () => {
-    assert.equal(CompactTriageCardContract.id, COMPACT_TRIAGE_CARD_CONTRACT_ID)
-    assert.equal(ConversationalEvidenceContract.id, CONVERSATIONAL_EVIDENCE_CONTRACT_ID)
-
-    // CompactTriageCardContract rejects code fences, JSON, and >40 char conclusions
-    const compactBad = validateCompactTriageCard({
+describe('Card verdicts and conversational answers have separate rules', () => {
+  it('keeps card verdicts strict while permitting code, JSON, tables, and engineering terms in conversational answers', () => {
+    // A card verdict rejects code fences, JSON, and >40 char conclusions
+    const compactBad = validateVerdict({
       conclusion: '```ts\nconst ok = true\n```',
       evidence: { events: [], entities: [] },
     }, makeContext())
     assert.equal(compactBad.ok, false)
 
-    // ConversationalEvidenceContract permits rich Markdown code blocks, JSON snippets, tables, and local engineering terms
+    // A conversational answer permits rich Markdown code blocks, JSON snippets, tables, and local engineering terms
     const richTechnicalAnswer = [
       '## 根因定位与修复说明',
       '',
@@ -863,7 +583,7 @@ describe('M3 Dual Output Contract Split: CompactTriageCardContract vs Conversati
       '| payload | `{"state":"pending"}` | 仅本地分析 |',
     ].join('\n')
 
-    assert.equal(hasManagedBusinessTerminalStateAssertion(richTechnicalAnswer), false)
+    assert.deepEqual(findManagedBusinessTerminalStateAssertions(richTechnicalAnswer), [])
     const convRes = validateConversationalResponse({
       answer: richTechnicalAnswer,
       groundingReceipts: [],

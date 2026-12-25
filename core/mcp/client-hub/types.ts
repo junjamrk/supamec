@@ -4,12 +4,11 @@ import type { z } from 'zod'
 import type { McpShapeTool } from '../../chief/tools.ts'
 import type { HarnessLoopTool } from '../../harness/agent-loop.ts'
 import type { AgentSpec, ToolReplayPolicy } from '../../harness/schema.ts'
-import type { HarnessTool } from '../../harness/tools.ts'
 import type { PolicyGatePort } from '../../ports.ts'
 import type { SandboxBinaryResolver } from '../../runtime/sandbox.ts'
 import type { EgressBroker } from '../../security/egress-broker.ts'
 import type { SecretVault } from '../../security/vault.ts'
-import type { RegisteredTool, SensitivityLevel, UnifiedToolPlane } from '../../tools/registry.ts'
+import type { SensitivityLevel, UnifiedToolPlane } from '../../tools/registry.ts'
 import type {
   McpHubConfig,
   NormalizedMcpHttpServerConfig,
@@ -58,9 +57,7 @@ export interface McpToolRegistry {
   get(qualifiedName: string): RegisteredMcpTool | undefined
   forAgentSpec(spec: Pick<AgentSpec, 'mcpServers' | 'toolsDeny' | 'maxSensitivity'>): RegisteredMcpTool[]
   toChiefTools(filter?: readonly RegisteredMcpTool[]): McpShapeTool[]
-  toHarnessTools(filter?: readonly RegisteredMcpTool[]): HarnessTool[]
   toLoopTools(filter?: readonly RegisteredMcpTool[], opts?: McpToolLoopOptions): HarnessLoopTool[]
-  toRegisteredTools?(filter?: readonly RegisteredMcpTool[]): RegisteredTool[]
 }
 
 export type McpTransportFactory = (

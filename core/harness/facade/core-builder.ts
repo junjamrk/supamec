@@ -1,5 +1,4 @@
 import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
-import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { ChatModelPort } from '../../ports.ts'
@@ -30,7 +29,7 @@ import {
   type HarnessSession,
   type WorkspaceMode,
 } from '../schema.ts'
-import { type HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store.ts'
 import {
   defaultWorktreePreparer,
   HarnessPolicyError,
@@ -320,7 +319,6 @@ export function createHarnessCoreState(
     workBrainDir: options.workBrainDir,
     defaultLoopTools: options.defaultLoopTools,
     outboundGate: options.outboundGate,
-    outboundExecutor: options.outboundExecutor,
     freezeRunOutboundIntents: options.freezeRunOutboundIntents,
     cancelRunHelpers: options.cancelRunHelpers,
     resolveCwd: ({ owner, cwd, defaultCwd, parentCwd }) => {
@@ -362,7 +360,6 @@ export function createHarnessCoreState(
     sessionTokenSecret: options.sessionTokenSecret,
     get coreMcpServerUrl() { return options.coreMcpServerUrl },
     agentReadCeiling: options.agentReadCeiling,
-    enableStdioMcpMount: options.enableStdioMcpMount ?? existsSync(join(process.cwd(), 'core', 'mcp', 'stdio.ts')),
     mcpDbPath: options.mcpDbPath,
     mcpBrainsDir: options.mcpBrainsDir,
     onLearningSignal: options.onLearningSignal,

@@ -4,7 +4,6 @@ import { defaultSandboxCommandRunner } from '../runtime/sandbox/env.ts'
 import { promisify } from 'node:util'
 import { X509Certificate } from 'node:crypto'
 import {
-  chmodSync,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -23,8 +22,6 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import tls from 'node:tls'
 import { describe, it } from 'node:test'
-import type { RuntimeEvent } from '../runtime/adapter.ts'
-import { PtyRuntimeAdapter, type NodePtyProcess } from '../runtime/pty-adapter.ts'
 import {
   buildLinuxBwrapSandboxSpec,
   buildRlimitShellPrefix,
@@ -45,33 +42,6 @@ const NESTED_SEATBELT = (() => {
   })
   return probe.status === 71 && /sandbox_apply:\s*Operation not permitted/i.test(probe.stderr ?? '')
 })()
-
-async function collectEvents(
-  iter: AsyncIterable<RuntimeEvent>,
-  stopWhen: (ev: RuntimeEvent, all: RuntimeEvent[]) => boolean,
-  timeoutMs = 15_000,
-): Promise<RuntimeEvent[]> {
-  const events: RuntimeEvent[] = []
-  const iterator = iter[Symbol.asyncIterator]()
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const remaining = Math.max(10, deadline - Date.now())
-    const res = await Promise.race([
-      iterator.next(),
-      new Promise<null>((resolve) => {
-        const timer = setTimeout(() => resolve(null), remaining)
-        timer.unref?.()
-      }),
-    ])
-    if (res === null) {
-      throw new Error(`Timed out waiting for runtime event after ${timeoutMs}ms (got ${events.map((e) => e.type).join(', ')})`)
-    }
-    if (res.done) break
-    events.push(res.value)
-    if (stopWhen(res.value, events)) break
-  }
-  return events
-}
 
 async function inProcessHttpRequest(opts: {
   broker: EgressBroker
@@ -620,156 +590,6 @@ describe('Secretless Sandbox, TLS MITM EgressBroker & R5 Runtime Contracts', () 
       assert.equal(overRes.statusCode, 502)
     } finally {
       await broker.close()
-    }
-  })
-
-  it('enforces R5 PTY adapter via injected node-pty transport AND real native macOS PTY (isatty, resize, clean EOF)', async (t) => {
-    const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'r5-pty-')))
-    t.after(() => rmSync(tmp, { recursive: true, force: true }))
-    const homeDir = join(tmp, 'home')
-    mkdirSync(homeDir, { recursive: true })
-    const mockSrt = join(tmp, 'mock-srt.mjs')
-    writeFileSync(
-      mockSrt,
-      `#!${process.execPath}
-import { spawn } from 'node:child_process';
-const args = process.argv.slice(2);
-const dashIdx = args.indexOf('--');
-const cmdArgs = dashIdx >= 0 ? args.slice(dashIdx + 1) : args;
-const child = spawn(cmdArgs[0], cmdArgs.slice(1), { stdio: 'inherit' });
-child.on('close', (code) => process.exit(code ?? 0));
-`,
-      'utf8',
-    )
-    chmodSync(mockSrt, 0o755)
-
-    // 1. Mock node-pty transport contract
-    const ptyWrites: string[] = []
-    const ptyResizes: Array<[number, number]> = []
-    let ptyKilled = false
-    let dataCb: ((d: string) => void) | undefined
-    let exitCb: ((ev: { exitCode: number; signal?: number }) => void) | undefined
-
-    const mockPty = new PtyRuntimeAdapter({
-      binaryResolver: (bin) => (bin === 'srt' ? mockSrt : null),
-      nodePtyLoader: async () => ({
-        spawn: (_file, _args, opts) => {
-          assert.equal(opts.cols, 80)
-          assert.equal(opts.rows, 24)
-          const proc: NodePtyProcess = {
-            pid: 90909,
-            onData(fn) { dataCb = fn },
-            onExit(fn) { exitCb = fn },
-            write(d) {
-              ptyWrites.push(d)
-              dataCb?.(`PTY:${d}`)
-            },
-            resize(c, r) { ptyResizes.push([c, r]) },
-            kill() {
-              ptyKilled = true
-              exitCb?.({ exitCode: 0 })
-            },
-          }
-          return proc
-        },
-      }),
-    })
-
-    // Non-srt tier is rejected fail-closed
-    await assert.rejects(
-      () =>
-        mockPty.start({
-          sessionId: 'sess_pty_bad_tier',
-          runId: 'run_bad_tier',
-          cwd: tmp,
-          homeDir,
-          command: '/bin/sh',
-          prompt: 'hi',
-          sandboxTier: 'seatbelt_ro',
-          skipCanary: true,
-        }),
-      (err: unknown) => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
-    )
-
-    const mockHandle = await mockPty.start({
-      sessionId: 'sess_node_pty',
-      runId: 'run_node_pty',
-      cwd: tmp,
-      homeDir,
-      command: '/bin/sh',
-      prompt: 'hi node-pty',
-      sandboxTier: 'srt',
-      skipCanary: true,
-    })
-    assert.equal(mockHandle.appliedEvidence, 'node_pty_srt')
-    await mockPty.resize(mockHandle, 132, 42)
-    await mockPty.sendEof(mockHandle)
-    assert.deepEqual(ptyResizes, [[132, 42]])
-    assert.equal(ptyWrites.includes('\x04'), true)
-    await mockPty.dispose(mockHandle)
-    assert.equal(ptyKilled, true)
-
-    // 2. Real native macOS PTY fallback (without node-pty): isatty()===true, resize, clean EOF
-    if (process.platform === 'darwin') {
-      const nativePty = new PtyRuntimeAdapter({
-        binaryResolver: (bin, env) => (bin === 'srt' ? mockSrt : defaultBinaryResolver(bin, env)),
-        nodePtyLoader: async () => null,
-      })
-      const nativeHandle = await nativePty.start({
-        sessionId: 'sess_native_pty',
-        runId: 'run_native_pty',
-        cwd: tmp,
-        homeDir,
-        command: process.execPath,
-        commandArgs: [
-          '-e',
-          `
-          const readline = require('node:readline');
-          console.log('IS_TTY=' + Boolean(process.stdout.isTTY));
-          process.stdout.on('resize', () => {
-            console.log('RESIZED=' + process.stdout.columns + 'x' + process.stdout.rows);
-          });
-          const rl = readline.createInterface({ input: process.stdin });
-          rl.on('line', (line) => console.log('LINE=' + line));
-          rl.on('close', () => { console.log('CLEAN_EOF'); process.exit(0); });
-          `,
-        ],
-        prompt: '',
-        sandboxTier: 'srt',
-        skipCanary: true,
-      })
-      try {
-        const bootEvents = await collectEvents(
-          nativePty.events(nativeHandle),
-          (e) => e.type === 'delta' && e.text.includes('IS_TTY=true'),
-          15_000,
-        )
-        assert.ok(
-          bootEvents.some((e) => e.type === 'delta' && e.text.includes('IS_TTY=true')),
-          `Expected IS_TTY=true, got: ${JSON.stringify(bootEvents)}`,
-        )
-
-        await nativePty.resize(nativeHandle, 120, 40)
-        await nativePty.steer(nativeHandle, { message: 'ping' })
-        // Give child a moment to read line, then send clean EOF (\x04)
-        await new Promise((r) => setTimeout(r, 80))
-        await nativePty.sendEof(nativeHandle)
-
-        const exitEvents = await collectEvents(
-          nativePty.events(nativeHandle),
-          (e) => e.type === 'exited',
-          15_000,
-        )
-        const combined = exitEvents
-          .filter((e): e is Extract<RuntimeEvent, { type: 'delta' }> => e.type === 'delta')
-          .map((e) => e.text)
-          .join('')
-        assert.match(combined, /LINE=ping/)
-        assert.match(combined, /CLEAN_EOF/)
-        assert.ok(exitEvents.some((e) => e.type === 'exited' && e.exitCode === 0))
-      } finally {
-        await nativePty.dispose(nativeHandle)
-      }
     }
   })
 

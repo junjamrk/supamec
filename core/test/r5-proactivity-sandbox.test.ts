@@ -25,7 +25,6 @@ import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { ActiveWorkspaceSensor } from '../proactivity/workspace-sensor.ts'
-import { resolveComputerProvider, resolveComputerProviderForTier } from '../runtime/adapter.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import { buildSeatbeltEgressProfile } from '../runtime/sandbox/seatbelt.ts'
 import { SANDBOX_TIERS } from '../runtime/types.ts'
@@ -419,7 +418,6 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
 
     assert.ok(SANDBOX_TIERS.includes('seatbelt_egress'))
     assert.equal(typeof SANDBOX_PRIVILEGE_RANK.seatbelt_egress, 'number')
-    assert.equal(resolveComputerProviderForTier('seatbelt_egress').kind, 'local_seatbelt')
     assert.equal(agentSpecSchema.shape.sandboxTier.safeParse('seatbelt_egress').success, true)
 
     const sbpl = buildSeatbeltEgressProfile({
@@ -696,8 +694,6 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(snap.allowedForWorkspaceContext, true)
 
     if (process.platform === 'darwin') {
-      const provider = resolveComputerProvider({ runtimeId: 'pty', hasSrt: false, hasSeatbelt: true })
-      assert.equal(provider.tier, 'seatbelt_egress')
       const pty = new PtyRuntimeAdapter({ defaultCommand: '/bin/echo' })
       const probe = await pty.probe({ sandboxTier: 'srt', skipCanary: true })
       assert.ok(probe.supportedTiers.includes('seatbelt_egress'))

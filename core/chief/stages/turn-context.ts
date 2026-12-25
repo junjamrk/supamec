@@ -279,33 +279,10 @@ export class TurnContextStage {
       }))
 
     const rawTriage = baseCtx.triageModel ?? params.triageModel
-    const isTriageFirstParty = rawTriage
-      ? isFirstPartyDreamModel({
-          model: rawTriage.model,
-          turn: 'turn' in rawTriage ? rawTriage.turn : params.model.turn,
-          firstParty: 'firstParty' in rawTriage && typeof rawTriage.firstParty === 'boolean'
-            ? rawTriage.firstParty : undefined,
-        }, baseCtx.store.context.packRegistry.allFirstPartyModelPrefixes())
-      : false
-    // A tool ceiling limits what the Chief may retrieve. It must never lower
-    // the sensitivity of the owner's original text sent to a planning model.
-    const decisionSensitivity = maxSensitivityLevel(turnSensitivity, input.sensitivity ?? 'normal')
-    const permittedTriage = isTriageFirstParty || decisionSensitivity === 'normal' ? rawTriage : undefined
     const intentClassification: ChiefIntentClassification = baseCtx.summarizingWakeup ? {
       status: 'planned', mode: 'fast_path', confidence: 1, reason: 'Summarize completed child work',
       signals: [], requiresVerification: false, suggestedSubagentCount: 0,
-    } : await this.intentRouter.classifyAsync(
-      {
-        question,
-        caller,
-        hasCodeEditIntent: input.hasCodeEditIntent,
-        hasOutboundIntent: input.hasOutboundIntent,
-        hasMultiSourceResearch: input.hasMultiSourceResearch,
-        toolNames: candidateTools.map(t => t.name),
-      },
-      { triageModel: rawTriage, sensitivity: decisionSensitivity, firstParty: isTriageFirstParty, session: sessionId, signal: input.abortSignal },
-    )
-    const harnessPlan = this.intentRouter.recommendHarnessPlan(intentClassification)
+    } : this.intentRouter.classify({ question, caller, toolNames: candidateTools.map(t => t.name) })
 
     const policyGate = baseCtx.policyGate ?? params.policyGate
     const hookBus = baseCtx.hookBus ?? params.hookBus
@@ -415,7 +392,7 @@ export class TurnContextStage {
 
     const resolvedCtx = buildChiefTurnContext({
       baseCtx: baseCtx.injectedEvolutionRules !== undefined ? baseCtx : { ...baseCtx, injectedEvolutionRules },
-      runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor, intentPlan: harnessPlan,
+      runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor,
       citations, retrievedAttributionTargets, draftKeys, citedTrustTags, citedEntityKeys, citedEventRefs,
       citedDecisionRefs, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, turnTaintTags,
       getTurnSensitivity: () => turnSensitivity, recordTurnTaint,
@@ -433,10 +410,8 @@ export class TurnContextStage {
         question, requestId, bootEpoch, sessionId, runId, shouldResume, startedAt,
         stageTimingMs: Number((performance.now() - tPerf0).toFixed(3)),
         maxTurns, timeoutMs, maxTotalTokens, maxToolChars, effectiveModel, dispatch, caller, isFirstPartyModel,
-        ...(permittedTriage ? { triageModel: permittedTriage } : {}),
-        isTriageFirstParty,
         hasLiveHarnessBackend,
-        durableStore, harness, policyGate, hookBus, toolRegistry, lcm, intentClassification, harnessPlan,
+        durableStore, harness, policyGate, hookBus, toolRegistry, lcm, intentClassification,
         ...(perceptionStats ? { perceptionStats } : {}),
         instructions, modelContext, contextNonce: assembled.nonce, turnTools, turnToolSpecs, resolvedCtx, citations, retrievedAttributionTargets,
         draftKeys, toolCalls, groundingReceipts, citedTrustTags, citedObligations, citedEntityKeys, citedEventRefs,

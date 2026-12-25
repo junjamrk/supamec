@@ -1,46 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 
-export interface SignWebhookPayloadInput {
-  secret: string
-  body: string | Buffer
-  timestampSec?: number
-}
-
-export interface SignedWebhookHeaders {
-  signature: string
-  timestampSec: number
-  bodySha256: string
-  headers: {
-    'X-MEC-Timestamp': string
-    'X-MEC-Signature': string
-    'X-MEC-Body-SHA256': string
-  }
-}
-
 export function sha256Hex(rawBody: string | Buffer): string {
   return createHash('sha256').update(rawBody).digest('hex')
-}
-
-export function signWebhookPayload(input: SignWebhookPayloadInput): SignedWebhookHeaders {
-  if (!input.secret) {
-    throw new Error('Webhook signing secret must be non-empty')
-  }
-  const timestampSec = input.timestampSec ?? Math.floor(Date.now() / 1000)
-  const rawStr = typeof input.body === 'string' ? input.body : input.body.toString('utf8')
-  const signedPayload = `${timestampSec}.${rawStr}`
-  const hmacHex = createHmac('sha256', input.secret).update(signedPayload, 'utf8').digest('hex')
-  const signature = `t=${timestampSec},v1=${hmacHex}`
-  const bodySha256 = sha256Hex(input.body)
-  return {
-    signature,
-    timestampSec,
-    bodySha256,
-    headers: {
-      'X-MEC-Timestamp': String(timestampSec),
-      'X-MEC-Signature': signature,
-      'X-MEC-Body-SHA256': bodySha256,
-    },
-  }
 }
 
 export class WebhookDeduplicator {

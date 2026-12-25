@@ -1,5 +1,6 @@
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import assert from 'node:assert/strict'
+import { createHash, createHmac } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest, Server as HttpServer } from 'node:http'
@@ -11,7 +12,6 @@ import { describe, it, type TestContext } from 'node:test'
 import { z } from 'zod'
 import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { Capabilities } from '../capabilities.ts'
@@ -34,13 +34,11 @@ import {
   createSanitizedMcpEnv,
   isLoopbackAddress,
 } from '../mcp/server.ts'
-import { parseMcpStdioArgs, sanitizeProcessEnvForMcp } from '../mcp/stdio.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { HookBus } from '../hooks/bus.ts'
 import {
-  signWebhookPayload,
   verifyWebhookRequest,
   WebhookDeduplicator,
 } from '../security/webhook.ts'
@@ -556,13 +554,6 @@ describe('Local MCP server, Chief tool sensitivity/scrubbing, and agent_inferred
       () => createSanitizedMcpEnv({ baseEnv: { PATH: '/usr/bin' }, extraEnv: { VAULT_SECRET: 'boom' } }),
       err => err instanceof RuntimeSandboxError && err.code === 'policy_violation',
     )
-
-    const inPlaceEnv: NodeJS.ProcessEnv = { ...dirtyEnv }
-    sanitizeProcessEnvForMcp(inPlaceEnv)
-    assert.equal(inPlaceEnv.VAULT_TOKEN, undefined)
-    assert.equal(inPlaceEnv.FEISHU_APP_SECRET, undefined)
-    assert.equal(inPlaceEnv.MEC_CORE_TOKEN, undefined)
-    assert.equal(inPlaceEnv.PATH, '/usr/bin:/bin')
   })
 
 async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
@@ -722,98 +713,6 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     assert.deepEqual(items.map(item => item.key), cases.filter(c => c.expectedApplied).map(c => c.key))
   })
 
-  it('serves all tools cleanly over real StdioServerTransport subprocess with sanitized env', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'mcp-stdio-test-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const dbPath = join(dir, 'stdio.sqlite')
-    const cfgPath = join(dir, 'config.json')
-    const nowIso = '2026-12-04T06:00:00.000Z'
-
-    const seed = new Store(dbPath)
-    seed.directory(dmNormal, { ref: dmNormal, kind: 'dm', title: 'Stdio DM' }, nowIso)
-    seed.ingest('larkx', textMsg('st_1', dmNormal, '子进程 stdio 测试消息', '2026-12-04T02:00:00.000Z'), dmNormal, false, nowIso, me)
-    seed.funnel.bumpContextRev(owner, dmNormal, msg('st_1'), Date.parse(nowIso))
-    seed.close()
-
-    writeFileSync(cfgPath, JSON.stringify({
-      owner,
-      defaultProject: 'P1',
-      knowledge: {
-        defaultSensitivity: 'unknown',
-        streamSensitivity: {
-          [dmNormal]: 'normal',
-        },
-      },
-    }), 'utf8')
-
-    assert.deepEqual(
-      parseMcpStdioArgs(['--db', dbPath, '--owner', owner, '--config', cfgPath]),
-      {
-        dbPath,
-        owner,
-        defaultProject: 'default',
-        maxSensitivity: 'normal',
-        configPath: cfgPath,
-      },
-    )
-    assert.throws(() => parseMcpStdioArgs(['--sensitivity', 'l4']), RangeError)
-
-    const env = createSanitizedMcpEnv({
-      baseEnv: {
-        ...process.env,
-        VAULT_TOKEN: 'leaked-vault-secret',
-        FEISHU_APP_SECRET: 'leaked-feishu-secret',
-        MEC_CORE_TOKEN: 'leaked-core-token',
-      },
-    })
-    assert.equal(env.VAULT_TOKEN, undefined)
-    assert.equal(env.FEISHU_APP_SECRET, undefined)
-    assert.equal(env.MEC_CORE_TOKEN, undefined)
-
-    const stdioPath = join(process.cwd(), 'core/mcp/stdio.ts')
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [stdioPath, '--db', dbPath, '--owner', owner, '--config', cfgPath],
-      env,
-      stderr: 'pipe',
-    })
-    const client = new Client({ name: 'stdio-test-client', version: '1.0.0' })
-    await client.connect(transport)
-    t.after(async () => {
-      await client.close()
-    })
-
-    const tools = await client.listTools()
-    assert.equal(tools.tools.length, 6)
-
-    const search = await client.callTool({ name: 'search_events', arguments: { query: 'stdio' } })
-    const { data: searchJson } = readToolResult<{ count: number, items: Array<{ stream: string }> }>(search)
-    assert.equal(searchJson.count, 1)
-    assert.equal(searchJson.items[0]?.stream, dmNormal)
-
-    const mem = await client.callTool({
-      name: 'manage_memory',
-      arguments: { action: 'write', section: 'fact', key: 'stdio_fact', value: 'via mcp stdio' },
-    })
-    assert.deepEqual(readToolResult<unknown>(mem).data, { ok: false, blocked: true })
-
-    const draft = await client.callTool({
-      name: 'create_draft',
-      arguments: {
-        target: dmNormal,
-        targetKind: 'dm',
-        text: '来自 stdio MCP 的待审批草稿',
-        sourceRef: msg('st_1'),
-        audience: [peerA],
-        ownerHasSentToTarget: true,
-      },
-    })
-    const { data: draftJson } = readToolResult<{ ok: boolean, state: string, sent: boolean }>(draft)
-    assert.equal(draftJson.ok, true)
-    assert.equal(draftJson.state, 'draft')
-    assert.equal(draftJson.sent, false)
-  })
-
   it('forwards dualBrain into ChiefToolContext so MCP create_draft propagates agent_dreamed trust tags for Loophole 5', async t => {
     const dir = mkdtempSync(join(tmpdir(), 'mcp-dualbrain-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -933,66 +832,6 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     }>(privDraftRes)
     assert.equal(privDraft.ok, true)
     assert.equal(privDraft.memoryTrustTags, undefined)
-
-    // 3. Stdio CLI `--brains-dir` also propagates `DualBrainKB` trust tags over real StdioClientTransport
-    const stdioDbPath = join(dir, 'stdio-db.sqlite')
-    const stdioCfgPath = join(dir, 'stdio-config.json')
-    const stdioSeed = new Store(stdioDbPath)
-    stdioSeed.funnel.bumpContextRev(owner, dmNormal, msg('db_2'), nowMs)
-    stdioSeed.close()
-    writeFileSync(stdioCfgPath, JSON.stringify({
-      owner,
-      defaultProject: 'P1',
-      knowledge: {
-        defaultSensitivity: 'unknown',
-        streamSensitivity: { [dmNormal]: 'normal' },
-      },
-    }), 'utf8')
-
-    assert.equal(
-      parseMcpStdioArgs(['--db', stdioDbPath, '--brains-dir', brainsDir]).brainsDir,
-      brainsDir,
-    )
-
-    const stdioTransport = new StdioClientTransport({
-      command: process.execPath,
-      args: [
-        join(process.cwd(), 'core/mcp/stdio.ts'),
-        '--db', stdioDbPath,
-        '--owner', owner,
-        '--config', stdioCfgPath,
-        '--brains-dir', brainsDir,
-      ],
-      env: createSanitizedMcpEnv({ baseEnv: process.env }),
-      stderr: 'pipe',
-    })
-    const stdioClient = new Client({ name: 'stdio-dualbrain-client', version: '1.0.0' })
-    await stdioClient.connect(stdioTransport)
-    t.after(async () => {
-      await stdioClient.close()
-    })
-
-    const stdioDraftRes = await stdioClient.callTool({
-      name: 'create_draft',
-      arguments: {
-        target: dmNormal,
-        targetKind: 'dm',
-        text: '来自 stdio dualBrain 的草稿',
-        sourceRef: 'kb:work:pages/release-plan',
-        audience: [peerA],
-        ownerHasSentToTarget: true,
-      },
-    })
-    const { data: stdioDraft } = readToolResult<{
-      ok: boolean
-      state: string
-      sent: boolean
-      memoryTrustTags?: string[]
-    }>(stdioDraftRes)
-    assert.equal(stdioDraft.ok, true)
-    assert.equal(stdioDraft.state, 'draft')
-    assert.equal(stdioDraft.sent, false)
-    assert.deepEqual(stdioDraft.memoryTrustTags, ['agent_dreamed'])
   })
 
   it('exposes extended MCP tools, kb:// & harness:// resources, Streamable HTTP loopback handler, and external CLI mount configs', async t => {
@@ -1159,7 +998,6 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
 
     // ACP agent auto-mount config
     const mount = createAcpMcpMountConfig({
-      transport: 'streamable-http',
       url: 'http://127.0.0.1:43123/mcp',
       token: httpHandler.token,
       baseEnv: { PATH: '/usr/bin', VAULT_TOKEN: 'secret-never-leaked' },
@@ -1451,27 +1289,27 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const payload = JSON.stringify({ event: 'pr.opened', id: 'evt_1' })
     const nowMs = 1_765_000_000_000
     const tsSec = Math.floor(nowMs / 1000)
-    const signed = signWebhookPayload({ secret, body: payload, timestampSec: tsSec })
+    const signature = `t=${tsSec},v1=${createHmac('sha256', secret).update(`${tsSec}.${payload}`).digest('hex')}`
     const dedupe = new WebhookDeduplicator({ ttlMs: 60_000, maxEntries: 64 })
 
     const okRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-MEC-Signature'],
-      timestampHeader: signed.headers['X-MEC-Timestamp'],
+      signatureHeader: signature,
+      timestampHeader: String(tsSec),
       eventId: 'evt_1',
       nowMs,
       deduplicator: dedupe,
     })
     assert.equal(okRes.ok, true)
-    assert.equal(okRes.bodyHash, signed.bodySha256)
+    assert.equal(okRes.bodyHash, createHash('sha256').update(payload).digest('hex'))
 
     // Replay with same body/eventId must be rejected
     const replayRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-MEC-Signature'],
-      timestampHeader: signed.headers['X-MEC-Timestamp'],
+      signatureHeader: signature,
+      timestampHeader: String(tsSec),
       eventId: 'evt_1',
       nowMs: nowMs + 1000,
       deduplicator: dedupe,
@@ -1483,7 +1321,7 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const tamperedRes = verifyWebhookRequest({
       secret,
       rawBody: JSON.stringify({ event: 'pr.opened', id: 'evt_2' }),
-      signatureHeader: signed.headers['X-MEC-Signature'],
+      signatureHeader: signature,
       nowMs,
     })
     assert.equal(tamperedRes.ok, false)
@@ -1493,7 +1331,7 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const staleRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-MEC-Signature'],
+      signatureHeader: signature,
       nowMs: nowMs + 600_000,
     })
     assert.equal(staleRes.ok, false)

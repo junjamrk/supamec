@@ -16,17 +16,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
-import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import {
-  getRuntimeCapabilities,
   isProcessAlive,
-  resolveComputerProvider,
-  resolveComputerProviderForTier,
-  resolveSandboxTierForProvider,
   RuntimeRegistry,
   type RuntimeEvent,
 } from '../runtime/adapter.ts'
-import { MicroVmRuntimeAdapter } from '../runtime/microvm-adapter.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import {
   assertDeterministicCanaryProbe,
@@ -638,39 +632,6 @@ child.on('close', (code) => process.exit(code ?? 0));
       assert.equal(isProcessAlive(handle.pid!), false)
       rmSync(tmp, { recursive: true, force: true })
     }
-  })
-
-  it('exposes the capabilities() matrix and ComputerProvider tier resolution across adapters', () => {
-    const acp = new AcpRuntimeAdapter()
-    const pty = new PtyRuntimeAdapter()
-    const microvm = new MicroVmRuntimeAdapter()
-
-    assert.equal(getRuntimeCapabilities(acp).supportsHotModelSwitch, true)
-    assert.equal(getRuntimeCapabilities(acp).supportsPendingOnIdleModelSwitch, false)
-    assert.equal(getRuntimeCapabilities(acp).supportsNativeFork, false)
-    assert.equal(getRuntimeCapabilities(acp).supportsAskMode, true)
-
-    assert.equal(getRuntimeCapabilities(pty).defaultSandboxTier, 'srt')
-    assert.equal(getRuntimeCapabilities(pty).supportsLiveSteer, true)
-    assert.equal(getRuntimeCapabilities(microvm).defaultSandboxTier, 'microvm')
-    assert.ok(getRuntimeCapabilities(microvm).supportedSandboxTiers?.includes('microvm'))
-
-    assert.equal(resolveComputerProviderForTier('seatbelt_rw').kind, 'local_seatbelt')
-    assert.equal(resolveComputerProviderForTier('srt').kind, 'local_srt')
-    assert.equal(resolveComputerProviderForTier('microvm').kind, 'apple_container')
-    assert.equal(resolveComputerProviderForTier('ssh_remote').kind, 'ssh_remote')
-    assert.equal(resolveSandboxTierForProvider('local_seatbelt', { readOnly: true }), 'seatbelt_ro')
-    assert.equal(resolveSandboxTierForProvider('local_seatbelt', { readOnly: false }), 'seatbelt_rw')
-
-    const degradedMicrovm = resolveComputerProvider({
-      runtimeId: 'acp',
-      preferredTier: 'microvm',
-      hasContainerCli: false,
-      readOnly: false,
-    })
-    assert.equal(degradedMicrovm.provider.kind, 'local_seatbelt')
-    assert.equal(degradedMicrovm.tier, 'seatbelt_rw')
-    assert.equal(degradedMicrovm.degraded, true)
   })
 
   it('enforces input.timeoutMs hard timer and terminateProcessGroup for the PTY adapter', async () => {

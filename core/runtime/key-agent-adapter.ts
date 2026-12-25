@@ -281,11 +281,6 @@ export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
     }
   }
 
-  async cancelTurnKeepingWarm(handle: RuntimeSessionHandle, reason?: string): Promise<boolean> {
-    const entry = this.active.get(handle.sessionId)
-    return entry ? entry.adapter.cancelTurnKeepingWarm(handle, reason) : false
-  }
-
   async steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput): Promise<void> {
     const entry = this.requireActive(handle.sessionId)
     try {

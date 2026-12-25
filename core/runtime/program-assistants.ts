@@ -139,10 +139,6 @@ class ProgramRuntime implements RuntimeAdapter {
     }
   }
 
-  async cancelTurnKeepingWarm(handle: RuntimeSessionHandle, reason?: string): Promise<boolean> {
-    return (await this.active.get(handle.sessionId)?.cancelTurnKeepingWarm(handle, reason)) === true
-  }
-
   async switchModel(handle: RuntimeSessionHandle, model: string) {
     return this.session(handle).switchModel(handle, model)
   }

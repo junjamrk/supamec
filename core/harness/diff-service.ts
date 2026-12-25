@@ -321,10 +321,6 @@ export class DiffService {
     return this.store.listDiffNotes(sessionId, opts)
   }
 
-  resolveDiffNote(noteId: string): DiffNote | null {
-    return this.store.resolveDiffNote(noteId)
-  }
-
   async sendDiffNotesToAgent(
     sessionId: string,
     steerFn: SteerSessionFn,

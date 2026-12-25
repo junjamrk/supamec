@@ -74,13 +74,6 @@ export const mcpHttpServerConfigSchema = z.object({
   ).optional(),
 }).strict()
 
-export const mcpServerConfigEntrySchema = z.union([
-  mcpStdioServerConfigSchema,
-  mcpHttpServerConfigSchema,
-])
-
-export type McpServerConfigEntry = z.infer<typeof mcpServerConfigEntrySchema>
-
 export interface NormalizedMcpStdioServerConfig {
   id: string
   transport: 'stdio'

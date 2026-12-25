@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { z } from 'zod'
-import { ChiefAgent, buildChiefInstructions } from '../chief/agent.ts'
+import { ChiefAgent } from '../chief/agent.ts'
 import { createExtendedChiefTools, registerChiefToolsInRegistry } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
 import { HarnessAgentLoop } from '../harness/agent-loop.ts'
@@ -34,7 +34,6 @@ import type { LearningSignal } from '../knowledge/signals.ts'
 import { ModelBudgetError, ModelRouter } from '../model/router.ts'
 import { UsageLedger } from '../model/usage.ts'
 import { randomBytes } from 'node:crypto'
-import { estimateTokens } from '../model/tokens.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ChatModelPort, ChatTurnRequest, ChatTurnResponse, StreamChunk } from '../ports.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent, type RuntimeSessionHandle } from '../runtime/adapter.ts'
@@ -588,13 +587,6 @@ test('R5 Chief-as-Root Session: P0-10 budget tail, ToolRegistry dedup query_kb, 
   await withTempDir(async (dir) => {
     const store = new Store(join(dir, 'chief-unified.sqlite'))
     try {
-      // 1. P0-10: Oversized v3 memory block fills remaining budget via per-line / truncateToTokenBudget at the tail instead of silent discard
-      const hugeV3Block = Array.from({ length: 40 }, (_, i) => `V3-Memory-Line-${i}: important context snippet ${i}`).join('\n')
-      const instr = buildChiefInstructions(['[user/p1] tz: UTC+8', hugeV3Block], 120, ['query_kb', 'query_knowledge_base'])
-      assert.ok(instr.includes('可用工具：query_kb。'), 'Duplicate query_knowledge_base must be deduplicated when query_kb present')
-      assert.ok(instr.includes('V3-Memory-Line-0'), 'Partial v3 block must be retained under tight token budget')
-      assert.ok(estimateTokens(instr.split('已确认的本人长期记忆（只作偏好与背景参考）：')[1] ?? '') <= 150)
-
       // 2. Single ToolRegistry dedup
       const registry = new ToolRegistry()
       registerChiefToolsInRegistry(registry, createExtendedChiefTools())
@@ -937,7 +929,7 @@ test('ModelRouter: Anthropic headers, isolated reading and owner receipts, daily
   })
 })
 
-test('M6: effort forwarding (ModelRouter + HarnessAgentLoop), maxCostUsd budget halt, triageModel in LCM', async () => {
+test('M6: effort forwarding (ModelRouter + HarnessAgentLoop), maxCostUsd budget halt', async () => {
   await withTempDir(async (dir) => {
     const store = new Store(join(dir, 'm6-effort-cost.sqlite'))
     try {
@@ -971,7 +963,7 @@ test('M6: effort forwarding (ModelRouter + HarnessAgentLoop), maxCostUsd budget 
       assert.deepEqual(seenPayloads[1]!.body.reasoning, { effort: 'high' })
       assert.equal(modelRouter.budget().tokens, 280)
 
-      // 2. HarnessEngine passes effort, budget.maxCostUsd, and triageModel into loop & LCM
+      // 2. HarnessEngine passes effort and budget.maxCostUsd into the loop
       const seenEfforts: Array<string | undefined> = []
       let turnIdx = 0
       const mainPort: ChatModelPort = {
@@ -997,25 +989,10 @@ test('M6: effort forwarding (ModelRouter + HarnessAgentLoop), maxCostUsd budget 
           }
         },
       }
-      let triageCalls = 0
-      const triagePort: ChatModelPort = {
-        model: 'triage-mini',
-        async turn(): Promise<ChatTurnResponse> {
-          triageCalls += 1
-          return {
-            text: 'Triage summary',
-            toolCalls: [],
-            usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
-            model: 'triage-mini',
-            latencyMs: 1,
-          }
-        },
-      }
 
       const engine = new HarnessEngine({
         store: store.harness,
         modelPort: mainPort,
-        triageModel: triagePort,
         defaultLoopTools: () => [
           {
             name: 'noop',
@@ -1054,15 +1031,6 @@ test('M6: effort forwarding (ModelRouter + HarnessAgentLoop), maxCostUsd budget 
       assert.equal(finalSess.state, 'blocked')
       assert.equal(finalSess.blockedReason, 'budget_exceeded')
       assert.ok((finalSess.costUsd ?? 0) >= 0.5)
-
-      // LCM manager uses triageModel when compacting transcript spans
-      for (let i = 0; i < 8; i += 1) {
-        store.harness.appendTranscriptMessage(sid, { role: 'user', content: `Extra span message ${i}` }, 1_000 + i)
-      }
-      const compactedNode = await engine.getLcmManager(sid).compactOldestSpan()
-      assert.ok(compactedNode)
-      assert.equal(compactedNode.summaryText, 'Triage summary')
-      assert.equal(triageCalls, 1)
     } finally {
       store.close()
     }

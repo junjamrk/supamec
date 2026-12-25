@@ -12,7 +12,7 @@ import { handleSuperAgentRoute, type SuperAgentApiDeps } from '../api/agent-rout
 import { ChiefAgent } from '../chief/agent.ts'
 import { ContextAssembler, resolveChiefTurnToolsAndIndexes } from '../chief/context-assembler.ts'
 import { scopeChiefContext } from '../chief/dispatch.ts'
-import { classifyChiefIntent, evaluateChiefBeforeToolCall, IntentRouter } from '../chief/intent-router.ts'
+import { classifyChiefIntent, evaluateChiefBeforeToolCall } from '../chief/intent-router.ts'
 import { createClueChiefTools } from '../chief/tools/desk-tools.ts'
 import { createHarnessChiefTools } from '../chief/tools/harness-tools.ts'
 import { toModelToolSpecs } from '../chief/tools.ts'
@@ -445,7 +445,6 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
 
       // 5. G2 + I8 + `#9` seeded Chief default skills visibility
       assert.equal(classifyChiefIntent({ question: '跨多个来源调研架构方案并修改文件' }).mode, 'fast_path')
-      assert.equal('shouldSpawn' in new IntentRouter().recommendHarnessPlan(classifyChiefIntent({ question: 'hi' })), false)
       const skillLoader = new SkillLoader({ stateDir: join(tmp, 'state'), home: join(tmp, 'home') })
       const seededChief = seedChiefSpec(store.harness, OWNER, 'test/chief-http', clock.now().getTime())
       assert.equal((await callApi({ store, clock, caps: {} as never, owner: OWNER, authToken: TOKEN, harness: engine }, 'PATCH', `/api/harness/specs/${seededChief.specId}`, { description: 'Updated Chief bio' })).status, 200)

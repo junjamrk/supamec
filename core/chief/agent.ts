@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { WakeupQueueItem } from '../harness/store.ts'
 import type { ChatModelPort } from '../ports.ts'
 import {
-  buildChiefInstructions,
   buildToolFreeSynthesisMessages,
   ContextAssembler,
   createSanitizedChunkForwarder,
@@ -21,9 +20,7 @@ import type {
   ChiefAskResult,
   ChiefLimits,
   ChiefMeterSnapshot,
-  ChiefReadonlyHelperRunner,
   ChiefStreamChunk,
-  ChiefSwarmSubtask,
   ChiefToolTrace,
   ChiefVerificationBadge,
   PostTurnEvolutionPayload,
@@ -34,25 +31,20 @@ import { TurnContextStage } from './stages/turn-context.ts'
 import { VerifyAndLearnStage } from './stages/verify-and-learn.ts'
 import {
   createChiefTools,
-  isLocalActionGroundedTurn,
   toModelToolSpecs,
   type ChiefToolContext,
   type McpShapeTool,
 } from './tools.ts'
 
 export {
-  buildChiefInstructions,
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
-  isLocalActionGroundedTurn,
   type ChiefAgentOptions,
   type ChiefAnswerValidation,
   type ChiefAskInput,
   type ChiefAskResult,
   type ChiefLimits,
   type ChiefMeterSnapshot,
-  type ChiefReadonlyHelperRunner,
   type ChiefStreamChunk,
-  type ChiefSwarmSubtask,
   type ChiefToolTrace,
   type ChiefVerificationBadge,
   type PostTurnEvolutionPayload,
@@ -247,7 +239,7 @@ export class ChiefAgent {
     this.sessionContextCache.set(turn.sessionId, baseCtx)
 
     try {
-      // Stage 2: AdaptivePlanStage (DAG task_generate -> task_verify lock or seatbelt_ro readonly plan)
+      // Stage 2: AdaptivePlanStage (DAG task_generate -> task_verify lock)
       const plan = this.adaptivePlanStage.execute({
         turn,
         precreateDag: input.precreateDag === true || input.enforceIndependentVerification === true,
@@ -257,7 +249,7 @@ export class ChiefAgent {
         ? { ...input, onChunk: createSanitizedChunkForwarder(input.onChunk) }
         : input
 
-      // Stage 3: LoopExecutionStage (fast_path + 1-wave escalation + 75% slow-tail abort / DAG)
+      // Stage 3: LoopExecutionStage (ACP turn or in-process loop, then the verification gate)
       const exec = await this.loopExecutionStage.execute({
         input: sanitizedInput,
         turn,

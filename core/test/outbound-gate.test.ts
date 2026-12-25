@@ -13,7 +13,7 @@ import { actionIntentSchema, domainActionIntentSchema, opSchema } from '../domai
 import type { DomainActionIntentInput, Op, Ref } from '../domain.ts'
 import type { WriteResult } from '../ports.ts'
 import { DiffService } from '../harness/diff-service.ts'
-import { ensureDynamicHarnessSchema } from '../harness/schema.ts'
+import { ensureDynamicHarnessSchema } from '../storage/migrations/harness.ts'
 import { AgentSpecSyncService, AgentSpecValidationError } from '../harness/spec-sync.ts'
 import { HarnessStore } from '../harness/store.ts'
 import { DraftRepository, intentMigration } from '../intents/drafts.ts'

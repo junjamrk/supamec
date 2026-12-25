@@ -133,10 +133,6 @@ export function findManagedBusinessTerminalStateAssertions(text: string): Manage
   return claims
 }
 
-export function hasManagedBusinessTerminalStateAssertion(text: string): boolean {
-  return findManagedBusinessTerminalStateAssertions(text).length > 0
-}
-
 function startsJsonObject(input: string, start: number): boolean {
   if (input.charAt(start) !== '{') return false
   let index = start + 1
