@@ -1,10 +1,10 @@
 /**
- * Browser transport to the SupaMec Core API. Same wire contract as clients/web-sdk (runtime.ts), in
- * plain JS so the page needs no build step:
+ * Browser transport to the SupaMec Core API. Plain JS, so the page needs
+ * no build step:
  *   - on the Mac, the web server proxies `/core/api/*` and adds the owner token itself;
  *   - on a phone, the page is served by the remote-access listener and calls `/api/*` on the same
  *     origin with the paired device token (`smd_…`) it was given in the QR link's `#token=` fragment.
- * Paths are always Core paths (`/api/...`); see core/api/openapi.json for every route.
+ * Paths are always Core paths (`/api/...`); core/api/router.ts dispatches them.
  */
 
 const DEVICE_TOKEN_KEY = 'supamec.mobile.deviceToken.v1'
@@ -65,7 +65,7 @@ async function* chunks(body) {
   }
 }
 
-/** WHATWG event-stream parsing, as in clients/web-sdk `parseEventStream`. */
+/** WHATWG event-stream parsing. */
 async function* frames(body) {
   const decoder = new TextDecoder()
   let buffer = ''

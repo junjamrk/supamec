@@ -1,5 +1,5 @@
 // The HTTP contract. Every route is a `defineRoute` export; `npm run api:contract`
-// discovers those exports and generates openapi.json plus the Swift and TypeScript clients.
+// discovers those exports and generates the Swift client.
 import type { ServerResponse } from 'node:http'
 import { z } from 'zod'
 

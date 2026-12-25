@@ -16,7 +16,6 @@ export interface Operation {
   readonly body?: JsonSchema
   readonly response?: JsonSchema
   readonly events?: JsonSchema
-  readonly status: number
 }
 
 export interface Parameter {
@@ -89,7 +88,7 @@ export function buildModel(contract: Contract): ApiModel {
       ({ name, required: true, schema: declared.find(param => param.name === name)?.schema ?? { type: 'string' } }))
     return {
       operationId, method: spec.method, path: spec.path, summary: spec.summary, tag: tagOf(spec.path), pathParams,
-      queryParams: parameters(spec.query), status: spec.status ?? 200,
+      queryParams: parameters(spec.query),
       ...(spec.body ? { body: ref(spec.body) } : {}),
       ...(spec.response ? { response: ref(spec.response) } : {}),
       ...(spec.events ? { events: ref(spec.events) } : {}),
@@ -174,46 +173,4 @@ function finalize(defs: Record<string, JsonSchema>, operations: readonly Operati
   }
   const components = Object.fromEntries(Object.keys(kept).sort().map(name => [name, kept[name]!]))
   return { components, operations: resolved }
-}
-
-/** The OpenAPI 3.1 document published as core/api/openapi.json. */
-export function openApiDocument(model: ApiModel): JsonSchema {
-  const paths: Record<string, Record<string, unknown>> = {}
-  const parameter = (location: 'path' | 'query') => (param: Parameter) =>
-    ({ name: param.name, in: location, required: param.required, schema: param.schema })
-  for (const op of model.operations) {
-    const content: Record<string, unknown> = {}
-    if (op.response) content['application/json'] = { schema: op.response }
-    if (op.events) content['text/event-stream'] = { schema: op.events }
-    paths[op.path] ??= {}
-    paths[op.path]![op.method.toLowerCase()] = {
-      operationId: op.operationId,
-      summary: op.summary,
-      tags: [op.tag],
-      ...(op.pathParams.length + op.queryParams.length > 0
-        ? { parameters: [...op.pathParams.map(parameter('path')), ...op.queryParams.map(parameter('query'))] }
-        : {}),
-      ...(op.body ? { requestBody: { required: true, content: { 'application/json': { schema: op.body } } } } : {}),
-      responses: {
-        [String(op.status)]: { description: op.summary, content },
-        default: { description: 'Error', content: { 'application/json': { schema: { $ref: COMPONENT_REF + 'ApiError' } } } },
-      },
-    }
-  }
-  return {
-    openapi: '3.1.0',
-    info: {
-      title: 'SupaMec Core API',
-      version: '1',
-      description: 'Local Core API on 127.0.0.1. Authenticate with `X-MEC-Token` or `Authorization: Bearer`. '
-        + 'Server-sent event schemas are unions of `{ type, data }`: each event is framed as `event: <type>` and `data: <JSON of data>`.',
-    },
-    servers: [{ url: 'http://127.0.0.1:8766' }],
-    security: [{ token: [] }],
-    paths: Object.fromEntries(Object.keys(paths).sort().map(path => [path, paths[path]])),
-    components: {
-      schemas: model.components,
-      securitySchemes: { token: { type: 'apiKey', in: 'header', name: 'X-MEC-Token' } },
-    },
-  }
 }
