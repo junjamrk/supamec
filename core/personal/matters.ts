@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   InboxTimerKind,
@@ -8,7 +8,6 @@ import type {
   MatterReadinessView,
   MatterRecord,
   MatterRelationEdge,
-  MatterRelationKind,
   MatterRescheduleMarker,
   MatterResolutionReason,
   MatterSourceTransitionInput,
@@ -90,9 +89,9 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
   }
 
   private getActiveTimerIds(owner: string, matterId: string): string[] {
+    if (!hasTable(this.db, 'timers')) return []
     const rows = this.db.prepare(`
-      SELECT timer_id, due_at_ms FROM matter_timers WHERE owner = ?1 AND matter_id = ?2 AND status = 'scheduled'
-      ${hasTable(this.db, 'timers') ? "UNION SELECT timer_id, due_at_ms FROM timers WHERE owner = ?1 AND matter_id = ?2 AND status = 'scheduled'" : ''}
+      SELECT timer_id, due_at_ms FROM timers WHERE owner = ?1 AND matter_id = ?2 AND status = 'scheduled'
       ORDER BY due_at_ms ASC`).all(owner, matterId)
     return rows.map(r => String(r.timer_id))
   }
@@ -522,69 +521,11 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     })
   }
 
-  bindTimer(input: Omit<MatterBoundTimer, 'status'>): MatterBoundTimer {
-    const now = input.createdAtMs || this.nowMs()
-    return this.withTx(() => {
-      const matter = this.getMatter(input.owner, input.matterId)
-      if (!matter) throw new Error(`Cannot bind timer to unknown matter: ${input.matterId}`)
-      // Blocker #7 & #10 fix: Reject cross-owner collisions AND same-owner `(matter_id, kind)` mismatches!
-      const foreignTimer = this.db.prepare(
-        'SELECT owner FROM matter_timers WHERE timer_id = ? AND owner <> ? LIMIT 1',
-      ).get(input.timerId, input.owner) as { owner?: string } | undefined
-      if (foreignTimer) {
-        throw new Error(`Cross-owner timer_id collision: ${input.timerId}`)
-      }
-      const existingSameOwner = this.db.prepare(
-        'SELECT matter_id, kind FROM matter_timers WHERE owner = ? AND timer_id = ? LIMIT 1',
-      ).get(input.owner, input.timerId) as { matter_id?: string; kind?: string } | undefined
-      if (existingSameOwner && (String(existingSameOwner.matter_id) !== matter.matterId || String(existingSameOwner.kind) !== input.kind)) {
-        throw new Error(`Timer ${input.timerId} already bound to different matter/kind`)
-      }
-      const status: MatterBoundTimer['status'] = isTerminalMatterStatus(matter.status)
-        ? 'cancelled_with_matter'
-        : 'scheduled'
-      this.db.prepare(`
-        INSERT INTO matter_timers (
-          timer_id, owner, matter_id, kind, due_at_ms, repeat_interval_ms, note,
-          status, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(owner, timer_id) DO UPDATE SET
-          due_at_ms = excluded.due_at_ms,
-          repeat_interval_ms = excluded.repeat_interval_ms,
-          note = excluded.note,
-          status = CASE
-            WHEN matter_timers.status = 'cancelled_with_matter' THEN 'cancelled_with_matter'
-            ELSE excluded.status
-          END,
-          updated_at_ms = excluded.updated_at_ms
-      `).run(
-        input.timerId, input.owner, matter.matterId, input.kind, input.dueAtMs,
-        input.repeatIntervalMs ?? null, input.note ?? null, status, now, now,
-      )
-      const row = this.db.prepare('SELECT * FROM matter_timers WHERE owner = ? AND timer_id = ?')
-        .get(input.owner, input.timerId) as Record<string, unknown>
-      return this.mapTimer(row)
-    })
-  }
-
   listBoundTimers(owner: string, matterId: string): readonly MatterBoundTimer[] {
     const canonical = this.resolveCanonicalMatterId(owner, matterId)
     const rows = this.db.prepare(
       'SELECT * FROM matter_timers WHERE owner = ? AND matter_id = ? ORDER BY due_at_ms ASC, timer_id ASC',
     ).all(owner, canonical) as Array<Record<string, unknown>>
-    return rows.map(r => this.mapTimer(r))
-  }
-
-  listDueTimers(owner: string, nowMs: number = this.nowMs()): readonly MatterBoundTimer[] {
-    const rows = this.db.prepare(`
-      SELECT t.* FROM matter_timers t
-      JOIN matters m ON m.matter_id = t.matter_id AND m.owner = t.owner
-      WHERE t.owner = ?
-        AND t.status = 'scheduled'
-        AND t.due_at_ms <= ?
-        AND m.status NOT IN ('resolved', 'cancelled', 'ignored')
-      ORDER BY t.due_at_ms ASC, t.timer_id ASC
-    `).all(owner, nowMs) as Array<Record<string, unknown>>
     return rows.map(r => this.mapTimer(r))
   }
 
@@ -683,9 +624,5 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     },
   ): readonly MatterCandidateMatch[] {
     return nominateCrossAppMatterCandidates(this, owner, input)
-  }
-
-  static timerIdFor(matterId: string, kind: InboxTimerKind, suffix = 'default'): string {
-    return `mt_${createHash('sha256').update(`${matterId}|${kind}|${suffix}`).digest('hex').slice(0, 20)}`
   }
 }

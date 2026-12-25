@@ -181,9 +181,6 @@ export class UnifiedLoopLedger extends LoopRecords {
         `).all(owner, ...directLoopIds, ...directLoopIds, ...srcRefSet) as Array<{ matter_id: string }>
         for (const vm of victimMatters) {
           const mId = String(vm.matter_id)
-          if (this.hasTable('matter_timers')) {
-            this.db.prepare('DELETE FROM matter_timers WHERE owner = ? AND matter_id = ?').run(owner, mId)
-          }
           if (this.hasTable('matter_fts')) {
             this.db.prepare('DELETE FROM matter_fts WHERE owner = ? AND matter_id = ?').run(owner, mId)
           }

@@ -24,11 +24,10 @@ export function cancelAttachedToMatter(
 } {
   const matchIds = uniqueStrings([matterId, ...aliases])
   const ph = matchIds.map(() => '?').join(',')
-  // Timers are kept by the scheduler (`timers`) and by reading follow-ups (`matter_timers`).
+  // Timers, reading follow-ups included, are kept by the scheduler (`timers`).
   const cancelledTimerIds: string[] = []
-  for (const table of ['matter_timers', 'timers']) {
-    if (!hasTable(ledger.db, table)) continue
-    cancelledTimerIds.push(...ledger.db.prepare(`UPDATE ${table} SET status = 'cancelled_with_matter', updated_at_ms = ?
+  if (hasTable(ledger.db, 'timers')) {
+    cancelledTimerIds.push(...ledger.db.prepare(`UPDATE timers SET status = 'cancelled_with_matter', updated_at_ms = ?
       WHERE owner = ? AND matter_id IN (${ph}) AND status = 'scheduled' RETURNING timer_id`)
       .all(now, owner, ...matchIds).map(row => String(row.timer_id)))
   }
