@@ -116,7 +116,6 @@ export interface EngineOptions {
   sourceCatalog?: import('../connectors/source-service.ts').SourceCatalog & {
     writeCapable?: boolean
   }
-  authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   appMarket?: import('../extensions/app-market.ts').AppMarket
   localWorkflow?: import('../extensions/host-workflow.ts').PrepareLocalWorkflow
   context?: CoreContext

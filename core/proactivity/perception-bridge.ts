@@ -91,7 +91,7 @@ export class PerceptionBridge {
     this.deferredAgency = deps.deferredAgency
     this.clockMs = deps.clockMs ?? (() => Date.now())
     this.onSseEvent = deps.onSseEvent
-    this.engine = new PerceptionEngine({ people: deps.people, authorizeSharedMatter: deps.authorizeSharedMatter, vocabulary: deps.vocabulary,
+    this.engine = new PerceptionEngine({ people: deps.people, vocabulary: deps.vocabulary,
       claimsStore: deps.claimsStore, loopLedger: this.openLoops, db: this.db,
       defaultOwner: this.owner })
   }

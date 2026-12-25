@@ -1,5 +1,4 @@
 import { emptyPeopleDirectory, type PeopleDirectory, type PeopleIdentity, type PerceptionVocabulary } from '../pack-ports.ts'
-import type { AuthorizeSharedMatter } from './shared-matter.ts'
 import { PerceptionPipeline, type IngestOptions, type IngestResult } from './pipeline.ts'
 export type { IngestResult } from './pipeline.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
@@ -27,7 +26,6 @@ import { ClueView } from './clues/view.ts'
 
 export interface PerceptionEngineOptions {
   people?: PeopleDirectory
-  authorizeSharedMatter?: AuthorizeSharedMatter
   vocabulary?: PerceptionVocabulary
   loopLedger?: UnifiedLoopLedger
   claimsStore?: ClaimsStore

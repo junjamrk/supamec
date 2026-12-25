@@ -386,7 +386,6 @@ export interface BootCoreOptions {
   temporaryKeychain?: import('../model/provider-keychain.ts').TemporaryKeychain
   computerFactory?: EngineOptions['computerFactory']
   sourceAdapters?: readonly import('../connectors/source-adapter.ts').SourceAdapter[]
-  authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   profile?: CoreProfile
   config?: Partial<z.input<ReturnType<typeof createMainConfigSchema>>>
   configPath?: string

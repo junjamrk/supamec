@@ -156,7 +156,6 @@ export function wireProactivitySubsystems(params: {
 
   const perceptionBridge = new PerceptionBridge({
     people: memoryRouter.people,
-    authorizeSharedMatter: options.authorizeSharedMatter,
     vocabulary: store.context.packRegistry.perceptionVocabulary(),
     clock: options.clock,
     onError: config?.onError,

@@ -27,7 +27,6 @@ export interface PerceptionStatsSnapshot {
 
 export interface PerceptionBridgeDeps {
   people?: import('../pack-ports.ts').PeopleDirectory
-  authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   vocabulary?: import('../pack-ports.ts').PerceptionVocabulary
   clock?: import('../clock.ts').Clock
   microBatchDelayMs?: number

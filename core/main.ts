@@ -452,7 +452,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     apiPort: cfg.apiPort,
     remote: cfg.remote,
     packs: syncPacks,
-    authorizeSharedMatter: options.authorizeSharedMatter,
     localWorkflow: !cfg.observeOnly && !cfg.observeByDefault && cfg.capabilities.write ? prepareLocalWorkflow : undefined,
     appMarket: new AppMarket({
       owner: resolvedPersonalWorker?.owner ?? assembled?.personalAccess?.owner ?? cfg.owner,
