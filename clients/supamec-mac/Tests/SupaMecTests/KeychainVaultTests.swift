@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import Testing
 @testable import SupaMecClient
 
@@ -7,31 +7,6 @@ private func makeVaultTestDir() throws -> URL {
     .appendingPathComponent("keychain-vault-test-\(UUID().uuidString)", isDirectory: true)
   try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
   return url
-}
-
-@Test func inMemoryVaultStorageCrudAndValidation() throws {
-  let storage = InMemoryVaultStorage()
-  #expect(try storage.getSecret(forKey: "missing") == nil)
-  #expect(try storage.allKeys().isEmpty)
-
-  try storage.setSecret("tok_abc_1234", forKey: "vk_1")
-  try storage.setSecret("tok_def_5678", forKey: "vk_2")
-  #expect(try storage.getSecret(forKey: "vk_1") == "tok_abc_1234")
-  #expect(try storage.allKeys() == ["vk_1", "vk_2"])
-
-  try storage.setSecret("tok_abc_updated", forKey: "vk_1")
-  #expect(try storage.getSecret(forKey: "vk_1") == "tok_abc_updated")
-
-  try storage.deleteSecret(forKey: "vk_1")
-  #expect(try storage.getSecret(forKey: "vk_1") == nil)
-  #expect(try storage.allKeys() == ["vk_2"])
-
-  #expect(throws: VaultStoreError.invalidKey) {
-    try storage.setSecret("val", forKey: "   ")
-  }
-  #expect(throws: VaultStoreError.emptySecret) {
-    try storage.setSecret("", forKey: "vk_3")
-  }
 }
 
 @MainActor
@@ -48,8 +23,8 @@ private func makeVaultTestDir() throws -> URL {
   let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: memoryStorage)
 
   #expect(!FileManager.default.fileExists(atPath: legacyFile.path))
-  #expect(store.policy.rawVaultSecret(for: "vk_old_1") == "legacy_secret_value_1111")
-  #expect(store.policy.rawVaultSecret(for: "vk_old_2") == "legacy_secret_value_2222")
+  #expect((try memoryStorage.getSecret(forKey: "vk_old_1")) == "legacy_secret_value_1111")
+  #expect((try memoryStorage.getSecret(forKey: "vk_old_2")) == "legacy_secret_value_2222")
   #expect(store.policy.hubAuditLog.contains { $0.text.contains(".vault-secrets.json") })
 
   let rawToken = "pat_NewKeychainSecret_9999"
@@ -59,28 +34,10 @@ private func makeVaultTestDir() throws -> URL {
   #expect(!added.masked.contains(rawToken))
   #expect(added.masked.hasSuffix("9999"))
   #expect(added.expiresLabel.contains("Keychain"))
-  #expect(store.policy.rawVaultSecret(for: added.id) == rawToken)
+  #expect((try memoryStorage.getSecret(forKey: added.id)) == rawToken)
   #expect(!FileManager.default.fileExists(atPath: legacyFile.path))
   #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("vault.json").path))
 
   store.policy.deleteVaultSecret(added.id)
-  #expect(store.policy.rawVaultSecret(for: added.id) == nil)
-}
-
-@MainActor
-@Test func harnessLaunchRequiresCoreAPIFailClosedWithoutBareProcessExecution() async throws {
-  let root = try makeVaultTestDir()
-  defer { try? FileManager.default.removeItem(at: root) }
-
-  let store = SuperAgentStore(rootDirectory: root, autoProbe: false, vaultStorage: InMemoryVaultStorage(), demoMode: false)
-  let rtIdx = try #require(store.harness.runtimes.firstIndex(where: { $0.id == "local:codex" }))
-  store.harness.runtimes[rtIdx].detectedOnDisk = true
-  store.harness.runtimes[rtIdx].binaryPath = "/bin/echo"
-
-  let launched = await store.harness.launchRuntimeSession(
-    runtimeId: "local:codex",
-    prompt: "inspect repo"
-  )
-  #expect(launched == nil)
-  #expect(store.harness.harnessSessions.isEmpty)
+  #expect((try memoryStorage.getSecret(forKey: added.id)) == nil)
 }

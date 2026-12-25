@@ -22,20 +22,6 @@ public enum DeskSortMode: String, CaseIterable, Identifiable {
 public enum DeskCanvasAxis: String, CaseIterable, Identifiable {
   case project, person, stage
   public var id: String { rawValue }
-  var label: String {
-    switch self {
-    case .project: return sessionText("desk_detail_by_project")
-    case .person: return sessionText("macDeskByPerson")
-    case .stage: return sessionText("desk_detail_by_status")
-    }
-  }
-  var zoneTitle: String {
-    switch self {
-    case .project: return sessionText("desk_detail_project")
-    case .person: return sessionText("desk_detail_person")
-    case .stage: return sessionText("desk_detail_stage")
-    }
-  }
 }
 
 public struct DeskWalReceipt: Identifiable, Equatable {
@@ -303,21 +289,14 @@ public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
   var knownRedLines: Bool { draft.redLines.allSatisfy { NativeRoomRedLine(rawValue: $0) != nil } }
   public var id: String { draft.id }
   public var episodeId: String { source.episodeId }
-  public var idempotencyKey: String { draft.id }
   public var draftRevision: Int { draft.version }
-  public var knowledgeRevisions: [String] { source.knowledgeRevisions ?? [] }
   public var targetLabel: String { source.targetLabel }
   public var text: String { draft.text }
-  public var autonomy: String? { draft.level.rawValue }
   public var redLines: [DeskRedLineHit] {
     draft.redLines.map { code in
       DeskRedLineHit(code: code, reason: NativeRoomRedLine(rawValue: code)?.label ?? sessionText("mac_room_unknownRisk"))
     }
   }
-}
-
-struct DeskHealthResponse: Decodable {
-  let ok: Bool
 }
 
 struct DeskDraftResponse: Decodable {
@@ -350,17 +329,6 @@ struct DeskDraftResponse: Decodable {
   var resolvedDriftWarning: OutboundDriftWarning? {
     driftWarning ?? drift_warning
   }
-}
-
-struct DeskCancelIntentResponse: Decodable {
-  struct Intent: Decodable {
-    let idempotencyKey: String?
-    let state: String?
-  }
-  let intent: Intent?
-  let state: String?
-  let cancelled: Bool?
-  let ok: Bool?
 }
 
 struct DeskOverlay {

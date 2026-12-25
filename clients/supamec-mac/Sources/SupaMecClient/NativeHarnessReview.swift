@@ -211,7 +211,6 @@ struct NativeHarnessScope {
       try check()
       guard result.id == reviewed.id, result.phase == .reverted, result.startedAt == reviewed.startedAt,
             result.files == reviewed.files else { throw CoreError.badResponse }
-      context.store.harness.sessionDiffs[sessionID] = nil
       return "checkpoint_reverted"
     }
   }

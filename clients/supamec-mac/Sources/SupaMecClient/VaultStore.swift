@@ -243,24 +243,4 @@ public enum VaultMigration {
     }
     try fm.removeItem(at: url)
   }
-
-  @discardableResult
-  public static func migratePlaintextSecretsIfPresent(
-    at legacyFileURL: URL,
-    into storage: any SecretVaultStorage
-  ) throws -> [String] {
-    let fm = FileManager.default
-    guard fm.fileExists(atPath: legacyFileURL.path) else { return [] }
-    let data = try Data(contentsOf: legacyFileURL)
-    let decoded = try JSONDecoder().decode([String: String].self, from: data)
-    var migrated: [String] = []
-    for key in decoded.keys.sorted() {
-      if let value = decoded[key], !value.isEmpty {
-        try storage.setSecret(value, forKey: key)
-        migrated.append(key)
-      }
-    }
-    try secureWipeAndUnlink(fileAt: legacyFileURL)
-    return migrated
-  }
 }

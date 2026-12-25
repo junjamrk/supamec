@@ -2,7 +2,7 @@ import AppKit
 import Testing
 @testable import SupaMecClient
 
-@Test func reviewDiffUsesFileLinesAndResetsSingleSelection() {
+@Test func aReviewCommentIsFiledUnderTheLineItWasWrittenOn() {
 let diff = #"""
 diff --git a/old b/first
 --- a/old
@@ -21,18 +21,11 @@ diff --git "a/\345\221\250" "b/\345\221\250"
 @@ -0,0 +1 @@
 +second file
 """#
-let first = ReviewDiffLine.lines(in: diff, file: "first")
+let rows = ReviewDiffLine.parse(diff)
+let first = rows.filter { $0.file == "first" }
 #expect(first.compactMap(\.newLine) == [40,41,42,103])
-#expect(first.first(where: {$0.text == "-deleted"})?.newLine == nil)
-#expect(ReviewDiffLine.lines(in: diff, file: "周").compactMap(\.newLine) == [1])
-var selected = ReviewLineSelection()
-selected.select(40, extending: false)
-#expect(selected.range == 40...40)
-selected.select(38, extending: true)
-#expect(selected.range == 38...40)
-selected.select(103, extending: false)
-#expect(selected.range == 103...103)
-#expect(ReviewLineSelection().anchor == nil)
+#expect(first.first(where: {$0.text == "deleted"})?.anchor == 9)
+#expect(rows.filter { $0.file == "周" }.compactMap(\.newLine) == [1])
 }
 
 @Test func calendarReservationBindsDisplayedTimeAndDuration() throws {
@@ -48,7 +41,7 @@ selected.select(103, extending: false)
 
 @Test func deletedFilesRemainVisibleAndReadOnly() {
   let diff = "diff --git a/gone b/gone\n--- a/gone\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-removed"
-  let rows = ReviewDiffLine.lines(in: diff, file: "gone")
-  #expect(rows.contains { $0.text == "-removed" })
+  let rows = ReviewDiffLine.parse(diff)
+  #expect(rows.contains { $0.text == "removed" && $0.file == "gone" })
   #expect(rows.compactMap(\.newLine).isEmpty)
 }

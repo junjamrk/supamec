@@ -18,10 +18,6 @@ public final class HarnessCockpitStore: ObservableObject {
   @Published public var harnessRuns: [HarnessRun] = []
   @Published public var harnessSessions: [HarnessSession] = []
 
-  @Published public var sessionDiffs: [String: HarnessDiffResponse] = [:]
-  @Published public var sessionDiffNotes: [String: [HarnessDiffNote]] = [:]
-  @Published public var sessionTranscripts: [String: String] = [:]
-  @Published public var sessionTranscriptItems: [String: [HarnessTranscriptItem]] = [:]
   @Published public var pendingApprovals: [HarnessApprovalEvent] = []
   @Published public var lastHarnessEventId: String?
 
@@ -32,8 +28,6 @@ public final class HarnessCockpitStore: ObservableObject {
 
   var harnessEventStreamTask: Task<Void, Never>?
   var harnessEventStreamRunId: String?
-  var specSyncTailTasks: [String: (seq: Int, task: Task<Bool, Never>)] = [:]
-  var nextSpecSyncSeq: Int = 0
 
   public init(transport: CoreConnection, demoMode: Bool = false) {
     self.transport = transport
@@ -91,29 +85,6 @@ public final class HarnessCockpitStore: ObservableObject {
         capabilities: []
       ),
     ]
-  }
-
-  // MARK: - Helpers for Dock / Episode Session Queries
-
-  public func sessions(for runtimeId: String) -> [HarnessSession] {
-    harnessSessions.filter { $0.runtimeId == runtimeId }
-  }
-
-  public func sessions(forEpisodeId episodeId: String) -> [HarnessSession] {
-    let runIds = Set(
-      harnessRuns
-        .filter { ($0.originRef == episodeId || $0.runId == episodeId) }
-        .map(\.runId)
-    )
-    return harnessSessions.filter { sess in
-      runIds.contains(sess.runId)
-        || sess.sessionId.contains(episodeId)
-        || (sess.summary?.contains(episodeId) == true)
-    }
-  }
-
-  public func activeCount(for runtimeId: String) -> Int {
-    harnessSessions.filter { $0.runtimeId == runtimeId && $0.state.isActive }.count
   }
 
   // MARK: - Runtime Probe (Pure Read-Only + Core /api/runtimes/probe)
@@ -219,14 +190,6 @@ public final class HarnessCockpitStore: ObservableObject {
     }
   }
 
-  public func toggleRuntimeAuth(_ id: String, auth: RuntimeAuthState) {
-    guard let idx = runtimes.firstIndex(where: { $0.id == id }) else { return }
-    runtimes[idx].auth = auth
-    runtimes[idx].authHint = auth == .ok ? nil : auth == .loginRequired ? "需要通过终端完成 SSO 登录" : "探针离线"
-    onAudit?("运行时 \(id) 状态切换为 \(auth.rawValue)")
-    onToast?("\(runtimes[idx].name) 状态已更新")
-  }
-
   public func toggleRuntimeHidden(_ id: String) {
     guard let idx = runtimes.firstIndex(where: { $0.id == id }) else { return }
     runtimes[idx].hidden.toggle()
@@ -270,144 +233,6 @@ public final class HarnessCockpitStore: ObservableObject {
   }
 
   // MARK: - Harness Runs & Sessions (Core API)
-
-  @discardableResult
-  public func launchRuntimeSession(
-    runtimeId: String,
-    specId: String? = nil,
-    prompt: String,
-    title: String? = nil,
-    episodeId: String? = nil,
-    cwd: String? = nil,
-    workspaceMode: String? = nil,
-    model: String? = nil
-  ) async -> HarnessSession? {
-    let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanPrompt.isEmpty else {
-      onToast?("请输入任务指令后再启动会话")
-      return nil
-    }
-    guard transport.isCoreAPIConfigured else {
-      onToast?("未连接 Core 服务，无法启动执行会话")
-      return nil
-    }
-    let runTitle = (title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-      ? title!
-      : String(cleanPrompt.prefix(48))
-    guard let run = await createHarnessRun(
-      title: runTitle,
-      goal: cleanPrompt,
-      originStream: episodeId != nil ? "episode" : "dock",
-      originRef: episodeId
-    ) else {
-      return nil
-    }
-    let resolvedSpec = specId ?? specs.first?.id ?? "coder"
-    let ok = await addAgentToBoard(
-      runId: run.runId,
-      specId: resolvedSpec,
-      runtimeId: runtimeId,
-      model: model,
-      prompt: cleanPrompt,
-      standby: false,
-      cwd: cwd,
-      workspaceMode: workspaceMode
-    )
-    guard ok else { return nil }
-    subscribeHarnessEvents(runId: run.runId)
-    return harnessSessions.first(where: { $0.runId == run.runId })
-  }
-
-  @discardableResult
-  public func createHarnessRun(
-    title: String,
-    goal: String? = nil,
-    originStream: String? = nil,
-    originRef: String? = nil
-  ) async -> HarnessRun? {
-    let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanTitle.isEmpty, transport.isCoreAPIConfigured else { return nil }
-    var payload: [String: Any] = ["title": cleanTitle]
-    if let goal = goal?.trimmingCharacters(in: .whitespacesAndNewlines), !goal.isEmpty {
-      payload["goal"] = goal
-    }
-    if let originStream, !originStream.isEmpty { payload["originStream"] = originStream }
-    if let originRef, !originRef.isEmpty { payload["originRef"] = originRef }
-    do {
-      let data = try await transport.performCoreRequest(method: "POST", segments: ["api", "harness", "runs"], jsonBody: payload)
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let runObj = obj["run"],
-         let runData = try? JSONSerialization.data(withJSONObject: runObj),
-         let run = try? JSONDecoder().decode(HarnessRun.self, from: runData) {
-        if let idx = harnessRuns.firstIndex(where: { $0.runId == run.runId }) {
-          harnessRuns[idx] = run
-        } else {
-          harnessRuns.insert(run, at: 0)
-        }
-        onAudit?("已创建 Harness 运行「\(run.title)」(\(run.runId))")
-        onToast?("已创建运行：\(run.title)")
-        return run
-      }
-    } catch {
-      onAudit?("创建 Harness 运行失败：\(error.localizedDescription)")
-      onToast?("创建运行失败：\(error.localizedDescription)")
-    }
-    return nil
-  }
-
-  @discardableResult
-  public func killHarnessSession(sessionId: String, reason: String = "owner_ui_kill") async -> Bool {
-    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanSess.isEmpty, transport.isCoreAPIConfigured else { return false }
-    do {
-      let data = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "sessions", cleanSess, "kill"],
-        jsonBody: ["reason": reason]
-      )
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let sessObj = obj["session"], !(sessObj is NSNull),
-         let sData = try? JSONSerialization.data(withJSONObject: sessObj),
-         let sess = try? JSONDecoder().decode(HarnessSession.self, from: sData) {
-        upsertHarnessSession(sess)
-      } else if let idx = harnessSessions.firstIndex(where: { $0.sessionId == cleanSess }) {
-        harnessSessions[idx].state = .stopped
-      }
-      onAudit?("已终止会话 \(cleanSess)")
-      onToast?("已终止会话")
-      return true
-    } catch {
-      onAudit?("终止会话 \(cleanSess) 失败：\(error.localizedDescription)")
-      onToast?("终止会话失败：\(error.localizedDescription)")
-      return false
-    }
-  }
-
-  @discardableResult
-  public func resumeHarnessSession(sessionId: String) async -> Bool {
-    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanSess.isEmpty, transport.isCoreAPIConfigured else { return false }
-    do {
-      let data = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "sessions", cleanSess, "resume"],
-        jsonBody: [:]
-      )
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let sessObj = obj["session"], !(sessObj is NSNull),
-         let sData = try? JSONSerialization.data(withJSONObject: sessObj),
-         let sess = try? JSONDecoder().decode(HarnessSession.self, from: sData) {
-        upsertHarnessSession(sess)
-      }
-      onAudit?("已恢复会话 \(cleanSess)")
-      onToast?("已恢复会话")
-      return true
-    } catch {
-      onAudit?("恢复会话 \(cleanSess) 失败：\(error.localizedDescription)")
-      onToast?("恢复会话失败：\(error.localizedDescription)")
-      return false
-    }
-  }
 
   public func refreshHarnessState() async {
     guard transport.isCoreAPIConfigured else { return }
@@ -454,165 +279,6 @@ public final class HarnessCockpitStore: ObservableObject {
     if let arr = obj["sessions"], let arrData = try? JSONSerialization.data(withJSONObject: arr),
        let decoded = try? decoder.decode([HarnessSession].self, from: arrData) {
       harnessSessions = decoded
-    }
-  }
-
-  @discardableResult
-  public func addAgentToBoard(
-    runId: String,
-    specId: String,
-    runtimeId: String,
-    model: String? = nil,
-    prompt: String? = nil,
-    standby: Bool = false,
-    cwd: String? = nil,
-    workspaceMode: String? = nil
-  ) async -> Bool {
-    let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanSpec = specId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanRuntime = runtimeId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    guard !cleanRun.isEmpty, !cleanSpec.isEmpty, !cleanRuntime.isEmpty, transport.isCoreAPIConfigured else {
-      return false
-    }
-    guard !cleanPrompt.isEmpty || standby else {
-      onToast?("请填写初始任务 Prompt，或显式勾选「待命模式」后再加入 Agent")
-      return false
-    }
-    if let pending = specSyncTailTasks[cleanSpec]?.task {
-      _ = await pending.value
-    }
-    var payload: [String: Any] = [
-      "specId": cleanSpec,
-      "runtimeId": cleanRuntime,
-      "source": "owner_ui",
-      "auto_start": !cleanPrompt.isEmpty && !standby,
-    ]
-    if !cleanPrompt.isEmpty { payload["prompt"] = cleanPrompt }
-    if let cwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty { payload["cwd"] = cwd }
-    if let workspaceMode = workspaceMode?.trimmingCharacters(in: .whitespacesAndNewlines), !workspaceMode.isEmpty {
-      payload["workspace_mode"] = workspaceMode
-    }
-    if let cleanModel = model?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanModel.isEmpty {
-      payload["model"] = cleanModel
-    }
-    do {
-      let data = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "runs", cleanRun, "agents"],
-        jsonBody: payload
-      )
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        if let arr = obj["sessions"], let sData = try? JSONSerialization.data(withJSONObject: arr),
-           let decoded = try? JSONDecoder().decode([HarnessSession].self, from: sData) {
-          harnessSessions = decoded
-        } else if let sessObj = obj["session"], !(sessObj is NSNull),
-                  let sData = try? JSONSerialization.data(withJSONObject: sessObj),
-                  let decoded = try? JSONDecoder().decode(HarnessSession.self, from: sData) {
-          upsertHarnessSession(decoded)
-        }
-      }
-      onAudit?("已将 Agent \(cleanSpec) (\(cleanRuntime)) 加入运行 \(cleanRun)")
-      onToast?("已加入 Agent 并启动会话")
-      return true
-    } catch {
-      onAudit?("加入 Agent 失败：\(error.localizedDescription)")
-      onToast?("加入 Agent 失败：\(error.localizedDescription)")
-      return false
-    }
-  }
-
-  @discardableResult
-  public func steerSession(sessionId: String, message: String, action: String) async -> Bool {
-    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanMsg = message.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanSess.isEmpty, !cleanAction.isEmpty, transport.isCoreAPIConfigured else { return false }
-    do {
-      let data = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "sessions", cleanSess, "steer"],
-        jsonBody: ["message": cleanMsg, "action": cleanAction]
-      )
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let sessObj = obj["session"], !(sessObj is NSNull),
-         let sData = try? JSONSerialization.data(withJSONObject: sessObj),
-         let sess = try? JSONDecoder().decode(HarnessSession.self, from: sData),
-         !sess.sessionId.isEmpty {
-        upsertHarnessSession(sess)
-      }
-      onAudit?("已向会话 \(cleanSess) 发送干预指令（action=\(cleanAction)）")
-      onToast?("已下发会话干预指令")
-      return true
-    } catch {
-      onAudit?("干预会话 \(cleanSess) 失败：\(error.localizedDescription)")
-      onToast?("干预会话失败：\(error.localizedDescription)")
-      return false
-    }
-  }
-
-  @discardableResult
-  public func switchSessionModel(sessionId: String, model: String) async -> Bool {
-    let cleanSess = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanSess.isEmpty, !cleanModel.isEmpty, transport.isCoreAPIConfigured else { return false }
-    do {
-      let data = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "sessions", cleanSess, "model"],
-        jsonBody: ["model": cleanModel]
-      )
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let sessObj = obj["session"], !(sessObj is NSNull),
-         let sData = try? JSONSerialization.data(withJSONObject: sessObj),
-         let sess = try? JSONDecoder().decode(HarnessSession.self, from: sData),
-         !sess.sessionId.isEmpty {
-        upsertHarnessSession(sess)
-      } else if let idx = harnessSessions.firstIndex(where: { $0.sessionId == cleanSess }) {
-        harnessSessions[idx].model = cleanModel
-      }
-      onAudit?("会话 \(cleanSess) 模型已热切换为 \(cleanModel)")
-      onToast?("模型已热切换为 \(cleanModel)")
-      return true
-    } catch {
-      onAudit?("切换模型 \(cleanModel) 失败：\(error.localizedDescription)")
-      onToast?("切换模型失败：\(error.localizedDescription)")
-      return false
-    }
-  }
-
-  @discardableResult
-  public func stopHarnessRun(runId: String) async -> Bool {
-    let cleanRun = runId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanRun.isEmpty, transport.isCoreAPIConfigured else { return false }
-    do {
-      let data = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "harness", "runs", cleanRun, "stop"],
-        jsonBody: ["reason": "owner_ui_stop"]
-      )
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let runObj = obj["run"], !(runObj is NSNull),
-         let rData = try? JSONSerialization.data(withJSONObject: runObj),
-         let updatedRun = try? JSONDecoder().decode(HarnessRun.self, from: rData),
-         !updatedRun.runId.isEmpty {
-        if let idx = harnessRuns.firstIndex(where: { $0.runId == updatedRun.runId }) {
-          harnessRuns[idx] = updatedRun
-        }
-      } else if let idx = harnessRuns.firstIndex(where: { $0.runId == cleanRun }) {
-        harnessRuns[idx].state = .stopped
-        harnessRuns[idx].outboxFrozen = true
-      }
-      for idx in harnessSessions.indices where harnessSessions[idx].runId == cleanRun {
-        harnessSessions[idx].state = .stopped
-      }
-      onAudit?("已一键停止 Harness 运行 \(cleanRun) 并冻结 Outbox")
-      onToast?("已停止当前运行并冻结外发队列")
-      return true
-    } catch {
-      onAudit?("停止运行 \(cleanRun) 失败：\(error.localizedDescription)")
-      onToast?("停止运行失败：\(error.localizedDescription)")
-      return false
     }
   }
 

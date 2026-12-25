@@ -184,9 +184,6 @@ final class NativeClueCanvasModel: ObservableObject {
     }
   }
 
-  /// Waits until every move made so far has reached Core.
-  func pinsSaved() async { await savingPins?.value }
-
   func personName(for card: TaskCanvas.Card) -> String {
     if let name = card.person?.name, !name.isEmpty { return name }
     return sessionText("none")
@@ -374,11 +371,6 @@ final class NativeClueCanvasModel: ObservableObject {
     )
     cachedLayout = (key, snap)
     return snap
-  }
-
-  func computeLayout(for board: TaskCanvas) -> (origins: [String: CGPoint], frames: [FrameLayout], worldSize: CGSize) {
-    let snap = layout(for: board)
-    return (snap.origins, snap.frames, snap.worldSize)
   }
 
   func mutate(_ actionPayload: [String: JSONValue], toast: String? = nil, using client: CoreClient) async {

@@ -66,11 +66,6 @@ public struct SuperOwnerAvatarView: View {
   @ObservedObject var memory: DualBrainMemoryStore
   let size: CGFloat
 
-  public init(memory: DualBrainMemoryStore, size: CGFloat) {
-    self.memory = memory
-    self.size = size
-  }
-
   public init(store: SuperAgentStore, size: CGFloat) {
     self.memory = store.memory
     self.size = size
@@ -330,38 +325,5 @@ struct CliSpriteIconView: View {
           .frame(width: size * 0.36, height: size * 0.26)
       }
     }
-  }
-}
-
-struct EnforcementMicroPill: View {
-  let level: EnforcementLevel
-
-  var body: some View {
-    let fg: Color
-    let bg: Color
-    switch level {
-    case .hard:
-      fg = Theme.ink
-      bg = Color(rgb: 0xededf0)
-    case .approval:
-      fg = Color(rgb: 0x9a5b13)
-      bg = Color(rgb: 0xfef6e7)
-    case .prompt:
-      fg = Theme.muted
-      bg = .clear
-    }
-    return Text(verbatim: level.rawValue)
-      .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-      .foregroundStyle(fg)
-      .padding(.horizontal, 6)
-      .frame(height: 17)
-      .background(bg, in: Capsule())
-      .overlay {
-        if level == .prompt {
-          Capsule().strokeBorder(Theme.muted.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [2.5, 2]))
-        }
-      }
-      .help(level.tooltip)
-      .fixedSize()
   }
 }

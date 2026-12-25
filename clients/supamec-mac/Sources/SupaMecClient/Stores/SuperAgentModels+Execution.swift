@@ -36,13 +36,6 @@ public enum RuntimeChannel: String, Codable, Equatable, Sendable {
 
 public enum EnforcementLevel: String, Codable, Equatable, Sendable {
   case hard, approval, prompt
-  public var tooltip: String {
-    switch self {
-    case .hard: return "hard · 沙箱硬隔离"
-    case .approval: return "approval · 审批拦截"
-    case .prompt: return "prompt · 提示约束"
-    }
-  }
 }
 
 public struct RuntimeCapability: Codable, Equatable, Identifiable, Sendable {
@@ -50,12 +43,6 @@ public struct RuntimeCapability: Codable, Equatable, Identifiable, Sendable {
   public let name: String
   public let enforcement: EnforcementLevel
   public let note: String
-
-  public init(name: String, enforcement: EnforcementLevel, note: String) {
-    self.name = name
-    self.enforcement = enforcement
-    self.note = note
-  }
 }
 
 public struct SuperHost: Codable, Equatable, Identifiable, Sendable {
@@ -125,7 +112,6 @@ public struct SuperRuntime: Codable, Equatable, Identifiable, Sendable {
 public enum SandboxMode: String, Codable, CaseIterable, Equatable, Sendable {
   case readOnly = "read_only"
   case workspaceWrite = "workspace_write"
-  public var label: String { self == .readOnly ? "只读沙箱" : "工作区可写" }
 }
 
 public struct HubAuditEntry: Codable, Equatable, Identifiable, Sendable {
