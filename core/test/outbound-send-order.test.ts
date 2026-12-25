@@ -204,8 +204,10 @@ describe('the send flow keeps the order the model checks', () => {
     })
   }
 
-  it('calls the source once when two sweeps and the owner work on the same draft', async t => {
+  it('calls the reviewer and the source once when two sweeps and the owner work on the same draft', async t => {
     const room = lab(t)
+    let reviews = 0
+    room.step.review = async () => { reviews += 1; return true }
     const core = room.boot()
     await core.read(await room.asked(core, 'auto_undo'))
     await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
@@ -214,11 +216,12 @@ describe('the send flow keeps the order the model checks', () => {
     ])
     assert.equal(room.source.arrived.length, 1)
     assert.equal(core.draft().state, 'confirmed')
+    assert.equal(reviews, 1)
   })
 })
 
 describe('findings of the model, replayed', () => {
-  it('finding-silent-restart: a silent reply caught in review by a restart reaches the owner', { expectFailure: /neither sent nor on the owner's list after a restart/ }, async t => {
+  it('finding-silent-restart: a silent reply caught in review by a restart reaches the owner', async t => {
     const room = lab(t)
     const first = room.boot()
     const question = await room.asked(first, 'silent_auto')
@@ -238,7 +241,7 @@ describe('findings of the model, replayed', () => {
     assert.ok(room.source.arrived.length === 1 || second.onTheOwnersList() === 1, "neither sent nor on the owner's list after a restart")
   })
 
-  it('finding-silent-error: a silent reply whose check throws reaches the owner', { expectFailure: /neither sent nor on the owner's list after an error/ }, async t => {
+  it('finding-silent-error: a silent reply whose check throws reaches the owner', async t => {
     const room = lab(t)
     room.step.snapshot = async () => { throw new Error('database is busy') }
     const core = room.boot()

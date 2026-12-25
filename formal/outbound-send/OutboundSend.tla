@@ -138,9 +138,10 @@ PostSaved(d) ==
 -------------------------------------------------------------------------------
 (* The send flow. Each action runs from one await to the next.                                                   *)
 
-(* The undo timer or the 15-second sweep. Nothing marks a draft as being worked on, so both can hold one.        *)
+(* The undo timer, the 15-second sweep or an open client. `undoRuns` makes them share one run of a draft.        *)
 ClockStarts(a, d) ==
   /\ Turn /\ a \in Free /\ Pending(d) /\ row[d].level = "undo" /\ ~conv.stopped
+  /\ ~(\E o \in On(d) : att[o].by = "clock") \/ ~Has("oneRun")
   /\ row[d].age >= Elapsed \/ ~Has("window")
   /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "firing", !.d = d, !.level = "undo", !.rev = row[d].rev]]
   /\ UNCHANGED <<row, reading, conv, core, left>>
@@ -164,10 +165,17 @@ ChecksDone(a) ==
      ELSE HandBack(a, d)
   /\ UNCHANGED <<reading, conv, core, left>>
 
-(* A check throws. The timer and the sweep catch it and hand the draft back; executeAutoSend has no such catch.  *)
+(* A silent draft with no run on it was cut short by a crash or an error. The sweep gives it to the owner.       *)
+SweepTakes(d) == Pending(d) /\ row[d].level = "silent" /\ On(d) = {} /\ Has("orphans")
+OrphanHandedBack(d) ==
+  /\ Turn /\ SweepTakes(d)
+  /\ row' = Asked(d)
+  /\ UNCHANGED <<att, reading, conv, core, left>>
+
+(* A check throws. The timer, the sweep and executeAutoSend catch it and hand the draft back.                    *)
 CheckThrows(a) ==
   /\ Turn /\ att[a].at \in {"firing", "checking", "rechecking"} /\ att[a].by # "owner" /\ left.error > 0
-  /\ IF att[a].by = "clock" \/ Fixed("silent") THEN HandBack(a, att[a].d) ELSE End(a) /\ UNCHANGED row
+  /\ IF att[a].by = "clock" \/ Has("catch") THEN HandBack(a, att[a].d) ELSE End(a) /\ UNCHANGED row
   /\ left' = [left EXCEPT !.error = @ - 1]
   /\ UNCHANGED <<reading, conv, core>>
 
@@ -316,9 +324,9 @@ TimePasses ==
                     !.hadTime = @ \/ (age[d] # row[d].age /\ row[d].level = "ask")]]
   /\ UNCHANGED <<att, reading, conv, core, left>>
 
-(* expireUnattendedIntents: 30 minutes from creation, except a draft still waiting to send itself.               *)
+(* expireUnattendedIntents: 30 minutes from creation, except a draft that is still automatic.                    *)
 Expires(d) ==
-  /\ Turn /\ Pending(d) /\ row[d].level # "undo" /\ row[d].age >= Overdue
+  /\ Turn /\ Pending(d) /\ ~Automatic(row[d].level) /\ row[d].age >= Overdue
   /\ Fixed("handback") => row[d].hadTime
   /\ row' = [row EXCEPT ![d] = Settled(@, "expired")]
   /\ UNCHANGED <<att, reading, conv, core, left>>
@@ -340,14 +348,13 @@ Restart ==
               IF Fixed("reconcile")
               THEN [row[d] EXCEPT !.state = IF @ = "submitted" /\ row[d].copies > 0 THEN "confirmed" ELSE "refused"]
               ELSE [row[d] EXCEPT !.state = "unknown", !.asked = FALSE]
-         [] Pending(d) /\ row[d].level = "silent" /\ Fixed("silent") -> [row[d] EXCEPT !.level = "ask"]
          [] OTHER -> row[d]]
   /\ UNCHANGED <<att, reading, conv, left>>
 
 -------------------------------------------------------------------------------
 Next ==
   \/ MessageArrives
-  \/ \E d \in Drafts : ReaderStarts(d) \/ PostSaved(d) \/ Expires(d)
+  \/ \E d \in Drafts : ReaderStarts(d) \/ PostSaved(d) \/ Expires(d) \/ OrphanHandedBack(d)
   \/ \E d \in Drafts, k \in Kinds : ReaderSaves(d, k)
   \/ \E a \in Attempts, d \in Drafts : ClockStarts(a, d) \/ OwnerApproves(a, d)
   \/ \E a \in Attempts : ClockChecks(a) \/ ChecksDone(a) \/ CheckThrows(a) \/ ReviewerApproves(a) \/ ReviewerRefuses(a)
@@ -380,8 +387,10 @@ SendsInARowLimited == conv.inARow <= Limit
 
 NoSendLeftOpen == core = "up" => \A d \in Drafts : row[d].state = "submitted" => On(d) # {}
 
-(* A draft is with the owner, or the clock will come for it, or a run of the send flow is on it.                 *)
-DraftHasAKeeper == core = "up" => \A d \in Drafts : Pending(d) => row[d].level # "silent" \/ On(d) # {}
+(* A draft is with the owner, or the clock or the sweep will come for it, or a run of the send flow is on it.    *)
+DraftHasAKeeper == core = "up" => \A d \in Drafts : Pending(d) => row[d].level # "silent" \/ On(d) # {} \/ SweepTakes(d)
+
+OneReviewAtATime == \A d \in Drafts : Cardinality({a \in On(d) : att[a].at = "reviewing"}) <= 1
 
 NotExpiredUnseen == \A d \in Drafts : row[d].state = "expired" => row[d].hadTime
 

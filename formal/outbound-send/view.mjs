@@ -28,7 +28,7 @@ function draft(v, d) {
   const runs = attempts(v).filter((run) => run.d === d).map((run) => stages[run.at]);
   if (runs.length) return [...new Set(runs)].sort().join(" and ");
   if (row.state !== "draft") return ends[row.state];
-  if (row.level === "silent") return "Silent draft that nobody is working on";
+  if (row.level === "silent") return "Silent draft waiting for the sweep to hand it over";
   if (row.level === "ask") return "Waiting for the owner";
   return ["In the 60-second undo window", "Undo window over", "More than 30 minutes old", "More than an hour old"][row.age];
 }
@@ -49,6 +49,7 @@ const labels = {
   PostSaved: "a scheduled post is saved for the owner",
   ClockStarts: "the timer or the sweep picks it up",
   CheckThrows: "a check throws an error",
+  OrphanHandedBack: "the sweep hands over a silent draft nobody is working on",
   ReviewerApproves: "the reviewer approves",
   ReviewerRefuses: "the reviewer refuses or fails",
   CountAndCall: "the source is called",

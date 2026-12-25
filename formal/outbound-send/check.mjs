@@ -12,29 +12,30 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const base = readFileSync(join(here, 'OutboundSend.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['NotAfterThirtyMinutes', 'DraftHasAKeeper', 'NotExpiredUnseen', 'SourceAskedBeforeUnknown',
+const found = ['NotAfterThirtyMinutes', 'NotExpiredUnseen', 'SourceAskedBeforeUnknown',
   'SecondCopyOnlyAfterAsking', 'AskedDraftCanBeSent']
-const Repair = ['silent', 'late', 'handback', 'reconcile', 'resend']
+const Repair = ['late', 'handback', 'reconcile', 'resend']
 const small = { Drafts: '{1}', Messages: 1, Kinds: ['undo'] }
 
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
 const checks = {
-  code: {},
+  code: { CheckErrors: 1 },
   posts: { Kinds: ['undo', 'post'], CheckErrors: 1 },
   breaker: { Limit: 1 },
-  'no-crash': { Limit: 1, Crashes: 0, rules: [...kept, 'DraftHasAKeeper', 'SourceAskedBeforeUnknown', 'SecondCopyOnlyAfterAsking'] },
+  'no-crash': { Limit: 1, Crashes: 0, rules: [...kept, 'SourceAskedBeforeUnknown', 'SecondCopyOnlyAfterAsking'] },
   repaired: { Kinds: ['undo', 'silent', 'post'], CheckErrors: 1, Repair, rules: [...kept, ...found] },
   'repaired-breaker': { Kinds: ['undo', 'silent'], Limit: 1, Repair, rules: [...kept, ...found] },
 
-  'finding-silent-restart': { ...small, Kinds: ['silent'], OwnerActs: 0, fails: 'DraftHasAKeeper' },
-  'finding-silent-error': { ...small, Kinds: ['silent'], OwnerActs: 0, Crashes: 0, CheckErrors: 1, fails: 'DraftHasAKeeper' },
   'finding-late': { ...small, OwnerActs: 0, Crashes: 0, fails: 'NotAfterThirtyMinutes' },
   'finding-handback': { ...small, OwnerActs: 0, Crashes: 0, fails: 'NotExpiredUnseen' },
   'finding-never-asked': { ...small, OwnerActs: 0, fails: 'SourceAskedBeforeUnknown' },
   'finding-second-copy': { ...small, Kinds: ['post'], OwnerActs: 3, fails: 'SecondCopyOnlyAfterAsking' },
   'finding-resend': { ...small, OwnerActs: 1, Crashes: 0, fails: 'AskedDraftCanBeSent' },
 
-  'broken-state': { OwnerActs: 0, Crashes: 0, Kinds: ['undo'], Break: ['state'], fails: 'SentAtMostOnce' },
+  'broken-silent-restart': { ...small, Kinds: ['silent'], OwnerActs: 0, Break: ['orphans'], fails: 'DraftHasAKeeper' },
+  'broken-silent-error': { ...small, Kinds: ['silent'], OwnerActs: 0, Crashes: 0, CheckErrors: 1, Break: ['orphans', 'catch'], fails: 'DraftHasAKeeper' },
+  'broken-one-run': { ...small, OwnerActs: 0, Crashes: 0, Break: ['oneRun'], fails: 'OneReviewAtATime' },
+  'broken-state': { OwnerActs: 1, Crashes: 0, Kinds: ['undo'], Break: ['state'], fails: 'SentAtMostOnce' },
   'broken-cancel': { ...small, Break: ['state', 'level', 'autonomyAt'], fails: 'NotAfterCancel' },
   'broken-edit': { ...small, Break: ['snapshot', 'revision'], fails: 'NotAfterEdit' },
   'broken-stop': { ...small, Break: ['stopHolds'], fails: 'NotAfterStop' },

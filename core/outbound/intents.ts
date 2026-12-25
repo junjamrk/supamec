@@ -1,7 +1,7 @@
 import { consumeFollowUpTimer } from '../reading/follow-up.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { pendingSessionSend, recordVisibilityPulse, undoStatusOf } from './undo.ts'
+import { awaitsAutoSend, recordVisibilityPulse, undoStatusOf } from './undo.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
 import type { Op, OutboundOp } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
@@ -776,7 +776,7 @@ export class OutboundStore {
     const out: OutboundIntentRecord[] = []
     for (const row of rows) {
       const rec = decodeIntent(String(row.data))
-      if (rec.createdAt <= cutoff && !rec.expired && !pendingSessionSend(rec)) {
+      if (rec.createdAt <= cutoff && !rec.expired && !awaitsAutoSend(rec)) {
         out.push(rec)
       }
     }

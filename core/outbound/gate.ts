@@ -15,7 +15,7 @@ import { scanOutboundDrift } from './drift-guard.ts'
 import { OutboundEchoRegistry } from './echo.ts'
 import { buildAndSaveDraftFlow, parseDraftOperation, prepareDraft } from './gate-drafts.ts'
 import type { Clock } from '../clock.ts'
-import { pendingSessionSend, undoStatusOf, type UndoStatus } from './undo.ts'
+import { awaitsAutoSend, pendingSessionSend, undoStatusOf, type UndoStatus } from './undo.ts'
 import { persistIntentUpdateDb } from './intent-store-channels.ts'
 import {
   executeAutoSendFlow,
@@ -25,6 +25,7 @@ import {
   tryExecuteAutoUndoFlow,
 } from './gate-flows.ts'
 import {
+  downgradePlanToManual,
   isChatDelivery,
   labelForSend,
   type GateContext,
@@ -89,6 +90,9 @@ export class OutboundGate {
   private readonly ctx: GateContext
   private armUndo?: (intent: OutboundIntentRecord) => void
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
+  /** Automatic sends being checked or reviewed in this process. A draft in neither has nobody working on it. */
+  private readonly undoRuns = new Map<string, Promise<ExecuteAutoUndoResult>>()
+  private readonly silentRuns = new Set<string>()
   private readonly attributionLedger?: MemoryAttributionLedger
   private depsEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
   private readonly onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
@@ -381,7 +385,18 @@ export class OutboundGate {
     const { resolvedInput, extraRedLines } = await this.checkDraft(input)
     if (this.ctx.store.isStopped(input.owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
     const draft = this.buildAndSaveDraft(resolvedInput, { extraRedLines, allowNonOwnerWhenDowngraded: true })
-    return executeAutoSendFlow(this.ctx, resolvedInput, draft)
+    const { saved, transportPlan } = draft
+    const run = `${saved.owner}\0${saved.idempotencyKey}`
+    this.silentRuns.add(run)
+    try {
+      return await executeAutoSendFlow(this.ctx, resolvedInput, draft)
+    } catch (error) {
+      const intent = this.holdFailed(saved)
+      if (intent.state !== 'draft' || this.ctx.store.isStopped(saved.owner)) throw error
+      return { executed: false, intent, error, transportPlan: downgradePlanToManual(this.ctx, 'auto_send_failed', transportPlan.level, transportPlan) }
+    } finally {
+      this.silentRuns.delete(run)
+    }
   }
 
   getIntent(owner: string, key: string): OutboundIntentRecord | null {
@@ -555,12 +570,18 @@ export class OutboundGate {
     return labelForSend(this.ctx, intent) ? applyAiCloneSuffix(intent.op.text) : intent.op.text
   }
 
-  async tryExecuteAutoUndo(
+  /** The timer, the sweep and an open client can all ask at once. They share one run, so one reviewer is called. */
+  tryExecuteAutoUndo(
     owner: string,
     key: string,
     opts: { windowMs?: number; maxWaitWithoutVisibleMs?: number } = {},
   ): Promise<ExecuteAutoUndoResult> {
-    return tryExecuteAutoUndoFlow(this.ctx, owner, key, opts)
+    const run = `${owner}\0${key}`
+    const active = this.undoRuns.get(run)
+    if (active) return active
+    const task = tryExecuteAutoUndoFlow(this.ctx, owner, key, opts).finally(() => { this.undoRuns.delete(run) })
+    this.undoRuns.set(run, task)
+    return task
   }
 
   /** 从持久化的创建时间恢复。计时器只触发复核，提交权始终由存储事务领取。 */
@@ -592,8 +613,14 @@ export class OutboundGate {
   }
 
   /** Sends every `auto_undo` draft whose undo window has passed; the rest wait or fall back to ask.
-   * Each card is settled on its own: one that throws waits for the owner at ask, and the others still go. */
+   * Each card is settled on its own: one that throws waits for the owner at ask, and the others still go.
+   * A silent reply nobody is working on was cut short by a restart or an error, so the owner decides. */
   async sweepAutoUndo(owner: string): Promise<ExecuteAutoUndoResult[]> {
+    for (const intent of this.ctx.store.listIntents(owner, { state: 'draft' })) {
+      if (awaitsAutoSend(intent) && intent.autonomy === 'silent_auto' && !this.silentRuns.has(`${owner}\0${intent.idempotencyKey}`)) {
+        this.holdFailed(intent)
+      }
+    }
     if (this.ctx.store.isStopped(owner)) return []
     const pending = this.ctx.store.listIntents(owner, { state: 'draft' }).filter(intent => intent.autonomy === 'auto_undo')
     const results: ExecuteAutoUndoResult[] = []
