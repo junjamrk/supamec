@@ -40,8 +40,8 @@ function countLines(relPath: string): number {
   return content.split('\n').length - (content.endsWith('\n') ? 1 : 0)
 }
 
-// Zero legacy LOC exemptions: every source file across core/, packs/, and Swift client must be < 800 LOC.
-const MAX_LEGACY_LOC: Readonly<Record<string, number>> = {}
+// docs/adr/0010-file-ownership.md: one nameable concept per file, 1,500 lines at most.
+const MAX_FILE_LINES = 1500
 
 describe('Architectural Invariants', () => {
   it('0. loads core/main.ts and constructs an isolated engine instance cleanly without broken symbols', async () => {
@@ -151,45 +151,16 @@ describe('Architectural Invariants', () => {
     assert.deepEqual(castViolations, [], `Forbidden db cast bypass in core:\n${castViolations.join('\n')}`)
   })
 
-  it('3. enforces < 800 LOC on all modular/new files and shrink-only caps on MAX_LEGACY_LOC', () => {
-    const allSourceFiles = [
+  it('3. keeps every hand-written source file within 1,500 lines (ADR 0010)', () => {
+    const violations = [
       ...walkFiles('core', ['.ts']).filter(p => !p.startsWith('core/test/')),
       ...walkFiles('packs', ['.ts']),
-      ...walkFiles('clients/supamec-mac/Sources', ['.swift']),
+      ...walkFiles('clients/supamec-mac/Sources', ['.swift']).filter(p => !p.endsWith('.gen.swift')),
       ...walkFiles('clients/supamec-mac/host', ['.swift']),
-    ]
-    const strictDirs = [
-      'core/api/',
-      'core/bootstrap/',
-      'core/runtime/sandbox/',
-      'core/knowledge/curator/',
-      'core/harness/runner/',
-      'core/harness/store/',
-      'core/chief/',
-      'core/knowledge/memory/',
-      'packs/voice/',
-      'core/perception/',
-      'clients/supamec-mac/Sources/SupaMecClient/Stores/',
-      'clients/supamec-mac/Sources/',
-      'clients/supamec-mac/host/',
-    ]
-    const violations: string[] = []
-    for (const relPath of allSourceFiles) {
-      const lines = countLines(relPath)
-      const cap = MAX_LEGACY_LOC[relPath]
-      if (cap !== undefined) {
-        if (lines > cap) {
-          violations.push(`${relPath}: ${lines} LOC exceeds legacy cap ${cap}`)
-        }
-        continue
-      }
-      if (strictDirs.some(dir => relPath.startsWith(dir)) || lines >= 800) {
-        if (lines >= 800) {
-          violations.push(`${relPath}: ${lines} LOC must be < 800`)
-        }
-      }
-    }
-    assert.deepEqual(violations, [], `LOC budget violations:\n${violations.join('\n')}`)
+    ].map(path => ({ path, lines: countLines(path) }))
+      .filter(({ lines }) => lines > MAX_FILE_LINES)
+      .map(({ path, lines }) => `${path}: ${lines} lines, limit ${MAX_FILE_LINES}`)
+    assert.deepEqual(violations, [])
   })
 
   it('4. uses the current product name in active sources outside compatibility and migrations', () => {

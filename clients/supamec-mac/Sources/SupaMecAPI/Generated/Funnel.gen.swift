@@ -703,3 +703,866 @@ extension FunnelObligation.Option1 {
     }
   }
 }
+
+extension FunnelObligation {
+  public struct Option2: Codable, Hashable, Sendable {
+    public var id: String
+    public var direction: Direction
+    public var category: String
+    public var conclusion: String
+    public var conclusionEn: String?
+    public var systemOfRecord: String
+    public var entityKey: String
+    public var dueAt: String?
+    public var slaSec: Double?
+    public var pendingSince: String
+    public var evidence: [EvidenceItem]
+    public var streams: [String]
+    public var priority: Priority
+    public var priorityReason: String
+    public var history: [ObligationHistory]
+    public var state: String
+    public var resolution: Resolution
+    public var progress: Progress?
+    public var counterparty: Counterparty?
+    public var sourceNames: [String: String]?
+    public var waitingFor: String?
+    public var deadlineBasis: DeadlineBasis?
+    public var confidence: Confidence?
+    public var urgency: Urgency?
+    public var tier: Tier?
+    public var freshness: FreshnessValue?
+    public var checkedAt: String?
+    public var owner: String?
+    public var project: String?
+    public var sourceTitle: SourceTitle?
+    public var actionVersion: String?
+    public var actionAsOf: String?
+    public var undoUntil: String?
+
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String? = nil, project: String? = nil, sourceTitle: SourceTitle? = nil, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
+      self.id = id
+      self.direction = direction
+      self.category = category
+      self.conclusion = conclusion
+      self.conclusionEn = conclusionEn
+      self.systemOfRecord = systemOfRecord
+      self.entityKey = entityKey
+      self.dueAt = dueAt
+      self.slaSec = slaSec
+      self.pendingSince = pendingSince
+      self.evidence = evidence
+      self.streams = streams
+      self.priority = priority
+      self.priorityReason = priorityReason
+      self.history = history
+      self.state = "done"
+      self.resolution = resolution
+      self.progress = progress
+      self.counterparty = counterparty
+      self.sourceNames = sourceNames
+      self.waitingFor = waitingFor
+      self.deadlineBasis = deadlineBasis
+      self.confidence = confidence
+      self.urgency = urgency
+      self.tier = tier
+      self.freshness = freshness
+      self.checkedAt = checkedAt
+      self.owner = owner
+      self.project = project
+      self.sourceTitle = sourceTitle
+      self.actionVersion = actionVersion
+      self.actionAsOf = actionAsOf
+      self.undoUntil = undoUntil
+    }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public enum Direction: CoreStringEnum {
+    case oweOther
+    case owedByOther
+    case waiting
+    case undocumented(String)
+
+    public static let wireValues: [(Direction, String)] = [
+      (.oweOther, "owe_other"),
+      (.owedByOther, "owed_by_other"),
+      (.waiting, "waiting"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public struct EvidenceItem: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var ref: String
+
+    public init(kind: Kind, ref: String) {
+      self.kind = kind
+      self.ref = ref
+    }
+  }
+}
+
+extension FunnelObligation.Option2.EvidenceItem {
+  public enum Kind: CoreStringEnum {
+    case event
+    case observation
+    case reply
+    case manual
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.event, "event"),
+      (.observation, "observation"),
+      (.reply, "reply"),
+      (.manual, "manual"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public enum Priority: CoreStringEnum {
+    case p0
+    case p1
+    case p2
+    case p3
+    case undocumented(String)
+
+    public static let wireValues: [(Priority, String)] = [
+      (.p0, "P0"),
+      (.p1, "P1"),
+      (.p2, "P2"),
+      (.p3, "P3"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public indirect enum Resolution: Codable, Hashable, Sendable {
+    case observation(ObservationValue)
+    case reply(Reply)
+    case manual(Manual)
+    case undocumented(JSONValue)
+
+    public init(from decoder: Decoder) throws {
+      switch decoder.discriminator("kind") {
+      case "observation": self = .observation(try ObservationValue(from: decoder))
+      case "reply": self = .reply(try Reply(from: decoder))
+      case "manual": self = .manual(try Manual(from: decoder))
+      default: self = .undocumented(try JSONValue(from: decoder))
+      }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .observation(let value): try value.encode(to: encoder)
+      case .reply(let value): try value.encode(to: encoder)
+      case .manual(let value): try value.encode(to: encoder)
+      case .undocumented(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension FunnelObligation.Option2.Resolution {
+  public struct ObservationValue: Codable, Hashable, Sendable {
+    public var kind: String
+    public var ref: String
+    public var terminal: Bool
+    public var scope: Scope?
+
+    public init(ref: String, terminal: Bool, scope: Scope? = nil) {
+      self.kind = "observation"
+      self.ref = ref
+      self.terminal = terminal
+      self.scope = scope
+    }
+  }
+}
+
+extension FunnelObligation.Option2.Resolution.ObservationValue {
+  public enum Scope: CoreStringEnum {
+    case personalStep
+    case finalInstance
+    case undocumented(String)
+
+    public static let wireValues: [(Scope, String)] = [
+      (.personalStep, "personal-step"),
+      (.finalInstance, "final-instance"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2.Resolution {
+  public struct Reply: Codable, Hashable, Sendable {
+    public var kind: String
+    public var ref: String
+
+    public init(ref: String) {
+      self.kind = "reply"
+      self.ref = ref
+    }
+  }
+}
+
+extension FunnelObligation.Option2.Resolution {
+  public struct Manual: Codable, Hashable, Sendable {
+    public var kind: String
+    public var ref: String
+
+    public init(ref: String) {
+      self.kind = "manual"
+      self.ref = ref
+    }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public struct Progress: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var event: String
+    public var quote: String
+
+    public init(kind: Kind, event: String, quote: String) {
+      self.kind = kind
+      self.event = event
+      self.quote = quote
+    }
+  }
+}
+
+extension FunnelObligation.Option2.Progress {
+  public enum Kind: CoreStringEnum {
+    case done
+    case progress
+    case rescheduled
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.done, "done"),
+      (.progress, "progress"),
+      (.rescheduled, "rescheduled"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public struct Counterparty: Codable, Hashable, Sendable {
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.ref = ref
+      self.name = name
+    }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public enum DeadlineBasis: CoreStringEnum {
+    case explicit
+    case nextDayEnd
+    case relative
+    case inferred
+    case undocumented(String)
+
+    public static let wireValues: [(DeadlineBasis, String)] = [
+      (.explicit, "explicit"),
+      (.nextDayEnd, "next_day_end"),
+      (.relative, "relative"),
+      (.inferred, "inferred"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public enum Confidence: CoreStringEnum {
+    case high
+    case medium
+    case low
+    case undocumented(String)
+
+    public static let wireValues: [(Confidence, String)] = [
+      (.high, "high"),
+      (.medium, "medium"),
+      (.low, "low"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public enum Urgency: CoreStringEnum {
+    case immediate
+    case today
+    case soon
+    case fyi
+    case undocumented(String)
+
+    public static let wireValues: [(Urgency, String)] = [
+      (.immediate, "immediate"),
+      (.today, "today"),
+      (.soon, "soon"),
+      (.fyi, "fyi"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public enum Tier: CoreStringEnum {
+    case l0
+    case l1
+    case l2
+    case l3
+    case undocumented(String)
+
+    public static let wireValues: [(Tier, String)] = [
+      (.l0, "L0"),
+      (.l1, "L1"),
+      (.l2, "L2"),
+      (.l3, "L3"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public enum FreshnessValue: CoreStringEnum {
+    case fRESH
+    case sWR
+    case eXPIRED
+    case uNVERIFIED
+    case undocumented(String)
+
+    public static let wireValues: [(FreshnessValue, String)] = [
+      (.fRESH, "FRESH"),
+      (.sWR, "SWR"),
+      (.eXPIRED, "EXPIRED"),
+      (.uNVERIFIED, "UNVERIFIED"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option2 {
+  public struct SourceTitle: Codable, Hashable, Sendable {
+    public var zh: String
+    public var en: String
+
+    public init(zh: String, en: String) {
+      self.zh = zh
+      self.en = en
+    }
+  }
+}
+
+extension FunnelObligation {
+  public struct Option3: Codable, Hashable, Sendable {
+    public var id: String
+    public var direction: Direction
+    public var category: String
+    public var conclusion: String
+    public var conclusionEn: String?
+    public var systemOfRecord: String
+    public var entityKey: String
+    public var dueAt: String?
+    public var slaSec: Double?
+    public var pendingSince: String
+    public var evidence: [EvidenceItem]
+    public var streams: [String]
+    public var priority: Priority
+    public var priorityReason: String
+    public var history: [ObligationHistory]
+    public var state: String
+    public var resumeState: ResumeState
+    public var until: Until
+    public var progress: Progress?
+    public var counterparty: Counterparty?
+    public var sourceNames: [String: String]?
+    public var waitingFor: String?
+    public var deadlineBasis: DeadlineBasis?
+    public var confidence: Confidence?
+    public var urgency: Urgency?
+    public var tier: Tier?
+    public var freshness: FreshnessValue?
+    public var checkedAt: String?
+    public var owner: String?
+    public var project: String?
+    public var sourceTitle: SourceTitle?
+    public var actionVersion: String?
+    public var actionAsOf: String?
+    public var undoUntil: String?
+
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resumeState: ResumeState, until: Until, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String? = nil, project: String? = nil, sourceTitle: SourceTitle? = nil, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil) {
+      self.id = id
+      self.direction = direction
+      self.category = category
+      self.conclusion = conclusion
+      self.conclusionEn = conclusionEn
+      self.systemOfRecord = systemOfRecord
+      self.entityKey = entityKey
+      self.dueAt = dueAt
+      self.slaSec = slaSec
+      self.pendingSince = pendingSince
+      self.evidence = evidence
+      self.streams = streams
+      self.priority = priority
+      self.priorityReason = priorityReason
+      self.history = history
+      self.state = "snoozed"
+      self.resumeState = resumeState
+      self.until = until
+      self.progress = progress
+      self.counterparty = counterparty
+      self.sourceNames = sourceNames
+      self.waitingFor = waitingFor
+      self.deadlineBasis = deadlineBasis
+      self.confidence = confidence
+      self.urgency = urgency
+      self.tier = tier
+      self.freshness = freshness
+      self.checkedAt = checkedAt
+      self.owner = owner
+      self.project = project
+      self.sourceTitle = sourceTitle
+      self.actionVersion = actionVersion
+      self.actionAsOf = actionAsOf
+      self.undoUntil = undoUntil
+    }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum Direction: CoreStringEnum {
+    case oweOther
+    case owedByOther
+    case waiting
+    case undocumented(String)
+
+    public static let wireValues: [(Direction, String)] = [
+      (.oweOther, "owe_other"),
+      (.owedByOther, "owed_by_other"),
+      (.waiting, "waiting"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public struct EvidenceItem: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var ref: String
+
+    public init(kind: Kind, ref: String) {
+      self.kind = kind
+      self.ref = ref
+    }
+  }
+}
+
+extension FunnelObligation.Option3.EvidenceItem {
+  public enum Kind: CoreStringEnum {
+    case event
+    case observation
+    case reply
+    case manual
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.event, "event"),
+      (.observation, "observation"),
+      (.reply, "reply"),
+      (.manual, "manual"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum Priority: CoreStringEnum {
+    case p0
+    case p1
+    case p2
+    case p3
+    case undocumented(String)
+
+    public static let wireValues: [(Priority, String)] = [
+      (.p0, "P0"),
+      (.p1, "P1"),
+      (.p2, "P2"),
+      (.p3, "P3"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum ResumeState: CoreStringEnum {
+    case pendingMe
+    case waitingOther
+    case undocumented(String)
+
+    public static let wireValues: [(ResumeState, String)] = [
+      (.pendingMe, "pending_me"),
+      (.waitingOther, "waiting_other"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public indirect enum Until: Codable, Hashable, Sendable {
+    case option1(Option1)
+    case option2(Option2)
+
+    public init(from decoder: Decoder) throws {
+      if let value = try? Option1(from: decoder) { self = .option1(value); return }
+      self = .option2(try Option2(from: decoder))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .option1(let value): try value.encode(to: encoder)
+      case .option2(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension FunnelObligation.Option3.Until {
+  public struct Option1: Codable, Hashable, Sendable {
+    public var time: String
+
+    public init(time: String) {
+      self.time = time
+    }
+  }
+}
+
+extension FunnelObligation.Option3.Until {
+  public struct Option2: Codable, Hashable, Sendable {
+    public var condition: String
+
+    public init(condition: String) {
+      self.condition = condition
+    }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public struct Progress: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var event: String
+    public var quote: String
+
+    public init(kind: Kind, event: String, quote: String) {
+      self.kind = kind
+      self.event = event
+      self.quote = quote
+    }
+  }
+}
+
+extension FunnelObligation.Option3.Progress {
+  public enum Kind: CoreStringEnum {
+    case done
+    case progress
+    case rescheduled
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.done, "done"),
+      (.progress, "progress"),
+      (.rescheduled, "rescheduled"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public struct Counterparty: Codable, Hashable, Sendable {
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.ref = ref
+      self.name = name
+    }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum DeadlineBasis: CoreStringEnum {
+    case explicit
+    case nextDayEnd
+    case relative
+    case inferred
+    case undocumented(String)
+
+    public static let wireValues: [(DeadlineBasis, String)] = [
+      (.explicit, "explicit"),
+      (.nextDayEnd, "next_day_end"),
+      (.relative, "relative"),
+      (.inferred, "inferred"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum Confidence: CoreStringEnum {
+    case high
+    case medium
+    case low
+    case undocumented(String)
+
+    public static let wireValues: [(Confidence, String)] = [
+      (.high, "high"),
+      (.medium, "medium"),
+      (.low, "low"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum Urgency: CoreStringEnum {
+    case immediate
+    case today
+    case soon
+    case fyi
+    case undocumented(String)
+
+    public static let wireValues: [(Urgency, String)] = [
+      (.immediate, "immediate"),
+      (.today, "today"),
+      (.soon, "soon"),
+      (.fyi, "fyi"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum Tier: CoreStringEnum {
+    case l0
+    case l1
+    case l2
+    case l3
+    case undocumented(String)
+
+    public static let wireValues: [(Tier, String)] = [
+      (.l0, "L0"),
+      (.l1, "L1"),
+      (.l2, "L2"),
+      (.l3, "L3"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public enum FreshnessValue: CoreStringEnum {
+    case fRESH
+    case sWR
+    case eXPIRED
+    case uNVERIFIED
+    case undocumented(String)
+
+    public static let wireValues: [(FreshnessValue, String)] = [
+      (.fRESH, "FRESH"),
+      (.sWR, "SWR"),
+      (.eXPIRED, "EXPIRED"),
+      (.uNVERIFIED, "UNVERIFIED"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension FunnelObligation.Option3 {
+  public struct SourceTitle: Codable, Hashable, Sendable {
+    public var zh: String
+    public var en: String
+
+    public init(zh: String, en: String) {
+      self.zh = zh
+      self.en = en
+    }
+  }
+}
+
+public struct GetFunnelResponse: Codable, Hashable, Sendable {
+  public var dispositions: Dispositions
+  public var l1: [FunnelItem]
+  public var l2: [FunnelItem]
+  public var l3: [FunnelItem]
+  public var doneToday: [FunnelObligation]
+  public var snoozed: [FunnelObligation]
+  public var counts: Counts
+  public var asOf: String
+  public var lastCheckedAt: String?
+  public var pureRead: Bool
+  public var gaps: [ConnectorGap]
+  public var observeStats: ObserveStats
+  /// Number of dead-letter batches.
+  public var deadLetters: Int
+  public var unrecognizedTemplates: [UnrecognizedTemplate]
+
+  public init(dispositions: Dispositions, l1: [FunnelItem], l2: [FunnelItem], l3: [FunnelItem], doneToday: [FunnelObligation], snoozed: [FunnelObligation], counts: Counts, asOf: String, lastCheckedAt: String? = nil, pureRead: Bool, gaps: [ConnectorGap], observeStats: ObserveStats, deadLetters: Int, unrecognizedTemplates: [UnrecognizedTemplate]) {
+    self.dispositions = dispositions
+    self.l1 = l1
+    self.l2 = l2
+    self.l3 = l3
+    self.doneToday = doneToday
+    self.snoozed = snoozed
+    self.counts = counts
+    self.asOf = asOf
+    self.lastCheckedAt = lastCheckedAt
+    self.pureRead = pureRead
+    self.gaps = gaps
+    self.observeStats = observeStats
+    self.deadLetters = deadLetters
+    self.unrecognizedTemplates = unrecognizedTemplates
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case dispositions
+    case l1 = "L1"
+    case l2 = "L2"
+    case l3 = "L3"
+    case doneToday = "done_today"
+    case snoozed
+    case counts
+    case asOf
+    case lastCheckedAt
+    case pureRead
+    case gaps
+    case observeStats
+    case deadLetters
+    case unrecognizedTemplates
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.dispositions, forKey: .dispositions)
+    try container.encode(self.l1, forKey: .l1)
+    try container.encode(self.l2, forKey: .l2)
+    try container.encode(self.l3, forKey: .l3)
+    try container.encode(self.doneToday, forKey: .doneToday)
+    try container.encode(self.snoozed, forKey: .snoozed)
+    try container.encode(self.counts, forKey: .counts)
+    try container.encode(self.asOf, forKey: .asOf)
+    try container.encode(self.lastCheckedAt, forKey: .lastCheckedAt)
+    try container.encode(self.pureRead, forKey: .pureRead)
+    try container.encode(self.gaps, forKey: .gaps)
+    try container.encode(self.observeStats, forKey: .observeStats)
+    try container.encode(self.deadLetters, forKey: .deadLetters)
+    try container.encode(self.unrecognizedTemplates, forKey: .unrecognizedTemplates)
+  }
+}
+
+extension GetFunnelResponse {
+  public struct Dispositions: Codable, Hashable, Sendable {
+    public var interrupt: [FunnelItem]
+    public var ledger: [FunnelItem]
+    public var brief: [FunnelItem]
+
+    public init(interrupt: [FunnelItem], ledger: [FunnelItem], brief: [FunnelItem]) {
+      self.interrupt = interrupt
+      self.ledger = ledger
+      self.brief = brief
+    }
+  }
+}
+
+extension GetFunnelResponse {
+  public struct Counts: Codable, Hashable, Sendable {
+    public var interrupt: Int
+    public var ledger: Int
+    public var brief: Int
+    public var suppress: Int
+    public var l1: Int
+    public var l2: Int
+    public var l3: Int
+    public var doneToday: Int
+    public var snoozed: Int
+    public var totalOpen: Int
+    public var sensitivityBlocked: Int
+
+    public init(interrupt: Int, ledger: Int, brief: Int, suppress: Int, l1: Int, l2: Int, l3: Int, doneToday: Int, snoozed: Int, totalOpen: Int, sensitivityBlocked: Int) {
+      self.interrupt = interrupt
+      self.ledger = ledger
+      self.brief = brief
+      self.suppress = suppress
+      self.l1 = l1
+      self.l2 = l2
+      self.l3 = l3
+      self.doneToday = doneToday
+      self.snoozed = snoozed
+      self.totalOpen = totalOpen
+      self.sensitivityBlocked = sensitivityBlocked
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case interrupt
+      case ledger
+      case brief
+      case suppress
+      case l1 = "L1"
+      case l2 = "L2"
+      case l3 = "L3"
+      case doneToday = "done_today"
+      case snoozed
+      case totalOpen = "total_open"
+      case sensitivityBlocked = "sensitivity_blocked"
+    }
+  }
+}
+
+public struct SendFunnelFeedbackBody: Codable, Hashable, Sendable {
+  public var action: Action
+
+  public init(action: Action) {
+    self.action = action
+  }
+}
+
+extension SendFunnelFeedbackBody {
+  public enum Action: CoreStringEnum {
+    case promote
+    case dismiss
+    case muteStream
+    case muteSender
+    case muteTemplate
+    case undocumented(String)
+
+    public static let wireValues: [(Action, String)] = [
+      (.promote, "promote"),
+      (.dismiss, "dismiss"),
+      (.muteStream, "mute_stream"),
+      (.muteSender, "mute_sender"),
+      (.muteTemplate, "mute_template"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct SendFunnelFeedbackResponse: Codable, Hashable, Sendable {
+  public var candidate: FunnelCandidate
+  /// The mute rule a mute action created.
+  public var mute: QuickMute?
+
+  public init(candidate: FunnelCandidate, mute: QuickMute? = nil) {
+    self.candidate = candidate
+    self.mute = mute
+  }
+}

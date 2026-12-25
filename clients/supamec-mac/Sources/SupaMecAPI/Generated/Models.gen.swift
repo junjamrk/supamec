@@ -743,3 +743,2374 @@ extension GetReadingHistoryResponse.Item.Estimate {
     }
   }
 }
+
+extension GetReadingHistoryResponse.Item {
+  public struct Progress: Codable, Hashable, Sendable {
+    public var total: Int
+    public var judged: Int
+    public var digested: Int
+    public var deep: Int
+    public var complete: Int
+    public var waiting: Int
+    public var rules: Int
+    public var oldest: String?
+    public var newest: String?
+    public var next: String?
+    public var gaps: Int
+
+    public init(total: Int, judged: Int, digested: Int, deep: Int, complete: Int, waiting: Int, rules: Int, oldest: String? = nil, newest: String? = nil, next: String? = nil, gaps: Int) {
+      self.total = total
+      self.judged = judged
+      self.digested = digested
+      self.deep = deep
+      self.complete = complete
+      self.waiting = waiting
+      self.rules = rules
+      self.oldest = oldest
+      self.newest = newest
+      self.next = next
+      self.gaps = gaps
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case total
+      case judged
+      case digested
+      case deep
+      case complete
+      case waiting
+      case rules
+      case oldest
+      case newest
+      case next
+      case gaps
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.total, forKey: .total)
+      try container.encode(self.judged, forKey: .judged)
+      try container.encode(self.digested, forKey: .digested)
+      try container.encode(self.deep, forKey: .deep)
+      try container.encode(self.complete, forKey: .complete)
+      try container.encode(self.waiting, forKey: .waiting)
+      try container.encode(self.rules, forKey: .rules)
+      try container.encode(self.oldest, forKey: .oldest)
+      try container.encode(self.newest, forKey: .newest)
+      try container.encode(self.next, forKey: .next)
+      try container.encode(self.gaps, forKey: .gaps)
+    }
+  }
+}
+
+public struct GetReadingLimitsResponse: Codable, Hashable, Sendable {
+  public var settings: Settings
+  public var revision: Double
+  public var pool: String?
+  public var available: Bool
+  public var current: [CurrentItem]
+  public var changes: [Change]
+  public var waiting: [WaitingItem]
+
+  public init(settings: Settings, revision: Double, pool: String? = nil, available: Bool, current: [CurrentItem], changes: [Change], waiting: [WaitingItem]) {
+    self.settings = settings
+    self.revision = revision
+    self.pool = pool
+    self.available = available
+    self.current = current
+    self.changes = changes
+    self.waiting = waiting
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case settings
+    case revision
+    case pool
+    case available
+    case current
+    case changes
+    case waiting
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.settings, forKey: .settings)
+    try container.encode(self.revision, forKey: .revision)
+    try container.encode(self.pool, forKey: .pool)
+    try container.encode(self.available, forKey: .available)
+    try container.encode(self.current, forKey: .current)
+    try container.encode(self.changes, forKey: .changes)
+    try container.encode(self.waiting, forKey: .waiting)
+  }
+}
+
+extension GetReadingLimitsResponse {
+  public struct Settings: Codable, Hashable, Sendable {
+    public var paused: Bool?
+    public var dailyTokens: Int?
+    public var historyTokens: Int?
+    public var dailyEvents: Int?
+    public var historyEventBudget: Int?
+    public var maxInitialHistoryDays: Int?
+    public var maxInitialHistoryItems: Int?
+    public var subscriptionPercent: Int?
+    public var subscriptionHistoryPercent: Int?
+    public var reservePercent: Int?
+    public var estimatedCalls: Int?
+    public var windowMinutes: Int?
+    public var slowFactor: Int?
+
+    public init(paused: Bool? = nil, dailyTokens: Int? = nil, historyTokens: Int? = nil, dailyEvents: Int? = nil, historyEventBudget: Int? = nil, maxInitialHistoryDays: Int? = nil, maxInitialHistoryItems: Int? = nil, subscriptionPercent: Int? = nil, subscriptionHistoryPercent: Int? = nil, reservePercent: Int? = nil, estimatedCalls: Int? = nil, windowMinutes: Int? = nil, slowFactor: Int? = nil) {
+      self.paused = paused
+      self.dailyTokens = dailyTokens
+      self.historyTokens = historyTokens
+      self.dailyEvents = dailyEvents
+      self.historyEventBudget = historyEventBudget
+      self.maxInitialHistoryDays = maxInitialHistoryDays
+      self.maxInitialHistoryItems = maxInitialHistoryItems
+      self.subscriptionPercent = subscriptionPercent
+      self.subscriptionHistoryPercent = subscriptionHistoryPercent
+      self.reservePercent = reservePercent
+      self.estimatedCalls = estimatedCalls
+      self.windowMinutes = windowMinutes
+      self.slowFactor = slowFactor
+    }
+  }
+}
+
+extension GetReadingLimitsResponse {
+  public struct CurrentItem: Codable, Hashable, Sendable {
+    public var pool: String
+    public var sourceKind: SourceKind
+    public var lane: Lane
+    public var mode: Mode
+    public var used: Double
+    public var reserved: Double
+    public var ceiling: Double?
+    public var renews: Double?
+    public var unit: Unit
+    public var estimated: Bool
+    public var reportedPercent: Double?
+
+    public init(pool: String, sourceKind: SourceKind, lane: Lane, mode: Mode, used: Double, reserved: Double, ceiling: Double? = nil, renews: Double? = nil, unit: Unit, estimated: Bool, reportedPercent: Double? = nil) {
+      self.pool = pool
+      self.sourceKind = sourceKind
+      self.lane = lane
+      self.mode = mode
+      self.used = used
+      self.reserved = reserved
+      self.ceiling = ceiling
+      self.renews = renews
+      self.unit = unit
+      self.estimated = estimated
+      self.reportedPercent = reportedPercent
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case pool
+      case sourceKind
+      case lane
+      case mode
+      case used
+      case reserved
+      case ceiling
+      case renews
+      case unit
+      case estimated
+      case reportedPercent
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.pool, forKey: .pool)
+      try container.encode(self.sourceKind, forKey: .sourceKind)
+      try container.encode(self.lane, forKey: .lane)
+      try container.encode(self.mode, forKey: .mode)
+      try container.encode(self.used, forKey: .used)
+      try container.encode(self.reserved, forKey: .reserved)
+      try container.encode(self.ceiling, forKey: .ceiling)
+      try container.encode(self.renews, forKey: .renews)
+      try container.encode(self.unit, forKey: .unit)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.reportedPercent, forKey: .reportedPercent)
+    }
+  }
+}
+
+extension GetReadingLimitsResponse.CurrentItem {
+  public enum SourceKind: CoreStringEnum {
+    case metered
+    case subscription
+    case local
+    case undocumented(String)
+
+    public static let wireValues: [(SourceKind, String)] = [
+      (.metered, "metered"),
+      (.subscription, "subscription"),
+      (.local, "local"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingLimitsResponse.CurrentItem {
+  public enum Lane: CoreStringEnum {
+    case live
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Lane, String)] = [
+      (.live, "live"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingLimitsResponse.CurrentItem {
+  public enum Mode: CoreStringEnum {
+    case full
+    case noDeep
+    case slow
+    case judge
+    case rules
+    case paused
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.full, "full"),
+      (.noDeep, "no_deep"),
+      (.slow, "slow"),
+      (.judge, "judge"),
+      (.rules, "rules"),
+      (.paused, "paused"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingLimitsResponse.CurrentItem {
+  public enum Unit: CoreStringEnum {
+    case tokens
+    case calls
+    case unlimited
+    case undocumented(String)
+
+    public static let wireValues: [(Unit, String)] = [
+      (.tokens, "tokens"),
+      (.calls, "calls"),
+      (.unlimited, "unlimited"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingLimitsResponse {
+  public struct Change: Codable, Hashable, Sendable {
+    public var seq: Double
+    public var at: Double
+    public var pool: String
+    public var lane: Lane
+    public var mode: Mode
+    public var reason: String
+    public var used: Double
+    public var ceiling: Double?
+    public var renews: Double?
+
+    public init(seq: Double, at: Double, pool: String, lane: Lane, mode: Mode, reason: String, used: Double, ceiling: Double? = nil, renews: Double? = nil) {
+      self.seq = seq
+      self.at = at
+      self.pool = pool
+      self.lane = lane
+      self.mode = mode
+      self.reason = reason
+      self.used = used
+      self.ceiling = ceiling
+      self.renews = renews
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case seq
+      case at
+      case pool
+      case lane
+      case mode
+      case reason
+      case used
+      case ceiling
+      case renews
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.seq, forKey: .seq)
+      try container.encode(self.at, forKey: .at)
+      try container.encode(self.pool, forKey: .pool)
+      try container.encode(self.lane, forKey: .lane)
+      try container.encode(self.mode, forKey: .mode)
+      try container.encode(self.reason, forKey: .reason)
+      try container.encode(self.used, forKey: .used)
+      try container.encode(self.ceiling, forKey: .ceiling)
+      try container.encode(self.renews, forKey: .renews)
+    }
+  }
+}
+
+extension GetReadingLimitsResponse.Change {
+  public enum Lane: CoreStringEnum {
+    case live
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Lane, String)] = [
+      (.live, "live"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingLimitsResponse.Change {
+  public enum Mode: CoreStringEnum {
+    case full
+    case noDeep
+    case slow
+    case judge
+    case rules
+    case paused
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.full, "full"),
+      (.noDeep, "no_deep"),
+      (.slow, "slow"),
+      (.judge, "judge"),
+      (.rules, "rules"),
+      (.paused, "paused"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingLimitsResponse {
+  public struct WaitingItem: Codable, Hashable, Sendable {
+    public var lane: Lane
+    public var stage: Stage
+    public var reason: String
+    public var count: Double
+
+    public init(lane: Lane, stage: Stage, reason: String, count: Double) {
+      self.lane = lane
+      self.stage = stage
+      self.reason = reason
+      self.count = count
+    }
+  }
+}
+
+extension GetReadingLimitsResponse.WaitingItem {
+  public enum Lane: CoreStringEnum {
+    case live
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Lane, String)] = [
+      (.live, "live"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingLimitsResponse.WaitingItem {
+  public enum Stage: CoreStringEnum {
+    case judge
+    case deep
+    case digest
+    case undocumented(String)
+
+    public static let wireValues: [(Stage, String)] = [
+      (.judge, "judge"),
+      (.deep, "deep"),
+      (.digest, "digest"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct GetReadingQualityResponse: Codable, Hashable, Sendable {
+  public var rubric: String
+  public var reading: String?
+  public var shadow: String?
+  public var promotions: [Promotion]
+  public var benchmark: [BenchmarkItem]
+  public var pairs: Double
+
+  public init(rubric: String, reading: String? = nil, shadow: String? = nil, promotions: [Promotion], benchmark: [BenchmarkItem], pairs: Double) {
+    self.rubric = rubric
+    self.reading = reading
+    self.shadow = shadow
+    self.promotions = promotions
+    self.benchmark = benchmark
+    self.pairs = pairs
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case rubric
+    case reading
+    case shadow
+    case promotions
+    case benchmark
+    case pairs
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.rubric, forKey: .rubric)
+    try container.encode(self.reading, forKey: .reading)
+    try container.encode(self.shadow, forKey: .shadow)
+    try container.encode(self.promotions, forKey: .promotions)
+    try container.encode(self.benchmark, forKey: .benchmark)
+    try container.encode(self.pairs, forKey: .pairs)
+  }
+}
+
+extension GetReadingQualityResponse {
+  public struct Promotion: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var status: Status
+    public var updatedAt: Double
+    public var scores: [Score]
+
+    public init(kind: Kind, status: Status, updatedAt: Double, scores: [Score]) {
+      self.kind = kind
+      self.status = status
+      self.updatedAt = updatedAt
+      self.scores = scores
+    }
+  }
+}
+
+extension GetReadingQualityResponse.Promotion {
+  public enum Kind: CoreStringEnum {
+    case needsOwner
+    case worthKnowing
+    case commitment
+    case urgency
+    case sameMatter
+    case answered
+    case shouldSpeak
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.needsOwner, "needs_owner"),
+      (.worthKnowing, "worth_knowing"),
+      (.commitment, "commitment"),
+      (.urgency, "urgency"),
+      (.sameMatter, "same_matter"),
+      (.answered, "answered"),
+      (.shouldSpeak, "should_speak"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingQualityResponse.Promotion {
+  public enum Status: CoreStringEnum {
+    case shadow
+    case held
+    case promoted
+    case withdrawn
+    case undocumented(String)
+
+    public static let wireValues: [(Status, String)] = [
+      (.shadow, "shadow"),
+      (.held, "held"),
+      (.promoted, "promoted"),
+      (.withdrawn, "withdrawn"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingQualityResponse.Promotion {
+  public struct Score: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var language: Language
+    public var mode: Mode
+    public var ready: Bool
+    public var pass: Bool
+    public var total: Int
+    public var correct: Int
+    public var positives: Int
+    public var negatives: Int
+    public var truePositives: Int
+    public var falsePositives: Int
+    public var falseNegatives: Int
+    public var recall: Double?
+    public var precision: Double?
+    public var accuracy: Double?
+
+    public init(kind: Kind, language: Language, mode: Mode, ready: Bool, pass: Bool, total: Int, correct: Int, positives: Int, negatives: Int, truePositives: Int, falsePositives: Int, falseNegatives: Int, recall: Double? = nil, precision: Double? = nil, accuracy: Double? = nil) {
+      self.kind = kind
+      self.language = language
+      self.mode = mode
+      self.ready = ready
+      self.pass = pass
+      self.total = total
+      self.correct = correct
+      self.positives = positives
+      self.negatives = negatives
+      self.truePositives = truePositives
+      self.falsePositives = falsePositives
+      self.falseNegatives = falseNegatives
+      self.recall = recall
+      self.precision = precision
+      self.accuracy = accuracy
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case kind
+      case language
+      case mode
+      case ready
+      case pass
+      case total
+      case correct
+      case positives
+      case negatives
+      case truePositives
+      case falsePositives
+      case falseNegatives
+      case recall
+      case precision
+      case accuracy
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.kind, forKey: .kind)
+      try container.encode(self.language, forKey: .language)
+      try container.encode(self.mode, forKey: .mode)
+      try container.encode(self.ready, forKey: .ready)
+      try container.encode(self.pass, forKey: .pass)
+      try container.encode(self.total, forKey: .total)
+      try container.encode(self.correct, forKey: .correct)
+      try container.encode(self.positives, forKey: .positives)
+      try container.encode(self.negatives, forKey: .negatives)
+      try container.encode(self.truePositives, forKey: .truePositives)
+      try container.encode(self.falsePositives, forKey: .falsePositives)
+      try container.encode(self.falseNegatives, forKey: .falseNegatives)
+      try container.encode(self.recall, forKey: .recall)
+      try container.encode(self.precision, forKey: .precision)
+      try container.encode(self.accuracy, forKey: .accuracy)
+    }
+  }
+}
+
+extension GetReadingQualityResponse.Promotion.Score {
+  public enum Kind: CoreStringEnum {
+    case needsOwner
+    case worthKnowing
+    case commitment
+    case urgency
+    case sameMatter
+    case answered
+    case shouldSpeak
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.needsOwner, "needs_owner"),
+      (.worthKnowing, "worth_knowing"),
+      (.commitment, "commitment"),
+      (.urgency, "urgency"),
+      (.sameMatter, "same_matter"),
+      (.answered, "answered"),
+      (.shouldSpeak, "should_speak"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingQualityResponse.Promotion.Score {
+  public enum Language: CoreStringEnum {
+    case zh
+    case en
+    case undocumented(String)
+
+    public static let wireValues: [(Language, String)] = [
+      (.zh, "zh"),
+      (.en, "en"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingQualityResponse.Promotion.Score {
+  public enum Mode: CoreStringEnum {
+    case benchmark
+    case traffic
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.benchmark, "benchmark"),
+      (.traffic, "traffic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingQualityResponse {
+  public struct BenchmarkItem: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var language: Language
+    public var mode: Mode
+    public var ready: Bool
+    public var pass: Bool
+    public var total: Int
+    public var correct: Int
+    public var positives: Int
+    public var negatives: Int
+    public var truePositives: Int
+    public var falsePositives: Int
+    public var falseNegatives: Int
+    public var recall: Double?
+    public var precision: Double?
+    public var accuracy: Double?
+
+    public init(kind: Kind, language: Language, mode: Mode, ready: Bool, pass: Bool, total: Int, correct: Int, positives: Int, negatives: Int, truePositives: Int, falsePositives: Int, falseNegatives: Int, recall: Double? = nil, precision: Double? = nil, accuracy: Double? = nil) {
+      self.kind = kind
+      self.language = language
+      self.mode = mode
+      self.ready = ready
+      self.pass = pass
+      self.total = total
+      self.correct = correct
+      self.positives = positives
+      self.negatives = negatives
+      self.truePositives = truePositives
+      self.falsePositives = falsePositives
+      self.falseNegatives = falseNegatives
+      self.recall = recall
+      self.precision = precision
+      self.accuracy = accuracy
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case kind
+      case language
+      case mode
+      case ready
+      case pass
+      case total
+      case correct
+      case positives
+      case negatives
+      case truePositives
+      case falsePositives
+      case falseNegatives
+      case recall
+      case precision
+      case accuracy
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.kind, forKey: .kind)
+      try container.encode(self.language, forKey: .language)
+      try container.encode(self.mode, forKey: .mode)
+      try container.encode(self.ready, forKey: .ready)
+      try container.encode(self.pass, forKey: .pass)
+      try container.encode(self.total, forKey: .total)
+      try container.encode(self.correct, forKey: .correct)
+      try container.encode(self.positives, forKey: .positives)
+      try container.encode(self.negatives, forKey: .negatives)
+      try container.encode(self.truePositives, forKey: .truePositives)
+      try container.encode(self.falsePositives, forKey: .falsePositives)
+      try container.encode(self.falseNegatives, forKey: .falseNegatives)
+      try container.encode(self.recall, forKey: .recall)
+      try container.encode(self.precision, forKey: .precision)
+      try container.encode(self.accuracy, forKey: .accuracy)
+    }
+  }
+}
+
+extension GetReadingQualityResponse.BenchmarkItem {
+  public enum Kind: CoreStringEnum {
+    case needsOwner
+    case worthKnowing
+    case commitment
+    case urgency
+    case sameMatter
+    case answered
+    case shouldSpeak
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.needsOwner, "needs_owner"),
+      (.worthKnowing, "worth_knowing"),
+      (.commitment, "commitment"),
+      (.urgency, "urgency"),
+      (.sameMatter, "same_matter"),
+      (.answered, "answered"),
+      (.shouldSpeak, "should_speak"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingQualityResponse.BenchmarkItem {
+  public enum Language: CoreStringEnum {
+    case zh
+    case en
+    case undocumented(String)
+
+    public static let wireValues: [(Language, String)] = [
+      (.zh, "zh"),
+      (.en, "en"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingQualityResponse.BenchmarkItem {
+  public enum Mode: CoreStringEnum {
+    case benchmark
+    case traffic
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.benchmark, "benchmark"),
+      (.traffic, "traffic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct GetReadingReceiptsResponse: Codable, Hashable, Sendable {
+  public var from: String
+  public var through: String
+  public var models: [String]
+  public var items: [Item]
+  public var totals: Totals
+
+  public init(from: String, through: String, models: [String], items: [Item], totals: Totals) {
+    self.from = from
+    self.through = through
+    self.models = models
+    self.items = items
+    self.totals = totals
+  }
+}
+
+extension GetReadingReceiptsResponse {
+  public struct Item: Codable, Hashable, Sendable {
+    public var calls: Int
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var priced: Int
+    public var costUsd: Double?
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+    public var pending: Int
+    public var failed: Int
+    public var messages: Int
+    public var tasks: Int
+    public var commitments: Int
+    public var decisions: Int
+    public var deadlines: Int
+    public var changes: Int
+    public var links: Int
+    public var knowledge: Int
+    public var briefs: Int
+    public var origin: Origin
+    public var source: String?
+
+    public init(calls: Int, input: Int, output: Int, cached: Int, priced: Int, costUsd: Double? = nil, measured: Int, estimated: Int, unreported: Int, pending: Int, failed: Int, messages: Int, tasks: Int, commitments: Int, decisions: Int, deadlines: Int, changes: Int, links: Int, knowledge: Int, briefs: Int, origin: Origin, source: String? = nil) {
+      self.calls = calls
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.priced = priced
+      self.costUsd = costUsd
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+      self.pending = pending
+      self.failed = failed
+      self.messages = messages
+      self.tasks = tasks
+      self.commitments = commitments
+      self.decisions = decisions
+      self.deadlines = deadlines
+      self.changes = changes
+      self.links = links
+      self.knowledge = knowledge
+      self.briefs = briefs
+      self.origin = origin
+      self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case calls
+      case input
+      case output
+      case cached
+      case priced
+      case costUsd
+      case measured
+      case estimated
+      case unreported
+      case pending
+      case failed
+      case messages
+      case tasks
+      case commitments
+      case decisions
+      case deadlines
+      case changes
+      case links
+      case knowledge
+      case briefs
+      case origin
+      case source
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+      try container.encode(self.pending, forKey: .pending)
+      try container.encode(self.failed, forKey: .failed)
+      try container.encode(self.messages, forKey: .messages)
+      try container.encode(self.tasks, forKey: .tasks)
+      try container.encode(self.commitments, forKey: .commitments)
+      try container.encode(self.decisions, forKey: .decisions)
+      try container.encode(self.deadlines, forKey: .deadlines)
+      try container.encode(self.changes, forKey: .changes)
+      try container.encode(self.links, forKey: .links)
+      try container.encode(self.knowledge, forKey: .knowledge)
+      try container.encode(self.briefs, forKey: .briefs)
+      try container.encode(self.origin, forKey: .origin)
+      try container.encode(self.source, forKey: .source)
+    }
+  }
+}
+
+extension GetReadingReceiptsResponse.Item {
+  public enum Origin: CoreStringEnum {
+    case owner
+    case reading
+    case undocumented(String)
+
+    public static let wireValues: [(Origin, String)] = [
+      (.owner, "owner"),
+      (.reading, "reading"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension GetReadingReceiptsResponse {
+  public struct Totals: Codable, Hashable, Sendable {
+    public var calls: Int
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var priced: Int
+    public var costUsd: Double?
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+    public var pending: Int
+    public var failed: Int
+    public var messages: Int
+    public var tasks: Int
+    public var commitments: Int
+    public var decisions: Int
+    public var deadlines: Int
+    public var changes: Int
+    public var links: Int
+    public var knowledge: Int
+    public var briefs: Int
+    public var reading: Reading
+    public var owner: Owner
+
+    public init(calls: Int, input: Int, output: Int, cached: Int, priced: Int, costUsd: Double? = nil, measured: Int, estimated: Int, unreported: Int, pending: Int, failed: Int, messages: Int, tasks: Int, commitments: Int, decisions: Int, deadlines: Int, changes: Int, links: Int, knowledge: Int, briefs: Int, reading: Reading, owner: Owner) {
+      self.calls = calls
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.priced = priced
+      self.costUsd = costUsd
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+      self.pending = pending
+      self.failed = failed
+      self.messages = messages
+      self.tasks = tasks
+      self.commitments = commitments
+      self.decisions = decisions
+      self.deadlines = deadlines
+      self.changes = changes
+      self.links = links
+      self.knowledge = knowledge
+      self.briefs = briefs
+      self.reading = reading
+      self.owner = owner
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case calls
+      case input
+      case output
+      case cached
+      case priced
+      case costUsd
+      case measured
+      case estimated
+      case unreported
+      case pending
+      case failed
+      case messages
+      case tasks
+      case commitments
+      case decisions
+      case deadlines
+      case changes
+      case links
+      case knowledge
+      case briefs
+      case reading
+      case owner
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+      try container.encode(self.pending, forKey: .pending)
+      try container.encode(self.failed, forKey: .failed)
+      try container.encode(self.messages, forKey: .messages)
+      try container.encode(self.tasks, forKey: .tasks)
+      try container.encode(self.commitments, forKey: .commitments)
+      try container.encode(self.decisions, forKey: .decisions)
+      try container.encode(self.deadlines, forKey: .deadlines)
+      try container.encode(self.changes, forKey: .changes)
+      try container.encode(self.links, forKey: .links)
+      try container.encode(self.knowledge, forKey: .knowledge)
+      try container.encode(self.briefs, forKey: .briefs)
+      try container.encode(self.reading, forKey: .reading)
+      try container.encode(self.owner, forKey: .owner)
+    }
+  }
+}
+
+extension GetReadingReceiptsResponse.Totals {
+  public struct Reading: Codable, Hashable, Sendable {
+    public var calls: Int
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var priced: Int
+    public var costUsd: Double?
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+    public var pending: Int
+    public var failed: Int
+    public var messages: Int
+    public var tasks: Int
+    public var commitments: Int
+    public var decisions: Int
+    public var deadlines: Int
+    public var changes: Int
+    public var links: Int
+    public var knowledge: Int
+    public var briefs: Int
+
+    public init(calls: Int, input: Int, output: Int, cached: Int, priced: Int, costUsd: Double? = nil, measured: Int, estimated: Int, unreported: Int, pending: Int, failed: Int, messages: Int, tasks: Int, commitments: Int, decisions: Int, deadlines: Int, changes: Int, links: Int, knowledge: Int, briefs: Int) {
+      self.calls = calls
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.priced = priced
+      self.costUsd = costUsd
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+      self.pending = pending
+      self.failed = failed
+      self.messages = messages
+      self.tasks = tasks
+      self.commitments = commitments
+      self.decisions = decisions
+      self.deadlines = deadlines
+      self.changes = changes
+      self.links = links
+      self.knowledge = knowledge
+      self.briefs = briefs
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case calls
+      case input
+      case output
+      case cached
+      case priced
+      case costUsd
+      case measured
+      case estimated
+      case unreported
+      case pending
+      case failed
+      case messages
+      case tasks
+      case commitments
+      case decisions
+      case deadlines
+      case changes
+      case links
+      case knowledge
+      case briefs
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+      try container.encode(self.pending, forKey: .pending)
+      try container.encode(self.failed, forKey: .failed)
+      try container.encode(self.messages, forKey: .messages)
+      try container.encode(self.tasks, forKey: .tasks)
+      try container.encode(self.commitments, forKey: .commitments)
+      try container.encode(self.decisions, forKey: .decisions)
+      try container.encode(self.deadlines, forKey: .deadlines)
+      try container.encode(self.changes, forKey: .changes)
+      try container.encode(self.links, forKey: .links)
+      try container.encode(self.knowledge, forKey: .knowledge)
+      try container.encode(self.briefs, forKey: .briefs)
+    }
+  }
+}
+
+extension GetReadingReceiptsResponse.Totals {
+  public struct Owner: Codable, Hashable, Sendable {
+    public var calls: Int
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var priced: Int
+    public var costUsd: Double?
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+    public var pending: Int
+    public var failed: Int
+    public var messages: Int
+    public var tasks: Int
+    public var commitments: Int
+    public var decisions: Int
+    public var deadlines: Int
+    public var changes: Int
+    public var links: Int
+    public var knowledge: Int
+    public var briefs: Int
+
+    public init(calls: Int, input: Int, output: Int, cached: Int, priced: Int, costUsd: Double? = nil, measured: Int, estimated: Int, unreported: Int, pending: Int, failed: Int, messages: Int, tasks: Int, commitments: Int, decisions: Int, deadlines: Int, changes: Int, links: Int, knowledge: Int, briefs: Int) {
+      self.calls = calls
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.priced = priced
+      self.costUsd = costUsd
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+      self.pending = pending
+      self.failed = failed
+      self.messages = messages
+      self.tasks = tasks
+      self.commitments = commitments
+      self.decisions = decisions
+      self.deadlines = deadlines
+      self.changes = changes
+      self.links = links
+      self.knowledge = knowledge
+      self.briefs = briefs
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case calls
+      case input
+      case output
+      case cached
+      case priced
+      case costUsd
+      case measured
+      case estimated
+      case unreported
+      case pending
+      case failed
+      case messages
+      case tasks
+      case commitments
+      case decisions
+      case deadlines
+      case changes
+      case links
+      case knowledge
+      case briefs
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+      try container.encode(self.pending, forKey: .pending)
+      try container.encode(self.failed, forKey: .failed)
+      try container.encode(self.messages, forKey: .messages)
+      try container.encode(self.tasks, forKey: .tasks)
+      try container.encode(self.commitments, forKey: .commitments)
+      try container.encode(self.decisions, forKey: .decisions)
+      try container.encode(self.deadlines, forKey: .deadlines)
+      try container.encode(self.changes, forKey: .changes)
+      try container.encode(self.links, forKey: .links)
+      try container.encode(self.knowledge, forKey: .knowledge)
+      try container.encode(self.briefs, forKey: .briefs)
+    }
+  }
+}
+
+public struct InspectConnectionBody: Codable, Hashable, Sendable {
+  public var baseUrl: String
+  public var wireApi: WireApi?
+  public var secret: String?
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
+  public var id: String?
+  public var revision: String?
+  public var inferOnly: Bool?
+
+  public init(baseUrl: String, wireApi: WireApi? = nil, secret: String? = nil, id: String? = nil, revision: String? = nil, inferOnly: Bool? = nil) {
+    self.baseUrl = baseUrl
+    self.wireApi = wireApi
+    self.secret = secret
+    self.id = id
+    self.revision = revision
+    self.inferOnly = inferOnly
+  }
+}
+
+extension InspectConnectionBody {
+  public enum WireApi: CoreStringEnum {
+    case chat
+    case responses
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.chat, "chat"),
+      (.responses, "responses"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct InspectConnectionResponse: Codable, Hashable, Sendable {
+  public var baseUrl: String
+  public var wireApi: WireApi
+  public var models: [String]
+  public var decision: Decision?
+  public var carriers: [Carrier]?
+
+  public init(baseUrl: String, wireApi: WireApi, models: [String], decision: Decision? = nil, carriers: [Carrier]? = nil) {
+    self.baseUrl = baseUrl
+    self.wireApi = wireApi
+    self.models = models
+    self.decision = decision
+    self.carriers = carriers
+  }
+}
+
+extension InspectConnectionResponse {
+  public enum WireApi: CoreStringEnum {
+    case chat
+    case responses
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.chat, "chat"),
+      (.responses, "responses"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension InspectConnectionResponse {
+  public enum Decision: CoreStringEnum {
+    case openai
+    case systemone
+    case undocumented(String)
+
+    public static let wireValues: [(Decision, String)] = [
+      (.openai, "openai"),
+      (.systemone, "systemone"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension InspectConnectionResponse {
+  public struct Carrier: Codable, Hashable, Sendable {
+    public var agent: Agent
+    public var baseUrl: String
+    public var wireApi: WireApi
+
+    public init(agent: Agent, baseUrl: String, wireApi: WireApi) {
+      self.agent = agent
+      self.baseUrl = baseUrl
+      self.wireApi = wireApi
+    }
+  }
+}
+
+extension InspectConnectionResponse.Carrier {
+  public enum Agent: CoreStringEnum {
+    case claudeCode
+    case codex
+    case pi
+    case undocumented(String)
+
+    public static let wireValues: [(Agent, String)] = [
+      (.claudeCode, "claude-code"),
+      (.codex, "codex"),
+      (.pi, "pi"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension InspectConnectionResponse.Carrier {
+  public enum WireApi: CoreStringEnum {
+    case chat
+    case responses
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.chat, "chat"),
+      (.responses, "responses"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct ListModelProvidersResponse: Codable, Hashable, Sendable {
+  public var providers: [ModelProviderStatus]
+  /// Keyed by logical role: chief, triage, coding, fast, deep, judge.
+  public var roles: [String: RolesValue]
+
+  public init(providers: [ModelProviderStatus], roles: [String: RolesValue]) {
+    self.providers = providers
+    self.roles = roles
+  }
+}
+
+extension ListModelProvidersResponse {
+  public struct RolesValue: Codable, Hashable, Sendable {
+    public var model: String
+    public var firstParty: Bool
+
+    public init(model: String, firstParty: Bool) {
+      self.model = model
+      self.firstParty = firstParty
+    }
+  }
+}
+
+public struct ListModelUsageResponse: Codable, Hashable, Sendable {
+  public var from: String
+  public var through: String
+  public var items: [Item]
+  public var totals: Totals
+  public var groups: [Group]
+  public var next: String?
+
+  public init(from: String, through: String, items: [Item], totals: Totals, groups: [Group], next: String? = nil) {
+    self.from = from
+    self.through = through
+    self.items = items
+    self.totals = totals
+    self.groups = groups
+    self.next = next
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case from
+    case through
+    case items
+    case totals
+    case groups
+    case next
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.from, forKey: .from)
+    try container.encode(self.through, forKey: .through)
+    try container.encode(self.items, forKey: .items)
+    try container.encode(self.totals, forKey: .totals)
+    try container.encode(self.groups, forKey: .groups)
+    try container.encode(self.next, forKey: .next)
+  }
+}
+
+extension ListModelUsageResponse {
+  public struct Item: Codable, Hashable, Sendable {
+    public var origin: Origin
+    public var stage: Stage?
+    public var lane: Lane?
+    public var role: Role?
+    public var source: String?
+    public var sourceKind: SourceKind
+    public var provider: String
+    public var model: String
+    public var program: String?
+    public var measurement: Measurement
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var cacheHitRatio: Double?
+    public var seq: Int
+    public var id: String
+    public var at: Int
+    public var owner: String
+    public var day: String
+    public var outcome: Outcome
+    public var session: String?
+    public var purpose: String
+    public var costUsd: Double?
+    public var reserved: Int
+    public var charged: Int
+
+    public init(origin: Origin, stage: Stage? = nil, lane: Lane? = nil, role: Role? = nil, source: String? = nil, sourceKind: SourceKind, provider: String, model: String, program: String? = nil, measurement: Measurement, input: Int, output: Int, cached: Int, cacheHitRatio: Double? = nil, seq: Int, id: String, at: Int, owner: String, day: String, outcome: Outcome, session: String? = nil, purpose: String, costUsd: Double? = nil, reserved: Int, charged: Int) {
+      self.origin = origin
+      self.stage = stage
+      self.lane = lane
+      self.role = role
+      self.source = source
+      self.sourceKind = sourceKind
+      self.provider = provider
+      self.model = model
+      self.program = program
+      self.measurement = measurement
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.cacheHitRatio = cacheHitRatio
+      self.seq = seq
+      self.id = id
+      self.at = at
+      self.owner = owner
+      self.day = day
+      self.outcome = outcome
+      self.session = session
+      self.purpose = purpose
+      self.costUsd = costUsd
+      self.reserved = reserved
+      self.charged = charged
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case origin
+      case stage
+      case lane
+      case role
+      case source
+      case sourceKind
+      case provider
+      case model
+      case program
+      case measurement
+      case input
+      case output
+      case cached
+      case cacheHitRatio
+      case seq
+      case id
+      case at
+      case owner
+      case day
+      case outcome
+      case session
+      case purpose
+      case costUsd
+      case reserved
+      case charged
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.origin, forKey: .origin)
+      try container.encode(self.stage, forKey: .stage)
+      try container.encode(self.lane, forKey: .lane)
+      try container.encode(self.role, forKey: .role)
+      try container.encode(self.source, forKey: .source)
+      try container.encode(self.sourceKind, forKey: .sourceKind)
+      try container.encode(self.provider, forKey: .provider)
+      try container.encode(self.model, forKey: .model)
+      try container.encode(self.program, forKey: .program)
+      try container.encode(self.measurement, forKey: .measurement)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.cacheHitRatio, forKey: .cacheHitRatio)
+      try container.encode(self.seq, forKey: .seq)
+      try container.encode(self.id, forKey: .id)
+      try container.encode(self.at, forKey: .at)
+      try container.encode(self.owner, forKey: .owner)
+      try container.encode(self.day, forKey: .day)
+      try container.encode(self.outcome, forKey: .outcome)
+      try container.encode(self.session, forKey: .session)
+      try container.encode(self.purpose, forKey: .purpose)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.reserved, forKey: .reserved)
+      try container.encode(self.charged, forKey: .charged)
+    }
+  }
+}
+
+extension ListModelUsageResponse.Item {
+  public enum Origin: CoreStringEnum {
+    case owner
+    case reading
+    case undocumented(String)
+
+    public static let wireValues: [(Origin, String)] = [
+      (.owner, "owner"),
+      (.reading, "reading"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Item {
+  public enum Stage: CoreStringEnum {
+    case judge
+    case digest
+    case deep
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Stage, String)] = [
+      (.judge, "judge"),
+      (.digest, "digest"),
+      (.deep, "deep"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Item {
+  public enum Lane: CoreStringEnum {
+    case live
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Lane, String)] = [
+      (.live, "live"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Item {
+  public enum Role: CoreStringEnum {
+    case active
+    case shadow
+    case reference
+    case undocumented(String)
+
+    public static let wireValues: [(Role, String)] = [
+      (.active, "active"),
+      (.shadow, "shadow"),
+      (.reference, "reference"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Item {
+  public enum SourceKind: CoreStringEnum {
+    case metered
+    case local
+    case subscription
+    case undocumented(String)
+
+    public static let wireValues: [(SourceKind, String)] = [
+      (.metered, "metered"),
+      (.local, "local"),
+      (.subscription, "subscription"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Item {
+  public enum Measurement: CoreStringEnum {
+    case measured
+    case estimated
+    case unreported
+    case undocumented(String)
+
+    public static let wireValues: [(Measurement, String)] = [
+      (.measured, "measured"),
+      (.estimated, "estimated"),
+      (.unreported, "unreported"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Item {
+  public enum Outcome: CoreStringEnum {
+    case ok
+    case invalid
+    case failed
+    case interrupted
+    case pending
+    case undocumented(String)
+
+    public static let wireValues: [(Outcome, String)] = [
+      (.ok, "ok"),
+      (.invalid, "invalid"),
+      (.failed, "failed"),
+      (.interrupted, "interrupted"),
+      (.pending, "pending"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse {
+  public struct Totals: Codable, Hashable, Sendable {
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var calls: Int
+    public var costUsd: Double?
+    public var priced: Int
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+
+    public init(input: Int, output: Int, cached: Int, calls: Int, costUsd: Double? = nil, priced: Int, measured: Int, estimated: Int, unreported: Int) {
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.calls = calls
+      self.costUsd = costUsd
+      self.priced = priced
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case input
+      case output
+      case cached
+      case calls
+      case costUsd
+      case priced
+      case measured
+      case estimated
+      case unreported
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+    }
+  }
+}
+
+extension ListModelUsageResponse {
+  public struct Group: Codable, Hashable, Sendable {
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var calls: Int
+    public var costUsd: Double?
+    public var priced: Int
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+    public var origin: Origin
+    public var stage: Stage?
+    public var lane: Lane?
+    public var role: Role?
+    public var source: String?
+    public var sourceKind: SourceKind
+    public var provider: String
+    public var model: String
+    public var program: String?
+    public var measurement: Measurement
+
+    public init(input: Int, output: Int, cached: Int, calls: Int, costUsd: Double? = nil, priced: Int, measured: Int, estimated: Int, unreported: Int, origin: Origin, stage: Stage? = nil, lane: Lane? = nil, role: Role? = nil, source: String? = nil, sourceKind: SourceKind, provider: String, model: String, program: String? = nil, measurement: Measurement) {
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.calls = calls
+      self.costUsd = costUsd
+      self.priced = priced
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+      self.origin = origin
+      self.stage = stage
+      self.lane = lane
+      self.role = role
+      self.source = source
+      self.sourceKind = sourceKind
+      self.provider = provider
+      self.model = model
+      self.program = program
+      self.measurement = measurement
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case input
+      case output
+      case cached
+      case calls
+      case costUsd
+      case priced
+      case measured
+      case estimated
+      case unreported
+      case origin
+      case stage
+      case lane
+      case role
+      case source
+      case sourceKind
+      case provider
+      case model
+      case program
+      case measurement
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+      try container.encode(self.origin, forKey: .origin)
+      try container.encode(self.stage, forKey: .stage)
+      try container.encode(self.lane, forKey: .lane)
+      try container.encode(self.role, forKey: .role)
+      try container.encode(self.source, forKey: .source)
+      try container.encode(self.sourceKind, forKey: .sourceKind)
+      try container.encode(self.provider, forKey: .provider)
+      try container.encode(self.model, forKey: .model)
+      try container.encode(self.program, forKey: .program)
+      try container.encode(self.measurement, forKey: .measurement)
+    }
+  }
+}
+
+extension ListModelUsageResponse.Group {
+  public enum Origin: CoreStringEnum {
+    case owner
+    case reading
+    case undocumented(String)
+
+    public static let wireValues: [(Origin, String)] = [
+      (.owner, "owner"),
+      (.reading, "reading"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Group {
+  public enum Stage: CoreStringEnum {
+    case judge
+    case digest
+    case deep
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Stage, String)] = [
+      (.judge, "judge"),
+      (.digest, "digest"),
+      (.deep, "deep"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Group {
+  public enum Lane: CoreStringEnum {
+    case live
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Lane, String)] = [
+      (.live, "live"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Group {
+  public enum Role: CoreStringEnum {
+    case active
+    case shadow
+    case reference
+    case undocumented(String)
+
+    public static let wireValues: [(Role, String)] = [
+      (.active, "active"),
+      (.shadow, "shadow"),
+      (.reference, "reference"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Group {
+  public enum SourceKind: CoreStringEnum {
+    case metered
+    case local
+    case subscription
+    case undocumented(String)
+
+    public static let wireValues: [(SourceKind, String)] = [
+      (.metered, "metered"),
+      (.local, "local"),
+      (.subscription, "subscription"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListModelUsageResponse.Group {
+  public enum Measurement: CoreStringEnum {
+    case measured
+    case estimated
+    case unreported
+    case undocumented(String)
+
+    public static let wireValues: [(Measurement, String)] = [
+      (.measured, "measured"),
+      (.estimated, "estimated"),
+      (.unreported, "unreported"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct MeasureReaderBody: Codable, Hashable, Sendable {
+  public var use: Use
+  public var run: String?
+  public var offset: Int?
+
+  public init(use: Use, run: String? = nil, offset: Int? = nil) {
+    self.use = use
+    self.run = run
+    self.offset = offset
+  }
+}
+
+extension MeasureReaderBody {
+  public enum Use: CoreStringEnum {
+    case reading
+    case shadow
+    case undocumented(String)
+
+    public static let wireValues: [(Use, String)] = [
+      (.reading, "reading"),
+      (.shadow, "shadow"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct MeasureReaderResponse: Codable, Hashable, Sendable {
+  public var run: String
+  public var use: Use
+  public var model: String
+  public var completed: Double
+  public var total: Double
+  public var scores: [Score]
+  public var unavailable: String?
+
+  public init(run: String, use: Use, model: String, completed: Double, total: Double, scores: [Score], unavailable: String? = nil) {
+    self.run = run
+    self.use = use
+    self.model = model
+    self.completed = completed
+    self.total = total
+    self.scores = scores
+    self.unavailable = unavailable
+  }
+}
+
+extension MeasureReaderResponse {
+  public enum Use: CoreStringEnum {
+    case reading
+    case shadow
+    case undocumented(String)
+
+    public static let wireValues: [(Use, String)] = [
+      (.reading, "reading"),
+      (.shadow, "shadow"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension MeasureReaderResponse {
+  public struct Score: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var language: Language
+    public var mode: Mode
+    public var ready: Bool
+    public var pass: Bool
+    public var total: Int
+    public var correct: Int
+    public var positives: Int
+    public var negatives: Int
+    public var truePositives: Int
+    public var falsePositives: Int
+    public var falseNegatives: Int
+    public var recall: Double?
+    public var precision: Double?
+    public var accuracy: Double?
+
+    public init(kind: Kind, language: Language, mode: Mode, ready: Bool, pass: Bool, total: Int, correct: Int, positives: Int, negatives: Int, truePositives: Int, falsePositives: Int, falseNegatives: Int, recall: Double? = nil, precision: Double? = nil, accuracy: Double? = nil) {
+      self.kind = kind
+      self.language = language
+      self.mode = mode
+      self.ready = ready
+      self.pass = pass
+      self.total = total
+      self.correct = correct
+      self.positives = positives
+      self.negatives = negatives
+      self.truePositives = truePositives
+      self.falsePositives = falsePositives
+      self.falseNegatives = falseNegatives
+      self.recall = recall
+      self.precision = precision
+      self.accuracy = accuracy
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case kind
+      case language
+      case mode
+      case ready
+      case pass
+      case total
+      case correct
+      case positives
+      case negatives
+      case truePositives
+      case falsePositives
+      case falseNegatives
+      case recall
+      case precision
+      case accuracy
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.kind, forKey: .kind)
+      try container.encode(self.language, forKey: .language)
+      try container.encode(self.mode, forKey: .mode)
+      try container.encode(self.ready, forKey: .ready)
+      try container.encode(self.pass, forKey: .pass)
+      try container.encode(self.total, forKey: .total)
+      try container.encode(self.correct, forKey: .correct)
+      try container.encode(self.positives, forKey: .positives)
+      try container.encode(self.negatives, forKey: .negatives)
+      try container.encode(self.truePositives, forKey: .truePositives)
+      try container.encode(self.falsePositives, forKey: .falsePositives)
+      try container.encode(self.falseNegatives, forKey: .falseNegatives)
+      try container.encode(self.recall, forKey: .recall)
+      try container.encode(self.precision, forKey: .precision)
+      try container.encode(self.accuracy, forKey: .accuracy)
+    }
+  }
+}
+
+extension MeasureReaderResponse.Score {
+  public enum Kind: CoreStringEnum {
+    case needsOwner
+    case worthKnowing
+    case commitment
+    case urgency
+    case sameMatter
+    case answered
+    case shouldSpeak
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.needsOwner, "needs_owner"),
+      (.worthKnowing, "worth_knowing"),
+      (.commitment, "commitment"),
+      (.urgency, "urgency"),
+      (.sameMatter, "same_matter"),
+      (.answered, "answered"),
+      (.shouldSpeak, "should_speak"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension MeasureReaderResponse.Score {
+  public enum Language: CoreStringEnum {
+    case zh
+    case en
+    case undocumented(String)
+
+    public static let wireValues: [(Language, String)] = [
+      (.zh, "zh"),
+      (.en, "en"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension MeasureReaderResponse.Score {
+  public enum Mode: CoreStringEnum {
+    case benchmark
+    case traffic
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.benchmark, "benchmark"),
+      (.traffic, "traffic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct ModelProviderStatus: Codable, Hashable, Sendable {
+  public var id: String
+  public var name: String?
+  public var kind: Kind
+  public var enabled: Bool
+  public var baseUrl: String
+  public var wireApi: WireApi
+  public var defaultModel: String?
+  public var models: [String]
+  public var firstParty: Bool
+  /// A credential is available through the configured keychain or environment.
+  public var hasAuth: Bool
+
+  public init(id: String, name: String? = nil, kind: Kind, enabled: Bool, baseUrl: String, wireApi: WireApi, defaultModel: String? = nil, models: [String], firstParty: Bool, hasAuth: Bool) {
+    self.id = id
+    self.name = name
+    self.kind = kind
+    self.enabled = enabled
+    self.baseUrl = baseUrl
+    self.wireApi = wireApi
+    self.defaultModel = defaultModel
+    self.models = models
+    self.firstParty = firstParty
+    self.hasAuth = hasAuth
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id
+    case name
+    case kind
+    case enabled
+    case baseUrl
+    case wireApi
+    case defaultModel
+    case models
+    case firstParty
+    case hasAuth
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.id, forKey: .id)
+    try container.encodeIfPresent(self.name, forKey: .name)
+    try container.encode(self.kind, forKey: .kind)
+    try container.encode(self.enabled, forKey: .enabled)
+    try container.encode(self.baseUrl, forKey: .baseUrl)
+    try container.encode(self.wireApi, forKey: .wireApi)
+    try container.encode(self.defaultModel, forKey: .defaultModel)
+    try container.encode(self.models, forKey: .models)
+    try container.encode(self.firstParty, forKey: .firstParty)
+    try container.encode(self.hasAuth, forKey: .hasAuth)
+  }
+}
+
+extension ModelProviderStatus {
+  public enum Kind: CoreStringEnum {
+    case openai
+    case openaiCompatible
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.openai, "openai"),
+      (.openaiCompatible, "openai-compatible"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ModelProviderStatus {
+  public enum WireApi: CoreStringEnum {
+    case responses
+    case chat
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.responses, "responses"),
+      (.chat, "chat"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct PinReadingDepthBody: Codable, Hashable, Sendable {
+  public var session: String
+  public var level: Level?
+
+  public init(session: String, level: Level? = nil) {
+    self.session = session
+    self.level = level
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case session
+    case level
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.session, forKey: .session)
+    try container.encode(self.level, forKey: .level)
+  }
+}
+
+extension PinReadingDepthBody {
+  public enum Level: CoreStringEnum {
+    case rules
+    case judge
+    case digest
+    case deep
+    case undocumented(String)
+
+    public static let wireValues: [(Level, String)] = [
+      (.rules, "rules"),
+      (.judge, "judge"),
+      (.digest, "digest"),
+      (.deep, "deep"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct PinReadingDepthResponse: Codable, Hashable, Sendable {
+  public var session: String
+  public var level: Level
+  public var pinned: Bool
+  public var intervalMs: Int
+  public var reason: Reason
+  public var windows: Int
+  public var productive: Int
+  public var at: Int
+
+  public init(session: String, level: Level, pinned: Bool, intervalMs: Int, reason: Reason, windows: Int, productive: Int, at: Int) {
+    self.session = session
+    self.level = level
+    self.pinned = pinned
+    self.intervalMs = intervalMs
+    self.reason = reason
+    self.windows = windows
+    self.productive = productive
+    self.at = at
+  }
+}
+
+extension PinReadingDepthResponse {
+  public enum Level: CoreStringEnum {
+    case rules
+    case judge
+    case digest
+    case deep
+    case undocumented(String)
+
+    public static let wireValues: [(Level, String)] = [
+      (.rules, "rules"),
+      (.judge, "judge"),
+      (.digest, "digest"),
+      (.deep, "deep"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension PinReadingDepthResponse {
+  public enum Reason: CoreStringEnum {
+    case initial
+    case productive
+    case handled
+    case priority
+    case active
+    case quiet
+    case dormant
+    case pinned
+    case undocumented(String)
+
+    public static let wireValues: [(Reason, String)] = [
+      (.initial, "initial"),
+      (.productive, "productive"),
+      (.handled, "handled"),
+      (.priority, "priority"),
+      (.active, "active"),
+      (.quiet, "quiet"),
+      (.dormant, "dormant"),
+      (.pinned, "pinned"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct ReloadModelProvidersResponse: Codable, Hashable, Sendable {
+  public var ok: Bool
+  public var reloadedAt: Int
+  public var activeProviderId: String
+  public var model: String
+  public var firstParty: Bool
+  public var providers: [ModelProviderStatus]
+
+  public init(ok: Bool, reloadedAt: Int, activeProviderId: String, model: String, firstParty: Bool, providers: [ModelProviderStatus]) {
+    self.ok = ok
+    self.reloadedAt = reloadedAt
+    self.activeProviderId = activeProviderId
+    self.model = model
+    self.firstParty = firstParty
+    self.providers = providers
+  }
+}
+
+public struct ReplaceConnectionBody: Codable, Hashable, Sendable {
+  public var name: String
+  public var baseUrl: String
+  public var wireApi: WireApi
+  public var decision: Decision?
+  public var models: [String]
+  public var defaultModel: String?
+  public var costPerMillionInputTokens: Double?
+  public var costPerMillionOutputTokens: Double?
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
+  public var quotaFallback: String?
+  public var secret: String?
+  public var revision: String
+  public var clearSecret: Bool?
+
+  public init(name: String, baseUrl: String, wireApi: WireApi, decision: Decision? = nil, models: [String], defaultModel: String? = nil, costPerMillionInputTokens: Double? = nil, costPerMillionOutputTokens: Double? = nil, quotaFallback: String? = nil, secret: String? = nil, revision: String, clearSecret: Bool? = nil) {
+    self.name = name
+    self.baseUrl = baseUrl
+    self.wireApi = wireApi
+    self.decision = decision
+    self.models = models
+    self.defaultModel = defaultModel
+    self.costPerMillionInputTokens = costPerMillionInputTokens
+    self.costPerMillionOutputTokens = costPerMillionOutputTokens
+    self.quotaFallback = quotaFallback
+    self.secret = secret
+    self.revision = revision
+    self.clearSecret = clearSecret
+  }
+}
+
+extension ReplaceConnectionBody {
+  public enum WireApi: CoreStringEnum {
+    case chat
+    case responses
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.chat, "chat"),
+      (.responses, "responses"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ReplaceConnectionBody {
+  public enum Decision: CoreStringEnum {
+    case openai
+    case systemone
+    case undocumented(String)
+
+    public static let wireValues: [(Decision, String)] = [
+      (.openai, "openai"),
+      (.systemone, "systemone"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct ScanLocalServicesResponse: Codable, Hashable, Sendable {
+  public var services: [Service]
+
+  public init(services: [Service]) {
+    self.services = services
+  }
+}
+
+extension ScanLocalServicesResponse {
+  public struct Service: Codable, Hashable, Sendable {
+    public var name: String
+    public var baseUrl: String
+    public var wireApi: WireApi
+
+    public init(name: String, baseUrl: String, wireApi: WireApi) {
+      self.name = name
+      self.baseUrl = baseUrl
+      self.wireApi = wireApi
+    }
+  }
+}
+
+extension ScanLocalServicesResponse.Service {
+  public enum WireApi: CoreStringEnum {
+    case chat
+    case responses
+    case anthropic
+    case undocumented(String)
+
+    public static let wireValues: [(WireApi, String)] = [
+      (.chat, "chat"),
+      (.responses, "responses"),
+      (.anthropic, "anthropic"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct TestConnectionBody: Codable, Hashable, Sendable {
+  /// The saved provider that takes over while this one is out of quota. Unset means none does.
+  public var id: String
+  public var revision: String
+  public var model: String
+
+  public init(id: String, revision: String, model: String) {
+    self.id = id
+    self.revision = revision
+    self.model = model
+  }
+}
+
+public struct TestConnectionResponse: Codable, Hashable, Sendable {
+  public var ok: Bool
+
+  public init(ok: Bool) {
+    self.ok = ok
+  }
+}
+
+public struct UpdateReadingLimitsBody: Codable, Hashable, Sendable {
+  public var paused: Bool?
+  public var dailyTokens: Int?
+  public var historyTokens: Int?
+  public var dailyEvents: Int?
+  public var historyEventBudget: Int?
+  public var maxInitialHistoryDays: Int?
+  public var maxInitialHistoryItems: Int?
+  public var subscriptionPercent: Int?
+  public var subscriptionHistoryPercent: Int?
+  public var reservePercent: Int?
+  public var estimatedCalls: Int?
+  public var windowMinutes: Int?
+  public var slowFactor: Int?
+  public var revision: Int?
+
+  public init(paused: Bool? = nil, dailyTokens: Int? = nil, historyTokens: Int? = nil, dailyEvents: Int? = nil, historyEventBudget: Int? = nil, maxInitialHistoryDays: Int? = nil, maxInitialHistoryItems: Int? = nil, subscriptionPercent: Int? = nil, subscriptionHistoryPercent: Int? = nil, reservePercent: Int? = nil, estimatedCalls: Int? = nil, windowMinutes: Int? = nil, slowFactor: Int? = nil, revision: Int? = nil) {
+    self.paused = paused
+    self.dailyTokens = dailyTokens
+    self.historyTokens = historyTokens
+    self.dailyEvents = dailyEvents
+    self.historyEventBudget = historyEventBudget
+    self.maxInitialHistoryDays = maxInitialHistoryDays
+    self.maxInitialHistoryItems = maxInitialHistoryItems
+    self.subscriptionPercent = subscriptionPercent
+    self.subscriptionHistoryPercent = subscriptionHistoryPercent
+    self.reservePercent = reservePercent
+    self.estimatedCalls = estimatedCalls
+    self.windowMinutes = windowMinutes
+    self.slowFactor = slowFactor
+    self.revision = revision
+  }
+}

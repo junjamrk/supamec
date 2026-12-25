@@ -760,3 +760,2406 @@ extension HarnessApprovalResolveRequest {
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
+
+public struct HarnessBoardMessage: Codable, Hashable, Sendable {
+  public var msgId: String
+  public var runId: String
+  public var fromSessionId: String
+  public var toSessionId: String?
+  public var topic: String
+  public var body: String
+  public var trustTag: TrustTagValue
+  public var taintTags: [String]
+  public var deliveredAt: Int?
+  public var ackedAt: Int?
+  public var createdAt: Int
+
+  public init(msgId: String, runId: String, fromSessionId: String, toSessionId: String? = nil, topic: String, body: String, trustTag: TrustTagValue, taintTags: [String], deliveredAt: Int? = nil, ackedAt: Int? = nil, createdAt: Int) {
+    self.msgId = msgId
+    self.runId = runId
+    self.fromSessionId = fromSessionId
+    self.toSessionId = toSessionId
+    self.topic = topic
+    self.body = body
+    self.trustTag = trustTag
+    self.taintTags = taintTags
+    self.deliveredAt = deliveredAt
+    self.ackedAt = ackedAt
+    self.createdAt = createdAt
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case msgId
+    case runId
+    case fromSessionId
+    case toSessionId
+    case topic
+    case body
+    case trustTag
+    case taintTags
+    case deliveredAt
+    case ackedAt
+    case createdAt
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.msgId, forKey: .msgId)
+    try container.encode(self.runId, forKey: .runId)
+    try container.encode(self.fromSessionId, forKey: .fromSessionId)
+    try container.encode(self.toSessionId, forKey: .toSessionId)
+    try container.encode(self.topic, forKey: .topic)
+    try container.encode(self.body, forKey: .body)
+    try container.encode(self.trustTag, forKey: .trustTag)
+    try container.encode(self.taintTags, forKey: .taintTags)
+    try container.encode(self.deliveredAt, forKey: .deliveredAt)
+    try container.encode(self.ackedAt, forKey: .ackedAt)
+    try container.encode(self.createdAt, forKey: .createdAt)
+  }
+}
+
+extension HarnessBoardMessage {
+  public enum TrustTagValue: CoreStringEnum {
+    case ownerVerified
+    case agentDreamed
+    case thirdPartyUntrusted
+    case repoDeclared
+    case undocumented(String)
+
+    public static let wireValues: [(TrustTagValue, String)] = [
+      (.ownerVerified, "owner_verified"),
+      (.agentDreamed, "agent_dreamed"),
+      (.thirdPartyUntrusted, "third_party_untrusted"),
+      (.repoDeclared, "repo_declared"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct HarnessBoardPostRequest: Codable, Hashable, Sendable {
+  public var fromSessionId: String?
+  public var fromSessionId_: String?
+  public var toSessionId: String?
+  public var toSessionId_: String?
+  public var topic: Topic?
+  public var body: String
+  public var trustTag: TrustTagValue?
+  public var trustTag_: TrustTag2?
+
+  public init(fromSessionId: String? = nil, fromSessionId_: String? = nil, toSessionId: String? = nil, toSessionId_: String? = nil, topic: Topic? = nil, body: String, trustTag: TrustTagValue? = nil, trustTag_: TrustTag2? = nil) {
+    self.fromSessionId = fromSessionId
+    self.fromSessionId_ = fromSessionId_
+    self.toSessionId = toSessionId
+    self.toSessionId_ = toSessionId_
+    self.topic = topic
+    self.body = body
+    self.trustTag = trustTag
+    self.trustTag_ = trustTag_
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case fromSessionId = "from_session_id"
+    case fromSessionId_ = "fromSessionId"
+    case toSessionId = "to_session_id"
+    case toSessionId_ = "toSessionId"
+    case topic
+    case body
+    case trustTag = "trust_tag"
+    case trustTag_ = "trustTag"
+  }
+}
+
+extension HarnessBoardPostRequest {
+  public enum Topic: CoreStringEnum {
+    case status
+    case result
+    case handoff
+    case question
+    case decision
+    case alert
+    case undocumented(String)
+
+    public static let wireValues: [(Topic, String)] = [
+      (.status, "status"),
+      (.result, "result"),
+      (.handoff, "handoff"),
+      (.question, "question"),
+      (.decision, "decision"),
+      (.alert, "alert"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessBoardPostRequest {
+  public enum TrustTagValue: CoreStringEnum {
+    case ownerVerified
+    case repoDeclared
+    case agentDreamed
+    case thirdPartyUntrusted
+    case undocumented(String)
+
+    public static let wireValues: [(TrustTagValue, String)] = [
+      (.ownerVerified, "owner_verified"),
+      (.repoDeclared, "repo_declared"),
+      (.agentDreamed, "agent_dreamed"),
+      (.thirdPartyUntrusted, "third_party_untrusted"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessBoardPostRequest {
+  public enum TrustTag2: CoreStringEnum {
+    case ownerVerified
+    case repoDeclared
+    case agentDreamed
+    case thirdPartyUntrusted
+    case undocumented(String)
+
+    public static let wireValues: [(TrustTag2, String)] = [
+      (.ownerVerified, "owner_verified"),
+      (.repoDeclared, "repo_declared"),
+      (.agentDreamed, "agent_dreamed"),
+      (.thirdPartyUntrusted, "third_party_untrusted"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct HarnessCreateRunRequest: Codable, Hashable, Sendable {
+  public var owner: String?
+  public var title: String
+  public var goal: String?
+  public var originStream: String?
+  public var origin_stream: String?
+  public var originRef: String?
+  public var origin_ref: String?
+  public var maxDepth: Int?
+  public var max_depth: Int?
+  public var maxChildren: Int?
+  public var max_children: Int?
+  public var budgetTokens: Int?
+  public var budget_tokens: Int?
+
+  public init(owner: String? = nil, title: String, goal: String? = nil, originStream: String? = nil, origin_stream: String? = nil, originRef: String? = nil, origin_ref: String? = nil, maxDepth: Int? = nil, max_depth: Int? = nil, maxChildren: Int? = nil, max_children: Int? = nil, budgetTokens: Int? = nil, budget_tokens: Int? = nil) {
+    self.owner = owner
+    self.title = title
+    self.goal = goal
+    self.originStream = originStream
+    self.origin_stream = origin_stream
+    self.originRef = originRef
+    self.origin_ref = origin_ref
+    self.maxDepth = maxDepth
+    self.max_depth = max_depth
+    self.maxChildren = maxChildren
+    self.max_children = max_children
+    self.budgetTokens = budgetTokens
+    self.budget_tokens = budget_tokens
+  }
+}
+
+public struct HarnessDiffNote: Codable, Hashable, Sendable {
+  public var noteId: String
+  public var runId: String
+  public var sessionId: String
+  public var worktreeId: String
+  public var filePath: String
+  public var startLine: Int
+  public var endLine: Int
+  public var body: String
+  public var diffIdentity: String
+  public var status: Status
+  public var createdAt: Int
+  public var sentAt: Int?
+
+  public init(noteId: String, runId: String, sessionId: String, worktreeId: String, filePath: String, startLine: Int, endLine: Int, body: String, diffIdentity: String, status: Status, createdAt: Int, sentAt: Int? = nil) {
+    self.noteId = noteId
+    self.runId = runId
+    self.sessionId = sessionId
+    self.worktreeId = worktreeId
+    self.filePath = filePath
+    self.startLine = startLine
+    self.endLine = endLine
+    self.body = body
+    self.diffIdentity = diffIdentity
+    self.status = status
+    self.createdAt = createdAt
+    self.sentAt = sentAt
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case noteId
+    case runId
+    case sessionId
+    case worktreeId
+    case filePath
+    case startLine
+    case endLine
+    case body
+    case diffIdentity
+    case status
+    case createdAt
+    case sentAt
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.noteId, forKey: .noteId)
+    try container.encode(self.runId, forKey: .runId)
+    try container.encode(self.sessionId, forKey: .sessionId)
+    try container.encode(self.worktreeId, forKey: .worktreeId)
+    try container.encode(self.filePath, forKey: .filePath)
+    try container.encode(self.startLine, forKey: .startLine)
+    try container.encode(self.endLine, forKey: .endLine)
+    try container.encode(self.body, forKey: .body)
+    try container.encode(self.diffIdentity, forKey: .diffIdentity)
+    try container.encode(self.status, forKey: .status)
+    try container.encode(self.createdAt, forKey: .createdAt)
+    try container.encode(self.sentAt, forKey: .sentAt)
+  }
+}
+
+extension HarnessDiffNote {
+  public enum Status: CoreStringEnum {
+    case pending
+    case sent
+    case resolved
+    case undocumented(String)
+
+    public static let wireValues: [(Status, String)] = [
+      (.pending, "pending"),
+      (.sent, "sent"),
+      (.resolved, "resolved"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct HarnessDiffNoteCreateRequest: Codable, Hashable, Sendable {
+  public var filePath: String?
+  public var filePath_: String?
+  public var startLine: Int?
+  public var startLine_: Int?
+  public var endLine: Int?
+  public var endLine_: Int?
+  public var body: String
+  public var diffIdentity: String?
+  public var diffIdentity_: String?
+
+  public init(filePath: String? = nil, filePath_: String? = nil, startLine: Int? = nil, startLine_: Int? = nil, endLine: Int? = nil, endLine_: Int? = nil, body: String, diffIdentity: String? = nil, diffIdentity_: String? = nil) {
+    self.filePath = filePath
+    self.filePath_ = filePath_
+    self.startLine = startLine
+    self.startLine_ = startLine_
+    self.endLine = endLine
+    self.endLine_ = endLine_
+    self.body = body
+    self.diffIdentity = diffIdentity
+    self.diffIdentity_ = diffIdentity_
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case filePath = "file_path"
+    case filePath_ = "filePath"
+    case startLine = "start_line"
+    case startLine_ = "startLine"
+    case endLine = "end_line"
+    case endLine_ = "endLine"
+    case body
+    case diffIdentity = "diff_identity"
+    case diffIdentity_ = "diffIdentity"
+  }
+}
+
+public struct HarnessDiffNoteSendRequest: Codable, Hashable, Sendable {
+  public var noteIds: [String]?
+  public var noteIds_: [String]?
+
+  public init(noteIds: [String]? = nil, noteIds_: [String]? = nil) {
+    self.noteIds = noteIds
+    self.noteIds_ = noteIds_
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case noteIds = "note_ids"
+    case noteIds_ = "noteIds"
+  }
+}
+
+public struct HarnessEvent: Codable, Hashable, Sendable {
+  public var seq: Int
+  public var runId: String
+  public var sessionId: String?
+  public var kind: String
+  public var taintTags: [String]
+  public var payload: JSONValue?
+  public var artifactSha256: String?
+  public var createdAt: Int
+
+  public init(seq: Int, runId: String, sessionId: String? = nil, kind: String, taintTags: [String], payload: JSONValue? = nil, artifactSha256: String? = nil, createdAt: Int) {
+    self.seq = seq
+    self.runId = runId
+    self.sessionId = sessionId
+    self.kind = kind
+    self.taintTags = taintTags
+    self.payload = payload
+    self.artifactSha256 = artifactSha256
+    self.createdAt = createdAt
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case seq
+    case runId
+    case sessionId
+    case kind
+    case taintTags
+    case payload
+    case artifactSha256
+    case createdAt
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.seq, forKey: .seq)
+    try container.encode(self.runId, forKey: .runId)
+    try container.encode(self.sessionId, forKey: .sessionId)
+    try container.encode(self.kind, forKey: .kind)
+    try container.encode(self.taintTags, forKey: .taintTags)
+    try container.encodeIfPresent(self.payload, forKey: .payload)
+    try container.encode(self.artifactSha256, forKey: .artifactSha256)
+    try container.encode(self.createdAt, forKey: .createdAt)
+  }
+}
+
+public struct HarnessKillSessionRequest: Codable, Hashable, Sendable {
+  public var reason: String?
+  public var cascadeChildren: Bool?
+  public var cascadeChildren_: Bool?
+
+  public init(reason: String? = nil, cascadeChildren: Bool? = nil, cascadeChildren_: Bool? = nil) {
+    self.reason = reason
+    self.cascadeChildren = cascadeChildren
+    self.cascadeChildren_ = cascadeChildren_
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case reason
+    case cascadeChildren = "cascade_children"
+    case cascadeChildren_ = "cascadeChildren"
+  }
+}
+
+public struct HarnessPatchSpecRequest: Codable, Hashable, Sendable {
+  public var specId: String?
+  public var specId_: String?
+  public var name: String?
+  public var role: String?
+  public var runtimeId: String?
+  public var runtimeId_: String?
+  public var model: String?
+  public var sandboxTier: SandboxTier?
+  public var sandboxTier_: SandboxTierValue?
+  public var maxSensitivity: MaxSensitivity?
+  public var maxSensitivity_: MaxSensitivityValue?
+  public var systemPrompt: String?
+  public var systemPrompt_: String?
+  public var tools: [String]?
+  public var avatar: String?
+  public var description: String?
+  public var command: String?
+  public var args: [String]?
+  public var workspaceMode: WorkspaceMode?
+  public var workspaceMode_: WorkspaceModeValue?
+  public var defaultCwd: String?
+  public var defaultCwd_: String?
+  public var workspacePermission: String?
+  public var workspacePermission_: String?
+  public var memoryScope: String?
+  public var memoryScope_: String?
+  public var autonomy: Autonomy?
+  public var budget: Budget?
+  public var toolsDeny: [String]?
+  public var toolsDeny_: [String]?
+  public var mcpServers: [JSONValue]?
+  public var mcpServers_: [JSONValue]?
+  public var skills: [String]?
+  public var triggers: [JSONValue]?
+  public var dailyCheckins: Bool?
+  public var dailyCheckins_: Bool?
+  public var effort: Effort?
+  public var enabled: Bool?
+  public var egress: Egress?
+
+  public init(specId: String? = nil, specId_: String? = nil, name: String? = nil, role: String? = nil, runtimeId: String? = nil, runtimeId_: String? = nil, model: String? = nil, sandboxTier: SandboxTier? = nil, sandboxTier_: SandboxTierValue? = nil, maxSensitivity: MaxSensitivity? = nil, maxSensitivity_: MaxSensitivityValue? = nil, systemPrompt: String? = nil, systemPrompt_: String? = nil, tools: [String]? = nil, avatar: String? = nil, description: String? = nil, command: String? = nil, args: [String]? = nil, workspaceMode: WorkspaceMode? = nil, workspaceMode_: WorkspaceModeValue? = nil, defaultCwd: String? = nil, defaultCwd_: String? = nil, workspacePermission: String? = nil, workspacePermission_: String? = nil, memoryScope: String? = nil, memoryScope_: String? = nil, autonomy: Autonomy? = nil, budget: Budget? = nil, toolsDeny: [String]? = nil, toolsDeny_: [String]? = nil, mcpServers: [JSONValue]? = nil, mcpServers_: [JSONValue]? = nil, skills: [String]? = nil, triggers: [JSONValue]? = nil, dailyCheckins: Bool? = nil, dailyCheckins_: Bool? = nil, effort: Effort? = nil, enabled: Bool? = nil, egress: Egress? = nil) {
+    self.specId = specId
+    self.specId_ = specId_
+    self.name = name
+    self.role = role
+    self.runtimeId = runtimeId
+    self.runtimeId_ = runtimeId_
+    self.model = model
+    self.sandboxTier = sandboxTier
+    self.sandboxTier_ = sandboxTier_
+    self.maxSensitivity = maxSensitivity
+    self.maxSensitivity_ = maxSensitivity_
+    self.systemPrompt = systemPrompt
+    self.systemPrompt_ = systemPrompt_
+    self.tools = tools
+    self.avatar = avatar
+    self.description = description
+    self.command = command
+    self.args = args
+    self.workspaceMode = workspaceMode
+    self.workspaceMode_ = workspaceMode_
+    self.defaultCwd = defaultCwd
+    self.defaultCwd_ = defaultCwd_
+    self.workspacePermission = workspacePermission
+    self.workspacePermission_ = workspacePermission_
+    self.memoryScope = memoryScope
+    self.memoryScope_ = memoryScope_
+    self.autonomy = autonomy
+    self.budget = budget
+    self.toolsDeny = toolsDeny
+    self.toolsDeny_ = toolsDeny_
+    self.mcpServers = mcpServers
+    self.mcpServers_ = mcpServers_
+    self.skills = skills
+    self.triggers = triggers
+    self.dailyCheckins = dailyCheckins
+    self.dailyCheckins_ = dailyCheckins_
+    self.effort = effort
+    self.enabled = enabled
+    self.egress = egress
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case specId = "spec_id"
+    case specId_ = "specId"
+    case name
+    case role
+    case runtimeId = "runtime_id"
+    case runtimeId_ = "runtimeId"
+    case model
+    case sandboxTier = "sandbox_tier"
+    case sandboxTier_ = "sandboxTier"
+    case maxSensitivity = "max_sensitivity"
+    case maxSensitivity_ = "maxSensitivity"
+    case systemPrompt = "system_prompt"
+    case systemPrompt_ = "systemPrompt"
+    case tools
+    case avatar
+    case description
+    case command
+    case args
+    case workspaceMode = "workspace_mode"
+    case workspaceMode_ = "workspaceMode"
+    case defaultCwd = "default_cwd"
+    case defaultCwd_ = "defaultCwd"
+    case workspacePermission = "workspace_permission"
+    case workspacePermission_ = "workspacePermission"
+    case memoryScope = "memory_scope"
+    case memoryScope_ = "memoryScope"
+    case autonomy
+    case budget
+    case toolsDeny = "tools_deny"
+    case toolsDeny_ = "toolsDeny"
+    case mcpServers = "mcp_servers"
+    case mcpServers_ = "mcpServers"
+    case skills
+    case triggers
+    case dailyCheckins = "daily_checkins"
+    case dailyCheckins_ = "dailyCheckins"
+    case effort
+    case enabled
+    case egress
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum SandboxTier: CoreStringEnum {
+    case seatbeltRo
+    case seatbeltEgress
+    case seatbeltRw
+    case srt
+    case microvm
+    case sshRemote
+    case undocumented(String)
+
+    public static let wireValues: [(SandboxTier, String)] = [
+      (.seatbeltRo, "seatbelt_ro"),
+      (.seatbeltEgress, "seatbelt_egress"),
+      (.seatbeltRw, "seatbelt_rw"),
+      (.srt, "srt"),
+      (.microvm, "microvm"),
+      (.sshRemote, "ssh_remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum SandboxTierValue: CoreStringEnum {
+    case seatbeltRo
+    case seatbeltEgress
+    case seatbeltRw
+    case srt
+    case microvm
+    case sshRemote
+    case undocumented(String)
+
+    public static let wireValues: [(SandboxTierValue, String)] = [
+      (.seatbeltRo, "seatbelt_ro"),
+      (.seatbeltEgress, "seatbelt_egress"),
+      (.seatbeltRw, "seatbelt_rw"),
+      (.srt, "srt"),
+      (.microvm, "microvm"),
+      (.sshRemote, "ssh_remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum MaxSensitivity: CoreStringEnum {
+    case normal
+    case l4
+    case unknown
+    case undocumented(String)
+
+    public static let wireValues: [(MaxSensitivity, String)] = [
+      (.normal, "normal"),
+      (.l4, "l4"),
+      (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum MaxSensitivityValue: CoreStringEnum {
+    case normal
+    case l4
+    case unknown
+    case undocumented(String)
+
+    public static let wireValues: [(MaxSensitivityValue, String)] = [
+      (.normal, "normal"),
+      (.l4, "l4"),
+      (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum WorkspaceMode: CoreStringEnum {
+    case inherit
+    case worktree
+    case microvm
+    case remote
+    case undocumented(String)
+
+    public static let wireValues: [(WorkspaceMode, String)] = [
+      (.inherit, "inherit"),
+      (.worktree, "worktree"),
+      (.microvm, "microvm"),
+      (.remote, "remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum WorkspaceModeValue: CoreStringEnum {
+    case inherit
+    case worktree
+    case microvm
+    case remote
+    case undocumented(String)
+
+    public static let wireValues: [(WorkspaceModeValue, String)] = [
+      (.inherit, "inherit"),
+      (.worktree, "worktree"),
+      (.microvm, "microvm"),
+      (.remote, "remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum Autonomy: CoreStringEnum {
+    case observe
+    case ask
+    case autoUndo
+    case silentAuto
+    case undocumented(String)
+
+    public static let wireValues: [(Autonomy, String)] = [
+      (.observe, "observe"),
+      (.ask, "ask"),
+      (.autoUndo, "auto_undo"),
+      (.silentAuto, "silent_auto"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public struct Budget: Codable, Hashable, Sendable {
+    public var maxTokens: Int?
+    public var maxTurns: Int?
+    public var timeoutMs: Int?
+    public var maxCostUsd: Double?
+
+    public init(maxTokens: Int? = nil, maxTurns: Int? = nil, timeoutMs: Int? = nil, maxCostUsd: Double? = nil) {
+      self.maxTokens = maxTokens
+      self.maxTurns = maxTurns
+      self.timeoutMs = timeoutMs
+      self.maxCostUsd = maxCostUsd
+    }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public enum Effort: CoreStringEnum {
+    case low
+    case medium
+    case high
+    case max
+    case undocumented(String)
+
+    public static let wireValues: [(Effort, String)] = [
+      (.low, "low"),
+      (.medium, "medium"),
+      (.high, "high"),
+      (.max, "max"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessPatchSpecRequest {
+  public struct Egress: Codable, Hashable, Sendable {
+    public var allowedDomains: [String]?
+    public var allowed_domains: [String]?
+    public var secrets: [String]?
+
+    public init(allowedDomains: [String]? = nil, allowed_domains: [String]? = nil, secrets: [String]? = nil) {
+      self.allowedDomains = allowedDomains
+      self.allowed_domains = allowed_domains
+      self.secrets = secrets
+    }
+  }
+}
+
+public struct HarnessRun: Codable, Hashable, Sendable {
+  public var runId: String
+  public var owner: String
+  public var title: String
+  public var goal: String
+  public var state: State
+  public var originStream: String?
+  public var originRef: String?
+  public var maxDepth: Int
+  public var maxChildren: Int
+  public var outboxFrozen: Bool
+  public var blockedReason: String?
+  public var budgetTokens: Int
+  public var usedTokens: Int
+  public var createdAt: Int
+  public var updatedAt: Int
+  public var stoppedAt: Int?
+  public var budgetTokensRemaining: Int?
+  public var verificationBadge: HarnessVerificationBadge?
+  public var slowSourceLabel: String?
+
+  public init(runId: String, owner: String, title: String, goal: String, state: State, originStream: String? = nil, originRef: String? = nil, maxDepth: Int, maxChildren: Int, outboxFrozen: Bool, blockedReason: String? = nil, budgetTokens: Int, usedTokens: Int, createdAt: Int, updatedAt: Int, stoppedAt: Int? = nil, budgetTokensRemaining: Int? = nil, verificationBadge: HarnessVerificationBadge? = nil, slowSourceLabel: String? = nil) {
+    self.runId = runId
+    self.owner = owner
+    self.title = title
+    self.goal = goal
+    self.state = state
+    self.originStream = originStream
+    self.originRef = originRef
+    self.maxDepth = maxDepth
+    self.maxChildren = maxChildren
+    self.outboxFrozen = outboxFrozen
+    self.blockedReason = blockedReason
+    self.budgetTokens = budgetTokens
+    self.usedTokens = usedTokens
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+    self.stoppedAt = stoppedAt
+    self.budgetTokensRemaining = budgetTokensRemaining
+    self.verificationBadge = verificationBadge
+    self.slowSourceLabel = slowSourceLabel
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case runId
+    case owner
+    case title
+    case goal
+    case state
+    case originStream
+    case originRef
+    case maxDepth
+    case maxChildren
+    case outboxFrozen
+    case blockedReason
+    case budgetTokens
+    case usedTokens
+    case createdAt
+    case updatedAt
+    case stoppedAt
+    case budgetTokensRemaining
+    case verificationBadge
+    case slowSourceLabel
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.runId, forKey: .runId)
+    try container.encode(self.owner, forKey: .owner)
+    try container.encode(self.title, forKey: .title)
+    try container.encode(self.goal, forKey: .goal)
+    try container.encode(self.state, forKey: .state)
+    try container.encode(self.originStream, forKey: .originStream)
+    try container.encode(self.originRef, forKey: .originRef)
+    try container.encode(self.maxDepth, forKey: .maxDepth)
+    try container.encode(self.maxChildren, forKey: .maxChildren)
+    try container.encode(self.outboxFrozen, forKey: .outboxFrozen)
+    try container.encode(self.blockedReason, forKey: .blockedReason)
+    try container.encode(self.budgetTokens, forKey: .budgetTokens)
+    try container.encode(self.usedTokens, forKey: .usedTokens)
+    try container.encode(self.createdAt, forKey: .createdAt)
+    try container.encode(self.updatedAt, forKey: .updatedAt)
+    try container.encode(self.stoppedAt, forKey: .stoppedAt)
+    try container.encodeIfPresent(self.budgetTokensRemaining, forKey: .budgetTokensRemaining)
+    try container.encodeIfPresent(self.verificationBadge, forKey: .verificationBadge)
+    try container.encodeIfPresent(self.slowSourceLabel, forKey: .slowSourceLabel)
+  }
+}
+
+extension HarnessRun {
+  public enum State: CoreStringEnum {
+    case running
+    case waiting
+    case blocked
+    case stopped
+    case undocumented(String)
+
+    public static let wireValues: [(State, String)] = [
+      (.running, "running"),
+      (.waiting, "waiting"),
+      (.blocked, "blocked"),
+      (.stopped, "stopped"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct HarnessSession: Codable, Hashable, Sendable {
+  public var sessionId: String
+  public var runId: String
+  public var parentSessionId: String?
+  public var depth: Int
+  public var agentSpecId: String?
+  public var kind: Kind?
+  public var runtimeId: String
+  public var model: String
+  public var providerCeiling: ProviderCeiling
+  public var role: String
+  public var workspaceMode: WorkspaceMode
+  public var cwd: String
+  public var worktreePath: String?
+  public var sandboxTier: SandboxTier
+  public var nativeSessionId: String?
+  public var bootEpoch: String
+  public var pid: Int?
+  public var pgid: Int?
+  public var taintTags: [String]
+  public var maxSensitivity: MaxSensitivity
+  public var autonomy: Autonomy
+  public var budgetTokens: Int
+  public var usedTokens: Int
+  public var turns: Int?
+  public var inputTokens: Int?
+  public var cachedInputTokens: Int?
+  public var outputTokens: Int?
+  public var costUsd: Double?
+  public var state: State
+  public var blockedReason: String?
+  public var stopRequestedAt: Int?
+  public var exitCode: Int?
+  public var summary: String?
+  public var abortIntent: AbortIntent?
+  public var hasLiveExec: Bool?
+  public var desiredModel: String?
+  public var appliedModel: String?
+  public var desiredPermission: String?
+  public var appliedPermission: String?
+  public var appliedEvidence: String?
+  public var forkMode: ForkMode?
+  public var createdAt: Int
+  public var updatedAt: Int
+  /// The branch checked out in the working tree; absent when detached or unknown.
+  public var branch: String?
+  /// Lines added and removed in the working tree, against the same base as the session diff.
+  public var diffStat: DiffStat?
+
+  public init(sessionId: String, runId: String, parentSessionId: String? = nil, depth: Int, agentSpecId: String? = nil, kind: Kind? = nil, runtimeId: String, model: String, providerCeiling: ProviderCeiling, role: String, workspaceMode: WorkspaceMode, cwd: String, worktreePath: String? = nil, sandboxTier: SandboxTier, nativeSessionId: String? = nil, bootEpoch: String, pid: Int? = nil, pgid: Int? = nil, taintTags: [String], maxSensitivity: MaxSensitivity, autonomy: Autonomy, budgetTokens: Int, usedTokens: Int, turns: Int? = nil, inputTokens: Int? = nil, cachedInputTokens: Int? = nil, outputTokens: Int? = nil, costUsd: Double? = nil, state: State, blockedReason: String? = nil, stopRequestedAt: Int? = nil, exitCode: Int? = nil, summary: String? = nil, abortIntent: AbortIntent? = nil, hasLiveExec: Bool? = nil, desiredModel: String? = nil, appliedModel: String? = nil, desiredPermission: String? = nil, appliedPermission: String? = nil, appliedEvidence: String? = nil, forkMode: ForkMode? = nil, createdAt: Int, updatedAt: Int, branch: String? = nil, diffStat: DiffStat? = nil) {
+    self.sessionId = sessionId
+    self.runId = runId
+    self.parentSessionId = parentSessionId
+    self.depth = depth
+    self.agentSpecId = agentSpecId
+    self.kind = kind
+    self.runtimeId = runtimeId
+    self.model = model
+    self.providerCeiling = providerCeiling
+    self.role = role
+    self.workspaceMode = workspaceMode
+    self.cwd = cwd
+    self.worktreePath = worktreePath
+    self.sandboxTier = sandboxTier
+    self.nativeSessionId = nativeSessionId
+    self.bootEpoch = bootEpoch
+    self.pid = pid
+    self.pgid = pgid
+    self.taintTags = taintTags
+    self.maxSensitivity = maxSensitivity
+    self.autonomy = autonomy
+    self.budgetTokens = budgetTokens
+    self.usedTokens = usedTokens
+    self.turns = turns
+    self.inputTokens = inputTokens
+    self.cachedInputTokens = cachedInputTokens
+    self.outputTokens = outputTokens
+    self.costUsd = costUsd
+    self.state = state
+    self.blockedReason = blockedReason
+    self.stopRequestedAt = stopRequestedAt
+    self.exitCode = exitCode
+    self.summary = summary
+    self.abortIntent = abortIntent
+    self.hasLiveExec = hasLiveExec
+    self.desiredModel = desiredModel
+    self.appliedModel = appliedModel
+    self.desiredPermission = desiredPermission
+    self.appliedPermission = appliedPermission
+    self.appliedEvidence = appliedEvidence
+    self.forkMode = forkMode
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+    self.branch = branch
+    self.diffStat = diffStat
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case sessionId
+    case runId
+    case parentSessionId
+    case depth
+    case agentSpecId
+    case kind
+    case runtimeId
+    case model
+    case providerCeiling
+    case role
+    case workspaceMode
+    case cwd
+    case worktreePath
+    case sandboxTier
+    case nativeSessionId
+    case bootEpoch
+    case pid
+    case pgid
+    case taintTags
+    case maxSensitivity
+    case autonomy
+    case budgetTokens
+    case usedTokens
+    case turns
+    case inputTokens
+    case cachedInputTokens
+    case outputTokens
+    case costUsd
+    case state
+    case blockedReason
+    case stopRequestedAt
+    case exitCode
+    case summary
+    case abortIntent
+    case hasLiveExec
+    case desiredModel
+    case appliedModel
+    case desiredPermission
+    case appliedPermission
+    case appliedEvidence
+    case forkMode
+    case createdAt
+    case updatedAt
+    case branch
+    case diffStat
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.sessionId, forKey: .sessionId)
+    try container.encode(self.runId, forKey: .runId)
+    try container.encode(self.parentSessionId, forKey: .parentSessionId)
+    try container.encode(self.depth, forKey: .depth)
+    try container.encode(self.agentSpecId, forKey: .agentSpecId)
+    try container.encodeIfPresent(self.kind, forKey: .kind)
+    try container.encode(self.runtimeId, forKey: .runtimeId)
+    try container.encode(self.model, forKey: .model)
+    try container.encode(self.providerCeiling, forKey: .providerCeiling)
+    try container.encode(self.role, forKey: .role)
+    try container.encode(self.workspaceMode, forKey: .workspaceMode)
+    try container.encode(self.cwd, forKey: .cwd)
+    try container.encode(self.worktreePath, forKey: .worktreePath)
+    try container.encode(self.sandboxTier, forKey: .sandboxTier)
+    try container.encode(self.nativeSessionId, forKey: .nativeSessionId)
+    try container.encode(self.bootEpoch, forKey: .bootEpoch)
+    try container.encode(self.pid, forKey: .pid)
+    try container.encode(self.pgid, forKey: .pgid)
+    try container.encode(self.taintTags, forKey: .taintTags)
+    try container.encode(self.maxSensitivity, forKey: .maxSensitivity)
+    try container.encode(self.autonomy, forKey: .autonomy)
+    try container.encode(self.budgetTokens, forKey: .budgetTokens)
+    try container.encode(self.usedTokens, forKey: .usedTokens)
+    try container.encodeIfPresent(self.turns, forKey: .turns)
+    try container.encodeIfPresent(self.inputTokens, forKey: .inputTokens)
+    try container.encodeIfPresent(self.cachedInputTokens, forKey: .cachedInputTokens)
+    try container.encodeIfPresent(self.outputTokens, forKey: .outputTokens)
+    try container.encodeIfPresent(self.costUsd, forKey: .costUsd)
+    try container.encode(self.state, forKey: .state)
+    try container.encode(self.blockedReason, forKey: .blockedReason)
+    try container.encode(self.stopRequestedAt, forKey: .stopRequestedAt)
+    try container.encode(self.exitCode, forKey: .exitCode)
+    try container.encode(self.summary, forKey: .summary)
+    try container.encodeIfPresent(self.abortIntent, forKey: .abortIntent)
+    try container.encodeIfPresent(self.hasLiveExec, forKey: .hasLiveExec)
+    try container.encodeIfPresent(self.desiredModel, forKey: .desiredModel)
+    try container.encodeIfPresent(self.appliedModel, forKey: .appliedModel)
+    try container.encodeIfPresent(self.desiredPermission, forKey: .desiredPermission)
+    try container.encodeIfPresent(self.appliedPermission, forKey: .appliedPermission)
+    try container.encodeIfPresent(self.appliedEvidence, forKey: .appliedEvidence)
+    try container.encodeIfPresent(self.forkMode, forKey: .forkMode)
+    try container.encode(self.createdAt, forKey: .createdAt)
+    try container.encode(self.updatedAt, forKey: .updatedAt)
+    try container.encodeIfPresent(self.branch, forKey: .branch)
+    try container.encodeIfPresent(self.diffStat, forKey: .diffStat)
+  }
+}
+
+extension HarnessSession {
+  public enum Kind: CoreStringEnum {
+    case chief
+    case coordinator
+    case worker
+    case helper
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.chief, "chief"),
+      (.coordinator, "coordinator"),
+      (.worker, "worker"),
+      (.helper, "helper"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum ProviderCeiling: CoreStringEnum {
+    case normal
+    case l4
+    case unknown
+    case undocumented(String)
+
+    public static let wireValues: [(ProviderCeiling, String)] = [
+      (.normal, "normal"),
+      (.l4, "l4"),
+      (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum WorkspaceMode: CoreStringEnum {
+    case inherit
+    case worktree
+    case microvm
+    case remote
+    case undocumented(String)
+
+    public static let wireValues: [(WorkspaceMode, String)] = [
+      (.inherit, "inherit"),
+      (.worktree, "worktree"),
+      (.microvm, "microvm"),
+      (.remote, "remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum SandboxTier: CoreStringEnum {
+    case seatbeltRo
+    case seatbeltEgress
+    case seatbeltRw
+    case srt
+    case microvm
+    case sshRemote
+    case undocumented(String)
+
+    public static let wireValues: [(SandboxTier, String)] = [
+      (.seatbeltRo, "seatbelt_ro"),
+      (.seatbeltEgress, "seatbelt_egress"),
+      (.seatbeltRw, "seatbelt_rw"),
+      (.srt, "srt"),
+      (.microvm, "microvm"),
+      (.sshRemote, "ssh_remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum MaxSensitivity: CoreStringEnum {
+    case normal
+    case l4
+    case unknown
+    case undocumented(String)
+
+    public static let wireValues: [(MaxSensitivity, String)] = [
+      (.normal, "normal"),
+      (.l4, "l4"),
+      (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum Autonomy: CoreStringEnum {
+    case observe
+    case ask
+    case autoUndo
+    case silentAuto
+    case undocumented(String)
+
+    public static let wireValues: [(Autonomy, String)] = [
+      (.observe, "observe"),
+      (.ask, "ask"),
+      (.autoUndo, "auto_undo"),
+      (.silentAuto, "silent_auto"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum State: CoreStringEnum {
+    case running
+    case waiting
+    case blocked
+    case stopped
+    case undocumented(String)
+
+    public static let wireValues: [(State, String)] = [
+      (.running, "running"),
+      (.waiting, "waiting"),
+      (.blocked, "blocked"),
+      (.stopped, "stopped"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum AbortIntent: CoreStringEnum {
+    case interrupt
+    case kill
+    case stopRun
+    case undocumented(String)
+
+    public static let wireValues: [(AbortIntent, String)] = [
+      (.interrupt, "interrupt"),
+      (.kill, "kill"),
+      (.stopRun, "stop_run"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  public enum ForkMode: CoreStringEnum {
+    case native
+    case transcriptClone
+    case summarySnapshot
+    case undocumented(String)
+
+    public static let wireValues: [(ForkMode, String)] = [
+      (.native, "native"),
+      (.transcriptClone, "transcript_clone"),
+      (.summarySnapshot, "summary_snapshot"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessSession {
+  /// Lines added and removed in the working tree, against the same base as the session diff.
+  public struct DiffStat: Codable, Hashable, Sendable {
+    public var additions: Int
+    public var deletions: Int
+
+    public init(additions: Int, deletions: Int) {
+      self.additions = additions
+      self.deletions = deletions
+    }
+  }
+}
+
+public struct HarnessStopRunRequest: Codable, Hashable, Sendable {
+  public var reason: String?
+
+  public init(reason: String? = nil) {
+    self.reason = reason
+  }
+}
+
+public struct HarnessSwitchModelRequest: Codable, Hashable, Sendable {
+  public var model: String?
+  public var targetModel: String?
+  public var target_model: String?
+  public var providerCeiling: ApiSensitivity?
+  public var providerCeiling_: ApiSensitivity?
+  public var targetProviderCeiling: ApiSensitivity?
+
+  public init(model: String? = nil, targetModel: String? = nil, target_model: String? = nil, providerCeiling: ApiSensitivity? = nil, providerCeiling_: ApiSensitivity? = nil, targetProviderCeiling: ApiSensitivity? = nil) {
+    self.model = model
+    self.targetModel = targetModel
+    self.target_model = target_model
+    self.providerCeiling = providerCeiling
+    self.providerCeiling_ = providerCeiling_
+    self.targetProviderCeiling = targetProviderCeiling
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case model
+    case targetModel
+    case target_model
+    case providerCeiling = "provider_ceiling"
+    case providerCeiling_ = "providerCeiling"
+    case targetProviderCeiling
+  }
+}
+
+public struct HarnessTask: Codable, Hashable, Sendable {
+  public var taskId: String
+  public var runId: String
+  public var title: String
+  public var description: String
+  public var requiredRole: String?
+  public var dependsOn: [String]
+  public var status: Status
+  public var claimedBySessionId: String?
+  public var version: Int
+  public var resultSummary: String?
+  public var createdAt: Int
+  public var updatedAt: Int
+  public var requiresVerification: Bool
+  public var verificationReceipt: VerificationReceipt?
+  public var verificationBadge: HarnessVerificationBadge?
+  public var slowSourceLabel: String?
+
+  public init(taskId: String, runId: String, title: String, description: String, requiredRole: String? = nil, dependsOn: [String], status: Status, claimedBySessionId: String? = nil, version: Int, resultSummary: String? = nil, createdAt: Int, updatedAt: Int, requiresVerification: Bool, verificationReceipt: VerificationReceipt? = nil, verificationBadge: HarnessVerificationBadge? = nil, slowSourceLabel: String? = nil) {
+    self.taskId = taskId
+    self.runId = runId
+    self.title = title
+    self.description = description
+    self.requiredRole = requiredRole
+    self.dependsOn = dependsOn
+    self.status = status
+    self.claimedBySessionId = claimedBySessionId
+    self.version = version
+    self.resultSummary = resultSummary
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+    self.requiresVerification = requiresVerification
+    self.verificationReceipt = verificationReceipt
+    self.verificationBadge = verificationBadge
+    self.slowSourceLabel = slowSourceLabel
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case taskId
+    case runId
+    case title
+    case description
+    case requiredRole
+    case dependsOn
+    case status
+    case claimedBySessionId
+    case version
+    case resultSummary
+    case createdAt
+    case updatedAt
+    case requiresVerification
+    case verificationReceipt
+    case verificationBadge
+    case slowSourceLabel
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.taskId, forKey: .taskId)
+    try container.encode(self.runId, forKey: .runId)
+    try container.encode(self.title, forKey: .title)
+    try container.encode(self.description, forKey: .description)
+    try container.encode(self.requiredRole, forKey: .requiredRole)
+    try container.encode(self.dependsOn, forKey: .dependsOn)
+    try container.encode(self.status, forKey: .status)
+    try container.encode(self.claimedBySessionId, forKey: .claimedBySessionId)
+    try container.encode(self.version, forKey: .version)
+    try container.encode(self.resultSummary, forKey: .resultSummary)
+    try container.encode(self.createdAt, forKey: .createdAt)
+    try container.encode(self.updatedAt, forKey: .updatedAt)
+    try container.encode(self.requiresVerification, forKey: .requiresVerification)
+    try container.encode(self.verificationReceipt, forKey: .verificationReceipt)
+    try container.encodeIfPresent(self.verificationBadge, forKey: .verificationBadge)
+    try container.encodeIfPresent(self.slowSourceLabel, forKey: .slowSourceLabel)
+  }
+}
+
+extension HarnessTask {
+  public enum Status: CoreStringEnum {
+    case `open`
+    case claimed
+    case readyForVerification
+    case done
+    case blocked
+    case cancelled
+    case undocumented(String)
+
+    public static let wireValues: [(Status, String)] = [
+      (.open, "open"),
+      (.claimed, "claimed"),
+      (.readyForVerification, "ready_for_verification"),
+      (.done, "done"),
+      (.blocked, "blocked"),
+      (.cancelled, "cancelled"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct HarnessToolCheckpoint: Codable, Hashable, Sendable {
+  public var sessionId: String
+  public var toolCallId: String
+  public var toolName: String
+  public var argsJson: String
+  public var replayPolicy: ReplayPolicy
+  public var status: Status
+  public var resultJson: String?
+  public var errorMessage: String?
+  public var startedAt: Int
+  public var finishedAt: Int?
+
+  public init(sessionId: String, toolCallId: String, toolName: String, argsJson: String, replayPolicy: ReplayPolicy, status: Status, resultJson: String? = nil, errorMessage: String? = nil, startedAt: Int, finishedAt: Int? = nil) {
+    self.sessionId = sessionId
+    self.toolCallId = toolCallId
+    self.toolName = toolName
+    self.argsJson = argsJson
+    self.replayPolicy = replayPolicy
+    self.status = status
+    self.resultJson = resultJson
+    self.errorMessage = errorMessage
+    self.startedAt = startedAt
+    self.finishedAt = finishedAt
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case sessionId
+    case toolCallId
+    case toolName
+    case argsJson
+    case replayPolicy
+    case status
+    case resultJson
+    case errorMessage
+    case startedAt
+    case finishedAt
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.sessionId, forKey: .sessionId)
+    try container.encode(self.toolCallId, forKey: .toolCallId)
+    try container.encode(self.toolName, forKey: .toolName)
+    try container.encode(self.argsJson, forKey: .argsJson)
+    try container.encode(self.replayPolicy, forKey: .replayPolicy)
+    try container.encode(self.status, forKey: .status)
+    try container.encode(self.resultJson, forKey: .resultJson)
+    try container.encode(self.errorMessage, forKey: .errorMessage)
+    try container.encode(self.startedAt, forKey: .startedAt)
+    try container.encode(self.finishedAt, forKey: .finishedAt)
+  }
+}
+
+extension HarnessToolCheckpoint {
+  public enum ReplayPolicy: CoreStringEnum {
+    case safe
+    case unsafe
+    case undocumented(String)
+
+    public static let wireValues: [(ReplayPolicy, String)] = [
+      (.safe, "safe"),
+      (.unsafe, "unsafe"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessToolCheckpoint {
+  public enum Status: CoreStringEnum {
+    case pending
+    case completed
+    case error
+    case interrupted
+    case undocumented(String)
+
+    public static let wireValues: [(Status, String)] = [
+      (.pending, "pending"),
+      (.completed, "completed"),
+      (.error, "error"),
+      (.interrupted, "interrupted"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct HarnessTranscriptMessage: Codable, Hashable, Sendable {
+  public var sessionId: String
+  public var seq: Int
+  public var role: Role
+  public var content: String
+  public var toolCalls: [ToolCall]?
+  public var toolCallId: String?
+  public var toolName: String?
+  public var isError: Bool?
+  public var createdAt: Int
+
+  public init(sessionId: String, seq: Int, role: Role, content: String, toolCalls: [ToolCall]? = nil, toolCallId: String? = nil, toolName: String? = nil, isError: Bool? = nil, createdAt: Int) {
+    self.sessionId = sessionId
+    self.seq = seq
+    self.role = role
+    self.content = content
+    self.toolCalls = toolCalls
+    self.toolCallId = toolCallId
+    self.toolName = toolName
+    self.isError = isError
+    self.createdAt = createdAt
+  }
+}
+
+extension HarnessTranscriptMessage {
+  public enum Role: CoreStringEnum {
+    case user
+    case assistant
+    case tool
+    case undocumented(String)
+
+    public static let wireValues: [(Role, String)] = [
+      (.user, "user"),
+      (.assistant, "assistant"),
+      (.tool, "tool"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessTranscriptMessage {
+  public struct ToolCall: Codable, Hashable, Sendable {
+    public var callId: String
+    public var name: String
+    public var argumentsJson: String
+
+    public init(callId: String, name: String, argumentsJson: String) {
+      self.callId = callId
+      self.name = name
+      self.argumentsJson = argumentsJson
+    }
+  }
+}
+
+public struct HarnessUpsertSpecRequest: Codable, Hashable, Sendable {
+  public var specId: String?
+  public var specId_: String?
+  public var name: String
+  public var role: String
+  public var runtimeId: String?
+  public var runtimeId_: String?
+  public var model: String?
+  public var sandboxTier: SandboxTier?
+  public var sandboxTier_: SandboxTierValue?
+  public var maxSensitivity: MaxSensitivity?
+  public var maxSensitivity_: MaxSensitivityValue?
+  public var systemPrompt: String?
+  public var systemPrompt_: String?
+  public var tools: [String]?
+  public var avatar: String?
+  public var description: String?
+  public var command: String?
+  public var args: [String]?
+  public var workspaceMode: WorkspaceMode?
+  public var workspaceMode_: WorkspaceModeValue?
+  public var defaultCwd: String?
+  public var defaultCwd_: String?
+  public var workspacePermission: String?
+  public var workspacePermission_: String?
+  public var memoryScope: String?
+  public var memoryScope_: String?
+  public var autonomy: Autonomy?
+  public var budget: Budget?
+  public var toolsDeny: [String]?
+  public var toolsDeny_: [String]?
+  public var mcpServers: [JSONValue]?
+  public var mcpServers_: [JSONValue]?
+  public var skills: [String]?
+  public var triggers: [JSONValue]?
+  public var dailyCheckins: Bool?
+  public var dailyCheckins_: Bool?
+  public var effort: Effort?
+  public var enabled: Bool?
+  public var egress: Egress?
+
+  public init(specId: String? = nil, specId_: String? = nil, name: String, role: String, runtimeId: String? = nil, runtimeId_: String? = nil, model: String? = nil, sandboxTier: SandboxTier? = nil, sandboxTier_: SandboxTierValue? = nil, maxSensitivity: MaxSensitivity? = nil, maxSensitivity_: MaxSensitivityValue? = nil, systemPrompt: String? = nil, systemPrompt_: String? = nil, tools: [String]? = nil, avatar: String? = nil, description: String? = nil, command: String? = nil, args: [String]? = nil, workspaceMode: WorkspaceMode? = nil, workspaceMode_: WorkspaceModeValue? = nil, defaultCwd: String? = nil, defaultCwd_: String? = nil, workspacePermission: String? = nil, workspacePermission_: String? = nil, memoryScope: String? = nil, memoryScope_: String? = nil, autonomy: Autonomy? = nil, budget: Budget? = nil, toolsDeny: [String]? = nil, toolsDeny_: [String]? = nil, mcpServers: [JSONValue]? = nil, mcpServers_: [JSONValue]? = nil, skills: [String]? = nil, triggers: [JSONValue]? = nil, dailyCheckins: Bool? = nil, dailyCheckins_: Bool? = nil, effort: Effort? = nil, enabled: Bool? = nil, egress: Egress? = nil) {
+    self.specId = specId
+    self.specId_ = specId_
+    self.name = name
+    self.role = role
+    self.runtimeId = runtimeId
+    self.runtimeId_ = runtimeId_
+    self.model = model
+    self.sandboxTier = sandboxTier
+    self.sandboxTier_ = sandboxTier_
+    self.maxSensitivity = maxSensitivity
+    self.maxSensitivity_ = maxSensitivity_
+    self.systemPrompt = systemPrompt
+    self.systemPrompt_ = systemPrompt_
+    self.tools = tools
+    self.avatar = avatar
+    self.description = description
+    self.command = command
+    self.args = args
+    self.workspaceMode = workspaceMode
+    self.workspaceMode_ = workspaceMode_
+    self.defaultCwd = defaultCwd
+    self.defaultCwd_ = defaultCwd_
+    self.workspacePermission = workspacePermission
+    self.workspacePermission_ = workspacePermission_
+    self.memoryScope = memoryScope
+    self.memoryScope_ = memoryScope_
+    self.autonomy = autonomy
+    self.budget = budget
+    self.toolsDeny = toolsDeny
+    self.toolsDeny_ = toolsDeny_
+    self.mcpServers = mcpServers
+    self.mcpServers_ = mcpServers_
+    self.skills = skills
+    self.triggers = triggers
+    self.dailyCheckins = dailyCheckins
+    self.dailyCheckins_ = dailyCheckins_
+    self.effort = effort
+    self.enabled = enabled
+    self.egress = egress
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case specId = "spec_id"
+    case specId_ = "specId"
+    case name
+    case role
+    case runtimeId = "runtime_id"
+    case runtimeId_ = "runtimeId"
+    case model
+    case sandboxTier = "sandbox_tier"
+    case sandboxTier_ = "sandboxTier"
+    case maxSensitivity = "max_sensitivity"
+    case maxSensitivity_ = "maxSensitivity"
+    case systemPrompt = "system_prompt"
+    case systemPrompt_ = "systemPrompt"
+    case tools
+    case avatar
+    case description
+    case command
+    case args
+    case workspaceMode = "workspace_mode"
+    case workspaceMode_ = "workspaceMode"
+    case defaultCwd = "default_cwd"
+    case defaultCwd_ = "defaultCwd"
+    case workspacePermission = "workspace_permission"
+    case workspacePermission_ = "workspacePermission"
+    case memoryScope = "memory_scope"
+    case memoryScope_ = "memoryScope"
+    case autonomy
+    case budget
+    case toolsDeny = "tools_deny"
+    case toolsDeny_ = "toolsDeny"
+    case mcpServers = "mcp_servers"
+    case mcpServers_ = "mcpServers"
+    case skills
+    case triggers
+    case dailyCheckins = "daily_checkins"
+    case dailyCheckins_ = "dailyCheckins"
+    case effort
+    case enabled
+    case egress
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum SandboxTier: CoreStringEnum {
+    case seatbeltRo
+    case seatbeltEgress
+    case seatbeltRw
+    case srt
+    case microvm
+    case sshRemote
+    case undocumented(String)
+
+    public static let wireValues: [(SandboxTier, String)] = [
+      (.seatbeltRo, "seatbelt_ro"),
+      (.seatbeltEgress, "seatbelt_egress"),
+      (.seatbeltRw, "seatbelt_rw"),
+      (.srt, "srt"),
+      (.microvm, "microvm"),
+      (.sshRemote, "ssh_remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum SandboxTierValue: CoreStringEnum {
+    case seatbeltRo
+    case seatbeltEgress
+    case seatbeltRw
+    case srt
+    case microvm
+    case sshRemote
+    case undocumented(String)
+
+    public static let wireValues: [(SandboxTierValue, String)] = [
+      (.seatbeltRo, "seatbelt_ro"),
+      (.seatbeltEgress, "seatbelt_egress"),
+      (.seatbeltRw, "seatbelt_rw"),
+      (.srt, "srt"),
+      (.microvm, "microvm"),
+      (.sshRemote, "ssh_remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum MaxSensitivity: CoreStringEnum {
+    case normal
+    case l4
+    case unknown
+    case undocumented(String)
+
+    public static let wireValues: [(MaxSensitivity, String)] = [
+      (.normal, "normal"),
+      (.l4, "l4"),
+      (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum MaxSensitivityValue: CoreStringEnum {
+    case normal
+    case l4
+    case unknown
+    case undocumented(String)
+
+    public static let wireValues: [(MaxSensitivityValue, String)] = [
+      (.normal, "normal"),
+      (.l4, "l4"),
+      (.unknown, "unknown"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum WorkspaceMode: CoreStringEnum {
+    case inherit
+    case worktree
+    case microvm
+    case remote
+    case undocumented(String)
+
+    public static let wireValues: [(WorkspaceMode, String)] = [
+      (.inherit, "inherit"),
+      (.worktree, "worktree"),
+      (.microvm, "microvm"),
+      (.remote, "remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum WorkspaceModeValue: CoreStringEnum {
+    case inherit
+    case worktree
+    case microvm
+    case remote
+    case undocumented(String)
+
+    public static let wireValues: [(WorkspaceModeValue, String)] = [
+      (.inherit, "inherit"),
+      (.worktree, "worktree"),
+      (.microvm, "microvm"),
+      (.remote, "remote"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum Autonomy: CoreStringEnum {
+    case observe
+    case ask
+    case autoUndo
+    case silentAuto
+    case undocumented(String)
+
+    public static let wireValues: [(Autonomy, String)] = [
+      (.observe, "observe"),
+      (.ask, "ask"),
+      (.autoUndo, "auto_undo"),
+      (.silentAuto, "silent_auto"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public struct Budget: Codable, Hashable, Sendable {
+    public var maxTokens: Int?
+    public var maxTurns: Int?
+    public var timeoutMs: Int?
+    public var maxCostUsd: Double?
+
+    public init(maxTokens: Int? = nil, maxTurns: Int? = nil, timeoutMs: Int? = nil, maxCostUsd: Double? = nil) {
+      self.maxTokens = maxTokens
+      self.maxTurns = maxTurns
+      self.timeoutMs = timeoutMs
+      self.maxCostUsd = maxCostUsd
+    }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public enum Effort: CoreStringEnum {
+    case low
+    case medium
+    case high
+    case max
+    case undocumented(String)
+
+    public static let wireValues: [(Effort, String)] = [
+      (.low, "low"),
+      (.medium, "medium"),
+      (.high, "high"),
+      (.max, "max"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension HarnessUpsertSpecRequest {
+  public struct Egress: Codable, Hashable, Sendable {
+    public var allowedDomains: [String]?
+    public var allowed_domains: [String]?
+    public var secrets: [String]?
+
+    public init(allowedDomains: [String]? = nil, allowed_domains: [String]? = nil, secrets: [String]? = nil) {
+      self.allowedDomains = allowedDomains
+      self.allowed_domains = allowed_domains
+      self.secrets = secrets
+    }
+  }
+}
+
+public struct ImportHarnessSpecBody: Codable, Hashable, Sendable {
+  public var markdown: String
+  /// Spec id when the Markdown front matter has none.
+  public var specId: String?
+  public var spec_id: String?
+
+  public init(markdown: String, specId: String? = nil, spec_id: String? = nil) {
+    self.markdown = markdown
+    self.specId = specId
+    self.spec_id = spec_id
+  }
+}
+
+public struct ImportHarnessSpecResponse: Codable, Hashable, Sendable {
+  public var imported: Bool
+  public var spec: AgentSpec
+  public var syncConfirmation: AgentSpecSyncConfirmation
+
+  public init(imported: Bool, spec: AgentSpec, syncConfirmation: AgentSpecSyncConfirmation) {
+    self.imported = imported
+    self.spec = spec
+    self.syncConfirmation = syncConfirmation
+  }
+}
+
+public struct KillHarnessSessionResponse: Codable, Hashable, Sendable {
+  public var ok: Bool
+  public var stoppedSessions: [HarnessSession]
+  public var session: HarnessSession?
+
+  public init(ok: Bool, stoppedSessions: [HarnessSession], session: HarnessSession? = nil) {
+    self.ok = ok
+    self.stoppedSessions = stoppedSessions
+    self.session = session
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case ok
+    case stoppedSessions = "stopped_sessions"
+    case session
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.ok, forKey: .ok)
+    try container.encode(self.stoppedSessions, forKey: .stoppedSessions)
+    try container.encode(self.session, forKey: .session)
+  }
+}
+
+public struct ListHarnessApprovalsResponse: Codable, Hashable, Sendable {
+  public var approvals: [HarnessApproval]
+
+  public init(approvals: [HarnessApproval]) {
+    self.approvals = approvals
+  }
+}
+
+public struct ListHarnessBoardMessagesResponse: Codable, Hashable, Sendable {
+  public var messages: [HarnessBoardMessage]
+
+  public init(messages: [HarnessBoardMessage]) {
+    self.messages = messages
+  }
+}
+
+public struct ListHarnessDiffNotesResponse: Codable, Hashable, Sendable {
+  public var notes: [HarnessDiffNote]
+
+  public init(notes: [HarnessDiffNote]) {
+    self.notes = notes
+  }
+}
+
+public struct ListHarnessRunsResponse: Codable, Hashable, Sendable {
+  public var runs: [HarnessRun]
+  public var sessions: [HarnessSession]
+  public var boardMessages: [HarnessBoardMessage]
+  public var sharedTasks: [HarnessTask]
+  /// Same as shared_tasks.
+  public var tasks: [HarnessTask]
+  public var specs: [AgentSpec]
+
+  public init(runs: [HarnessRun], sessions: [HarnessSession], boardMessages: [HarnessBoardMessage], sharedTasks: [HarnessTask], tasks: [HarnessTask], specs: [AgentSpec]) {
+    self.runs = runs
+    self.sessions = sessions
+    self.boardMessages = boardMessages
+    self.sharedTasks = sharedTasks
+    self.tasks = tasks
+    self.specs = specs
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case runs
+    case sessions
+    case boardMessages = "board_messages"
+    case sharedTasks = "shared_tasks"
+    case tasks
+    case specs
+  }
+}
+
+public struct ListHarnessSpecRevisionsResponse: Codable, Hashable, Sendable {
+  public var items: [AgentSpecRevision]
+
+  public init(items: [AgentSpecRevision]) {
+    self.items = items
+  }
+}
+
+public struct ListHarnessSpecsResponse: Codable, Hashable, Sendable {
+  public var specs: [AgentSpec]
+
+  public init(specs: [AgentSpec]) {
+    self.specs = specs
+  }
+}
+
+public struct ListHarnessTasksResponse: Codable, Hashable, Sendable {
+  public var tasks: [HarnessTask]
+
+  public init(tasks: [HarnessTask]) {
+    self.tasks = tasks
+  }
+}
+
+public struct PostHarnessBoardMessageResponse: Codable, Hashable, Sendable {
+  public var message: HarnessBoardMessage
+
+  public init(message: HarnessBoardMessage) {
+    self.message = message
+  }
+}
+
+public struct ResolveHarnessApprovalResponse: Codable, Hashable, Sendable {
+  public var approvalId: String
+  public var decision: Decision
+  public var approved: Bool
+  public var session: HarnessSession
+
+  public init(approvalId: String, decision: Decision, approved: Bool, session: HarnessSession) {
+    self.approvalId = approvalId
+    self.decision = decision
+    self.approved = approved
+    self.session = session
+  }
+}
+
+extension ResolveHarnessApprovalResponse {
+  public enum Decision: CoreStringEnum {
+    case approveOnce
+    case alwaysAllowRule
+    case deny
+    case undocumented(String)
+
+    public static let wireValues: [(Decision, String)] = [
+      (.approveOnce, "approve_once"),
+      (.alwaysAllowRule, "always_allow_rule"),
+      (.deny, "deny"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct ResumeHarnessSessionResponse: Codable, Hashable, Sendable {
+  public var ok: Bool
+  public var session: HarnessSession
+
+  public init(ok: Bool, session: HarnessSession) {
+    self.ok = ok
+    self.session = session
+  }
+}
+
+public struct RollbackHarnessCheckpointBody: Codable, Hashable, Sendable {
+  public var checkpointId: String
+
+  public init(checkpointId: String) {
+    self.checkpointId = checkpointId
+  }
+}
+
+public struct RollbackHarnessCheckpointResponse: Codable, Hashable, Sendable {
+  public var checkpoint: Checkpoint
+
+  public init(checkpoint: Checkpoint) {
+    self.checkpoint = checkpoint
+  }
+}
+
+extension RollbackHarnessCheckpointResponse {
+  public struct Checkpoint: Codable, Hashable, Sendable {
+    public var id: String
+    public var phase: Phase
+    public var files: [String]
+    public var startedAt: Int
+
+    public init(id: String, phase: Phase, files: [String], startedAt: Int) {
+      self.id = id
+      self.phase = phase
+      self.files = files
+      self.startedAt = startedAt
+    }
+  }
+}
+
+extension RollbackHarnessCheckpointResponse.Checkpoint {
+  public enum Phase: CoreStringEnum {
+    case capturing
+    case ready
+    case reverting
+    case reverted
+    case unavailable
+    case undocumented(String)
+
+    public static let wireValues: [(Phase, String)] = [
+      (.capturing, "capturing"),
+      (.ready, "ready"),
+      (.reverting, "reverting"),
+      (.reverted, "reverted"),
+      (.unavailable, "unavailable"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct RollbackHarnessSpecBody: Codable, Hashable, Sendable {
+  /// Revision to restore.
+  public var revision: Int
+  /// Latest revision the caller saw.
+  public var expectedRevision: Int
+
+  public init(revision: Int, expectedRevision: Int) {
+    self.revision = revision
+    self.expectedRevision = expectedRevision
+  }
+}
+
+public struct RollbackHarnessSpecResponse: Codable, Hashable, Sendable {
+  public var spec: AgentSpec
+  public var revision: Int?
+  public var syncConfirmation: AgentSpecSyncConfirmation
+
+  public init(spec: AgentSpec, revision: Int? = nil, syncConfirmation: AgentSpecSyncConfirmation) {
+    self.spec = spec
+    self.revision = revision
+    self.syncConfirmation = syncConfirmation
+  }
+}
+
+public struct SendHarnessDiffNotesResponse: Codable, Hashable, Sendable {
+  public var sentCount: Int
+  public var noteIds: [String]
+  public var prompt: String
+
+  public init(sentCount: Int, noteIds: [String], prompt: String) {
+    self.sentCount = sentCount
+    self.noteIds = noteIds
+    self.prompt = prompt
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case sentCount = "sent_count"
+    case noteIds = "note_ids"
+    case prompt
+  }
+}
+
+public struct SpawnHarnessAgentResponse: Codable, Hashable, Sendable {
+  public var session: HarnessSession?
+  public var sessions: [HarnessSession]
+  /// Present when the request id matched an earlier spawn.
+  public var deduplicated: Bool?
+
+  public init(session: HarnessSession? = nil, sessions: [HarnessSession], deduplicated: Bool? = nil) {
+    self.session = session
+    self.sessions = sessions
+    self.deduplicated = deduplicated
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case session
+    case sessions
+    case deduplicated
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.session, forKey: .session)
+    try container.encode(self.sessions, forKey: .sessions)
+    try container.encodeIfPresent(self.deduplicated, forKey: .deduplicated)
+  }
+}
+
+public struct SteerHarnessSessionResponse: Codable, Hashable, Sendable {
+  public var ok: Bool
+  public var session: HarnessSession
+
+  public init(ok: Bool, session: HarnessSession) {
+    self.ok = ok
+    self.session = session
+  }
+}
+
+public struct StopHarnessRunResponse: Codable, Hashable, Sendable {
+  public var run: HarnessRun
+  public var stoppedSessions: [HarnessSession]
+  public var outboxFrozen: Bool
+
+  public init(run: HarnessRun, stoppedSessions: [HarnessSession], outboxFrozen: Bool) {
+    self.run = run
+    self.stoppedSessions = stoppedSessions
+    self.outboxFrozen = outboxFrozen
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case run
+    case stoppedSessions = "stopped_sessions"
+    case outboxFrozen = "outbox_frozen"
+  }
+}
+
+public enum StreamHarnessRunEventsEvent: CoreServerEvent {
+  case agentSpecDefined(HarnessEvent)
+  case approvalRequired(HarnessEvent)
+  case approvalResolved(HarnessEvent)
+  case boardPosted(BoardPosted)
+  case boardRead(HarnessEvent)
+  case budgetResliced(HarnessEvent)
+  case budgetReturned(HarnessEvent)
+  case budgetSliced(HarnessEvent)
+  case chiefHelperChoice(HarnessEvent)
+  case lcmCompacted(HarnessEvent)
+  case lcmForkAnchor(HarnessEvent)
+  case loopFinished(HarnessEvent)
+  case loopLaunched(HarnessEvent)
+  case loopResumed(HarnessEvent)
+  case loopToolEnd(HarnessEvent)
+  case loopToolInterrupted(HarnessEvent)
+  case loopToolReplayed(HarnessEvent)
+  case loopToolStart(HarnessEvent)
+  case outboundDispatched(HarnessEvent)
+  case ownerNotification(HarnessEvent)
+  case recoveryResumedWaiting(HarnessEvent)
+  case recoveryStopped(HarnessEvent)
+  case runStarted(HarnessEvent)
+  case runStopped(HarnessEvent)
+  case runtimeAborted(HarnessEvent)
+  case runtimeCompleted(HarnessEvent)
+  case runtimeError(HarnessEvent)
+  case runtimeFailed(HarnessEvent)
+  case runtimeInterrupted(HarnessEvent)
+  case runtimeLaunched(HarnessEvent)
+  case runtimeToolCall(HarnessEvent)
+  case runtimeToolResult(HarnessEvent)
+  case securityBoardL4Redacted(HarnessEvent)
+  case securityLoophole1Blocked(HarnessEvent)
+  case securityLoophole2Blocked(HarnessEvent)
+  case securityLoophole4Blocked(HarnessEvent)
+  case sessionBlocked(HarnessEvent)
+  case sessionFinishContractConfigured(HarnessEvent)
+  case sessionFinishContractSatisfied(HarnessEvent)
+  case sessionForkSnapshot(HarnessEvent)
+  case sessionForked(HarnessEvent)
+  case sessionHandoff(HarnessEvent)
+  case sessionInterrupted(HarnessEvent)
+  case sessionKilled(HarnessEvent)
+  case sessionModelSwitched(HarnessEvent)
+  case sessionSpawned(HarnessEvent)
+  case sessionStarted(HarnessEvent)
+  case sessionSteered(HarnessEvent)
+  case taskClaimed(HarnessEvent)
+  case taskCreated(HarnessEvent)
+  case taskUnlocked(HarnessEvent)
+  case taskUpdated(TaskUpdated)
+  case taskVerificationBlocked(HarnessEvent)
+  case wakeupDelivered(HarnessEvent)
+  case workflowCompleted(HarnessEvent)
+  case workflowParallelSiblingAborted(HarnessEvent)
+  case workspaceReversibleWrite(HarnessEvent)
+  case writeGateBlocked(HarnessEvent)
+  case sessionCreated(CanonicalSseEvent)
+  case sessionState(CanonicalSseEvent)
+  case sessionDelta(CanonicalSseEvent)
+  case toolStart(CanonicalSseEvent)
+  case toolEnd(CanonicalSseEvent)
+  case runState(CanonicalSseEvent)
+  case undocumented(name: String, data: Data)
+
+  public static func decode(name: String, data: Data) throws -> StreamHarnessRunEventsEvent {
+    switch name {
+    case "agent_spec.defined": return .agentSpecDefined(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "approval.required": return .approvalRequired(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "approval.resolved": return .approvalResolved(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "board.posted": return .boardPosted(try CoreJSON.decodeEvent(BoardPosted.self, from: data))
+    case "board.read": return .boardRead(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "budget.resliced": return .budgetResliced(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "budget.returned": return .budgetReturned(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "budget.sliced": return .budgetSliced(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "chief.helper_choice": return .chiefHelperChoice(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "lcm.compacted": return .lcmCompacted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "lcm.fork_anchor": return .lcmForkAnchor(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "loop.finished": return .loopFinished(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "loop.launched": return .loopLaunched(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "loop.resumed": return .loopResumed(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "loop.tool_end": return .loopToolEnd(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "loop.tool_interrupted": return .loopToolInterrupted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "loop.tool_replayed": return .loopToolReplayed(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "loop.tool_start": return .loopToolStart(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "outbound.dispatched": return .outboundDispatched(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "owner.notification": return .ownerNotification(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "recovery.resumed_waiting": return .recoveryResumedWaiting(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "recovery.stopped": return .recoveryStopped(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "run.started": return .runStarted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "run.stopped": return .runStopped(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.aborted": return .runtimeAborted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.completed": return .runtimeCompleted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.error": return .runtimeError(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.failed": return .runtimeFailed(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.interrupted": return .runtimeInterrupted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.launched": return .runtimeLaunched(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.tool_call": return .runtimeToolCall(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "runtime.tool_result": return .runtimeToolResult(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "security.board_l4_redacted": return .securityBoardL4Redacted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "security.loophole1_blocked": return .securityLoophole1Blocked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "security.loophole2_blocked": return .securityLoophole2Blocked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "security.loophole4_blocked": return .securityLoophole4Blocked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.blocked": return .sessionBlocked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.finish_contract_configured": return .sessionFinishContractConfigured(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.finish_contract_satisfied": return .sessionFinishContractSatisfied(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.fork_snapshot": return .sessionForkSnapshot(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.forked": return .sessionForked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.handoff": return .sessionHandoff(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.interrupted": return .sessionInterrupted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.killed": return .sessionKilled(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.model_switched": return .sessionModelSwitched(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.spawned": return .sessionSpawned(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.started": return .sessionStarted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.steered": return .sessionSteered(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "task.claimed": return .taskClaimed(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "task.created": return .taskCreated(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "task.unlocked": return .taskUnlocked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "task.updated": return .taskUpdated(try CoreJSON.decodeEvent(TaskUpdated.self, from: data))
+    case "task.verification_blocked": return .taskVerificationBlocked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "wakeup.delivered": return .wakeupDelivered(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "workflow.completed": return .workflowCompleted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "workflow.parallel_sibling_aborted": return .workflowParallelSiblingAborted(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "workspace.reversible_write": return .workspaceReversibleWrite(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "write_gate.blocked": return .writeGateBlocked(try CoreJSON.decodeEvent(HarnessEvent.self, from: data))
+    case "session.created": return .sessionCreated(try CoreJSON.decodeEvent(CanonicalSseEvent.self, from: data))
+    case "session.state": return .sessionState(try CoreJSON.decodeEvent(CanonicalSseEvent.self, from: data))
+    case "session.delta": return .sessionDelta(try CoreJSON.decodeEvent(CanonicalSseEvent.self, from: data))
+    case "tool.start": return .toolStart(try CoreJSON.decodeEvent(CanonicalSseEvent.self, from: data))
+    case "tool.end": return .toolEnd(try CoreJSON.decodeEvent(CanonicalSseEvent.self, from: data))
+    case "run.state": return .runState(try CoreJSON.decodeEvent(CanonicalSseEvent.self, from: data))
+    default: return .undocumented(name: name, data: data)
+    }
+  }
+}
+
+extension StreamHarnessRunEventsEvent {
+  public indirect enum BoardPosted: Codable, Hashable, Sendable {
+    case harnessEvent(HarnessEvent)
+    case canonicalSseEvent(CanonicalSseEvent)
+
+    public init(from decoder: Decoder) throws {
+      if let value = try? HarnessEvent(from: decoder) { self = .harnessEvent(value); return }
+      self = .canonicalSseEvent(try CanonicalSseEvent(from: decoder))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .harnessEvent(let value): try value.encode(to: encoder)
+      case .canonicalSseEvent(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension StreamHarnessRunEventsEvent {
+  public indirect enum TaskUpdated: Codable, Hashable, Sendable {
+    case harnessEvent(HarnessEvent)
+    case canonicalSseEvent(CanonicalSseEvent)
+
+    public init(from decoder: Decoder) throws {
+      if let value = try? HarnessEvent(from: decoder) { self = .harnessEvent(value); return }
+      self = .canonicalSseEvent(try CanonicalSseEvent(from: decoder))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .harnessEvent(let value): try value.encode(to: encoder)
+      case .canonicalSseEvent(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+public struct StreamHarnessRunEventsResponse: Codable, Hashable, Sendable {
+  public var events: [HarnessEvent]
+
+  public init(events: [HarnessEvent]) {
+    self.events = events
+  }
+}
+
+public struct SwitchHarnessSessionModelResponse: Codable, Hashable, Sendable {
+  public var session: HarnessSession
+
+  public init(session: HarnessSession) {
+    self.session = session
+  }
+}
+
+public struct UpdateHarnessTaskBody: Codable, Hashable, Sendable {
+  /// Defaults to the current version.
+  public var expectedVersion: Int?
+  /// A task status: open, claimed, ready_for_verification, done, blocked or cancelled.
+  public var status: String?
+  public var resultSummary: String?
+  public var claimedBySessionId: String?
+  public var requiresVerification: Bool?
+  public var verificationReceipt: VerificationReceipt?
+  public var verification_receipt: VerificationReceipt?
+
+  public init(expectedVersion: Int? = nil, status: String? = nil, resultSummary: String? = nil, claimedBySessionId: String? = nil, requiresVerification: Bool? = nil, verificationReceipt: VerificationReceipt? = nil, verification_receipt: VerificationReceipt? = nil) {
+    self.expectedVersion = expectedVersion
+    self.status = status
+    self.resultSummary = resultSummary
+    self.claimedBySessionId = claimedBySessionId
+    self.requiresVerification = requiresVerification
+    self.verificationReceipt = verificationReceipt
+    self.verification_receipt = verification_receipt
+  }
+}
+
+public struct UpdateHarnessTaskResponse: Codable, Hashable, Sendable {
+  public var task: HarnessTask?
+
+  public init(task: HarnessTask? = nil) {
+    self.task = task
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case task
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.task, forKey: .task)
+  }
+}
+
+public struct VerificationReceipt: Codable, Hashable, Sendable {
+  public var receiptId: String
+  public var verifierSessionId: String
+  public var verifierRole: String
+  public var passed: Bool
+  public var groundingScore: Double
+  public var evidenceRefs: [String]
+  public var commandOutputs: [CommandOutput]?
+  public var reason: String?
+  public var verifiedAt: Int
+
+  public init(receiptId: String, verifierSessionId: String, verifierRole: String, passed: Bool, groundingScore: Double, evidenceRefs: [String], commandOutputs: [CommandOutput]? = nil, reason: String? = nil, verifiedAt: Int) {
+    self.receiptId = receiptId
+    self.verifierSessionId = verifierSessionId
+    self.verifierRole = verifierRole
+    self.passed = passed
+    self.groundingScore = groundingScore
+    self.evidenceRefs = evidenceRefs
+    self.commandOutputs = commandOutputs
+    self.reason = reason
+    self.verifiedAt = verifiedAt
+  }
+}
+
+extension VerificationReceipt {
+  public struct CommandOutput: Codable, Hashable, Sendable {
+    public var command: String
+    public var exitCode: Int
+
+    public init(command: String, exitCode: Int) {
+      self.command = command
+      self.exitCode = exitCode
+    }
+  }
+}
+
+public struct VerifyHarnessTaskBody: Codable, Hashable, Sendable {
+  public var verifierSessionId: String?
+  public var verifier_session_id: String?
+  public var decision: Decision?
+  public var evidence: String?
+  public var verifierRole: String?
+  public var verifier_role: String?
+  public var evidenceRefs: [String]?
+  public var evidence_refs: [String]?
+  public var groundingScore: Double?
+  public var grounding_score: Double?
+  public var rejectionReason: String?
+  public var rejection_reason: String?
+  public var expectedVersion: Double?
+
+  public init(verifierSessionId: String? = nil, verifier_session_id: String? = nil, decision: Decision? = nil, evidence: String? = nil, verifierRole: String? = nil, verifier_role: String? = nil, evidenceRefs: [String]? = nil, evidence_refs: [String]? = nil, groundingScore: Double? = nil, grounding_score: Double? = nil, rejectionReason: String? = nil, rejection_reason: String? = nil, expectedVersion: Double? = nil) {
+    self.verifierSessionId = verifierSessionId
+    self.verifier_session_id = verifier_session_id
+    self.decision = decision
+    self.evidence = evidence
+    self.verifierRole = verifierRole
+    self.verifier_role = verifier_role
+    self.evidenceRefs = evidenceRefs
+    self.evidence_refs = evidence_refs
+    self.groundingScore = groundingScore
+    self.grounding_score = grounding_score
+    self.rejectionReason = rejectionReason
+    self.rejection_reason = rejection_reason
+    self.expectedVersion = expectedVersion
+  }
+}
+
+extension VerifyHarnessTaskBody {
+  public enum Decision: CoreStringEnum {
+    case approve
+    case reject
+    case undocumented(String)
+
+    public static let wireValues: [(Decision, String)] = [
+      (.approve, "approve"),
+      (.reject, "reject"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct VerifyHarnessTaskResponse: Codable, Hashable, Sendable {
+  public var task: HarnessTask?
+  public var verificationBadge: HarnessVerificationBadge?
+  public var slowSourceLabel: String?
+
+  public init(task: HarnessTask? = nil, verificationBadge: HarnessVerificationBadge? = nil, slowSourceLabel: String? = nil) {
+    self.task = task
+    self.verificationBadge = verificationBadge
+    self.slowSourceLabel = slowSourceLabel
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case task
+    case verificationBadge
+    case slowSourceLabel
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.task, forKey: .task)
+    try container.encodeIfPresent(self.verificationBadge, forKey: .verificationBadge)
+    try container.encodeIfPresent(self.slowSourceLabel, forKey: .slowSourceLabel)
+  }
+}

@@ -745,3 +745,86 @@ public struct UnifiedBriefingLearningProposal: Codable, Hashable, Sendable {
     self.createdAt = createdAt
   }
 }
+
+public struct UnifiedBriefingMorningNote: Codable, Hashable, Sendable {
+  public var dreamId: String?
+  public var triggerKind: String?
+  public var status: String?
+  public var pagesUpdated: Int
+  public var diffSummary: String
+  public var diffRef: String?
+  public var revertRef: String?
+  public var keepAction: String?
+  public var undoAction: String?
+  public var pendingProposals: Int
+
+  public init(dreamId: String? = nil, triggerKind: String? = nil, status: String? = nil, pagesUpdated: Int, diffSummary: String, diffRef: String? = nil, revertRef: String? = nil, keepAction: String? = nil, undoAction: String? = nil, pendingProposals: Int) {
+    self.dreamId = dreamId
+    self.triggerKind = triggerKind
+    self.status = status
+    self.pagesUpdated = pagesUpdated
+    self.diffSummary = diffSummary
+    self.diffRef = diffRef
+    self.revertRef = revertRef
+    self.keepAction = keepAction
+    self.undoAction = undoAction
+    self.pendingProposals = pendingProposals
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case dreamId
+    case triggerKind
+    case status
+    case pagesUpdated
+    case diffSummary
+    case diffRef
+    case revertRef
+    case keepAction
+    case undoAction
+    case pendingProposals
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.dreamId, forKey: .dreamId)
+    try container.encode(self.triggerKind, forKey: .triggerKind)
+    try container.encode(self.status, forKey: .status)
+    try container.encode(self.pagesUpdated, forKey: .pagesUpdated)
+    try container.encode(self.diffSummary, forKey: .diffSummary)
+    try container.encode(self.diffRef, forKey: .diffRef)
+    try container.encode(self.revertRef, forKey: .revertRef)
+    try container.encode(self.keepAction, forKey: .keepAction)
+    try container.encode(self.undoAction, forKey: .undoAction)
+    try container.encode(self.pendingProposals, forKey: .pendingProposals)
+  }
+}
+
+public struct UnifiedBriefingPlanes: Codable, Hashable, Sendable {
+  public var inbox: [UnifiedBriefingItem]
+  public var brief: [UnifiedBriefingItem]
+  public var suppressedCount: Int
+  public var suppressed: [SuppressedItem]
+
+  public init(inbox: [UnifiedBriefingItem], brief: [UnifiedBriefingItem], suppressedCount: Int, suppressed: [SuppressedItem]) {
+    self.inbox = inbox
+    self.brief = brief
+    self.suppressedCount = suppressedCount
+    self.suppressed = suppressed
+  }
+}
+
+extension UnifiedBriefingPlanes {
+  public struct SuppressedItem: Codable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+    public var project: String
+    public var reason: String
+
+    public init(id: String, title: String, project: String, reason: String) {
+      self.id = id
+      self.title = title
+      self.project = project
+      self.reason = reason
+    }
+  }
+}

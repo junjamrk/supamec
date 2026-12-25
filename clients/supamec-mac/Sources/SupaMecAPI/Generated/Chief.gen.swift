@@ -773,3 +773,21 @@ public struct SteerChiefSessionResponse: Codable, Hashable, Sendable {
     case action
   }
 }
+
+extension SteerChiefSessionResponse {
+  public enum Action: CoreStringEnum {
+    case steer
+    case concludeNow
+    case rethink
+    case interrupt
+    case undocumented(String)
+
+    public static let wireValues: [(Action, String)] = [
+      (.steer, "steer"),
+      (.concludeNow, "conclude_now"),
+      (.rethink, "rethink"),
+      (.interrupt, "interrupt"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}

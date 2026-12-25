@@ -758,3 +758,1143 @@ extension ListAutomationResultsResponse.Item.ReadingLine.Note.Usage {
     }
   }
 }
+
+extension ListAutomationResultsResponse.Item.ReadingLine.Note {
+  public struct Limit: Codable, Hashable, Sendable {
+    public var mode: Mode
+    public var reason: String
+    public var used: Double
+    public var ceiling: Double?
+    public var renews: Double?
+    public var kind: String
+    public var id: String
+    public var pool: String?
+    public var lane: Lane?
+
+    public init(mode: Mode, reason: String, used: Double, ceiling: Double? = nil, renews: Double? = nil, id: String, pool: String? = nil, lane: Lane? = nil) {
+      self.mode = mode
+      self.reason = reason
+      self.used = used
+      self.ceiling = ceiling
+      self.renews = renews
+      self.kind = "limit"
+      self.id = id
+      self.pool = pool
+      self.lane = lane
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case mode
+      case reason
+      case used
+      case ceiling
+      case renews
+      case kind
+      case id
+      case pool
+      case lane
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.mode, forKey: .mode)
+      try container.encode(self.reason, forKey: .reason)
+      try container.encode(self.used, forKey: .used)
+      try container.encode(self.ceiling, forKey: .ceiling)
+      try container.encode(self.renews, forKey: .renews)
+      try container.encode(self.kind, forKey: .kind)
+      try container.encode(self.id, forKey: .id)
+      try container.encode(self.pool, forKey: .pool)
+      try container.encode(self.lane, forKey: .lane)
+    }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.ReadingLine.Note.Limit {
+  public enum Mode: CoreStringEnum {
+    case full
+    case noDeep
+    case slow
+    case judge
+    case rules
+    case paused
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.full, "full"),
+      (.noDeep, "no_deep"),
+      (.slow, "slow"),
+      (.judge, "judge"),
+      (.rules, "rules"),
+      (.paused, "paused"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.ReadingLine.Note.Limit {
+  public enum Lane: CoreStringEnum {
+    case live
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Lane, String)] = [
+      (.live, "live"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListAutomationResultsResponse.Item {
+  public indirect enum Note: Codable, Hashable, Sendable {
+    case depth(Depth)
+    case usage(Usage)
+    case limit(Limit)
+    case undocumented(JSONValue)
+
+    public init(from decoder: Decoder) throws {
+      switch decoder.discriminator("kind") {
+      case "depth": self = .depth(try Depth(from: decoder))
+      case "usage": self = .usage(try Usage(from: decoder))
+      case "limit": self = .limit(try Limit(from: decoder))
+      default: self = .undocumented(try JSONValue(from: decoder))
+      }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .depth(let value): try value.encode(to: encoder)
+      case .usage(let value): try value.encode(to: encoder)
+      case .limit(let value): try value.encode(to: encoder)
+      case .undocumented(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note {
+  public struct Depth: Codable, Hashable, Sendable {
+    public var level: Level
+    public var pinned: Bool
+    public var intervalMs: Int
+    public var reason: Reason
+    public var kind: String
+    public var id: String
+
+    public init(level: Level, pinned: Bool, intervalMs: Int, reason: Reason, id: String) {
+      self.level = level
+      self.pinned = pinned
+      self.intervalMs = intervalMs
+      self.reason = reason
+      self.kind = "depth"
+      self.id = id
+    }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note.Depth {
+  public enum Level: CoreStringEnum {
+    case rules
+    case judge
+    case digest
+    case deep
+    case undocumented(String)
+
+    public static let wireValues: [(Level, String)] = [
+      (.rules, "rules"),
+      (.judge, "judge"),
+      (.digest, "digest"),
+      (.deep, "deep"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note.Depth {
+  public enum Reason: CoreStringEnum {
+    case initial
+    case productive
+    case handled
+    case priority
+    case active
+    case quiet
+    case dormant
+    case pinned
+    case undocumented(String)
+
+    public static let wireValues: [(Reason, String)] = [
+      (.initial, "initial"),
+      (.productive, "productive"),
+      (.handled, "handled"),
+      (.priority, "priority"),
+      (.active, "active"),
+      (.quiet, "quiet"),
+      (.dormant, "dormant"),
+      (.pinned, "pinned"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note {
+  public struct Usage: Codable, Hashable, Sendable {
+    public var kind: String
+    public var id: String
+    public var day: String
+    public var reading: Reading
+    public var owner: Owner
+
+    public init(id: String, day: String, reading: Reading, owner: Owner) {
+      self.kind = "usage"
+      self.id = id
+      self.day = day
+      self.reading = reading
+      self.owner = owner
+    }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note.Usage {
+  public struct Reading: Codable, Hashable, Sendable {
+    public var calls: Int
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var priced: Int
+    public var costUsd: Double?
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+    public var pending: Int
+    public var failed: Int
+
+    public init(calls: Int, input: Int, output: Int, cached: Int, priced: Int, costUsd: Double? = nil, measured: Int, estimated: Int, unreported: Int, pending: Int, failed: Int) {
+      self.calls = calls
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.priced = priced
+      self.costUsd = costUsd
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+      self.pending = pending
+      self.failed = failed
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case calls
+      case input
+      case output
+      case cached
+      case priced
+      case costUsd
+      case measured
+      case estimated
+      case unreported
+      case pending
+      case failed
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+      try container.encode(self.pending, forKey: .pending)
+      try container.encode(self.failed, forKey: .failed)
+    }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note.Usage {
+  public struct Owner: Codable, Hashable, Sendable {
+    public var calls: Int
+    public var input: Int
+    public var output: Int
+    public var cached: Int
+    public var priced: Int
+    public var costUsd: Double?
+    public var measured: Int
+    public var estimated: Int
+    public var unreported: Int
+    public var pending: Int
+    public var failed: Int
+
+    public init(calls: Int, input: Int, output: Int, cached: Int, priced: Int, costUsd: Double? = nil, measured: Int, estimated: Int, unreported: Int, pending: Int, failed: Int) {
+      self.calls = calls
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.priced = priced
+      self.costUsd = costUsd
+      self.measured = measured
+      self.estimated = estimated
+      self.unreported = unreported
+      self.pending = pending
+      self.failed = failed
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case calls
+      case input
+      case output
+      case cached
+      case priced
+      case costUsd
+      case measured
+      case estimated
+      case unreported
+      case pending
+      case failed
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.priced, forKey: .priced)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.measured, forKey: .measured)
+      try container.encode(self.estimated, forKey: .estimated)
+      try container.encode(self.unreported, forKey: .unreported)
+      try container.encode(self.pending, forKey: .pending)
+      try container.encode(self.failed, forKey: .failed)
+    }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note {
+  public struct Limit: Codable, Hashable, Sendable {
+    public var mode: Mode
+    public var reason: String
+    public var used: Double
+    public var ceiling: Double?
+    public var renews: Double?
+    public var kind: String
+    public var id: String
+    public var pool: String?
+    public var lane: Lane?
+
+    public init(mode: Mode, reason: String, used: Double, ceiling: Double? = nil, renews: Double? = nil, id: String, pool: String? = nil, lane: Lane? = nil) {
+      self.mode = mode
+      self.reason = reason
+      self.used = used
+      self.ceiling = ceiling
+      self.renews = renews
+      self.kind = "limit"
+      self.id = id
+      self.pool = pool
+      self.lane = lane
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case mode
+      case reason
+      case used
+      case ceiling
+      case renews
+      case kind
+      case id
+      case pool
+      case lane
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.mode, forKey: .mode)
+      try container.encode(self.reason, forKey: .reason)
+      try container.encode(self.used, forKey: .used)
+      try container.encode(self.ceiling, forKey: .ceiling)
+      try container.encode(self.renews, forKey: .renews)
+      try container.encode(self.kind, forKey: .kind)
+      try container.encode(self.id, forKey: .id)
+      try container.encode(self.pool, forKey: .pool)
+      try container.encode(self.lane, forKey: .lane)
+    }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note.Limit {
+  public enum Mode: CoreStringEnum {
+    case full
+    case noDeep
+    case slow
+    case judge
+    case rules
+    case paused
+    case undocumented(String)
+
+    public static let wireValues: [(Mode, String)] = [
+      (.full, "full"),
+      (.noDeep, "no_deep"),
+      (.slow, "slow"),
+      (.judge, "judge"),
+      (.rules, "rules"),
+      (.paused, "paused"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ListAutomationResultsResponse.Item.Note.Limit {
+  public enum Lane: CoreStringEnum {
+    case live
+    case history
+    case undocumented(String)
+
+    public static let wireValues: [(Lane, String)] = [
+      (.live, "live"),
+      (.history, "history"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct ListRoutineRunsResponse: Codable, Hashable, Sendable {
+  public var items: [AutomationRun]
+
+  public init(items: [AutomationRun]) {
+    self.items = items
+  }
+}
+
+public struct ListRoutinesResponse: Codable, Hashable, Sendable {
+  public var items: [Routine]
+
+  public init(items: [Routine]) {
+    self.items = items
+  }
+}
+
+public struct Routine: Codable, Hashable, Sendable {
+  public var averageUsage: AverageUsage?
+  public var readingWait: String?
+  public var routineId: String
+  public var owner: String
+  public var agentSpecId: String?
+  public var kind: Kind
+  public var title: String
+  public var scheduleExpr: String?
+  public var match: [String: JSONValue]?
+  public var state: State
+  /// Present for automations. Extension triggers may have no plan.
+  public var plan: AutomationPlan?
+  public var calibrationStartedAt: Int?
+  public var calibrationPositive: Int
+  public var calibrationTotal: Int
+  public var lastRunAt: Int?
+  public var lastOccurrenceKey: String?
+  public var lastBaselineHash: String?
+  public var lastFailureAt: Int?
+  public var createdAt: Int
+  public var updatedAt: Int
+
+  public init(averageUsage: AverageUsage? = nil, readingWait: String? = nil, routineId: String, owner: String, agentSpecId: String? = nil, kind: Kind, title: String, scheduleExpr: String? = nil, match: [String: JSONValue]? = nil, state: State, plan: AutomationPlan? = nil, calibrationStartedAt: Int? = nil, calibrationPositive: Int, calibrationTotal: Int, lastRunAt: Int? = nil, lastOccurrenceKey: String? = nil, lastBaselineHash: String? = nil, lastFailureAt: Int? = nil, createdAt: Int, updatedAt: Int) {
+    self.averageUsage = averageUsage
+    self.readingWait = readingWait
+    self.routineId = routineId
+    self.owner = owner
+    self.agentSpecId = agentSpecId
+    self.kind = kind
+    self.title = title
+    self.scheduleExpr = scheduleExpr
+    self.match = match
+    self.state = state
+    self.plan = plan
+    self.calibrationStartedAt = calibrationStartedAt
+    self.calibrationPositive = calibrationPositive
+    self.calibrationTotal = calibrationTotal
+    self.lastRunAt = lastRunAt
+    self.lastOccurrenceKey = lastOccurrenceKey
+    self.lastBaselineHash = lastBaselineHash
+    self.lastFailureAt = lastFailureAt
+    self.createdAt = createdAt
+    self.updatedAt = updatedAt
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case averageUsage
+    case readingWait
+    case routineId
+    case owner
+    case agentSpecId
+    case kind
+    case title
+    case scheduleExpr
+    case match
+    case state
+    case plan
+    case calibrationStartedAt
+    case calibrationPositive
+    case calibrationTotal
+    case lastRunAt
+    case lastOccurrenceKey
+    case lastBaselineHash
+    case lastFailureAt
+    case createdAt
+    case updatedAt
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encodeIfPresent(self.averageUsage, forKey: .averageUsage)
+    try container.encodeIfPresent(self.readingWait, forKey: .readingWait)
+    try container.encode(self.routineId, forKey: .routineId)
+    try container.encode(self.owner, forKey: .owner)
+    try container.encode(self.agentSpecId, forKey: .agentSpecId)
+    try container.encode(self.kind, forKey: .kind)
+    try container.encode(self.title, forKey: .title)
+    try container.encode(self.scheduleExpr, forKey: .scheduleExpr)
+    try container.encode(self.match, forKey: .match)
+    try container.encode(self.state, forKey: .state)
+    try container.encodeIfPresent(self.plan, forKey: .plan)
+    try container.encode(self.calibrationStartedAt, forKey: .calibrationStartedAt)
+    try container.encode(self.calibrationPositive, forKey: .calibrationPositive)
+    try container.encode(self.calibrationTotal, forKey: .calibrationTotal)
+    try container.encode(self.lastRunAt, forKey: .lastRunAt)
+    try container.encode(self.lastOccurrenceKey, forKey: .lastOccurrenceKey)
+    try container.encode(self.lastBaselineHash, forKey: .lastBaselineHash)
+    try container.encode(self.lastFailureAt, forKey: .lastFailureAt)
+    try container.encode(self.createdAt, forKey: .createdAt)
+    try container.encode(self.updatedAt, forKey: .updatedAt)
+  }
+}
+
+extension Routine {
+  public struct AverageUsage: Codable, Hashable, Sendable {
+    public var calls: Double
+    public var input: Double?
+    public var output: Double?
+    public var cached: Double?
+    public var costUsd: Double?
+    public var runs: Int
+    public var estimatedRuns: Int
+    public var unreportedRuns: Int
+
+    public init(calls: Double, input: Double? = nil, output: Double? = nil, cached: Double? = nil, costUsd: Double? = nil, runs: Int, estimatedRuns: Int, unreportedRuns: Int) {
+      self.calls = calls
+      self.input = input
+      self.output = output
+      self.cached = cached
+      self.costUsd = costUsd
+      self.runs = runs
+      self.estimatedRuns = estimatedRuns
+      self.unreportedRuns = unreportedRuns
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case calls
+      case input
+      case output
+      case cached
+      case costUsd
+      case runs
+      case estimatedRuns
+      case unreportedRuns
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      var container = encoder.container(keyedBy: CodingKeys.self)
+      try container.encode(self.calls, forKey: .calls)
+      try container.encode(self.input, forKey: .input)
+      try container.encode(self.output, forKey: .output)
+      try container.encode(self.cached, forKey: .cached)
+      try container.encode(self.costUsd, forKey: .costUsd)
+      try container.encode(self.runs, forKey: .runs)
+      try container.encode(self.estimatedRuns, forKey: .estimatedRuns)
+      try container.encode(self.unreportedRuns, forKey: .unreportedRuns)
+    }
+  }
+}
+
+extension Routine {
+  public enum Kind: CoreStringEnum {
+    case cron
+    case event
+    case watchDiff
+    case slaDue
+    case dailyCheckin
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.cron, "cron"),
+      (.event, "event"),
+      (.watchDiff, "watch_diff"),
+      (.slaDue, "sla_due"),
+      (.dailyCheckin, "daily_checkin"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension Routine {
+  public enum State: CoreStringEnum {
+    case active
+    case paused
+    case parked
+    case undocumented(String)
+
+    public static let wireValues: [(State, String)] = [
+      (.active, "active"),
+      (.paused, "paused"),
+      (.parked, "parked"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct RoutineCreateRequest: Codable, Hashable, Sendable {
+  public var title: String
+  public var agentSpecId: String
+  public var kind: Kind
+  /// Five-field cron, an interval, or comma-separated local times such as 09:00,13:30,18:30.
+  public var scheduleExpr: String?
+  public var match: Match?
+  public var plan: Plan
+
+  public init(title: String, agentSpecId: String, kind: Kind, scheduleExpr: String? = nil, match: Match? = nil, plan: Plan) {
+    self.title = title
+    self.agentSpecId = agentSpecId
+    self.kind = kind
+    self.scheduleExpr = scheduleExpr
+    self.match = match
+    self.plan = plan
+  }
+}
+
+extension RoutineCreateRequest {
+  public enum Kind: CoreStringEnum {
+    case cron
+    case event
+    case watchDiff
+    case slaDue
+    case dailyCheckin
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.cron, "cron"),
+      (.event, "event"),
+      (.watchDiff, "watch_diff"),
+      (.slaDue, "sla_due"),
+      (.dailyCheckin, "daily_checkin"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RoutineCreateRequest {
+  public struct Match: Codable, Hashable, Sendable {
+    public var webhookTrigger: WebhookTrigger?
+    public var prTrigger: PrTrigger?
+    public var eventKind: String?
+    public var source: String?
+    public var stream: String?
+    public var category: String?
+    public var sender: String?
+    public var textPattern: String?
+    public var glob: String?
+    public var paths: [String]?
+    public var cooldownMs: Int?
+    public var timeZone: String?
+    public var wakeOnFirst: Bool?
+
+    public init(webhookTrigger: WebhookTrigger? = nil, prTrigger: PrTrigger? = nil, eventKind: String? = nil, source: String? = nil, stream: String? = nil, category: String? = nil, sender: String? = nil, textPattern: String? = nil, glob: String? = nil, paths: [String]? = nil, cooldownMs: Int? = nil, timeZone: String? = nil, wakeOnFirst: Bool? = nil) {
+      self.webhookTrigger = webhookTrigger
+      self.prTrigger = prTrigger
+      self.eventKind = eventKind
+      self.source = source
+      self.stream = stream
+      self.category = category
+      self.sender = sender
+      self.textPattern = textPattern
+      self.glob = glob
+      self.paths = paths
+      self.cooldownMs = cooldownMs
+      self.timeZone = timeZone
+      self.wakeOnFirst = wakeOnFirst
+    }
+  }
+}
+
+extension RoutineCreateRequest.Match {
+  public struct WebhookTrigger: Codable, Hashable, Sendable {
+    public var events: [String]?
+    public var source: Source?
+
+    public init(events: [String]? = nil, source: Source? = nil) {
+      self.events = events
+      self.source = source
+    }
+  }
+}
+
+extension RoutineCreateRequest.Match.WebhookTrigger {
+  public indirect enum Source: Codable, Hashable, Sendable {
+    case option1(Option1)
+    case option2(Option2)
+
+    public init(from decoder: Decoder) throws {
+      if let value = try? Option1(from: decoder) { self = .option1(value); return }
+      self = .option2(try Option2(from: decoder))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .option1(let value): try value.encode(to: encoder)
+      case .option2(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension RoutineCreateRequest.Match.WebhookTrigger.Source {
+  public struct Option1: Codable, Hashable, Sendable {
+    public var preset: String
+    public var repositories: [String]
+    public var number: Int?
+
+    public init(repositories: [String], number: Int? = nil) {
+      self.preset = "github-app"
+      self.repositories = repositories
+      self.number = number
+    }
+  }
+}
+
+extension RoutineCreateRequest.Match.WebhookTrigger.Source {
+  public struct Option2: Codable, Hashable, Sendable {
+    public var preset: Preset
+    public var repository: String?
+    public var number: Int?
+
+    public init(preset: Preset, repository: String? = nil, number: Int? = nil) {
+      self.preset = preset
+      self.repository = repository
+      self.number = number
+    }
+  }
+}
+
+extension RoutineCreateRequest.Match.WebhookTrigger.Source.Option2 {
+  public enum Preset: CoreStringEnum {
+    case github
+    case gitea
+    case bitbucket
+    case linear
+    case gitlab
+    case gitlabToken
+    case standardWebhooks
+    case stripe
+    case undocumented(String)
+
+    public static let wireValues: [(Preset, String)] = [
+      (.github, "github"),
+      (.gitea, "gitea"),
+      (.bitbucket, "bitbucket"),
+      (.linear, "linear"),
+      (.gitlab, "gitlab"),
+      (.gitlabToken, "gitlab-token"),
+      (.standardWebhooks, "standard-webhooks"),
+      (.stripe, "stripe"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RoutineCreateRequest.Match {
+  public struct PrTrigger: Codable, Hashable, Sendable {
+    public var url: String
+    public var change: Change
+
+    public init(url: String, change: Change) {
+      self.url = url
+      self.change = change
+    }
+  }
+}
+
+extension RoutineCreateRequest.Match.PrTrigger {
+  public enum Change: CoreStringEnum {
+    case `any`
+    case merged
+    case review
+    case ci
+    case undocumented(String)
+
+    public static let wireValues: [(Change, String)] = [
+      (.any, "any"),
+      (.merged, "merged"),
+      (.review, "review"),
+      (.ci, "ci"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RoutineCreateRequest {
+  public struct Plan: Codable, Hashable, Sendable {
+    public var instructions: String
+    public var runsIn: RunsIn
+    public var resultsTo: ResultsTo
+    public var silentWhenIdle: Bool?
+    public var origin: String
+
+    public init(instructions: String, runsIn: RunsIn, resultsTo: ResultsTo, silentWhenIdle: Bool? = nil) {
+      self.instructions = instructions
+      self.runsIn = runsIn
+      self.resultsTo = resultsTo
+      self.silentWhenIdle = silentWhenIdle
+      self.origin = "owner"
+    }
+  }
+}
+
+extension RoutineCreateRequest.Plan {
+  public indirect enum RunsIn: Codable, Hashable, Sendable {
+    case new(New)
+    case session(Session)
+    case undocumented(JSONValue)
+
+    public init(from decoder: Decoder) throws {
+      switch decoder.discriminator("kind") {
+      case "new": self = .new(try New(from: decoder))
+      case "session": self = .session(try Session(from: decoder))
+      default: self = .undocumented(try JSONValue(from: decoder))
+      }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .new(let value): try value.encode(to: encoder)
+      case .session(let value): try value.encode(to: encoder)
+      case .undocumented(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension RoutineCreateRequest.Plan.RunsIn {
+  public struct New: Codable, Hashable, Sendable {
+    public var kind: String
+
+    public init() {
+      self.kind = "new"
+    }
+  }
+}
+
+extension RoutineCreateRequest.Plan.RunsIn {
+  public struct Session: Codable, Hashable, Sendable {
+    public var kind: String
+    public var sessionId: String
+
+    public init(sessionId: String) {
+      self.kind = "session"
+      self.sessionId = sessionId
+    }
+  }
+}
+
+extension RoutineCreateRequest.Plan {
+  public struct ResultsTo: Codable, Hashable, Sendable {
+    public var session: Bool
+    public var briefing: Bool
+    public var chat: String?
+
+    public init(session: Bool, briefing: Bool, chat: String? = nil) {
+      self.session = session
+      self.briefing = briefing
+      self.chat = chat
+    }
+  }
+}
+
+public struct RoutinePatchRequest: Codable, Hashable, Sendable {
+  public var title: String?
+  public var agentSpecId: String?
+  public var kind: Kind?
+  /// Five-field cron, an interval, or comma-separated local times such as 09:00,13:30,18:30.
+  public var scheduleExpr: String?
+  public var match: Match?
+  public var plan: AutomationPlan?
+  public var state: State?
+
+  public init(title: String? = nil, agentSpecId: String? = nil, kind: Kind? = nil, scheduleExpr: String? = nil, match: Match? = nil, plan: AutomationPlan? = nil, state: State? = nil) {
+    self.title = title
+    self.agentSpecId = agentSpecId
+    self.kind = kind
+    self.scheduleExpr = scheduleExpr
+    self.match = match
+    self.plan = plan
+    self.state = state
+  }
+}
+
+extension RoutinePatchRequest {
+  public enum Kind: CoreStringEnum {
+    case cron
+    case event
+    case watchDiff
+    case slaDue
+    case dailyCheckin
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.cron, "cron"),
+      (.event, "event"),
+      (.watchDiff, "watch_diff"),
+      (.slaDue, "sla_due"),
+      (.dailyCheckin, "daily_checkin"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RoutinePatchRequest {
+  public struct Match: Codable, Hashable, Sendable {
+    public var webhookTrigger: WebhookTrigger?
+    public var prTrigger: PrTrigger?
+    public var eventKind: String?
+    public var source: String?
+    public var stream: String?
+    public var category: String?
+    public var sender: String?
+    public var textPattern: String?
+    public var glob: String?
+    public var paths: [String]?
+    public var cooldownMs: Int?
+    public var timeZone: String?
+    public var wakeOnFirst: Bool?
+    public var builtin: Builtin?
+
+    public init(webhookTrigger: WebhookTrigger? = nil, prTrigger: PrTrigger? = nil, eventKind: String? = nil, source: String? = nil, stream: String? = nil, category: String? = nil, sender: String? = nil, textPattern: String? = nil, glob: String? = nil, paths: [String]? = nil, cooldownMs: Int? = nil, timeZone: String? = nil, wakeOnFirst: Bool? = nil, builtin: Builtin? = nil) {
+      self.webhookTrigger = webhookTrigger
+      self.prTrigger = prTrigger
+      self.eventKind = eventKind
+      self.source = source
+      self.stream = stream
+      self.category = category
+      self.sender = sender
+      self.textPattern = textPattern
+      self.glob = glob
+      self.paths = paths
+      self.cooldownMs = cooldownMs
+      self.timeZone = timeZone
+      self.wakeOnFirst = wakeOnFirst
+      self.builtin = builtin
+    }
+  }
+}
+
+extension RoutinePatchRequest.Match {
+  public struct WebhookTrigger: Codable, Hashable, Sendable {
+    public var events: [String]?
+    public var source: Source?
+
+    public init(events: [String]? = nil, source: Source? = nil) {
+      self.events = events
+      self.source = source
+    }
+  }
+}
+
+extension RoutinePatchRequest.Match.WebhookTrigger {
+  public indirect enum Source: Codable, Hashable, Sendable {
+    case option1(Option1)
+    case option2(Option2)
+
+    public init(from decoder: Decoder) throws {
+      if let value = try? Option1(from: decoder) { self = .option1(value); return }
+      self = .option2(try Option2(from: decoder))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .option1(let value): try value.encode(to: encoder)
+      case .option2(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension RoutinePatchRequest.Match.WebhookTrigger.Source {
+  public struct Option1: Codable, Hashable, Sendable {
+    public var preset: String
+    public var repositories: [String]
+    public var number: Int?
+
+    public init(repositories: [String], number: Int? = nil) {
+      self.preset = "github-app"
+      self.repositories = repositories
+      self.number = number
+    }
+  }
+}
+
+extension RoutinePatchRequest.Match.WebhookTrigger.Source {
+  public struct Option2: Codable, Hashable, Sendable {
+    public var preset: Preset
+    public var repository: String?
+    public var number: Int?
+
+    public init(preset: Preset, repository: String? = nil, number: Int? = nil) {
+      self.preset = preset
+      self.repository = repository
+      self.number = number
+    }
+  }
+}
+
+extension RoutinePatchRequest.Match.WebhookTrigger.Source.Option2 {
+  public enum Preset: CoreStringEnum {
+    case github
+    case gitea
+    case bitbucket
+    case linear
+    case gitlab
+    case gitlabToken
+    case standardWebhooks
+    case stripe
+    case undocumented(String)
+
+    public static let wireValues: [(Preset, String)] = [
+      (.github, "github"),
+      (.gitea, "gitea"),
+      (.bitbucket, "bitbucket"),
+      (.linear, "linear"),
+      (.gitlab, "gitlab"),
+      (.gitlabToken, "gitlab-token"),
+      (.standardWebhooks, "standard-webhooks"),
+      (.stripe, "stripe"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RoutinePatchRequest.Match {
+  public struct PrTrigger: Codable, Hashable, Sendable {
+    public var url: String
+    public var change: Change
+
+    public init(url: String, change: Change) {
+      self.url = url
+      self.change = change
+    }
+  }
+}
+
+extension RoutinePatchRequest.Match.PrTrigger {
+  public enum Change: CoreStringEnum {
+    case `any`
+    case merged
+    case review
+    case ci
+    case undocumented(String)
+
+    public static let wireValues: [(Change, String)] = [
+      (.any, "any"),
+      (.merged, "merged"),
+      (.review, "review"),
+      (.ci, "ci"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RoutinePatchRequest.Match {
+  public enum Builtin: CoreStringEnum {
+    case briefing
+    case lookAround
+    case dream
+    case undocumented(String)
+
+    public static let wireValues: [(Builtin, String)] = [
+      (.briefing, "briefing"),
+      (.lookAround, "look_around"),
+      (.dream, "dream"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension RoutinePatchRequest {
+  public enum State: CoreStringEnum {
+    case active
+    case paused
+    case parked
+    case undocumented(String)
+
+    public static let wireValues: [(State, String)] = [
+      (.active, "active"),
+      (.paused, "paused"),
+      (.parked, "parked"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public typealias RunRoutineBody = [String: JSONValue]
+
+public struct RunRoutineResponse: Codable, Hashable, Sendable {
+  public var routine: Routine
+  public var triggeredAt: Int
+  public var result: ResultValue
+
+  public init(routine: Routine, triggeredAt: Int, result: ResultValue) {
+    self.routine = routine
+    self.triggeredAt = triggeredAt
+    self.result = result
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case routine
+    case triggeredAt = "triggered_at"
+    case result
+  }
+}
+
+extension RunRoutineResponse {
+  public struct ResultValue: Codable, Hashable, Sendable {
+    public var state: State
+    public var result: String
+
+    public init(state: State, result: String) {
+      self.state = state
+      self.result = result
+    }
+  }
+}
+
+extension RunRoutineResponse.ResultValue {
+  public enum State: CoreStringEnum {
+    case completed
+    case idle
+    case waiting
+    case undocumented(String)
+
+    public static let wireValues: [(State, String)] = [
+      (.completed, "completed"),
+      (.idle, "idle"),
+      (.waiting, "waiting"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public struct UpdateRoutineResponse: Codable, Hashable, Sendable {
+  public var routine: Routine
+
+  public init(routine: Routine) {
+    self.routine = routine
+  }
+}
