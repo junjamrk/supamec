@@ -103,7 +103,7 @@ test('an order approved while its app is being switched off is not sent', async 
   assert.equal(seen.length, 0)
 })
 
-test('idle-stop: a poll that ends during an order does not stop the order', { expectFailure: /cut off/ }, async t => {
+test('idle-stop: a poll that ends during an order does not stop the order', async t => {
   const { app, order, decide, seen } = await broker(t)
   const id = await order('a', { think: 7_000 })
   const poll = app.runtime.processHost.runScheduledSourcePoll('trader', 'quotes')

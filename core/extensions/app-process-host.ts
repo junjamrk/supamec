@@ -64,6 +64,10 @@ interface ManagedProcess {
   stderrTail: string[]
   readonly allowance: AppAllowance
   heartbeat: NodeJS.Timeout | null
+  /** Actions the worker has not answered yet. While there is one, only a stop somebody asked for ends the worker. */
+  readonly actions: Set<Promise<unknown>>
+  stopsWanted: number
+  onStopWanted: (() => void) | null
 }
 
 export class AppProcessHost {
@@ -104,7 +108,7 @@ export class AppProcessHost {
         idleTimer: null, restartTimer: null, crashTimestamps: [],
         intentionalStop: false, lastError: null, lastActivityMs: this.now(),
         bootPromise: null, lifecycleQueue: Promise.resolve(), stderrTail: [],
-        allowance: new AppAllowance(), heartbeat: null,
+        allowance: new AppAllowance(), heartbeat: null, actions: new Set(), stopsWanted: 0, onStopWanted: null,
       }
       this.procs.set(appId, proc)
     }
@@ -571,10 +575,24 @@ export class AppProcessHost {
     if (status.state !== 'running') throw new Error(`Worker '${appId}' unavailable (state=${status.state})`)
     const proc = this.procs.get(appId)!
     proc.lastActivityMs = this.now()
-    this.resetIdleTimer(proc)
-    return this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(
+    const answer = this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(
       proc, 'worker/action', { actionId, args, meta, ...(writeGrant ? { writeGrant } : {}) }, { timeoutMs: ACTION_TIMEOUT_MS },
     )
+    proc.actions.add(answer)
+    this.resetIdleTimer(proc)
+    try {
+      return await answer
+    } finally {
+      proc.actions.delete(answer)
+      this.resetIdleTimer(proc)
+    }
+  }
+
+  /** Waits in the lifecycle queue, so no further action starts meanwhile. Every action ends within its timeout. */
+  private async actionsEnded(proc: ManagedProcess): Promise<void> {
+    if (proc.actions.size === 0 || proc.stopsWanted > 0) return
+    await Promise.race([Promise.allSettled(proc.actions), new Promise<void>((done) => { proc.onStopWanted = done })])
+    proc.onStopWanted = null
   }
 
   async notifyPermissionsUpdated(appId: string, permissions: AppPermissionManifest, forceRestart = false): Promise<void> {
@@ -612,6 +630,7 @@ export class AppProcessHost {
     const proc = this.getOrCreate(appId)
     proc.desiredConfigRevision++
     return this.enqueueLifecycle(proc, async () => {
+      await this.actionsEnded(proc)
       await this.stopIdleAppProcessUnlocked(proc)
       return this.wakeAppProcessUnlocked(proc, 'open_ui')
     })
@@ -643,7 +662,9 @@ export class AppProcessHost {
   stopIdleAppProcess(appId: string): Promise<void> {
     const proc = this.procs.get(appId)
     if (!proc) return Promise.resolve()
-    return this.enqueueLifecycle(proc, () => this.stopIdleAppProcessUnlocked(proc))
+    proc.stopsWanted += 1
+    proc.onStopWanted?.()
+    return this.enqueueLifecycle(proc, () => this.stopIdleAppProcessUnlocked(proc)).finally(() => { proc.stopsWanted -= 1 })
   }
 
   private async stopIdleAppProcessUnlocked(proc: ManagedProcess): Promise<void> {
@@ -705,7 +726,7 @@ export class AppProcessHost {
 
   private resetIdleTimer(proc: ManagedProcess, idleMs = this.deps.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS): void {
     if (proc.idleTimer) { clearTimeout(proc.idleTimer); proc.idleTimer = null }
-    if (idleMs <= 0 || this.externalSubscriberCount(proc.appId) > 0) return
+    if (idleMs <= 0 || proc.actions.size > 0 || this.externalSubscriberCount(proc.appId) > 0) return
     proc.idleTimer = setTimeout(() => {
       proc.idleTimer = null
       if (this.externalSubscriberCount(proc.appId) === 0 && proc.state === 'running') {

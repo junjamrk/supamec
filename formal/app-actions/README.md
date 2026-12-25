@@ -33,19 +33,12 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `DeniedMeansNothingHappened` | `denied` means nothing took effect, unless the owner said so. | the app's word is trusted (`broken-observed`), the write right outlives the action (`broken-revoke`), the request is not noted before it leaves (`broken-note`) |
 | `LedgerWithinLimit` | Running, unknown and executed amounts of a day stay within the limit. | the limit is not checked at approval (`broken-cap`), unknown does not count (`broken-cap-unknown`) |
 | `NoApprovalOverUnknown` | While one outcome is unknown, the same action cannot be approved. | that check is gone (`broken-unresolved`) |
+| `OnlySwitchingOffStopsAnOrder` | A running action is not cut off by the idle timer or by new files. Only switching the app off stops it. | the idle timer runs during an action (`broken-idle`), a restart does not wait for it (`broken-hold`) |
 | `ExecutingWillEnd`, `EveryExecutionEnds` | A row that says `executing` has somebody working on it, and ends. | a start does not settle old rows (`broken-recovery`) |
 
 ## Findings
 
 Each one was replayed against the real gate, worker process and proxy by the test of the same name in `core/test/app-actions-model.test.ts`. Those tests are marked as expected failures.
-
-**idle-stop** (`IdleStopSparesActions`). A finished poll stops the worker in the middle of an order.
-1. A source poll is due and wakes the sleeping app. `runScheduledSourcePoll` remembers that it was asleep.
-2. The owner approves an order. The worker starts on it, and the idle timer is set to 5 minutes.
-3. The poll answers. The same timer is set to 5 seconds (`AFTER_POLL_IDLE_MS`).
-4. No page is open. The timer ends, sees only that the worker is `running`, and stops it.
-
-The order ends as `denied` if nothing had left, else as `unknown`, and the owner has to check the account.
 
 **newer-code** (`RunsNoNewerCode`). Code changed after the approval runs the order.
 1. The owner approves. The files match the snapshot of the request.
@@ -102,6 +95,7 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `SwitchOff`, `StopEnds` | `DirectoryAppRuntime.disableApp` |
 | `GateRefuses`, `GatePasses` | `AppActionGate.dispatchThroughGate`, `runApproveAndSubmitFlow` in `core/outbound/gate-flows.ts`, the channel writer in `ensureGateChannel`, `AppActionExecutor.execute` up to its wait |
 | `Wake`, `WorkerReady` | `AppProcessHost.wakeAppProcessUnlocked`, `spawnWorker`, then `invokeWorkerAction` or `runScheduledSourcePoll`; `lifecycle/init` in `app-worker-bootstrap.mjs` |
+| `Holding` | `AppProcessHost.actionsEnded`, in `restartAppProcess` |
 | `StopStarts`, `StopEnds`, `WorkerDies` | `AppProcessHost.stopIdleAppProcessUnlocked`, `handleProcessExit` |
 | `IdleTimerEnds` | `AppProcessHost.resetIdleTimer` |
 | `PollDue`, `PollAnswered` | `AppProcessHost.runScheduledSourcePoll` |
@@ -118,7 +112,7 @@ One app, two actions of cost 1, and at most one of each: restart, worker crash, 
 
 - The owner approves nothing they did not mean to, and says truthfully what the account shows at that moment.
 - An answer of 4xx (except 408, 409, 425, 429) means the server did nothing. `forwardApprovedAppWrite` reports "not sent" only if no connection was made.
-- An action is given up after 45 seconds and a poll after 15, so the normal 5 minute idle timer cannot end during either.
+- An action is given up after 45 seconds and a poll after 15, so a restart waits a bounded time, and the normal 5 minute idle timer cannot end during a poll.
 - A request that is out when Core stops is decided by the server before Core is back.
 
 **Left out:** what an amount is and in which currency, a worker that reports a higher amount than was approved, limits and permissions that change with a new version, signed packages, an open page (it keeps the worker up), uninstalling, restarts after a permission change, the wait before a crashed worker starts again, two Core processes on one database, and a worker so stuck that it has to be killed with SIGKILL. The model does not count time, so it does not check that the undo window lasts 60 seconds.

@@ -11,9 +11,9 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const base = readFileSync(join(here, 'AppActions.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['IdleStopSparesActions', 'RunsNoNewerCode', 'RunsNoOlderCode', 'NothingSentOverUnknown', 'AnswerIsKept',
+const found = ['RunsNoNewerCode', 'RunsNoOlderCode', 'NothingSentOverUnknown', 'AnswerIsKept',
   'OutsideWithinLimit', 'OwnerIsTold', 'PendingCanBeApproved']
-const Repair = ['idle', 'code', 'unknown', 'settle', 'told', 'pid', 'expiry']
+const Repair = ['code', 'unknown', 'settle', 'told', 'pid', 'expiry']
 
 // Nothing goes wrong outside unless a check says so. This keeps each path to the steps that matter.
 const calm = { Crashes: 0, Deaths: 0, Edits: 0, Polls: 0, Disables: 0, Expiries: 0 }
@@ -32,7 +32,6 @@ const checks = {
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Crashes: 1 },
 
-  'finding-idle-stop': { ...one, Polls: 1, fails: 'IdleStopSparesActions' },
   'finding-newer-code': { ...one, Edits: 1, fails: 'RunsNoNewerCode' },
   'finding-older-code': { ...one, Polls: 1, Edits: 1, fails: 'RunsNoOlderCode' },
   'finding-sent-over-unknown': { ...two, fails: 'NothingSentOverUnknown' },
@@ -54,6 +53,8 @@ const checks = {
   'broken-cap': { ...two, Limit: 1, Days: 2, Break: ['cap'], fails: 'LedgerWithinLimit' },
   'broken-cap-unknown': { ...two, Limit: 1, SameAction: false, Break: ['capUnknown'], fails: 'LedgerWithinLimit' },
   'broken-unresolved': { ...two, Break: ['unresolved'], fails: 'NoApprovalOverUnknown' },
+  'broken-idle': { ...one, Polls: 1, Break: ['idle'], fails: 'OnlySwitchingOffStopsAnOrder' },
+  'broken-hold': { ...one, Edits: 1, Break: ['hold'], fails: 'OnlySwitchingOffStopsAnOrder' },
   'broken-recovery': { ...one, Crashes: 1, Break: ['recovery'], fails: 'ExecutingWillEnd' },
 }
 

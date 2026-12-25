@@ -67,8 +67,15 @@ Init ==
 
 -----------------------------------------------------------------------------
 (* A lifecycle job that finds the worker already up, or has nothing to stop,
-   ends in the same turn of the event loop. Nothing else runs in between. *)
-Quiet == queue = <<>> \/ proc \in {"spawning", "stopping"}
+   ends in the same turn of the event loop. Nothing else runs in between.
+   A restart waits for the actions the worker has not answered, unless the owner switches the app off: actionsEnded. *)
+Head1 == Head(queue)
+Running == {r \in Rows : work[r] = "running"}
+SwitchingOff == \E i \in 1..Len(queue) : queue[i].why = "disable"
+Holding ==
+  /\ queue # <<>> /\ Head1.op = "restart" /\ proc = "running"
+  /\ Running # {} /\ ~SwitchingOff /\ "hold" \notin Break
+Quiet == queue = <<>> \/ proc \in {"spawning", "stopping"} \/ Holding
 
 Same(r) == {x \in Rows \ {r} : SameAction}
 UnknownOther(r) == \E x \in Same(r) : row[x] = "unknown"          \* findUnresolvedAction
@@ -94,8 +101,6 @@ Settle(ended) ==
   /\ told' = [r \in Rows |-> IF r \in DOMAIN ended /\ Outcome(r, ended[r]) = "unknown" THEN TRUE ELSE told[r]]
   /\ work' = [r \in Rows |-> IF r \in DOMAIN ended THEN "idle" ELSE work[r]]
   /\ grant' = [r \in Rows |-> IF r \in DOMAIN ended /\ grant[r] = "live" /\ "revoke" \notin Break THEN "ended" ELSE grant[r]]
-
-Running == {r \in Rows : work[r] = "running"}
 
 -----------------------------------------------------------------------------
 (* The owner, the page, the chief *)
@@ -191,7 +196,6 @@ GatePasses(r) ==
   /\ grant' = [grant EXCEPT ![r] = IF Kind = "order" THEN "live" ELSE "none"]
   /\ UNCHANGED <<ledger, seen, proc, loaded, idle, poll, pollSlept, folder, server, today, left, past>>
 
-Head1 == Head(queue)
 CanWake == (enabled \/ "enabled" \in Break) /\ diskValid
 
 (* invokeWorkerAction and runScheduledSourcePoll go on in the same turn in which their wake ends. *)
@@ -232,7 +236,7 @@ WorkerReady ==
 
 (* stopIdleAppProcessUnlocked: the worker is asked to stop, then killed. It can still write and answer until then. *)
 StopStarts ==
-  /\ queue # <<>> /\ Head1.op \in {"stop", "restart"} /\ proc = "running"
+  /\ queue # <<>> /\ Head1.op \in {"stop", "restart"} /\ proc = "running" /\ ~Holding
   /\ proc' = "stopping" /\ idle' = "off"
   /\ UNCHANGED <<ledger, exec, loaded, queue, poll, pollSlept, folder, server, today, left, past>>
 
@@ -260,12 +264,12 @@ WorkerDies ==
         /\ Settle([x \in Running \cup ({waiting} \cap Rows) |-> "silent"])
   /\ LifecycleRest /\ UNCHANGED <<enabled, runs, ran, offence>>
 
-(* resetIdleTimer. An action is given up after 45 s and a poll after 15 s, so the 5 minute timer cannot end during
-   either; the 5 second one can. *)
+(* resetIdleTimer. There is no timer while an action runs, and one of 5 minutes once the last has ended. The model
+   lets the timer of a poll go on after it, which only adds orders of events. A poll is given up after 15 s. *)
 IdleTimerEnds ==
   /\ Quiet /\ proc = "running"
   /\ idle = "short" \/ (idle = "long" /\ Running = {} /\ poll # "asked")
-  /\ "idle" \in Repair => Running = {}
+  /\ Running = {} \/ "idle" \in Break
   /\ idle' = "off"
   /\ queue' = Append(queue, [op |-> "stop", who |-> Nobody, why |-> "idle"])
   /\ UNCHANGED <<ledger, exec, proc, loaded, poll, pollSlept, folder, server, today, left, past>>
@@ -426,13 +430,12 @@ DeniedMeansNothingHappened == \A r \in Rows : row[r] = "denied" /\ ~settledNo[r]
 LedgerWithinLimit ==
   \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ row[r] \in {"executing", "unknown", "executed"}}) <= Limit
 NoApprovalOverUnknown == "approved over unknown" \notin offence
+OnlySwitchingOffStopsAnOrder == proc = "stopping" /\ Running # {} => SwitchingOff
 ExecutingWillEnd == \A r \in Rows : row[r] = "executing" => work[r] # "idle"
 
 EveryExecutionEnds == \A r \in Rows : row[r] = "executing" ~> row[r] # "executing"
 
 (* Rules the code breaks today. Each is a finding in README.md. *)
-IdleStopSparesActions ==
-  ~(proc = "stopping" /\ queue # <<>> /\ Head1.why = "idle" /\ Running # {})
 RunsNoNewerCode == \A r \in Rows : ran[r] <= snap[r]
 RunsNoOlderCode == \A r \in Rows : ran[r] # 0 => ran[r] >= snap[r]
 NothingSentOverUnknown == "sent over unknown" \notin offence
