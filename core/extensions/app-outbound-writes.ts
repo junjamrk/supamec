@@ -32,6 +32,8 @@ interface LiveGrant {
   readonly owner: string
   readonly appId: string
   readonly domains: readonly string[]
+  /** Asked at the last moment before sending: why the request must not leave now, if so. */
+  readonly heldBack: () => string | null
   readonly onSending: (write: SentWrite) => void
   readonly onSettled: (observed: ObservedWrite) => void
   observed: ObservedWrite
@@ -77,6 +79,11 @@ export class AppOutboundWrites {
 
     // Spent before anything is sent: a worker that calls twice at once gets one request out.
     this.live.delete(token)
+    const heldBack = grant.heldBack()
+    if (heldBack) {
+      grant.observed = { state: 'not_sent', reason: heldBack }
+      throw new Error(heldBack)
+    }
     grant.observed = { state: 'waiting' }
     grant.onSending({ method, host: url.hostname, path: url.pathname.slice(0, 300) })
     const result = await this.send({

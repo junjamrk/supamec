@@ -353,7 +353,7 @@ export class AppActionGate {
       })
     }
     const amountInfo = checked.amount
-    const unresolved = writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, action.id) : null
+    const unresolved = writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, action.id, isLiveMoney) : null
     if (unresolved) {
       return this.recordDenied(input, day, unresolvedReason(unresolved), {
         simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
@@ -566,8 +566,9 @@ export class AppActionGate {
       this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
       return { actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
     }
-    const unresolved = this.deps.storage.findUnresolvedAction(owner, appId, entry.actionId)
-    if (unresolved && classifyAction(install, action).writesOutside) {
+    const tier = classifyAction(install, action)
+    const unresolved = tier.writesOutside ? this.deps.storage.findUnresolvedAction(owner, appId, entry.actionId, tier.money) : null
+    if (unresolved) {
       const reason = unresolvedReason(unresolved)
       this.rejectDraftIfPending(owner, entry.outboundIntentId)
       this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
@@ -679,7 +680,7 @@ export class AppActionGate {
     }
 
     const tier = classifyAction(install, action)
-    const unresolved = tier.writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, entry.actionId) : null
+    const unresolved = tier.writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, entry.actionId, tier.money) : null
     if (unresolved) throw new OutboundError(409, 'invalid_state', unresolvedReason(unresolved))
     if (tier.money && !entry.involvesMoney) {
       throw new OutboundError(409, 'invalid_state', 'This action now counts as moving money; request it again')

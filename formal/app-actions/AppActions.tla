@@ -10,7 +10,6 @@ EXTENDS Integers, Sequences, FiniteSets
 CONSTANTS
   Rows,        \* ledger rows, asked for in this order
   Kind,        \* "order": leaves this Mac and always asks. "paper": changes the app's own book, may run by itself
-  SameAction,  \* whether the rows are for the same action. The daily limit is shared either way
   Limit,       \* maxDailyAmount. Every row costs 1
   Days, Crashes, Deaths, Edits, Polls, Disables, Expiries,   \* how often each of these may happen
   PidReuse,    \* after a restart the old process number may belong to another live program
@@ -77,8 +76,7 @@ Holding ==
   /\ Running # {} /\ ~SwitchingOff /\ "hold" \notin Break
 Quiet == queue = <<>> \/ proc \in {"spawning", "stopping"} \/ Holding
 
-Same(r) == {x \in Rows \ {r} : SameAction}
-UnknownOther(r) == \E x \in Same(r) : row[x] = "unknown"          \* findUnresolvedAction
+UnknownOther(r) == \E x \in Rows \ {r} : row[x] = "unknown"       \* findUnresolvedAction, for actions that move money
 Counted(pending) ==                                               \* getDailyMonetarySpend
   {"executing", "executed", "scheduled"} \cup (IF "capUnknown" \in Break THEN {} ELSE {"unknown"})
     \cup (IF pending THEN {"pending"} ELSE {})
@@ -297,12 +295,19 @@ PollAnswered ==
 -----------------------------------------------------------------------------
 (* The worker and the server *)
 
-(* AppOutboundWrites.redeem up to its await: the right is spent, the ledger notes the request, and it goes out. *)
+(* AppOutboundWrites.redeem up to its await: the right is spent, the ledger notes the request, and it goes out.
+   While another outcome is unknown the right is spent for nothing (heldBack). *)
+WorkerIsHeldBack(r) ==
+  /\ Quiet /\ grant[r] = "live" /\ work[r] = "running" /\ proc \in {"running", "stopping"} /\ enabled
+  /\ UnknownOther(r) /\ "held" \notin Break
+  /\ grant' = [grant EXCEPT ![r] = "spent"] /\ seen' = [seen EXCEPT ![r] = "refused"]
+  /\ UNCHANGED <<ledger, work, process, folder, server, today, left, past>>
+
 WorkerSends(r) ==
   /\ Quiet /\ grant[r] = "live" /\ proc \in {"running", "stopping"} /\ loaded # 0
   /\ work[r] = "running" \/ "revoke" \in Break
   /\ enabled
-  /\ "unknown" \in Repair => ~UnknownOther(r)
+  /\ ~UnknownOther(r) \/ "held" \in Break
   /\ grant' = [grant EXCEPT ![r] = IF "grant" \in Break THEN "live" ELSE "spent"]
   /\ requests[r] < 2
   /\ requests' = [requests EXCEPT ![r] = @ + 1]
@@ -410,6 +415,7 @@ Next ==
   \/ Wake \/ WorkerReady \/ StopStarts \/ StopEnds \/ WorkerDies
   \/ IdleTimerEnds \/ PollDue \/ PollAnswered
   \/ \E r \in Rows : WorkerSends(r)
+  \/ \E r \in Rows : WorkerIsHeldBack(r)
   \/ \E r \in Rows : ServerActs(r)
   \/ \E r \in Rows : AnswerComes(r)
   \/ \E r \in Rows : AnswerLost(r)
@@ -441,12 +447,12 @@ LedgerWithinLimit ==
   \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ row[r] \in {"executing", "unknown", "executed"}}) <= Limit
 NoApprovalOverUnknown == "approved over unknown" \notin offence
 OnlySwitchingOffStopsAnOrder == proc = "stopping" /\ Running # {} => SwitchingOff
+NothingSentOverUnknown == "sent over unknown" \notin offence
 ExecutingWillEnd == \A r \in Rows : row[r] = "executing" => work[r] # "idle"
 
 EveryExecutionEnds == \A r \in Rows : row[r] = "executing" ~> row[r] # "executing"
 
 (* Rules the code breaks today. Each is a finding in README.md. *)
-NothingSentOverUnknown == "sent over unknown" \notin offence
 AnswerIsKept == \A r \in Rows : row[r] = "denied" => seen[r] # "ok"
 OutsideWithinLimit == \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ server[r] = "took"}) <= Limit
 PendingCanBeApproved == \A r \in Rows : row[r] = "pending" => draft[r]

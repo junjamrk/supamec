@@ -1,6 +1,6 @@
 import type { AppActionManifest } from '../contracts/plan-to-nine.ts'
 import { classifyAction } from './app-action-policy.ts'
-import { settleExecution, type ExecutionResult, type PendingDispatchMeta, type WorkerReply } from './app-action-settlement.ts'
+import { settleExecution, unresolvedReason, type ExecutionResult, type PendingDispatchMeta, type WorkerReply } from './app-action-settlement.ts'
 import { AppOutboundWrites, refusedByServer, type AppWriteRequest, type ObservedWrite } from './app-outbound-writes.ts'
 import type { AppProcessHost } from './app-process-host.ts'
 import { reachableHosts } from './app-process-spawn.ts'
@@ -34,9 +34,14 @@ export class AppActionExecutor {
       return { outcome: 'denied', error: `Action '${action.id}' cannot execute: app '${install.appId}' has no workerEntryPath` }
     }
     const { owner, appId } = install
-    const { writeDomains } = classifyAction(install, action)
+    const { writeDomains, money } = classifyAction(install, action)
     const grant = writeDomains.length === 0 ? undefined : this.writes.issue({
       owner, appId, domains: reachableHosts(writeDomains),
+      // An earlier one may have become unknown since the owner approved this one.
+      heldBack: () => {
+        const unresolved = this.deps.storage.findUnresolvedAction(owner, appId, action.id, money)
+        return unresolved && unresolvedReason(unresolved)
+      },
       onSending: (sent) => {
         const row = this.deps.storage.getAction(owner, meta.actionLogId)
         this.deps.storage.updateActionOutcome(

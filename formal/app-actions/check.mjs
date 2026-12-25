@@ -11,9 +11,9 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const base = readFileSync(join(here, 'AppActions.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['NothingSentOverUnknown', 'AnswerIsKept',
+const found = ['AnswerIsKept',
   'OutsideWithinLimit', 'OwnerIsTold', 'PendingCanBeApproved']
-const Repair = ['unknown', 'settle', 'told', 'pid', 'expiry']
+const Repair = ['settle', 'told', 'pid', 'expiry']
 
 // Nothing goes wrong outside unless a check says so. This keeps each path to the steps that matter.
 const calm = { Crashes: 0, Deaths: 0, Edits: 0, Polls: 0, Disables: 0, Expiries: 0 }
@@ -23,16 +23,15 @@ const two = { ...calm, Rows: [1, 2] }
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
 const checks = {
   code: {},
-  limit: { Limit: 1, Days: 2, Edits: 0, Polls: 0, SameAction: false },
+  limit: { Limit: 1, Days: 2, Edits: 0, Polls: 0 },
   paper: { Kind: 'paper', Limit: 1, Days: 2, Polls: 0 },
   ends: { ...one, Crashes: 1, Deaths: 1, Edits: 1, Polls: 1, Disables: 1, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryExecutionEnds' },
   repaired: { Repair, PidReuse: true, Expiries: 1, rules: [...kept, ...found] },
-  'repaired-limit': { Repair, PidReuse: true, Limit: 1, Days: 2, Edits: 0, Polls: 0, SameAction: false, rules: [...kept, ...found] },
+  'repaired-limit': { Repair, PidReuse: true, Limit: 1, Days: 2, Edits: 0, Polls: 0, rules: [...kept, ...found] },
 
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Crashes: 1 },
 
-  'finding-sent-over-unknown': { ...two, fails: 'NothingSentOverUnknown' },
   'finding-late-answer': { ...one, fails: 'AnswerIsKept' },
   'finding-late-answer-limit': { ...two, Limit: 1, fails: 'OutsideWithinLimit' },
   'finding-not-told': { ...one, Crashes: 1, fails: 'OwnerIsTold' },
@@ -52,8 +51,9 @@ const checks = {
   'broken-revoke': { ...one, Break: ['revoke'], fails: 'DeniedMeansNothingHappened' },
   'broken-note': { ...one, Crashes: 1, Break: ['note'], fails: 'DeniedMeansNothingHappened' },
   'broken-cap': { ...two, Limit: 1, Days: 2, Break: ['cap'], fails: 'LedgerWithinLimit' },
-  'broken-cap-unknown': { ...two, Limit: 1, SameAction: false, Break: ['capUnknown'], fails: 'LedgerWithinLimit' },
+  'broken-cap-unknown': { ...two, Kind: 'paper', Limit: 1, Break: ['capUnknown'], fails: 'LedgerWithinLimit' },
   'broken-unresolved': { ...two, Break: ['unresolved'], fails: 'NoApprovalOverUnknown' },
+  'broken-held': { ...two, Break: ['held'], fails: 'NothingSentOverUnknown' },
   'broken-idle': { ...one, Polls: 1, Break: ['idle'], fails: 'OnlySwitchingOffStopsAnOrder' },
   'broken-hold': { ...one, Edits: 1, Break: ['hold'], fails: 'OnlySwitchingOffStopsAnOrder' },
   'broken-recovery': { ...one, Crashes: 1, Break: ['recovery'], fails: 'ExecutingWillEnd' },

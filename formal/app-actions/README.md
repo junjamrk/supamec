@@ -33,18 +33,14 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `RunsNoNewerCode`, `RunsNoOlderCode` | The code that runs is the version the owner approved. | the version is not compared when the action is handed to the worker (`broken-version-newer`, `broken-version-older`), the worker imports from the app's folder and not from a copy (`broken-copy`) |
 | `DeniedMeansNothingHappened` | `denied` means nothing took effect, unless the owner said so. | the app's word is trusted (`broken-observed`), the write right outlives the action (`broken-revoke`), the request is not noted before it leaves (`broken-note`) |
 | `LedgerWithinLimit` | Running, unknown and executed amounts of a day stay within the limit. | the limit is not checked at approval (`broken-cap`), unknown does not count (`broken-cap-unknown`) |
-| `NoApprovalOverUnknown` | While one outcome is unknown, the same action cannot be approved. | that check is gone (`broken-unresolved`) |
+| `NoApprovalOverUnknown` | While one outcome is unknown, no further order can be approved. | that check is gone (`broken-unresolved`) |
+| `NothingSentOverUnknown` | An order that was already approved does not leave either. | the check before sending is gone (`broken-held`) |
 | `OnlySwitchingOffStopsAnOrder` | A running action is not cut off by the idle timer or by new files. Only switching the app off stops it. | the idle timer runs during an action (`broken-idle`), a restart does not wait for it (`broken-hold`) |
 | `ExecutingWillEnd`, `EveryExecutionEnds` | A row that says `executing` has somebody working on it, and ends. | a start does not settle old rows (`broken-recovery`) |
 
 ## Findings
 
 Each one was replayed against the real gate, worker process and proxy by the test of the same name in `core/test/app-actions-model.test.ts`. Those tests are marked as expected failures.
-
-**sent-over-unknown** (`NothingSentOverUnknown`). A second order leaves although the first is in doubt.
-1. The owner approves two orders for the same action. Neither outcome is unknown yet.
-2. The first request gets no clear answer, and its row becomes `unknown`.
-3. The second one is still being prepared by the worker, and is sent. The unknown check runs only at the request and at the approval.
 
 **late-answer** (`AnswerIsKept`, `OutsideWithinLimit`). A payment that went through stays recorded as not done.
 1. The request is out and the worker ends. The row becomes `unknown`.
@@ -86,7 +82,7 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `StopStarts`, `StopEnds`, `WorkerDies` | `AppProcessHost.stopIdleAppProcessUnlocked`, `handleProcessExit` |
 | `IdleTimerEnds` | `AppProcessHost.resetIdleTimer` |
 | `PollDue`, `PollAnswered` | `AppProcessHost.runScheduledSourcePoll` |
-| `WorkerSends`, `AnswerComes`, `AnswerLost` | `AppOutboundWrites.redeem`, `AppActionExecutor.settleLateAnswer`, `net.write` in `app-process-rpc.ts`, `forwardApprovedAppWrite` in `core/security/egress-broker/app-egress.ts` |
+| `WorkerSends`, `WorkerIsHeldBack`, `AnswerComes`, `AnswerLost` | `AppOutboundWrites.redeem`, `AppActionExecutor.settleLateAnswer`, `net.write` in `app-process-rpc.ts`, `forwardApprovedAppWrite` in `core/security/egress-broker/app-egress.ts` |
 | `WorkerReplies`, `ActionTimesOut` | `settleExecution` in `app-action-settlement.ts`, then `AppActionGate.runExecutingDispatch` |
 | `WorkerFileSaved`, `OtherFileSaved`, `Reload` | `AppHotReloader.watchApp`, `reconcile`, and `onWorkerChanged` in `directory-app-runtime.ts` |
 | `Restart` | the constructor of `AppActionGate`, `AppActionLedger.failInterruptedExecutingActions` |
@@ -95,11 +91,11 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 
 ## Bounds and assumptions
 
-One app, two actions of cost 1, and at most one of each: restart, worker crash, poll, new version of the code, switching off, expired draft. Limit 2 on one day, and limit 1 over two days. `ends` and most single findings use one action.
+One app, two actions that move money, of cost 1 each, and at most one of each: restart, worker crash, poll, new version of the code, switching off, expired draft. Limit 2 on one day, and limit 1 over two days. `ends` and most single findings use one action.
 
 - The owner approves nothing they did not mean to, and says truthfully what the account shows at that moment.
 - An answer of 4xx (except 408, 409, 425, 429) means the server did nothing. `forwardApprovedAppWrite` reports "not sent" only if no connection was made.
 - An action is given up after 45 seconds and a poll after 15, so a restart waits a bounded time, and the normal 5 minute idle timer cannot end during a poll.
 - A request that is out when Core stops is decided by the server before Core is back.
 
-**Left out:** what an amount is and in which currency, a worker that reports a higher amount than was approved, limits and permissions that change with a new version, signed packages, an open page (it keeps the worker up), uninstalling, restarts after a permission change, the wait before a crashed worker starts again, two Core processes on one database, and a worker so stuck that it has to be killed with SIGKILL. The model does not count time, so it does not check that the undo window lasts 60 seconds.
+**Left out:** a write that does not move money (only an unknown outcome of the same action holds it back), what an amount is and in which currency, a worker that reports a higher amount than was approved, limits and permissions that change with a new version, signed packages, an open page (it keeps the worker up), uninstalling, restarts after a permission change, the wait before a crashed worker starts again, two Core processes on one database, and a worker so stuck that it has to be killed with SIGKILL. The model does not count time, so it does not check that the undo window lasts 60 seconds.

@@ -200,11 +200,18 @@ export class AppActionLedger {
     return rows.map((r) => this.mapActionRow(r))
   }
 
-  /** The oldest execution of this action whose effect nobody has confirmed or ruled out. */
-  findUnresolvedAction(owner: string, appId: string, actionId: string): AppActionLedgerEntry | null {
+  /**
+   * The oldest execution whose effect nobody has confirmed or ruled out, and which therefore holds this action back:
+   * one of the same action or, for an action that moves money, any the app moved money with.
+   */
+  findUnresolvedAction(owner: string, appId: string, actionId: string, movesMoney: boolean): AppActionLedgerEntry | null {
     const row = this.db
-      .prepare("SELECT * FROM app_action_ledger WHERE owner = ? AND app_id = ? AND action_id = ? AND outcome = 'unknown' ORDER BY created_at ASC LIMIT 1")
-      .get(owner, appId, actionId) as Record<string, unknown> | undefined
+      .prepare(`
+        SELECT * FROM app_action_ledger
+        WHERE owner = ? AND app_id = ? AND outcome = 'unknown' AND (action_id = ? OR (? = 1 AND involves_money = 1))
+        ORDER BY created_at ASC LIMIT 1
+      `)
+      .get(owner, appId, actionId, movesMoney ? 1 : 0) as Record<string, unknown> | undefined
     return row ? this.mapActionRow(row) : null
   }
 

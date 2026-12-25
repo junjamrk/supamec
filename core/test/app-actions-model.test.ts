@@ -61,10 +61,10 @@ async function broker(t: TestContext) {
   save('app.json', JSON.stringify({
     protocol: 'supamec.app.v2', id: 'trader', name: 'Trader', version: '1.0.0', author: 'T', description: 'Trades.', provenance: 'owner_authored',
     tabs: [{ id: 'main', title: 'Main', entryPath: 'ui/index.html' }], workerEntryPath: 'worker/index.mjs',
-    actions: [{
-      id: 'buy', title: 'Buy', description: 'Buys.', kind: 'financial_order', risk: 'money', defaultAutonomy: 'ask',
+    actions: ['buy', 'sell'].map(id => ({
+      id, title: id, description: 'Trades.', kind: 'financial_order', risk: 'money', defaultAutonomy: 'ask',
       spendLimits: { currency: 'USD', maxAmountPerAction: 100, maxDailyAmount: 200 }, egressDomains: ['api.broker.test'],
-    }],
+    })),
     permissions: { egressDomains: ['api.broker.test'] },
   }))
   save('ui/index.html', '<p>x</p>')
@@ -78,8 +78,8 @@ async function broker(t: TestContext) {
     app, seen, server, clock, gate, dir, save, decide,
     restart: async () => { await app.runtime.close(); app.runtime = start() },
     outcome: (id: string) => app.runtime.storage.getAction('alice', id)?.outcome,
-    order: async (order: string, args: object = {}) => {
-      const asked = await app.runtime.invokeGatedAction({ owner: 'alice', appId: 'trader', actionId: 'buy', caller: 'app_worker', args: { amount: 60, order, ...args } })
+    order: async (order: string, args: object = {}, actionId = 'buy') => {
+      const asked = await app.runtime.invokeGatedAction({ owner: 'alice', appId: 'trader', actionId, caller: 'app_worker', args: { amount: 60, order, ...args } })
       assert.equal(asked.outcome, 'pending_owner_approval', asked.reason)
       return asked.actionLogId
     },
@@ -139,15 +139,15 @@ test('older-code: a new version of the worker is loaded although the folder was 
   assert.deepEqual(seen.map(sent => sent.version), [2], 'The order was sent by other code than the approved one')
 })
 
-test('sent-over-unknown: a second order is held once the outcome of the first is unknown', { expectFailure: /second order left/ }, async t => {
+test('sent-over-unknown: a second order is held once the outcome of the first is unknown', async t => {
   const { order, decide, server, seen, outcome } = await broker(t)
-  const first = await order('a'), second = await order('b', { think: 1_500 })
+  const first = await order('a'), second = await order('b', { think: 1_500 }, 'sell')
   server.answer = async order => { if (order === 'a') throw new Error('socket hang up'); return { statusCode: 200, body: '' } }
   const running = [decide(first, 'approve'), decide(second, 'approve')]
   await running[0]
   assert.deepEqual([outcome(first), seen.length], ['unknown', 1])
   await running[1]
-  assert.equal(seen.length, 1, 'The second order left')
+  assert.deepEqual([outcome(second), seen.length], ['denied', 1], 'The second order left')
 })
 
 test('late-answer: an order the server confirms is not kept as denied', { expectFailure: /thrown away/ }, async t => {
