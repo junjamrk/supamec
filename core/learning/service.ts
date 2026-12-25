@@ -8,7 +8,6 @@ import type { CounterfactualRunner, ReplayCase } from './replay.ts'
 import { requireSkillReplay, type SkillReplay } from './replay-coordinator.ts'
 import { selectRoutingArm, type ArmChoice } from './bandit.ts'
 import { LearningLedger } from './store.ts'
-import type { VerificationTarget, VerifierRegistry } from './verifiers.ts'
 
 /** Narrow view of `DualBrainKB.writePage` so learning never reaches into the knowledge base itself. */
 export interface LearningPagePort {
@@ -29,7 +28,6 @@ export interface LearningPagePort {
 export interface LearningServiceDeps {
   db: DatabaseSync
   nowMs?: () => number
-  verifiers?: VerifierRegistry
   pagePort?: LearningPagePort
 }
 
@@ -46,7 +44,6 @@ export interface PromoteResult {
 export class LearningService {
   readonly ledger: LearningLedger
   readonly generations: GenerationLedger
-  private readonly verifiers?: VerifierRegistry
   private readonly pagePort?: LearningPagePort
   private readonly nowMs: () => number
 
@@ -54,16 +51,7 @@ export class LearningService {
     this.nowMs = deps.nowMs ?? (() => Date.now())
     this.ledger = new LearningLedger(deps.db, this.nowMs)
     this.generations = new GenerationLedger(deps.db, this.ledger, this.nowMs)
-    this.verifiers = deps.verifiers
     this.pagePort = deps.pagePort
-  }
-
-  /** Runs the registered verifier for the task's kind. No verifier means no evidence and no learning. */
-  async verifyAndRecord(owner: string, target: VerificationTarget): Promise<Verdict | null> {
-    if (!this.verifiers) return null
-    const evidence = await this.verifiers.verify(target)
-    if (evidence.length === 0) return null
-    return this.ledger.recordEvidence(owner, target.subject, evidence)
   }
 
   recordEvidence(owner: string, taskId: string, evidence: readonly OutcomeEvidence[]): Verdict {

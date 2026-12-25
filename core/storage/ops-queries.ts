@@ -29,12 +29,6 @@ export interface AmbientPolicyRow {
   updatedAt: number
 }
 
-export interface AgentSpecOwnershipRow {
-  specId: string
-  owner: string
-  deletedAt: number | null
-}
-
 /**
  * Typed repository encapsulating cross-cutting operational SQLite queries so
  * `core/api/**`, `core/bootstrap/**`, and `core/chief/**` never execute raw SQL.
@@ -204,19 +198,6 @@ export class OpsQueriesRepository {
       botPolicy: String(r.bot_policy),
       updatedAt: Number(r.updated_at),
     }))
-  }
-
-  getAgentSpecOwnership(specId: string): AgentSpecOwnershipRow | null {
-    if (!this.hasTable('agent_specs')) return null
-    const row = this.db
-      .prepare('SELECT spec_id, owner, deleted_at FROM agent_specs WHERE spec_id = ?')
-      .get(specId) as { spec_id: string; owner: string; deleted_at: number | null } | undefined
-    if (!row) return null
-    return {
-      specId: row.spec_id,
-      owner: row.owner,
-      deletedAt: row.deleted_at ?? null,
-    }
   }
 
   readAgentSpecV4Fields(specId: string): { effort?: AgentEffort; egress?: AgentSpecEgress } {

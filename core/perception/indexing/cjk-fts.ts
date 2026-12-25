@@ -222,37 +222,12 @@ export function buildTrigramFtsQuery(question: string): string {
   return unique.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ')
 }
 
-export const buildCjkFtsQuery = buildCjkFtsMatchQuery
-
 /**
  * Extracts high-specificity (non-generic, non-super-hub) tokens suitable for cross-stream linking.
  */
 export function extractSpecificTokens(text: string, conceptGroups?: readonly ConceptGroup[]): string[] {
   const raw = tokenizeText(text, { forQuery: true, includeBigrams: false, conceptGroups })
   return [...new Set(raw.filter((t) => !SUPER_HUB_GENERIC_TOKENS.has(t) && (t.startsWith('concept:') || [...t].length >= 2)))]
-}
-
-/**
- * Extracts hard structural identifiers: PR/MR numbers (!841, #418), ticket and alert IDs,
- * commit SHAs, doc tokens (doxcn/doccn/obcn), error codes (ERR_*, TS2556).
- */
-export function extractRareIdentifiers(text: string, extraPatterns: readonly RegExp[] = []): string[] {
-  const ids = new Set<string>()
-  const patterns: readonly RegExp[] = [
-    /(?:![0-9]{2,6}|#[0-9]{2,6})\b/gu,
-    /\b(?:INC|LIN|ENG|JIRA|SOC|MR|PR)[-_#\s]?([0-9]{3,12})\b/giu,
-    ...extraPatterns,
-    /\b(?:ERR_[A-Z0-9_]{2,24}|TS[0-9]{4}|[0-9]{10,20})\b/gu,
-    /\b(?:[a-z0-9_.-]+\/[a-z0-9_.-]+(?:![0-9]+|#[0-9]+))\b/giu,
-    /\b(?:1\.0\.0\.[0-9]{3,6}|v?[0-9]{5})\b/giu,
-  ]
-  for (const re of patterns) {
-    for (const m of text.matchAll(re)) {
-      const clean = m[0]!.trim().toLowerCase().replace(/\s+/gu, '')
-      if (clean.length >= 3) ids.add(clean)
-    }
-  }
-  return [...ids]
 }
 
 export function buildFtsMatchQuery(query: string, mode: 'OR' | 'AND' = 'OR', conceptGroups?: readonly ConceptGroup[]): string {

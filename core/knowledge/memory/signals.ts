@@ -1,9 +1,6 @@
 import { isScopedPage } from '../scope.ts'
 import { RRF_K } from './fusion.ts'
-import { immutableSet } from '../../sdk/collections.ts'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Obligation } from '../../domain.ts'
 import type { ChatModelPort } from '../../ports.ts'
@@ -21,9 +18,9 @@ import {
   type MemoryConflictGroup,
   type RetrievedClaimHit,
 } from './conflicts.ts'
-import type { PageCandidateAcc, RetrievedSectionHit, RetrievalStage, SourcesInspectResult } from './types.ts'
+import type { PageCandidateAcc, RetrievedSectionHit, RetrievalStage } from './types.ts'
 
-export type { PageCandidateAcc, RetrievalStage, SourcesInspectResult }
+export type { PageCandidateAcc, RetrievalStage }
 
 export const DEFAULT_PROMPT_BUDGET_TOKENS = 2_400
 export const PROMPT_SLOT_RATIOS = {
@@ -42,9 +39,6 @@ export const WRRF_WEIGHTS = {
 } as const
 
 export const WRRF_K = RRF_K
-
-const INCLUDED_SOURCE_EXTS = immutableSet(['.md', '.mdx', '.txt', '.rst', '.adoc', '.json', '.yaml', '.yml', '.toml', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.swift', '.java', '.sql', '.sh'])
-const EXCLUDED_DIR_NAMES = immutableSet(['.git', 'node_modules', '.next', 'dist', 'build', '.cache', '.venv', 'venv'])
 
 export const LOCAL_BILINGUAL_SYNONYMS: ReadonlyArray<readonly [triggers: readonly string[], expansions: readonly string[]]> = [
   [['线上故障复盘', '故障复盘', '线上复盘', '事故复盘', '故障总结'], ['incident', 'postmortem', 'outage', 'rca', 'root cause']],
@@ -147,69 +141,6 @@ export function inferMemorySensitivity(
     return 'l4'
   }
   return 'normal'
-}
-
-export function sourcesInspect(dirPath: string): SourcesInspectResult {
-  const root = resolve(dirPath)
-  if (!existsSync(root)) {
-    throw new Error(`sourcesInspect path does not exist: '${dirPath}'`)
-  }
-  const included: string[] = []
-  const excluded: Array<{ path: string, reason: string }> = []
-  const unsupported: Array<{ path: string, reason: string }> = []
-  const detectedSecrets: Array<{ path: string, reason: string }> = []
-  let totalIncludedBytes = 0
-
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name)
-      const rel = relative(root, full).replace(/\\/g, '/')
-      if (entry.isDirectory()) {
-        if (EXCLUDED_DIR_NAMES.has(entry.name) || entry.name.startsWith('.')) {
-          excluded.push({ path: rel, reason: 'excluded_directory' })
-          continue
-        }
-        walk(full)
-        continue
-      }
-      if (!entry.isFile()) continue
-      if (entry.name.startsWith('.') || /\.(?:env|key|pem|p12|pfx|crt|sqlite|db)$/iu.test(entry.name)) {
-        excluded.push({ path: rel, reason: 'sensitive_or_hidden_file' })
-        continue
-      }
-      const extMatch = /(\.[a-z0-9]+)$/iu.exec(entry.name)
-      const ext = extMatch?.[1]?.toLowerCase() ?? ''
-      if (!INCLUDED_SOURCE_EXTS.has(ext)) {
-        unsupported.push({ path: rel, reason: ext ? `unsupported_extension:${ext}` : 'no_extension' })
-        continue
-      }
-      const st = statSync(full)
-      if (st.size > 512 * 1024) {
-        unsupported.push({ path: rel, reason: `file_too_large:${st.size}` })
-        continue
-      }
-      const content = readFileSync(full, 'utf8')
-      const leak = detectL4OrSecretLeak(content)
-      if (leak.leaked) {
-        detectedSecrets.push({ path: rel, reason: leak.reason ?? 'secret_detected' })
-        excluded.push({ path: rel, reason: `secret_detected:${leak.reason ?? 'secret'}` })
-        continue
-      }
-      included.push(rel)
-      totalIncludedBytes += st.size
-    }
-  }
-  walk(root)
-  included.sort()
-  const estimatedPages = totalIncludedBytes === 0 ? 0 : Math.max(1, Math.ceil(totalIncludedBytes / 3_500))
-  return {
-    dirPath: root,
-    included,
-    excluded,
-    unsupported,
-    estimatedPages,
-    detectedSecrets,
-  }
 }
 
 export function gentlePageDecayFactor(updatedAtMs: number, nowMs: number): number {

@@ -3,11 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
-import { feishuCardHandlers } from '../../packs/feishu/recognizers/card-handlers.ts'
 import { VirtualClock } from '../clock.ts'
-import { createRecognizerRegistry } from '../derive/recognizers/index.ts'
-import { feishuRecognizers } from '../../packs/feishu/recognizers/index.ts'
-import { CardRouter } from '../derive/card-router.ts'
 import {
   accepted,
   chatPromptVersion,
@@ -18,20 +14,12 @@ import {
   type ChatScope,
   type ChatVerdict,
 } from '../derive/chat-intake.ts'
-import {
-  buildFunnelView,
-  classifyFunnelDisposition,
-  classifyFunnelStage,
-  classifyFunnelTier,
-  stageToDisposition,
-} from '../derive/funnel.ts'
-import { formatRef, type Change, type Participant, type Ref } from '../domain.ts'
+import { formatRef, type Change } from '../domain.ts'
 import { createEngine } from '../main.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import { questions } from '../reading/rubric.ts'
 import { Store } from '../storage/store.ts'
-import { runFunnelEval, type EvalBundle } from '../tools/eval/funnel-eval.ts'
 import { loopbackClient } from './loopback.ts'
 
 const owner = 'alice'
@@ -41,7 +29,6 @@ const peer = formatRef({ platform: 'feishu', tenant, kind: 'participant', native
 const other = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '300003' })
 const bot = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '900001' })
 const group = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_group_1' })
-const group2 = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_group_2' })
 const dm = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_dm_1' })
 const msg = (id: string) => formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: id })
 
@@ -211,13 +198,6 @@ it('enforces all 4 OutboundGate red lines, contextRev stale invalidation, and ex
     err => err instanceof OutboundError && err.status === 409 && err.code === 'stale_approval',
   )
   assert.equal(writes.length, 0)
-
-  // Poison batch dead-letter after 3 attempts.
-  const b1 = store.funnel.recordBatchFailure('s1', 'v1', [msg('x')], 'bad json', 100, 3)
-  const b2 = store.funnel.recordBatchFailure('s1', 'v1', [msg('x')], 'bad json', 200, 3)
-  const b3 = store.funnel.recordBatchFailure('s1', 'v1', [msg('x')], 'bad json', 300, 3)
-  assert.deepEqual([b1.dead, b2.dead, b3.dead], [false, false, true])
-  assert.equal(store.funnel.listDeadLetters('s1').length, 1)
 
   // HTTP /api/funnel and /api/drafts wired cleanly in createEngine!
   const token = 'super-agent-test-token'

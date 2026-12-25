@@ -5,8 +5,6 @@ export type DocumentScope =
   | { kind: 'session'; sessionId: string }
   | { kind: 'assistant'; specId: string }
 
-export type BrainScope = { kind: 'owner' } | DocumentScope
-
 /** Constructed by the host from a resolved session and its active spec, never a model argument. */
 export interface BrainFocus {
   sessionId?: string
@@ -37,15 +35,6 @@ export function focusPrefixes(owner: string, focus: BrainFocus) {
 
 export function isScopedPage(slug: string) {
   return /^(?:[\\/]|\.[\\/])*scoped(?:[\\/]|$)/iu.test(slug.trim())
-}
-
-export function isDocumentPage(slug: string) {
-  return /^(?:[\\/]|\.[\\/])*documents(?:[\\/]|$)/iu.test(slug.trim())
-}
-
-export function isOwnerDocumentPage(slug: string, owner: string): boolean {
-  const clean = slug.trim().replace(/^(?:[\\/]|\.[\\/])+/u, '')
-  return clean.startsWith(scopePrefix(owner, { kind: 'brain' }))
 }
 
 export function isForeignOwnerProtectedSlug(slug: string, owner: string): boolean {

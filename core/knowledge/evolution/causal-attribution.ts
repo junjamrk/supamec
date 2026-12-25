@@ -1,14 +1,14 @@
 import { matchesDecision } from './decision-rule.ts'
 import {
-  evaluateNonRegressingRuleGate, validateProposedRuleQuality,
-  type NonRegressingEpisodeOutcome, type NonRegressingRuleGateInput, type NonRegressingRuleGateVerdict, type ProposedRuleQualityVerdict,
+  validateProposedRuleQuality,
+  type ProposedRuleQualityVerdict,
 } from '../curator/contrastive-compiler.ts'
 import type { AppliedRuleProvenance, AppliedRuleSnapshot } from '../../outbound/intent-types.ts'
 import type { EvolutionService } from './service.ts'
 
 export {
-  evaluateNonRegressingRuleGate, validateProposedRuleQuality, type AppliedRuleProvenance, type AppliedRuleSnapshot,
-  type NonRegressingEpisodeOutcome, type NonRegressingRuleGateInput, type NonRegressingRuleGateVerdict, type ProposedRuleQualityVerdict,
+  validateProposedRuleQuality, type AppliedRuleProvenance, type AppliedRuleSnapshot,
+  type ProposedRuleQualityVerdict,
 }
 
 export type DraftEditAttributionKind = 'unchanged' | 'no_applied_rules' | 'instance_fact_change' | 'directive_override' | 'unattributed_edit'
@@ -227,28 +227,6 @@ export function resolveDraftRuleProvenance(opts: ResolveDraftRuleProvenanceInput
     })
   }
   return out
-}
-
-export function collectExplicitGenerationRules(params: {
-  evolutionService?: EvolutionContextRuleReader; owner: string; scopes: readonly (string | undefined)[]
-  seedRules?: readonly AppliedRuleSnapshot[]; draftText?: string; filterRule?: (rule: EvolutionRuleSnapshotLike) => boolean
-}): AppliedRuleSnapshot[] {
-  return resolveDraftRuleProvenance({
-    injectedRules: params.seedRules, initiatedBy: 'agent', evolutionService: params.evolutionService,
-    owner: params.owner, scopes: params.scopes, draftText: params.draftText, filterRule: params.filterRule,
-  })
-}
-
-export function snapshotAppliedRulesAtGeneration(params: {
-  explicitRules?: readonly AppliedRuleSnapshot[]; initiatedBy?: string; evolutionService?: EvolutionContextRuleReader
-  owner: string; scopeKey?: string; draftText?: string
-}): AppliedRuleSnapshot[] {
-  const cleanScope = params.scopeKey?.trim()
-  return resolveDraftRuleProvenance({
-    explicitRules: params.explicitRules, initiatedBy: params.initiatedBy, evolutionService: params.evolutionService,
-    owner: params.owner, defaultScopeKey: cleanScope, draftText: params.draftText,
-    scopes: cleanScope ? ['global', cleanScope] : ['global'],
-  })
 }
 
 function splitLeadingStructureMarker(rawLine: string): { marker: string; rest: string } {

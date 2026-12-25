@@ -26,12 +26,10 @@ export {
   inferMemorySensitivity,
   LOCAL_BILINGUAL_SYNONYMS,
   PROMPT_SLOT_RATIOS,
-  sourcesInspect,
   WRRF_K,
   WRRF_WEIGHTS,
   type PageCandidateAcc,
   type RetrievalStage,
-  type SourcesInspectResult,
 } from './memory/signals.ts'
 
 export {

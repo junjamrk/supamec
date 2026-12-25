@@ -128,9 +128,6 @@ export class ReplyWaits {
   answers(bound:ReplyBinding,head:number,started:number,at:number) {
     return this.evaluateAnswers(bound,head,started,at).verified
   }
-  unverifiedAnswers(bound:ReplyBinding,head:number,started:number,at:number) {
-    return this.evaluateAnswers(bound,head,started,at).unverified
-  }
   recordOutcome(owner:string,obligation:string,requestId:string,status:ReplyWaitStatus,event:Ref|null,reason:string,at:number):ReplyWaitOutcome {
     this.ensureOutcomesTable()
     this.db.prepare(`INSERT INTO reply_wait_outcomes(owner,request_id,obligation,status,event,reason,updated_at)
@@ -139,22 +136,6 @@ export class ReplyWaits {
         status=excluded.status, event=excluded.event, reason=excluded.reason, updated_at=excluded.updated_at`)
       .run(owner,requestId,obligation,status,event,reason,at)
     return {owner,requestId,obligation,status,event,reason,updatedAt:at}
-  }
-  getOutcome(owner:string,obligation:string,requestId?:string):ReplyWaitOutcome|null {
-    this.ensureOutcomesTable()
-    const row=requestId
-      ? this.db.prepare('SELECT * FROM reply_wait_outcomes WHERE owner=? AND request_id=?').get(owner,requestId)
-      : this.db.prepare('SELECT * FROM reply_wait_outcomes WHERE owner=? AND obligation=? ORDER BY updated_at DESC LIMIT 1').get(owner,obligation)
-    if(!row)return null
-    return {
-      owner:String(row.owner),
-      requestId:String(row.request_id),
-      obligation:String(row.obligation),
-      status:String(row.status) as ReplyWaitStatus,
-      event:row.event==null?null:messageRefSchema.parse(String(row.event)),
-      reason:String(row.reason),
-      updatedAt:Number(row.updated_at),
-    }
   }
   listUnverifiedByOwner(owner:string):Map<string,ReplyWaitOutcome> {
     this.ensureOutcomesTable()

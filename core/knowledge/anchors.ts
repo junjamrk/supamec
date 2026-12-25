@@ -9,14 +9,12 @@ import {
   fileContainsSymbol,
   findContextSimilarWindow,
   findRenamedPathViaGit,
-  findRenamedPathViaGitAsync,
   findSymbolLineWindow,
   formatCodeAnchor,
   parseCodeAnchor,
   safeWorkspaceFile,
   type AnchorDecisionState,
   type KbAnchorV2Record,
-  type LinkAnchorInput,
   type ParsedCodeAnchor,
   type VerifyAnchorResult,
 } from './anchors-git-and-parse.ts'
@@ -31,7 +29,6 @@ export {
   parseCodeAnchor,
   type AnchorDecisionState,
   type KbAnchorV2Record,
-  type LinkAnchorInput,
   type ParsedCodeAnchor,
   type VerifyAnchorResult,
 }
@@ -159,74 +156,6 @@ export class AnchorIndex {
     return rows.map(r => this.mapV2(r))
   }
 
-  linkAnchor(input: LinkAnchorInput): KbAnchorRecord {
-    const parsed = parseCodeAnchor(input.codeAnchor)
-    const startLine = input.startLine ?? parsed.startLine
-    const endLine = input.endLine ?? parsed.endLine
-    const at = input.at ?? this.nowMs()
-    const atIso = new Date(at).toISOString()
-
-    let rawHashHex = decodeLineRangeHash(input.lineHash).hashHex ?? ''
-    let lineHash = input.lineHash ?? null
-    if (!lineHash && input.workspaceRoot && startLine !== undefined && endLine !== undefined) {
-      const fullPath = safeWorkspaceFile(input.workspaceRoot, parsed.filePath)
-      if (!fullPath || !existsSync(fullPath)) {
-        throw new Error(`Cannot compute line hash: file not found '${parsed.filePath}'`)
-      }
-      const lines = readFileSync(fullPath, 'utf8').split(/\r?\n/u)
-      const slice = lines.slice(startLine - 1, endLine)
-      if (slice.length !== endLine - startLine + 1) {
-        throw new Error(`Line range L${startLine}-L${endLine} out of bounds for '${parsed.filePath}'`)
-      }
-      rawHashHex = computeLineHash(slice)
-      lineHash = encodeLineRangeHash(startLine, endLine, rawHashHex)
-    } else if (lineHash && startLine !== undefined && endLine !== undefined && !/^L\d+-\d+:/iu.test(lineHash)) {
-      rawHashHex = lineHash.trim().toLowerCase()
-      lineHash = encodeLineRangeHash(startLine, endLine, rawHashHex)
-    }
-
-    const legacy = this.store.knowledgeJournal.upsertKbAnchor({
-      owner: input.owner,
-      brain: input.brain ?? 'work',
-      pageSlug: input.pageSlug,
-      codeAnchor: input.codeAnchor.trim(),
-      lineHash,
-      discourseRef: input.discourseRef.trim(),
-      status: 'verified',
-      lastCheckedAt: at,
-    })
-
-    this.upsertV2({
-      anchorId: legacy.anchorId,
-      owner: input.owner,
-      brain: input.brain ?? 'work',
-      repo: parsed.repo,
-      commitSha: parsed.sha,
-      filePath: parsed.filePath,
-      symbolId: input.symbolId ?? parsed.symbol,
-      lineStart: startLine ?? 1,
-      lineEnd: endLine ?? (startLine ?? 1),
-      bodyHash: rawHashHex,
-      discourseRef: input.discourseRef.trim(),
-      speakerId: input.speakerId ?? null,
-      discourseTs: input.discourseTs ?? atIso,
-      quote: input.quote ?? input.codeAnchor.trim(),
-      decisionState: input.decisionState ?? 'agreed',
-      verifyStatus: 'verified',
-      lastVerifiedAt: atIso,
-    })
-
-    return legacy
-  }
-
-  findByCodeAnchor(owner: string, codeAnchor: string): KbAnchorRecord[] {
-    return this.store.knowledgeJournal.listKbAnchors(owner, { codeAnchor: codeAnchor.trim() })
-  }
-
-  findByDiscourseRef(owner: string, discourseRef: string): KbAnchorRecord[] {
-    return this.store.knowledgeJournal.listKbAnchors(owner, { discourseRef: discourseRef.trim() })
-  }
-
   listByPage(owner: string, brain: BrainKind, pageSlug: string): KbAnchorRecord[] {
     return this.store.knowledgeJournal.listKbAnchors(owner, { brain, pageSlug })
   }
@@ -279,26 +208,6 @@ export class AnchorIndex {
       nowMs: opts.nowMs,
       allowGitRenameHeal: false,
     })
-  }
-
-  async healStaleAnchorsAsync(
-    owner: string,
-    opts: { workspaceRoot: string; brain?: BrainKind; nowMs?: number },
-  ): Promise<VerifyAnchorResult[]> {
-    const candidates = this.listV2Anchors(owner, opts.brain ? { brain: opts.brain } : {})
-    const results: VerifyAnchorResult[] = []
-    for (const v2 of candidates) {
-      const fullPath = safeWorkspaceFile(opts.workspaceRoot, v2.filePath)
-      if (!fullPath || !existsSync(fullPath)) {
-        await findRenamedPathViaGitAsync(opts.workspaceRoot, v2.filePath)
-      }
-      results.push(this.verifyAndHeal(owner, v2.anchorId, {
-        workspaceRoot: opts.workspaceRoot,
-        nowMs: opts.nowMs,
-        allowGitRenameHeal: true,
-      }))
-    }
-    return results
   }
 
   verifyAndHeal(

@@ -24,14 +24,11 @@ import {
   runOrcaTidyUp,
 } from '../knowledge/ace-curator.ts'
 import {
-  applyProposal as applyProposalViaDream,
   createDefaultDreamEvalRunner,
   DreamEngine,
-  KnowledgeProposalExecutor,
 } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
-import { applyProposal as applyProposalSingleSource, ProposalApplier } from '../knowledge/proposal-applier.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { runDreamShadowReplayGate } from '../knowledge/nightly-gate.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
@@ -966,7 +963,7 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     assert.equal(persisted.trustTag, 'third_party_untrusted')
   })
 
-  it('R-13 (M5 Continual Learning): single-source ProposalApplier re-export parity, Shadow Replay regression gate, and system/style-playbook vs locked SOUL isolation', async (t) => {
+  it('R-13 (M5 Continual Learning): Shadow Replay regression gate, and system/style-playbook vs locked SOUL isolation', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'ch-reg-r13-m5-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const stateDir = join(dir, 'state')
@@ -979,10 +976,6 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     })
     t.after(() => router.dualBrain.close())
     await router.init(OWNER)
-
-    // 1. Single source of truth: dream.ts re-exports ProposalApplier / applyProposal identically
-    assert.equal(KnowledgeProposalExecutor, ProposalApplier)
-    assert.equal(applyProposalViaDream, applyProposalSingleSource)
 
     // 2. Shadow Replay 5-sample historical regression check blocks dream that drops/contradicts historical pages
     const nowMs = Date.parse('2026-12-07T04:00:00.000Z')

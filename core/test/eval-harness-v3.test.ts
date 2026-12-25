@@ -560,7 +560,7 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.equal(await night(51), 0.5)
   })
 
-  it('M5: captures unified implicit signals, computes >260-char draft_edited diffs into style-playbook/coding-soul/human, clusters semantic patternSlugs, and enforces >95-page sharding + Shadow Replay contradiction gates', async (t) => {
+  it('M5: captures unified implicit signals, computes >260-char draft_edited diffs into style-playbook/coding-soul/human, clusters semantic patternSlugs, and enforces Shadow Replay contradiction gates', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'm5-continual-learning-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const stateDir = join(dir, 'state')
@@ -875,47 +875,6 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.equal(reloadCalls, 0)
     assert.deepEqual(store.ops.getLearningProposal(skillProp.proposalId), skillProp)
     assert.equal(existsSync(join(stateDir, 'skills', slugA, 'SKILL.md')), false)
-
-    // 5. >95-page topics/*/INDEX.md sharding has ZERO false penalty in createDefaultDreamEvalRunner
-    for (let i = 1; i <= 98; i += 1) {
-      const rel = `pages/shard-item-${String(i).padStart(3, '0')}.md`
-      const full = join(router.dualBrain.workBrainDir, rel)
-      mkdirSync(join(router.dualBrain.workBrainDir, 'pages'), { recursive: true })
-      writeFileSync(
-        full,
-        [
-          '---',
-          `title: Shard Item ${i}`,
-          `slug: pages/shard-item-${String(i).padStart(3, '0')}`,
-          'brain: work',
-          'trust_tag: repo_declared',
-          'sensitivity: normal',
-          `source_ref: repo:shard-${i}`,
-          'updated_at: 2026-12-07T00:00:00.000Z',
-          '---',
-          '',
-          `# Shard Item ${i}`,
-          '',
-          `Operational shard entry number ${i} is healthy.`,
-          '',
-        ].join('\n'),
-        'utf8',
-      )
-    }
-    router.dualBrain.refreshMemoryIndex('work')
-    assert.ok(existsSync(join(router.dualBrain.workBrainDir, 'topics', 'pages', 'INDEX.md')))
-    const shardedEval = createDefaultDreamEvalRunner({
-      regressionDir: join(stateDir, 'brains', 'dream-regressions'),
-    })
-    const shardedScore = await shardedEval({
-      phase: 'after',
-      brain: 'work',
-      layer: 'L2_nightly',
-      repoDir: router.dualBrain.workBrainDir,
-      baseSha: router.dualBrain.getHeadSha('work'),
-      dualBrain: router.dualBrain,
-    })
-    assert.equal(shardedScore, 1.0, `Expected 1.0 score with >95-page topics/*/INDEX.md sharding, got ${String(shardedScore)}`)
 
     // 6. owner_verified claim contradiction + 5-sample Shadow Replay pre-merge gate rejects bad dream before main merge
     router.claims.reconcileClaim({

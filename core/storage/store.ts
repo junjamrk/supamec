@@ -3,7 +3,7 @@ import { CoreContext } from '../context.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { CardSignal, Change, Conversation, Observation, Obligation, OutboundIntent, Participant, Ref } from '../domain.ts'
+import type { CardSignal, Change, Conversation, Observation, Obligation, Participant, Ref } from '../domain.ts'
 import { formatRef, plainText } from '../domain.ts'
 import type { Gap } from '../ports.ts'
 import type { CapabilityResult } from '../api/schemas.ts'
@@ -333,22 +333,6 @@ export class Store {
     }
     for (const gap of gaps) this.gap(source, stream, gap, at)
   }
-  gapWindowsBefore(source: string, stream: Ref, before: string): { from: string, to: string }[] {
-    const last = new Date(Date.parse(before) - 1).toISOString()
-    const rows = this.db.prepare(`SELECT occurred_at AS "from", min(until_at, ?) AS "to" FROM gaps
-      WHERE connector=? AND stream=? AND occurred_at<? ORDER BY occurred_at`)
-      .all(last, source, stream, before) as { from: string, to: string }[]
-    const windows: { from: string, to: string }[] = []
-    for (const { from, to } of rows) {
-      const previous = windows.at(-1)
-      if (previous && from <= previous.to) {
-        if (previous.to < to) previous.to = to
-      } else {
-        windows.push({ from, to })
-      }
-    }
-    return windows
-  }
   gap(source: string, stream: Ref | '', gap: Gap, at: string) {
     let { from, to } = gap
     const neighbors = this.db.prepare(`DELETE FROM gaps WHERE connector=? AND stream=? AND reason=?
@@ -638,11 +622,6 @@ export class Store {
         obligation,
       },
     })
-  }
-  saveIntent(intent: OutboundIntent, at: string) {
-    this.db.prepare(`INSERT INTO outbound_intents VALUES (?,?,?,?,?) ON CONFLICT(idempotency_key) DO UPDATE SET
-      state=excluded.state, data=excluded.data, occurred_at=excluded.occurred_at, recorded_at=excluded.recorded_at`)
-      .run(intent.idempotencyKey, intent.state, JSON.stringify(intent), intent.occurredAt, at)
   }
   ledger(today: string) {
     const groups: Record<'pending_me' | 'waiting_other' | 'done_today' | 'life', Obligation[]> =

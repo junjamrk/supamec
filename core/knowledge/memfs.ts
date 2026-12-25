@@ -1,8 +1,7 @@
-import { isScopedPage } from './scope.ts'
 import type { StyleLearningHistory } from './curator/style-learner.ts'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, relative, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import {
   assertContainedPath, publicBrainPath, readBrainFile,
   brainGitDirectory,
@@ -59,12 +58,6 @@ interface MemfsCommitInput {
   content: string
   writer?: MemfsWriterKind
   commitMessage?: string
-}
-
-export interface ArchiveSweepResult {
-  archivedFiles: string[]
-  archivedEntries: number
-  commitSha: string | null
 }
 
 /**
@@ -228,10 +221,6 @@ export class MemFS {
     return { filePath, commitSha }
   }
 
-  writeAndCommitAsync(input: MemfsCommitInput): Promise<{ filePath: string; commitSha: string }> {
-    return this.gitLocks.run(input.brain, () => this.commitFile(input), this.repoDirFor(input.brain))
-  }
-
   readFile(brain: BrainKind, relPath: string): string | null {
     const repoDir = this.repoDirFor(brain)
     const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/u, '')
@@ -287,100 +276,5 @@ export class MemFS {
       truncated: true,
       files,
     }
-  }
-
-  sweepExpiredToArchive(brain: BrainKind, nowIso = new Date().toISOString()): ArchiveSweepResult {
-    return this.gitLocks.runSync(this.repoDirFor(brain), () => this.archiveExpired(brain, nowIso))
-  }
-
-  private archiveExpired(brain: BrainKind, nowIso: string): ArchiveSweepResult {
-    this.ensureInitialized(brain)
-    const repoDir = this.repoDirFor(brain)
-    const nowMs = Date.parse(nowIso)
-    if (!Number.isFinite(nowMs)) {
-      throw new Error(`Invalid ISO timestamp for archive sweep: '${nowIso}'`)
-    }
-
-    const mdFiles: string[] = []
-    const walk = (dir: string) => {
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (entry.name.startsWith('.') || entry.name === 'index') continue
-        const full = join(dir, entry.name)
-        if (entry.isDirectory()) {
-          if (!isScopedPage(relative(repoDir, full))) walk(full)
-        } else if (entry.isFile() && entry.name.endsWith('.md')) {
-          const rel = relative(repoDir, full).replace(/\\/g, '/')
-          if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md' || rel.startsWith('system/')) continue
-          mdFiles.push(rel)
-        }
-      }
-    }
-    walk(repoDir)
-    mdFiles.sort()
-
-    const archivePath = join(repoDir, 'ARCHIVE.md')
-    const existingArchive = this.readFile(brain, 'ARCHIVE.md') ?? '# ARCHIVE\n'
-    const appendedSections: string[] = []
-    const archivedFiles: string[] = []
-    let archivedEntries = 0
-
-    for (const rel of mdFiles) {
-      const full = join(repoDir, rel)
-      const raw = this.readFile(brain, rel)
-      if (raw === null) continue
-
-      const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/u.exec(raw)
-      let fileUntilIso: string | null = null
-      if (fmMatch) {
-        const untilLine = /^until:\s*["']?([^"'\r\n]+)["']?/mu.exec(fmMatch[1] ?? '')
-        if (untilLine?.[1]) fileUntilIso = untilLine[1].trim()
-      }
-      if (fileUntilIso) {
-        const untilMs = Date.parse(fileUntilIso)
-        if (Number.isFinite(untilMs) && untilMs < nowMs) {
-          appendedSections.push(`\n## Archived Page: ${rel} (until: ${fileUntilIso}, archived_at: ${nowIso})\n\n${raw.trim()}\n`)
-          rmSync(full)
-          archivedFiles.push(rel)
-          archivedEntries += 1
-          continue
-        }
-      }
-
-      const lines = raw.split(/\r?\n/u)
-      const keptLines: string[] = []
-      const expiredLines: string[] = []
-      for (const line of lines) {
-        const inlineUntil = /(?:until\s*[:=]\s*|<!--\s*until:\s*)(\d{4}-\d{2}-\d{2}(?:T[0-9:.+-]+Z?)?)/iu.exec(line)
-        if (inlineUntil?.[1]) {
-          const lineUntilMs = Date.parse(inlineUntil[1])
-          if (Number.isFinite(lineUntilMs) && lineUntilMs < nowMs) {
-            expiredLines.push(line)
-            continue
-          }
-        }
-        keptLines.push(line)
-      }
-      if (expiredLines.length > 0) {
-        atomicWriteFileSync(full, keptLines.join('\n'))
-        appendedSections.push(`\n### Archived from ${rel} (${nowIso})\n${expiredLines.join('\n')}\n`)
-        archivedFiles.push(rel)
-        archivedEntries += expiredLines.length
-      }
-    }
-    if (archivedEntries === 0) return { archivedFiles: [], archivedEntries: 0, commitSha: null }
-    const nextArchive = `${existingArchive.trimEnd()}\n${appendedSections.join('\n')}`
-    atomicWriteFileSync(archivePath, nextArchive)
-    runMemfsGit(repoDir, ['add', '-A'])
-    const status = runMemfsGit(repoDir, ['status', '--porcelain'])
-    let commitSha: string | null = null
-    if (status.length > 0) {
-      runMemfsGit(repoDir, ['commit', '-m', `chore(memfs): archive ${archivedEntries} expired entries`])
-      commitSha = runMemfsGit(repoDir, ['rev-parse', 'HEAD'])
-    }
-    return { archivedFiles, archivedEntries, commitSha }
-  }
-
-  sweepExpiredToArchiveAsync(brain: BrainKind, nowIso = new Date().toISOString()): Promise<ArchiveSweepResult> {
-    return this.gitLocks.run(brain, () => this.archiveExpired(brain, nowIso), this.repoDirFor(brain))
   }
 }

@@ -3,7 +3,7 @@ import type { Obligation } from '../../domain.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import type { KbAnchorV2Record, VerifyAnchorResult } from '../anchors.ts'
-import type { ClaimStatus, ClaimsStore, KbClaimRecord } from '../claims-store.ts'
+import type { ClaimStatus, KbClaimRecord } from '../claims-store.ts'
 import type { BrainCallerKind, DualBrainKB, DualBrainOptions } from '../dual-brain.ts'
 import type { IndexedPersonEntry, PeopleDirectory } from '../../pack-ports.ts'
 import type { BrainKind, SensitivityLevel, TrustTag } from '../trust.ts'
@@ -38,15 +38,6 @@ export interface PageCandidateAcc {
   stages: Set<RetrievalStage>
 }
 
-export interface SourcesInspectResult {
-  dirPath: string
-  included: string[]
-  excluded: Array<{ path: string, reason: string }>
-  unsupported: Array<{ path: string, reason: string }>
-  estimatedPages: number
-  detectedSecrets: Array<{ path: string, reason: string }>
-}
-
 export interface SupersededProvenance {
   previousClaimId: string
   oldValue: string
@@ -67,14 +58,6 @@ export interface MemoryConflictGroup {
   predicate: string
   qualifier?: string
   claims: RetrievedClaimHit[]
-}
-
-export interface CsrPprBrainStats {
-  brain: BrainKind
-  rebuilds: number
-  queries: number
-  lastPprMs: number
-  lastRebuildMs: number
 }
 
 export interface MemoryRouterOptions {
@@ -192,4 +175,3 @@ export interface AssembledPromptContext {
   retrieval: RetrieveMemoryResult
 }
 
-export type ClaimsStoreHandle = ClaimsStore

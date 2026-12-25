@@ -180,25 +180,6 @@ export class CodeIntelStore {
     }))
   }
 
-  getFile(workspaceRoot: string, relPath: string): CodeFileRecord | null {
-    const ws = normalizeRoot(workspaceRoot)
-    const r = this.db.prepare(`
-      SELECT * FROM code_files WHERE workspace_root = ? AND rel_path = ?
-    `).get(ws, relPath) as Record<string, unknown> | undefined
-    if (!r) return null
-    return {
-      workspaceRoot: String(r.workspace_root),
-      relPath: String(r.rel_path),
-      language: String(r.language),
-      mtimeMs: Number(r.mtime_ms),
-      sizeBytes: Number(r.size_bytes),
-      contentSha256: String(r.content_sha256),
-      lineCount: Number(r.line_count ?? 0),
-      content: String(r.content ?? ''),
-      indexedAt: Number(r.indexed_at),
-    }
-  }
-
   listFiles(workspaceRoot: string): CodeFileRecord[] {
     const ws = normalizeRoot(workspaceRoot)
     const rows = this.db.prepare(`
@@ -578,14 +559,6 @@ export class CodeIntelStore {
         meta_value = excluded.meta_value,
         updated_at = excluded.updated_at
     `).run(ws, key, value, Math.trunc(nowMs))
-  }
-
-  getMeta(workspaceRoot: string, key: string): string | null {
-    const ws = normalizeRoot(workspaceRoot)
-    const r = this.db.prepare(`
-      SELECT meta_value FROM code_index_meta WHERE workspace_root = ? AND meta_key = ?
-    `).get(ws, key) as { meta_value?: string } | undefined
-    return r?.meta_value ?? null
   }
 
   getStats(workspaceRoot: string): CodeIntelStats {

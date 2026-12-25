@@ -1,7 +1,6 @@
 import { migratedWorktreePath } from '../workspace/worktree-migration.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { stableId } from './record-keys.ts'
 import { ensureLivingKbSchema } from './migrations/index.ts'
 
 export type KbAnchorStatus = 'verified' | 'drifted' | 'healed' | 'stale'
@@ -148,50 +147,6 @@ export class KnowledgeJournal {
     if (!hasTable(this.db, 'kb_anchors')) return null
     const row = this.db.prepare('SELECT * FROM kb_anchors WHERE owner = ? AND anchor_id = ?').get(owner, anchorId)
     return row ? mapKbAnchor(row) : null
-  }
-
-  upsertKbAnchor(input: {
-    anchorId?: string
-    owner: string
-    brain: 'private' | 'work'
-    pageSlug: string
-    codeAnchor?: string | null
-    lineHash?: string | null
-    discourseRef?: string | null
-    status?: KbAnchorStatus
-    lastCheckedAt: number
-  }): KbAnchorRecord {
-    ensureLivingKbSchema(this.db)
-    const anchorId = input.anchorId ?? stableId('anc', [
-      input.owner,
-      input.brain,
-      input.pageSlug,
-      input.codeAnchor ?? '',
-      input.discourseRef ?? '',
-    ])
-    this.db.prepare(`
-      INSERT INTO kb_anchors(anchor_id, owner, brain, page_slug, code_anchor, line_hash, discourse_ref, status, last_checked_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(anchor_id) DO UPDATE SET
-        brain = excluded.brain,
-        page_slug = excluded.page_slug,
-        code_anchor = excluded.code_anchor,
-        line_hash = excluded.line_hash,
-        discourse_ref = excluded.discourse_ref,
-        status = excluded.status,
-        last_checked_at = excluded.last_checked_at
-    `).run(
-      anchorId,
-      input.owner,
-      input.brain,
-      input.pageSlug.trim(),
-      input.codeAnchor ?? null,
-      input.lineHash ?? null,
-      input.discourseRef ?? null,
-      input.status ?? 'verified',
-      input.lastCheckedAt,
-    )
-    return this.getKbAnchor(input.owner, anchorId)!
   }
 
   listKbAnchors(

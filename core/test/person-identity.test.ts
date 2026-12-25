@@ -137,7 +137,6 @@ test('same native id is isolated by tenant, account, and owner through memory, a
       await engine.ingest({owner, accountId, kind:'chat', eventId:'shared', streamId:'same-room',
         audienceScope:'dm:same-room', senderId:a, text:'请检查方案并准备周报', isSelf:false, timestampMs:1})
     }
-    assert.equal(engine.getRawChatCacheSize(),2)
     const episodes = await engine.disentangler.flushAll()
     assert.deepEqual(episodes.map(e => e.participantIds), [[one.personId],[three.personId]])
     assert.notEqual(episodes[0]?.episodeId,episodes[1]?.episodeId)

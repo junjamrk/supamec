@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,22 +6,16 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { contractDigest, grantDigest, type EvidenceContract } from '../capability-evidence.ts'
 import { deskResponse } from '../api/schemas.ts'
-import { ChiefAgent } from '../chief/agent.ts'
 import { VirtualClock } from '../clock.ts'
-import type { ChatScope } from '../derive/chat-intake.ts'
-import { ChatReplies } from '../derive/chat-replies.ts'
-import { formatRef, type Change, type Ref } from '../domain.ts'
+import { formatRef } from '../domain.ts'
 import { createEngine } from '../main.ts'
 import type { ChatModelPort } from '../ports.ts'
-import type { UserSessionConnector } from '../ports.ts'
 import { signSessionToken } from '../security/session-token.ts'
-import { classifyReplyEvent, isImageOnlyReply } from '../storage/reply-waits.ts'
 import { Store } from '../storage/store.ts'
 import { loopbackClient } from './loopback.ts'
 
 const owner = 'owner'
 const tenant = 'demo'
-const me = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: 'u_owner' })
 const peerA = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: 'peer_a' })
 const peerB = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: 'peer_b' })
 const dmA = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_dm_a' })
@@ -411,193 +404,5 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
     const ownerWrite = await ownerWriteRes.json() as { applied: boolean, record?: { key: string, status: string } }
     assert.equal(ownerWrite.applied, true)
     assert.equal(ownerWrite.record?.status, 'active')
-  })
-
-  it('classifies image/screenshot-only replies as answered_unverified instead of marking reply waits done', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'reply-img-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'replies.sqlite'))
-    t.after(() => store.close())
-
-    const nowIso = '2026-12-04T06:00:00.000Z'
-    const nowMs = Date.parse(nowIso)
-    store.directory(dmA, { ref: dmA, kind: 'dm', title: 'DM A' }, nowIso)
-
-    const rootMsg: Change = {
-      id: msg('r_root'),
-      kind: 'message.created',
-      stream: dmA,
-      author: peerA,
-      authorKind: 'human',
-      isSelf: false,
-      occurredAt: '2026-12-04T02:00:00.000Z',
-      cursor: JSON.stringify(['oc_dm_a', 1, msg('r_root')]),
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请帮我核对下这个单子' }] }] },
-    }
-    const ownFollowup: Change = {
-      id: msg('r_anchor'),
-      kind: 'message.created',
-      stream: dmA,
-      author: me,
-      authorKind: 'human',
-      isSelf: true,
-      replyTo: msg('r_root'),
-      occurredAt: '2026-12-04T02:05:00.000Z',
-      cursor: JSON.stringify(['oc_dm_a', 2, msg('r_anchor')]),
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '已确认，请发一下最终截图或结果' }] }] },
-    }
-    const imageOnlyReply: Change = {
-      id: msg('r_img'),
-      kind: 'message.created',
-      stream: dmA,
-      author: peerA,
-      authorKind: 'human',
-      isSelf: false,
-      replyTo: msg('r_anchor'),
-      occurredAt: '2026-12-04T02:10:00.000Z',
-      cursor: JSON.stringify(['oc_dm_a', 3, msg('r_img')]),
-      content: {
-        blocks: [
-          { type: 'quote', ref: msg('r_anchor'), text: '已确认，请发一下最终截图或结果' },
-          { type: 'image', ref: formatRef({ platform: 'feishu', tenant, kind: 'entity', nativeId: 'img_screenshot_1' }) },
-        ],
-      },
-    }
-    const textWithImageReply: Change = {
-      ...imageOnlyReply,
-      id: msg('r_txt_img'),
-      content: {
-        blocks: [
-          { type: 'text', spans: [{ type: 'text', text: '已经提交完成了，见截图' }] },
-          { type: 'image', ref: formatRef({ platform: 'feishu', tenant, kind: 'entity', nativeId: 'img_screenshot_2' }) },
-        ],
-      },
-    }
-
-    assert.equal(isImageOnlyReply(imageOnlyReply), true)
-    assert.equal(classifyReplyEvent(imageOnlyReply), 'answered_unverified')
-    assert.equal(isImageOnlyReply(textWithImageReply), false)
-    assert.equal(classifyReplyEvent(textWithImageReply), 'text')
-
-    store.ingest('larkx', rootMsg, dmA, false, nowIso, me)
-    store.ingest('larkx', ownFollowup, dmA, false, nowIso, me)
-    store.ingest('larkx', imageOnlyReply, dmA, false, nowIso, me)
-
-    const obId = 'a'.repeat(64)
-    const chatScopeKey = 'chat_scope_1'
-    const version = 'v1'
-    const enrolledAtMs = Date.parse('2026-12-04T02:06:00.000Z')
-    store.transaction(() => {
-      // Create chat signal so validate_chat_action trigger is satisfied
-      const db = (store as unknown as { db: import('node:sqlite').DatabaseSync }).db
-      db.prepare(`INSERT INTO chat_signals(scope, version, item, anchor, root, data) VALUES (?, ?, ?, ?, ?, ?)`)
-        .run(chatScopeKey, version, obId, msg('r_root'), msg('r_root'), '{}')
-      db.prepare(`
-        INSERT INTO obligation_actions(owner, request_id, obligation, seq, epoch, phase, accepted_at, payload, business_ref, chat_scope, chat_version, chat_root)
-        VALUES (?, ?, ?, 1, ?, 'waiting_other', ?, ?, NULL, ?, ?, ?)
-      `).run(owner, randomUUID(), obId, msg('r_root'), enrolledAtMs, '{}', chatScopeKey, version, msg('r_root'))
-    })
-
-    const db = (store as unknown as { db: import('node:sqlite').DatabaseSync }).db
-    const actionRow = db.prepare('SELECT request_id FROM obligation_actions WHERE obligation = ?').get(obId) as { request_id: string }
-    const binding = {
-      binding: chatScopeKey,
-      grantVersion: version,
-      connector: 'larkx',
-      sessionOwner: me,
-      stream: dmA,
-      root: msg('r_root'),
-      intermediate: null,
-      anchor: msg('r_anchor'),
-      peer: peerA,
-    }
-    store.replies.save(owner, obId, actionRow.request_id, binding, 2)
-
-    // `answers()` must NOT return image-only reply as verified; `evaluateAnswers()` returns answered_unverified!
-    assert.equal(store.replies.answers(binding, 2, enrolledAtMs, nowMs).length, 0)
-    const evalRes = store.replies.evaluateAnswers(binding, 2, enrolledAtMs, nowMs)
-    assert.equal(evalRes.status, 'answered_unverified')
-    assert.equal(evalRes.unverified.length, 1)
-
-    const client: UserSessionConnector = {
-      archiveAccess: 'private',
-      async me() { return { owner: me, grantVersion: version } },
-      async resolve() { return null },
-      async streams() { return { items: [dmA], gaps: [] } },
-      async probe() { return { live: 'none', history: 'range', actions: {} } },
-      async status() { return { link: 'online' } },
-      async *watch() {},
-      async backfill() { return { items: [], gaps: [] } },
-      async write() { return { state: 'unsupported' } },
-      async reconcile() { return { state: 'unknown' } },
-      async revoke() {},
-      async confirmMessages(_owner: Ref, rows: readonly Change[]) { return new Set(rows.map(r => r.id)) },
-    }
-    const scope: ChatScope = {
-      owner,
-      project: 'P1',
-      connector: 'larkx',
-      sessionOwner: me,
-      stream: dmA,
-      aliases: [],
-      sensitivity: 'normal',
-    }
-    const replies = new ChatReplies(store)
-    const item = {
-      peer: peerA,
-      anchor: msg('r_root'),
-      data: {
-        id: obId,
-        direction: 'owed_by_other' as const,
-        category: 'waiting' as const,
-        conclusion: '等 peer_a 确认',
-        systemOfRecord: 'chat',
-        entityKey: 'ent_chat_1',
-        pendingSince: '2026-12-04T02:00:00.000Z',
-        evidence: [{ kind: 'event' as const, ref: msg('r_root') }, { kind: 'event' as const, ref: msg('r_anchor') }],
-        streams: [dmA],
-        priority: 'P2' as const,
-        priorityReason: '等待确认',
-        state: 'waiting_other' as const,
-        history: [{ state: 'waiting_other' as const, occurredAt: '2026-12-04T02:00:00.000Z', reason: '等待', evidence: [{ kind: 'event' as const, ref: msg('r_root') }] }],
-      },
-    }
-
-    const reconciled = await replies.reconcileWithOutcome(
-      { key: chatScopeKey, scope, client },
-      { version, kind: 'dm' },
-      item,
-      nowMs,
-      () => true,
-    )
-    assert.ok(reconciled)
-    assert.equal(reconciled.ok, true)
-    assert.equal(reconciled.status, 'answered_unverified')
-    assert.equal(reconciled.matched, null)
-    assert.equal(reconciled.unverifiedEvent, msg('r_img'))
-
-    // `reply_waits.matched` remains null (NOT marked done!) while outcome records `answered_unverified`
-    assert.equal(store.replies.current(owner, obId, { scope: chatScopeKey, version, root: msg('r_root'), epoch: msg('r_root') })?.matched, null)
-    const outcome = store.replies.getOutcome(owner, obId)
-    assert.equal(outcome?.status, 'answered_unverified')
-    assert.equal(outcome?.event, msg('r_img'))
-
-    // `buildDeskView` surfaces the obligation under `waiting_other` with `answered_unverified` status (never `done`)!
-    const { PersonalLedger } = await import('../personal/ledger.ts')
-    const { Capabilities } = await import('../capabilities.ts')
-    const { buildFunnelView } = await import('../derive/funnel.ts')
-    const ledger = new PersonalLedger(store, new Capabilities([], new VirtualClock(nowIso), store, () => {}))
-    const obRow = { ...item.data, owner, project: 'P1', sourceTitle: { zh: '会话', en: 'Chat' } }
-    const { buildDeskView } = await import('../personal/ledger.ts')
-    const desk = buildDeskView(store, owner, {
-      groups: { snoozed: [], pending_me: [], waiting_other: [obRow], done_today: [], life: [] },
-      ignored: [],
-      funnel: buildFunnelView([obRow], [], nowMs),
-    })
-    assert.ok(ledger)
-    assert.equal(desk.waiting_other.length, 1)
-    assert.equal(desk.waiting_other[0]?.state, 'answered_unverified')
-    assert.equal(desk.waiting_other[0]?.replyStatus, 'answered_unverified')
-    assert.equal(desk.waiting_other[0]?.unverifiedReplyRef, msg('r_img'))
   })
 })

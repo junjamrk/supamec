@@ -575,11 +575,6 @@ export class ParsedPageCache {
   }
 }
 
-export function readTotalChanges(db: DatabaseSync | undefined): number {
-  if (!db) return -1
-  try { return Number((db.prepare('SELECT total_changes() AS c').get() as { c?: number } | undefined)?.c ?? 0) } catch { return -1 }
-}
-
 export function readDbMutationStamp(db: DatabaseSync | undefined): string {
   if (!db) return 'none'
   try {

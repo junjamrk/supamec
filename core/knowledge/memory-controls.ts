@@ -530,27 +530,6 @@ export function listSpeakingStyles(
   })
 }
 
-export function resolveEffectiveSpeakingStyle(
-  db: DatabaseSync,
-  owner: string,
-  opts: { sessionId?: string; channel?: string; includePrivate?: boolean } = {},
-): string {
-  const all = listSpeakingStyles(db, owner, { includePrivate: opts.includePrivate })
-  const parts: string[] = []
-  if (opts.sessionId) {
-    const sess = all.find(s => s.scopeKind === 'session' && s.scopeId === opts.sessionId)
-    if (sess) parts.push(`[Session Style (${sess.scopeId})]\n${sess.styleText}`)
-  }
-  const derivedChannel = opts.channel ?? (opts.sessionId ? opts.sessionId.split(':', 1)[0] : undefined)
-  if (derivedChannel) {
-    const ch = all.find(s => s.scopeKind === 'channel' && s.scopeId === derivedChannel)
-    if (ch) parts.push(`[Channel Style (${ch.scopeId})]\n${ch.styleText}`)
-  }
-  const globalStyle = all.find(s => s.scopeKind === 'global')
-  if (globalStyle) parts.push(`[Global Style]\n${globalStyle.styleText}`)
-  return parts.join('\n\n')
-}
-
 export async function inspectMemoryState(params: {
   owner: string
   store: Store

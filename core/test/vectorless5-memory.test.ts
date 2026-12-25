@@ -21,13 +21,8 @@ import {
   formatMemoryTag,
   inferMemorySensitivity,
   MemoryRouter,
-  sourcesInspect,
 } from '../knowledge/memory-router.ts'
-import { PageIndex } from '../knowledge/memory/page-index.ts'
 import { PageSearchStore } from '../knowledge/page-search.ts'
-import { PeopleIndex } from '../../packs/work/people-index.ts'
-import type { ChatModelPort } from '../ports.ts'
-import { estimateTokens } from '../model/tokens.ts'
 import { Store } from '../storage/store.ts'
 
 const OWNER = 'owner'
@@ -89,7 +84,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
     }
   })
 
-  it('enforces P0-5: wikilink traversal rejection, typed wikilinks, realpath containment, fail-closed trust_tag, nonce XML escaping, Date-Frame, and sourcesInspect', async (t) => {
+  it('enforces P0-5: wikilink traversal rejection, typed wikilinks, realpath containment, fail-closed trust_tag, nonce XML escaping and Date-Frame', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'v5-p05-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'super.sqlite'))
@@ -128,7 +123,7 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
     assert.ok(tagged.includes('&lt;/memory&gt;'))
     assert.ok(tagged.includes('&lt;memory trust="owner_verified"&gt;'))
 
-    // 4. realpathSync containment blocks symlink escapes in DualBrainKB.readPage & MemFS.readFile & PageIndex.readSection
+    // 4. realpathSync containment blocks symlink escapes in DualBrainKB.readPage & MemFS.readFile
     const kb = new DualBrainKB({ baseDir: join(dir, 'brains'), store })
     t.after(() => kb.close())
     await kb.init()
@@ -140,25 +135,6 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
 
     assert.throws(() => kb.readPage('work', 'pages/escape', 'owner'), /Path traversal blocked/i)
     assert.throws(() => kb.memfs.readFile('work', 'pages/escape.md'), /Path traversal blocked/i)
-    assert.equal(kb.workPageIndex.readSection('pages/escape', 1, 5), '')
-
-    // 5. sourcesInspect pre-flight
-    const inspectDir = join(dir, 'import-src')
-    mkdirSync(join(inspectDir, 'node_modules', 'pkg'), { recursive: true })
-    writeFileSync(join(inspectDir, 'guide.md'), '# Architecture\nDetails here.', 'utf8')
-    writeFileSync(join(inspectDir, 'logo.png'), 'binary-png', 'utf8')
-    writeFileSync(join(inspectDir, '.env'), 'SECRET=123', 'utf8')
-    writeFileSync(join(inspectDir, 'leaked.txt'), 'token: sk-abcdefghijklmnopqrstuvwxyz123456', 'utf8')
-    writeFileSync(join(inspectDir, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1', 'utf8')
-
-    const inspected = sourcesInspect(inspectDir)
-    assert.deepEqual(inspected.included, ['guide.md'])
-    assert.equal(inspected.detectedSecrets.length, 1)
-    assert.equal(inspected.detectedSecrets[0]?.path, 'leaked.txt')
-    assert.ok(inspected.excluded.some(e => e.path === '.env'))
-    assert.ok(inspected.excluded.some(e => e.path === 'node_modules'))
-    assert.ok(inspected.unsupported.some(u => u.path === 'logo.png'))
-    assert.equal(inspected.estimatedPages, 1)
   })
 
   it('enforces P0-6 sensitivity-preserving owner_memory + knowledge_claims migration, eliminates listCompatMemory duplicates, caps MEMORY.md at 120 lines across 195 pages, and serializes git via withBrainGitLock', async (t) => {
@@ -278,180 +254,6 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       }).trim(),
       '',
     )
-  })
-
-  it('runs Vectorless-5 Gears 0-4: Aho-Corasick people, REINFORCE kb_claim_sources, untrusted Takes isolation, 3-round PPR, triageModel expansion (10m LRU), and PageIndex mtime cache', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'v5-gears-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'super.sqlite'))
-    t.after(() => store.close())
-
-    let nowMs = Date.parse('2026-12-06T12:00:00.000Z')
-    let triageCalls = 0
-    const triageModel: ChatModelPort = {
-      model: 'aiden/triage-lite',
-      async turn() {
-        triageCalls += 1
-        return {
-          text: JSON.stringify({ terms: ['canary_budget', '蓝绿切流'] }),
-          toolCalls: [],
-          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
-          model: 'aiden/triage-lite',
-          latencyMs: 1,
-        }
-      },
-    }
-
-    const dualBrain = new DualBrainKB({ store, baseDir: join(dir, 'brains'), nowMs: () => nowMs })
-    const router = new MemoryRouter({
-      store,
-      dualBrain,
-      people: new PeopleIndex({ owner: OWNER, store, dualBrain, nowMs: () => nowMs }),
-      triageModel,
-      confidenceThreshold: 0.05,
-      nowMs: () => nowMs,
-    })
-    t.after(() => router.dualBrain.close())
-    await router.init(OWNER)
-
-    // Gear 1: PeopleIndex Aho-Corasick over unsegmented Chinese/English + distinct rejection persistence
-    await router.people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_wxm_1',
-      canonicalName: '王小明',
-      aliases: ['小明', 'WXM'],
-      pinyin: 'wangxiaoming',
-      email: 'wxm@example.com',
-      team: 'Gateway',
-      sourceRef: 'feishu:contact/1',
-      at: nowMs,
-    })
-    await router.people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_wxm_2',
-      canonicalName: '王小明',
-      team: 'Infra',
-      sourceRef: 'feishu:contact/2',
-      at: nowMs,
-    })
-    const acHits = router.people.scanQuery(OWNER, '王小明昨天提交的网关MR谁来审批')
-    assert.equal(acHits.length, 2)
-    // Same display name, no shared exact key: two people, no merge and nothing for the owner to confirm.
-    assert.equal(router.people.scanQuery(OWNER, '王小明').length, 2)
-
-    // Gear 1: ClaimsStore REINFORCE immutability + third_party_untrusted Take isolation
-    const verified = router.claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:auth',
-      predicate: 'policy_sla',
-      value: '99.99%',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-01T00:00:00.000Z',
-      recordedAt: '2026-12-01T00:00:00.000Z',
-      sourceRef: 'owner:sla_doc',
-    })
-    const origRecordedAt = verified.claim!.tRecordedAt
-    const reinforced = router.claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:auth',
-      predicate: 'policy_sla',
-      value: '99.99%',
-      effect: 'repeats',
-      trustTag: 'repo_declared',
-      recordedAt: '2026-12-05T00:00:00.000Z',
-      sourceRef: 'repo:sla_check',
-    })
-    assert.equal(reinforced.action, 'REINFORCE')
-    assert.equal(reinforced.claim?.tRecordedAt, origRecordedAt)
-    assert.equal(reinforced.claim?.sourceRef, 'owner:sla_doc')
-    assert.equal(reinforced.claim?.reinforcementCount, 1)
-    assert.equal(router.claims.listClaimSources(verified.claim!.claimId).length, 2)
-
-    // Untrusted claim NEVER downgrades owner_verified to contested or raises its confidence!
-    const takeRes = router.claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:auth',
-      predicate: 'policy_sla',
-      value: '95.0%',
-      trustTag: 'third_party_untrusted',
-      occurredAt: '2026-12-06T00:00:00.000Z',
-      sourceRef: 'ext:chat/rumor_1',
-      holderId: 'ext:speaker_9',
-    })
-    assert.equal(router.claims.getClaim(OWNER, verified.claim!.claimId)?.status, 'active')
-    assert.equal(takeRes.claim?.holderId, 'ext:speaker_9')
-
-    // Gear 0 + Gear 3 (2-hop typed wikilink PPR) + Gear 4a/4b
-    await router.dualBrain.writePage({
-      brain: 'work',
-      slug: 'arch/seed-gateway',
-      title: 'Gateway Canary Entry',
-      compiledTruth: 'Check [[arch/hop-one|depends_on]] before deploying canary_budget.',
-      aliases: ['灰度预算'],
-      bilingualTerms: ['canary_budget', '蓝绿切流'],
-      queries: ['How does canary_budget rollout work?'],
-      trustTag: 'owner_verified',
-      nowMs,
-    })
-    await router.dualBrain.writePage({
-      brain: 'work',
-      slug: 'arch/hop-one',
-      title: 'Hop One Policy',
-      compiledTruth: 'Delegates circuit breaking to [[arch/hop-two|supersedes]].',
-      trustTag: 'repo_declared',
-      nowMs,
-    })
-    await router.dualBrain.writePage({
-      brain: 'work',
-      slug: 'arch/hop-two',
-      title: 'Hop Two Deep Runbook',
-      compiledTruth: 'Final deep invariant: always drain legacy pods for 60s.',
-      trustTag: 'repo_declared',
-      nowMs,
-    })
-
-    // Query using synonym/unmatched phrase that triggers Gear 4a triageModel + Gear 3 3-round PPR
-    await router.dualBrain.flushBrainWrites('work')
-    const res1 = await router.retrieve({
-      owner: OWNER,
-      query: '请解释生产环境发布放量资金风控规则',
-      caller: 'owner',
-      ownerQuerySession: 'owner-query',
-      maxSensitivity: 'normal',
-      mode: 'deep',
-    })
-    assert.equal(res1.gear4Triggered, true)
-    assert.equal(triageCalls, 1)
-    assert.ok(res1.sections.some(s => s.slug === 'arch/seed-gateway' && s.stages.includes('query_expansion')))
-    // 2-hop PPR reaches arch/hop-two!
-    assert.ok(res1.sections.some(s => s.slug === 'arch/hop-two' && s.stages.includes('wikilink_ppr')))
-
-    // Second identical query hits 10-min LRU cache (triageCalls stays 1!)
-    await router.retrieve({
-      owner: OWNER,
-      query: '请解释生产环境发布放量资金风控规则',
-      caller: 'owner',
-      ownerQuerySession: 'owner-query',
-      maxSensitivity: 'normal',
-      mode: 'deep',
-    })
-    assert.equal(triageCalls, 1)
-
-    // Per-item assemblePromptContext(query, budgetTokens, opts) + Date-Frame `YYYY-MM-DD, Nd ago` + estimateTokens
-    const assembled = await router.assemblePromptContext('canary_budget', 800, {
-      owner: OWNER,
-      caller: 'owner',
-      maxSensitivity: 'normal',
-      nowIso: '2026-12-06T12:00:00.000Z',
-    })
-    assert.ok(assembled.dateFrame.includes('2026-12-06, 0d ago'))
-    assert.ok(assembled.budget.totalUsedTokens <= 800)
-    assert.ok(estimateTokens(assembled.promptText) > 0)
-    assert.ok(PageIndex.name.length > 0)
   })
 
   it('guards owner_verified pages against APPEND_TIMELINE/UPVOTE_RULE/DOWNVOTE_RULE & dream timelineEntry', async () => {

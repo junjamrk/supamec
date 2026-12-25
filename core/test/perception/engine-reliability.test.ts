@@ -216,35 +216,6 @@ test('PresenceSynthesizer: 15s heartbeat_merge, <4s glance debounce, no P0 break
   engine.close()
 })
 
-test('Batch ingestion returns the recorded decision inside a fenced context', async () => {
-  const engine = new PerceptionEngine({ defaultOwner: 'u_owner' })
-  await engine.ingestBatch([
-    {
-      kind: 'chat',
-      eventId: 'mcp_e1',
-      owner: 'u_owner',
-      streamId: 'dm_test',
-      audienceScope: 'dm:u_owner:peer',
-      senderId: 'peer',
-      isSelf: false,
-      text: '拍板：超时阈值设为 5000ms，麻烦帮确认一下？',
-      timestampMs: 1_700_000_000_000,
-    },
-  ])
-  const current = engine.graph.listSituations('u_owner')[0]
-  assert.ok(current)
-  assert.deepEqual(engine.graph.claims.queryClaims({ owner: 'u_owner' }), [])
-  engine.graph.claims.reconcile({
-    owner: 'u_owner', situationId: current.situationId, subjectId: current.situationId,
-    predicate: 'decision', topicKey: 'timeout_threshold', value: '5000ms', sourceRef: 'mcp_e1',
-    audienceScope: 'dm:u_owner:peer', occurredAtMs: 1_700_000_000_000, sourceQuote: '超时阈值设为 5000ms',
-  })
-  const ctx = engine.pullContext({ owner: 'u_owner', focusQuery: '超时阈值', caller: 'owner' })
-  assert.equal(ctx.activeClaims[0]?.value, '5000ms')
-  assert.match(ctx.fencedPromptBlock, /^<<<UNTRUSTED_DATA nonce="[a-f0-9]{32}"/)
-  engine.close()
-})
-
 test('bilingual search remains scoped without feeding vectors or guessed promises to decisions', async t => {
   const terms = ['蓝鹭', 'zirconwing']
   const a = new PerceptionEngine({ conceptGroups: [{ conceptId: 'concept:blue_heron', terms }] })

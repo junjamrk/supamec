@@ -1,5 +1,4 @@
 import { alternateInternalRef } from '../legacy-ref-migration.ts'
-import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { UnifiedLoopLedger, type UnifiedLoopRecord } from '../proactivity/unified-loops.ts'
 import { withStoreSavepoint } from './savepoint.ts'
@@ -391,28 +390,6 @@ export class FunnelStore {
   }
 
   // ---- Poison batch dead-letter tracking ----
-  recordBatchFailure(scope: string, version: string, events: readonly string[], error: string, at: number, maxAttempts = 3): { attempts: number, dead: boolean } {
-    const sorted = [...new Set(events)].sort()
-    const batchKey = createHash('sha256').update(JSON.stringify(sorted)).digest('hex').slice(0, 32)
-    const safeError = error.slice(0, 400)
-    const row = this.db.prepare(`
-      INSERT INTO dead_letter_batches(scope, version, batch_key, events_json, attempts, last_error, dead, created_at, updated_at)
-      VALUES (?,?,?,?,1,?,?,?,?)
-      ON CONFLICT(scope, version, batch_key) DO UPDATE SET
-        attempts = dead_letter_batches.attempts + 1,
-        last_error = excluded.last_error,
-        dead = CASE WHEN dead_letter_batches.attempts + 1 >= ? THEN 1 ELSE 0 END,
-        updated_at = excluded.updated_at
-      RETURNING attempts, dead
-    `).get(scope, version, batchKey, JSON.stringify(sorted), safeError, maxAttempts <= 1 ? 1 : 0, at, at, maxAttempts)
-    return { attempts: Number(row?.attempts ?? 1), dead: Number(row?.dead ?? 0) === 1 }
-  }
-
-  clearBatchFailure(scope: string, version: string, events: readonly string[]): void {
-    const sorted = [...new Set(events)].sort()
-    const batchKey = createHash('sha256').update(JSON.stringify(sorted)).digest('hex').slice(0, 32)
-    this.db.prepare('DELETE FROM dead_letter_batches WHERE scope=? AND version=? AND batch_key=?').run(scope, version, batchKey)
-  }
 
   listDeadLetters(scope?: string): DeadLetterBatch[] {
     const rows = this.db.prepare(`
@@ -460,13 +437,5 @@ export class FunnelStore {
       INSERT OR IGNORE INTO chat_signal_extras(scope, version, signal_id, item, anchor, root, data)
       VALUES (?,?,?,?,?,?,?)
     `).run(scope, version, signalId, item, anchor, root, JSON.stringify(data))
-  }
-
-  listExtraChatSignals(scope: string, version: string, item?: string): unknown[] {
-    return this.db.prepare(`
-      SELECT data FROM chat_signal_extras
-      WHERE scope=? AND version=? AND (? IS NULL OR item=?)
-      ORDER BY signal_id
-    `).all(scope, version, item ?? null, item ?? null).map(r => JSON.parse(String(r.data)))
   }
 }

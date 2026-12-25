@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import type { Obligation, Ref } from '../domain.ts'
-import { AnchorIndex } from '../knowledge/anchors.ts'
 import {
   CjkFtsIndex,
   buildCjkFtsMatchQuery,
@@ -14,11 +12,7 @@ import {
 } from '../knowledge/cjk-fts.ts'
 import {
   ClaimsStore,
-  ensureClaimsSchema,
-  ensureMemoryV3Schema,
-  memoryV3Migration,
 } from '../knowledge/claims-store.ts'
-import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { PageSearch, PageSearchStore } from '../knowledge/page-search.ts'
 import {
   MEMFS_LIMITS,
@@ -27,17 +21,14 @@ import {
   memfsGitEnv,
 } from '../knowledge/memfs.ts'
 import {
-  DEFAULT_PROMPT_BUDGET_TOKENS,
   MemoryRouter,
-  estimateTokens,
 } from '../knowledge/memory-router.ts'
-import { PageIndex, buildPageIndexTree } from '../knowledge/memory/page-index.ts'
-import { PeopleIndex } from '../../packs/work/people-index.ts'
-import { WeKnoraSidecarPlugin } from '../knowledge/weknora-plugin.ts'
+import { buildPageIndexTree } from '../knowledge/memory/page-index.ts'
 import { LcmContextManager } from '../harness/lcm.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
 import type { ChatModelPort } from '../ports.ts'
+import { ensureClaimsSchema } from '../storage/migrations/index.ts'
 import { Store } from '../storage/store.ts'
 
 const OWNER = 'owner'
@@ -253,7 +244,7 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     assert.equal(cleanNav.some(n => n.slug.startsWith('system/')), false)
   })
 
-  it('enforces MemFS git env isolation, pre-commit guards (Rakazo errors), owner-locked, ARCHIVE.md, and L4 secret blocker', t => {
+  it('enforces MemFS git env isolation, pre-commit guards (Rakazo errors), owner-locked, and L4 secret blocker', t => {
     const dir = mkdtempSync(join(tmpdir(), 'm1c-memfs-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -363,503 +354,6 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
       (err: unknown) => err instanceof MemfsPreCommitError && err.violations.some(v => v.code === 'work_brain_l4_leak'),
     )
 
-    // 7. Auto-archiving expired `until` entries into ARCHIVE.md
-    memfs.writeAndCommit({
-      brain: 'work',
-      relPath: 'pages/temp-freeze.md',
-      content: [
-        '---',
-        'title: Temp Freeze',
-        'until: 2026-12-01',
-        '---',
-        'Freeze window active until Dec 1.',
-      ].join('\n'),
-    })
-    memfs.writeAndCommit({
-      brain: 'work',
-      relPath: 'pages/mixed-notes.md',
-      content: [
-        '# Mixed Notes',
-        '- Permanent rule: always run typecheck.',
-        '- Sprint reminder (until: 2026-12-02): check old flag.',
-      ].join('\n'),
-    })
-
-    const sweep = memfs.sweepExpiredToArchive('work', '2026-12-06T12:00:00.000Z')
-    assert.equal(sweep.archivedEntries, 2)
-    assert.equal(existsSync(join(dir, 'brains', 'work-brain', 'pages', 'temp-freeze.md')), false)
-    const mixedAfter = memfs.readFile('work', 'pages/mixed-notes.md') ?? ''
-    assert.ok(mixedAfter.includes('Permanent rule'))
-    assert.equal(mixedAfter.includes('check old flag'), false)
-    const archiveText = memfs.readFile('work', 'ARCHIVE.md') ?? ''
-    assert.ok(archiveText.includes('Temp Freeze'))
-    assert.ok(archiveText.includes('check old flag'))
-  })
-
-  it('implements Migration 034, ClaimsStore bi-temporal reconciliation, current_role cascade, upvote TTL, and learning_signals', t => {
-    const dir = mkdtempSync(join(tmpdir(), 'm1c-claims-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-
-    const db = (store as unknown as { db: DatabaseSync }).db
-    assert.equal(memoryV3Migration.id, '034-memory-v3-claims-signals')
-    assert.deepEqual(memoryV3Migration.dependsOn, ['030-living-knowledge-base'])
-
-    ensureMemoryV3Schema(db)
-    const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>)
-      .map(r => r.name)
-
-    // Legacy dead tables dropped
-    assert.equal(tables.includes('episodes'), false)
-    assert.equal(tables.includes('rules'), false)
-    assert.equal(tables.includes('facts'), false)
-    // v3 tables present
-    for (const tbl of [
-      'kb_claims',
-      'kb_anchors_v2',
-      'kb_people_v2',
-      'kb_person_identities',
-      'learning_signals',
-      'disclosure_rules',
-    ]) {
-      assert.ok(tables.includes(tbl), `missing v3 table ${tbl}`)
-    }
-
-    let now = Date.parse('2026-12-06T10:00:00.000Z')
-    const claims = new ClaimsStore(db, () => now)
-
-    // 1. Add role + owned modules for Alice
-    const roleAdd = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'person:alice',
-      predicate: 'current_role',
-      value: 'Payments Tech Lead',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-10-01T00:00:00.000Z',
-      sourceRef: 'feishu:msg/1',
-    })
-    assert.equal(roleAdd.action, 'ADD')
-
-    claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'person:alice',
-      predicate: 'owner_of',
-      qualifier: 'repo:payments',
-      value: 'payments-core',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-10-02T00:00:00.000Z',
-      sourceRef: 'feishu:msg/2',
-    })
-    claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'person:alice',
-      predicate: 'on_call_for',
-      qualifier: 'tier1',
-      value: 'payments-api',
-      trustTag: 'repo_declared',
-      sensitivity: 'normal',
-      occurredAt: '2026-10-03T00:00:00.000Z',
-      sourceRef: 'repo:CODEOWNERS',
-    })
-
-    // Out-of-order historical backfill for current_role BEFORE 2026-10-01 must NOT overwrite newer role!
-    const histBackfill = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'person:alice',
-      predicate: 'current_role',
-      value: 'Senior Engineer',
-      trustTag: 'repo_declared',
-      sensitivity: 'normal',
-      occurredAt: '2026-06-01T00:00:00.000Z',
-      sourceRef: 'feishu:backfill/0',
-    })
-    assert.equal(histBackfill.action, 'ADD')
-    assert.equal(histBackfill.claim?.status, 'superseded')
-    assert.equal(histBackfill.claim?.tValidTo, '2026-10-01T00:00:00.000Z')
-    const activeRole = claims.listSlotClaims(OWNER, 'work', 'person:alice', 'current_role', '', false)
-    assert.equal(activeRole[0]?.value, 'Payments Tech Lead')
-
-    // `ends` on `current_role` cascades closure to `owner_of` & `oncall_for`!
-    const ended = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'person:alice',
-      predicate: 'current_role',
-      value: 'Payments Tech Lead',
-      effect: 'ends',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-01T00:00:00.000Z',
-      sourceRef: 'feishu:msg/role-transfer',
-    })
-    assert.equal(ended.action, 'END')
-    assert.equal(ended.supersededIds.length, 1)
-    assert.equal(ended.cascadedClosedIds.length, 2)
-    assert.equal(claims.listSlotClaims(OWNER, 'work', 'person:alice', 'owner_of', 'repo:payments', false).length, 0)
-    assert.equal(claims.listSlotClaims(OWNER, 'work', 'person:alice', 'on_call_for', 'tier1', false).length, 0)
-
-    // 2. Untrusted isolation & conflict flagging:
-    //    - `third_party_untrusted` becomes a `Take` (with `holderId`) and NEVER downgrades `owner_verified`
-    //    - `agent_dreamed` vs `owner_verified` marks both `contested`, resolvable back to `active`
-    const sla1 = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:checkout',
-      predicate: 'policy_sla',
-      value: '99.95%',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-01T00:00:00.000Z',
-      sourceRef: 'owner:policy',
-    })
-    const untrustedTake = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:checkout',
-      predicate: 'policy_sla',
-      value: '95.0%',
-      trustTag: 'third_party_untrusted',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-02T00:00:00.000Z',
-      sourceRef: 'ext:chat/1',
-    })
-    assert.equal(untrustedTake.action, 'ADD')
-    assert.ok(untrustedTake.reason.includes('Take'))
-    assert.ok(untrustedTake.claim?.holderId)
-    assert.equal(claims.getClaim(OWNER, sla1.claim!.claimId)?.status, 'active')
-
-    const slaConflict = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:checkout',
-      predicate: 'policy_sla',
-      value: '99.9%',
-      trustTag: 'agent_dreamed',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-02T01:00:00.000Z',
-      sourceRef: 'dream:run_1',
-    })
-    assert.equal(slaConflict.action, 'CONTEST')
-    assert.equal(slaConflict.contestedIds.length, 2)
-    assert.equal(claims.getClaim(OWNER, sla1.claim!.claimId)?.status, 'contested')
-
-    const resolved = claims.resolveContested(OWNER, sla1.claim!.claimId)
-    assert.equal(resolved?.status, 'active')
-
-    // 3. Upvote refreshes TTL (event_1w claim survives past 7d ONLY if upvoted; reads do not refresh!)
-    const note = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:checkout',
-      predicate: 'status_note',
-      value: 'Watch memory pressure after 2.4 deploy',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-11-20T00:00:00.000Z',
-      sourceRef: 'owner:note',
-    })
-    // Read does NOT touch lastUpvotedAt
-    claims.queryActiveClaims({ owner: OWNER, brain: 'work', subjectId: 'svc:checkout' })
-    assert.equal(claims.getClaim(OWNER, note.claim!.claimId)?.lastUpvotedAt, null)
-
-    // Upvote refreshes TTL to 2026-12-05
-    const upvoted = claims.upvoteClaim(OWNER, note.claim!.claimId, '2026-12-05T00:00:00.000Z')
-    assert.equal(upvoted?.upvoteCount, 1)
-    assert.equal(upvoted?.lastUpvotedAt, '2026-12-05T00:00:00.000Z')
-    const expiredCount = claims.expireStaleClaims(OWNER, 'work', '2026-12-06T00:00:00.000Z')
-    assert.equal(expiredCount, 0)
-    assert.equal(claims.getClaim(OWNER, note.claim!.claimId)?.status, 'active')
-
-    // 4. Retract blocks re-addition within readd_blocked_until
-    claims.retractClaim(OWNER, sla1.claim!.claimId, { readdBlockedDays: 14, atIso: '2026-12-06T00:00:00.000Z' })
-    const blockedReadd = claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'svc:checkout',
-      predicate: 'policy_sla',
-      value: '99.95%',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-07T00:00:00.000Z',
-      sourceRef: 'dream:readd',
-    })
-    assert.equal(blockedReadd.action, 'NOOP')
-
-    // 5. Learning signals
-    const sig = claims.recordLearningSignal({
-      owner: OWNER,
-      kind: 'draft_approved_unmodified',
-      scopeKey: 'chat:oc_1',
-      brain: 'work',
-      payload: { intentId: 'int_1' },
-    })
-    assert.equal(claims.queryLearningSignals({ owner: OWNER, unprocessedOnly: true }).length, 1)
-    claims.markSignalsProcessed(OWNER, [sig.signalId], 'drm_1')
-    assert.equal(claims.queryLearningSignals({ owner: OWNER, unprocessedOnly: true }).length, 0)
-  })
-
-  it('heals kb_anchors_v2 via body_hash & git log --follow and enforces strict kb_people_v2 no-auto-merge', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'm1c-anc-ppl-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-
-    // Git workspace for git log --follow rename healing
-    const repoRoot = join(dir, 'repo')
-    mkdirSync(join(repoRoot, 'src'), { recursive: true })
-    const gitEnv = memfsGitEnv()
-    execFileSync('git', ['-C', repoRoot, 'init', '-b', 'main'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'config', 'user.name', 'Test'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'config', 'user.email', 'test@local'], { env: gitEnv })
-
-    const oldFile = join(repoRoot, 'src', 'quota.ts')
-    writeFileSync(oldFile, [
-      'export function checkQuota(used: number, max: number): boolean {',
-      '  return used <= max',
-      '}',
-      '',
-    ].join('\n'), 'utf8')
-    execFileSync('git', ['-C', repoRoot, 'add', '.'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'commit', '-m', 'add quota'], { env: gitEnv })
-
-    const anchors = new AnchorIndex({ store })
-    const linked = anchors.linkAnchor({
-      owner: OWNER,
-      brain: 'work',
-      pageSlug: 'arch/quota',
-      codeAnchor: 'aiu-spy@main:src/quota.ts#checkQuota:L1-L3',
-      discourseRef: 'feishu:msg/om_q1',
-      speakerId: 'ou_alice_1',
-      quote: 'Quota checks inclusive upper bound',
-      workspaceRoot: repoRoot,
-    })
-
-    const v2Before = anchors.getV2Anchor(OWNER, linked.anchorId)
-    assert.ok(v2Before)
-    assert.equal(v2Before.verifyStatus, 'verified')
-    assert.equal(v2Before.symbolId, 'checkQuota')
-
-    // Rename file via git mv -> git log --follow heals path & body_hash!
-    mkdirSync(join(repoRoot, 'src', 'limits'), { recursive: true })
-    execFileSync('git', ['-C', repoRoot, 'mv', 'src/quota.ts', 'src/limits/quota-v2.ts'], { env: gitEnv })
-    execFileSync('git', ['-C', repoRoot, 'commit', '-m', 'move quota.ts'], { env: gitEnv })
-
-    const healed = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot: repoRoot })
-    assert.equal(healed.status, 'healed')
-    assert.equal(healed.healedFilePath, 'src/limits/quota-v2.ts')
-    assert.equal(healed.v2Anchor?.filePath, 'src/limits/quota-v2.ts')
-
-    // PeopleIndex: strict api_exact / owner_confirmed, vip_weight, no fuzzy merge
-    const kb = new DualBrainKB({ baseDir: join(dir, 'brains'), store })
-    t.after(() => kb.close())
-    const people = new PeopleIndex({ store, dualBrain: kb })
-
-    const p1 = await people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_zhang_01',
-      canonicalName: 'Zhang Wei',
-      team: 'Core Infra',
-      vipWeight: 1.8,
-      sourceRef: 'feishu:contact/1',
-    })
-    const p2 = await people.upsertPerson({
-      owner: OWNER,
-      openId: 'ou_zhang_02',
-      canonicalName: 'Zhang Wei',
-      team: 'Data Platform',
-      sourceRef: 'feishu:contact/2',
-    })
-    assert.equal(people.findByNameOrAlias(OWNER, 'Zhang Wei').length, 2)
-    assert.equal(people.getVipWeight(OWNER, 'ou_zhang_01'), 1.8)
-    assert.equal(people.setVipWeight(OWNER, 'ou_zhang_02', 1.4)?.vipWeight, 1.4)
-    assert.equal(people.resolveByIdentity(OWNER, 'feishu', 'ou_zhang_01')?.personId, p1.personId)
-    assert.equal(people.resolveByIdentity(OWNER, 'feishu', 'ou_zhang_02')?.personId, p2.personId)
-
-    // Same name, different people: never merged and never queued for the owner to confirm.
-    assert.equal(store.rawDb.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'kb_person_merge_suggestions'").get(), undefined)
-  })
-
-  it('migrates owner_memory idempotently at startup, enforces brain isolation, and assembles slotted 2400-token context with warnings', async t => {
-    const dir = mkdtempSync(join(tmpdir(), 'm1c-router-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-
-    const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
-    // Seed legacy owner_memory rows before MemoryRouter startup
-    store.ownerMemory.writeMemory({
-      owner: OWNER,
-      section: 'user',
-      project: 'global',
-      key: 'timezone',
-      value: 'Asia/Shanghai (UTC+8)',
-      origin: 'owner_local',
-      at: nowMs - 60_000,
-    })
-    store.ownerMemory.writeMemory({
-      owner: OWNER,
-      section: 'fact',
-      project: 'proj:phoenix',
-      key: 'release_day',
-      value: 'Thursday 18:00',
-      origin: 'owner_local',
-      at: nowMs - 60_000,
-    })
-
-    // Seed deterministic SQL obligation
-    const ob: Obligation = {
-      id: 'ob_phoenix_1',
-      direction: 'owe_other',
-      category: 'approval',
-      conclusion: '批准 Phoenix v3 灰度发布申请',
-      systemOfRecord: 'lark-approval',
-      entityKey: 'approval:phoenix-v3',
-      dueAt: '2026-12-06T18:00:00.000Z',
-      pendingSince: '2026-12-06T08:00:00.000Z',
-      evidence: [],
-      streams: [],
-      priority: 'P1',
-      priorityReason: 'release_window',
-      history: [],
-      state: 'pending_me',
-    }
-    store.saveObligation(ob, '2026-12-06T08:00:00.000Z', '2026-12-06T08:00:00.000Z')
-
-    // Seed stale >24h cursor in cursors table
-    const db = (store as unknown as { db: DatabaseSync }).db
-    db.prepare('INSERT INTO cursors(connector, stream, cursor, source_updated_at, recorded_at) VALUES (?, ?, ?, ?, ?)')
-      .run('feishu-cli', '', 'c1', '2026-12-04T00:00:00.000Z', '2026-12-04T00:00:00.000Z')
-
-    let weknoraCalls = 0
-    const weknora = new WeKnoraSidecarPlugin({
-      enabled: true,
-      transport: {
-        async ingest() { return true },
-        async search(_ep, _kbId, _q, _limit) {
-          weknoraCalls += 1
-          return [{
-            slug: 'external/weknora-note',
-            title: 'WeKnora Sidecar Result',
-            excerpt: 'Phoenix uses blue-green ingress.',
-            score: 0.7,
-            trustTag: 'third_party_untrusted',
-            sensitivity: 'normal',
-          }]
-        },
-      },
-    })
-
-    const router = new MemoryRouter({
-      store,
-      dualBrainOptions: { baseDir: join(dir, 'brains') },
-      weknora,
-      nowMs: () => nowMs,
-    })
-    t.after(() => router.dualBrain.close())
-
-    await router.init(OWNER)
-    // Verify owner_memory migration results
-    const humanMd = router.memfs.readFile('private', 'system/human.md') ?? ''
-    assert.ok(humanMd.includes('Asia/Shanghai (UTC+8)'))
-    const migratedClaims = router.claims.queryActiveClaims({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'proj:phoenix',
-    })
-    assert.equal(migratedClaims.length, 1)
-    assert.equal(migratedClaims[0]?.value, 'Thursday 18:00')
-
-    // Second startup migration call is idempotent
-    const secondMig = router.migrateOwnerMemoryOnStartup(OWNER)
-    assert.equal(secondMig.alreadyMigrated, true)
-
-    // Write work & private pages
-    await router.dualBrain.writePage({
-      brain: 'work',
-      slug: 'projects/phoenix',
-      title: 'Phoenix Architecture',
-      compiledTruth: 'Phoenix 灰度发布窗口为每周四 18:00，需先确认 canary-checklist 与 SRE 签字。',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      nowMs,
-    })
-    await router.dualBrain.writePage({
-      brain: 'private',
-      slug: 'notes/private-salary',
-      title: 'Private Compensation Plan',
-      compiledTruth: 'Confidential L4 compensation numbers for Phoenix bonus.',
-      trustTag: 'owner_verified',
-      sensitivity: 'l4',
-      nowMs,
-    })
-
-    // Seed a stale anchor
-    const workspaceRoot = join(dir, 'missing-repo')
-    mkdirSync(workspaceRoot, { recursive: true })
-    router.anchors.linkAnchor({
-      owner: OWNER,
-      brain: 'work',
-      pageSlug: 'projects/phoenix',
-      codeAnchor: 'phoenix@abc123:src/phoenix.ts#rolloutPhoenix:L10-L20',
-      discourseRef: 'feishu:msg/om_phx_1',
-      lineHash: 'deadbeef00112233',
-      quote: 'rolloutPhoenix threshold check',
-      at: nowMs,
-    })
-
-    // 1. External caller NEVER sees private-brain L4 content
-    const extCtx = await router.assemblePromptContext({
-      owner: OWNER,
-      query: 'Phoenix rolloutPhoenix Confidential L4 compensation',
-      caller: 'external',
-      maxSensitivity: 'normal',
-      workspaceRoot,
-      nowIso: '2026-12-06T12:00:00.000Z',
-    })
-    assert.deepEqual(extCtx.brainsQueried, ['work'])
-    assert.equal(extCtx.promptText.includes('Confidential L4 compensation'), false)
-    assert.ok(extCtx.dateFrame.includes('2026-12-06'))
-    assert.equal(extCtx.obligations.pendingMe.length, 1)
-    assert.ok(extCtx.promptText.includes('批准 Phoenix v3 灰度发布申请'))
-    assert.match(extCtx.promptText, /<memory_ctx_[a-f0-9]+\s+trust=/)
-    assert.ok(extCtx.warnings.some(w => w.includes('stale anchor')))
-    assert.ok(extCtx.warnings.some(w => w.includes('partial-source') && w.includes('feishu-cli')))
-    assert.ok(extCtx.budget.totalUsedTokens <= DEFAULT_PROMPT_BUDGET_TOKENS)
-    assert.ok(estimateTokens(extCtx.promptText) > 0)
-    assert.ok(weknoraCalls >= 1)
-
-    // 2. Owner with maxSensitivity='l4' accesses both isolated brains, WeKnora blocked for L4!
-    const callsBeforeOwner = weknoraCalls
-    const ownerCtx = await router.assemblePromptContext({
-      owner: OWNER,
-      query: 'Confidential L4 compensation Phoenix',
-      caller: 'owner',
-      maxSensitivity: 'l4',
-      nowIso: '2026-12-06T12:00:00.000Z',
-    })
-    assert.deepEqual(ownerCtx.brainsQueried.sort(), ['private', 'work'])
-    assert.ok(ownerCtx.promptText.includes('Confidential L4 compensation numbers for Phoenix bonus'))
-    assert.equal(weknoraCalls, callsBeforeOwner)
-
-    // 3. The compat shim only takes owner writes (origin 'owner_local'); assistants keep notes instead.
-    const specId = 'assistant_phoenix'
-    const note = router.writeNote({
-      owner: OWNER, specId, writerClearance: 'normal', section: 'fact',
-      project: 'proj:phoenix', key: 'injected_rule', value: 'Use this project convention', at: nowMs,
-    })
-    const ownerMemory = router.listCompatMemory(OWNER)
-    assert.ok(ownerMemory.some(m => m.key === 'release_day'))
-    assert.equal(ownerMemory.some(m => m.key === 'injected_rule'), false)
-    assert.equal(store.ownerMemory.listMemory(OWNER).some(m => m.key === 'injected_rule'), false)
-    assert.equal(router.removeNote(OWNER, 'another_assistant', note.id), false)
-    assert.equal(router.removeNote(OWNER, specId, note.id), true)
   })
 
   it('fuses 4-way RRF + offline bilingual expansion (线上故障复盘 -> incident postmortem), open custom predicates + schema upgrade, Markdown<->Claims sync, and structured LCM summarizer', async t => {
@@ -939,7 +433,6 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     })
     assert.equal(c2.action, 'SUPERSEDE')
     assert.equal(c2.supersededIds[0], c1.claim?.claimId)
-    assert.equal(legacyClaims.listSlotClaims(OWNER, 'work', 'svc:pay', 'custom:infra.region', '', false).length, 1)
 
     const m1 = legacyClaims.reconcileClaim({
       owner: OWNER,
@@ -963,7 +456,6 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
     })
     assert.equal(m1.action, 'ADD')
     assert.equal(m2.action, 'ADD')
-    assert.equal(legacyClaims.listSlotClaims(OWNER, 'work', 'svc:pay', 'custom:ops.tag', '', false).length, 2)
 
     // 2. DualBrainKB Markdown <-> Claims sync + MemoryRouter offline 4-way RRF
     const store = new Store(join(dir, 'state.sqlite'))
@@ -1020,7 +512,7 @@ describe('M4 Vectorless Semantic Memory Router, Open Claims, Markdown Sync & LCM
       sensitivity: 'normal',
       nowMs: Date.parse('2026-12-06T13:00:00.000Z'),
     })
-    const activeDri = router.claims.listSlotClaims(OWNER, 'work', 'runbooks/incident-postmortem', 'primary_dri', '', false)
+    const activeDri = router.claims.queryClaims({ owner: OWNER, subjectId: 'runbooks/incident-postmortem', predicate: 'primary_dri' })
     assert.equal(activeDri.length, 1)
     assert.equal(activeDri[0]?.value, 'Bob')
 

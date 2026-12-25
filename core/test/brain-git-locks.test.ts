@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
@@ -15,27 +15,6 @@ function temporaryDirectory(t: TestContext): string {
   t.after(() => rmSync(path, { recursive: true, force: true }))
   return path
 }
-
-test('aliases share one Git critical section before initialization and unrelated brains proceed', async t => {
-  const dir = temporaryDirectory(t)
-  const base = join(dir, 'actual'), alias = join(dir, 'alias')
-  mkdirSync(base)
-  symlinkSync(base, alias)
-  const first = new MemFS(base), second = new MemFS(alias)
-  const held = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
-  const operation = first.gitLocks.run('work', async () => { held.resolve(); await finish.promise }, first.workBrainDir)
-  await held.promise
-  try {
-    assert.throws(() => second.ensureInitialized('work'), /Git repository is busy/)
-    assert.equal(existsSync(second.workBrainDir), false)
-    const privateWrite = await second.writeAndCommitAsync({ brain: 'private', relPath: 'p.md', content: 'independent' })
-    assert.match(privateWrite.commitSha, /^[a-f\d]{40}$/)
-  } finally { finish.resolve(); await operation }
-  const result = await second.writeAndCommitAsync({ brain: 'work', relPath: 'w.md', content: 'shared' })
-  assert.match(result.commitSha, /^[a-f\d]{40}$/)
-  const files = execFileSync('git', ['-C', first.workBrainDir, 'ls-files'], { encoding: 'utf8' })
-  assert.doesNotMatch(files, /sqlite|\.lock/)
-})
 
 test('an exited process releases its SQLite lease for a separately located Git directory', async t => {
   const dir = temporaryDirectory(t), repo = join(dir, 'work-brain'), admin = join(dir, 'git-admin')

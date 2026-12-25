@@ -1,6 +1,5 @@
 import { emptyPeopleDirectory, type PeopleDirectory, type PeopleIdentity, type PerceptionVocabulary } from '../pack-ports.ts'
-import { readSharedMatter, type AuthorizeSharedMatter } from './shared-matter.ts'
-import { MeetingReschedules } from './meeting-reschedule.ts'
+import type { AuthorizeSharedMatter } from './shared-matter.ts'
 import { PerceptionPipeline, type IngestOptions, type IngestResult } from './pipeline.ts'
 export type { IngestResult } from './pipeline.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
@@ -61,7 +60,6 @@ export class PerceptionEngine {
   readonly assembler: AudienceTaintAssembler
   readonly pipeline: PerceptionPipeline
   private readonly ownsDb: boolean
-  private readonly authorizeSharedMatter?: AuthorizeSharedMatter
   private closed = false
 
   constructor(opts: PerceptionEngineOptions = {}) {
@@ -83,7 +81,6 @@ export class PerceptionEngine {
       }
     }
     this.defaultOwner = opts.defaultOwner ?? 'owner'
-    this.authorizeSharedMatter = opts.authorizeSharedMatter
     this.fts = new SearchFtsIndex(this.db, opts.conceptGroups, opts.vocabulary)
     this.identity = (opts.people ?? emptyPeopleDirectory).identity
     this.presence = new PresenceSynthesizer(this.db, opts.vocabulary?.imAppPatterns)
@@ -103,16 +100,6 @@ export class PerceptionEngine {
     this.pipeline = new PerceptionPipeline(this, opts.maxRawChatCacheSize)
   }
 
-  sharedBusinessMatter(leftLoopId: string, rightLoopId: string) {
-    return readSharedMatter(this.db, this.defaultOwner, this.authorizeSharedMatter,
-      this.graph.loops.getById(leftLoopId), this.graph.loops.getById(rightLoopId), this.identity)
-  }
-
-  /** Owner-only host API. Nothing from the other conversation enters either draft. */
-  meetingReschedules() {
-    return new MeetingReschedules(this.db, this.defaultOwner, this.graph.loops, this.authorizeSharedMatter, this.identity)
-  }
-
   registerActor(actor: RegisteredActor, owner = this.defaultOwner, nowMs = Date.now()): void {
     this.identity.registerActor(owner, actor, nowMs)
   }
@@ -121,14 +108,8 @@ export class PerceptionEngine {
     this.identity.registerStreamRoster(owner, roster, nowMs)
   }
 
-  getRawChatCacheSize(): number { return this.pipeline.getRawChatCacheSize() }
-
   ingest(event: PerceptionEvent, options?: IngestOptions): Promise<IngestResult> {
     return this.pipeline.ingest(event, options)
-  }
-
-  ingestBatch(events: readonly PerceptionEvent[], options?: { flushAtEnd?: boolean }): Promise<IngestResult> {
-    return this.pipeline.ingestBatch(events, options)
   }
 
   flushWarmMicroBatch(owner?: string, options?: Pick<IngestOptions, 'runSyncCommit' | 'afterSyncCommit'> & { nowMs?: number }): Promise<IngestResult> {

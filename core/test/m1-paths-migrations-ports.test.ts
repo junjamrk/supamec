@@ -12,7 +12,6 @@ import { createSuperAgentDaemon } from '../main.ts'
 import { TASK_STATUSES } from '../harness/schema.ts'
 import type { SandboxCommandRunner } from '../runtime/sandbox.ts'
 import { migrate } from '../storage/migrate.ts'
-import { applyUnifiedSchemaModules } from '../storage/migrations/index.ts'
 import { migrateLegacyStateDir } from '../storage/legacy-state-migration.ts'
 import { resolveMecPaths } from '../storage/paths.ts'
 import { MIGRATIONS, Store } from '../storage/store.ts'
@@ -303,27 +302,6 @@ describe('M1: Canonical Paths, Unified Migrations 039, PackKVStore & Templates',
     assert.equal(body.paths.dbPath, join(dir, 'super-agent.sqlite'))
     assert.equal(body.paths.workBrainDir, join(dir, 'brains', 'work-brain'))
     assert.equal(body.paths.privateBrainDir, join(dir, 'brains', 'private-brain'))
-  })
-
-  it('applyUnifiedSchemaModules upgrades pre-039 DB with PRAGMA foreign_keys=ON without FK errors or cascade data loss', (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'm1-unified-fk-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const db = new DatabaseSync(join(dir, 'pre039.sqlite'))
-    t.after(() => db.close())
-
-    const pre039 = MIGRATIONS.filter(m => Number(m.id.slice(0, 3)) < 39)
-    migrate(db, pre039)
-    db.prepare("INSERT INTO runs (run_id, owner, title, goal, state, budget_tokens, used_tokens, created_at, updated_at) VALUES ('r1','alice','Run','g','running',5000,1000,1,1)").run()
-    db.prepare("INSERT INTO agent_specs (spec_id, owner, name, role, runtime_id, model, sandbox_tier, max_sensitivity, system_prompt, tools_json, created_at, updated_at) VALUES ('sp1','alice','Coder','coder','pty','m','seatbelt_rw','normal','','[]',1,1)").run()
-    db.prepare("INSERT INTO sessions (session_id, run_id, parent_session_id, agent_spec_id, runtime_id, role, cwd, sandbox_tier, boot_epoch, state, created_at, updated_at) VALUES ('s1','r1',NULL,'sp1','pty','coder','/tmp','seatbelt_rw','b1','running',1,1), ('s2','r1','s1','sp1','pty','coder','/tmp','seatbelt_rw','b1','running',2,2)").run()
-    db.prepare("INSERT INTO harness_events (run_id, session_id, kind, payload_json, created_at) VALUES ('r1','s1','ev','{}',1)").run()
-
-    assert.equal(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1)
-    applyUnifiedSchemaModules(db)
-    assert.equal(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys, 1)
-    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
-    assert.equal((db.prepare('SELECT count(*) AS c FROM harness_events').get() as { c: number }).c, 1)
-    assert.equal((db.prepare('SELECT agent_spec_id FROM sessions WHERE session_id = ?').get('s1') as { agent_spec_id: string | null }).agent_spec_id, 'sp1')
   })
 
   it('preserves uncheckpointed WAL data during migrateLegacyStateDir and enforces PackKVStore isolation', (t) => {

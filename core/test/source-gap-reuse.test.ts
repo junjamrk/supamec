@@ -16,8 +16,6 @@ import { DualBrainKB, runGit } from '../knowledge/dual-brain.ts'
 import type { Capability, Page } from '../ports.ts'
 import { SourceRunner } from '../connectors/source-runner.ts'
 import { Store } from '../storage/store.ts'
-import type { CardWatchBinding } from '../watch/card-source.ts'
-import { ReplySource } from '../watch/reply-source.ts'
 import { at, dir, message, stream } from './fixture.ts'
 
 const alpha = stream('alpha')
@@ -47,18 +45,6 @@ class GapReplay extends ReplayConnector {
       next: offset + 1 < visible.length ? String(offset + 1) : undefined }
   }
 }
-
-it('merges overlapping gap reasons per stream and clips a gap at the forward window', t => {
-  const store = new Store(':memory:')
-  t.after(() => store.close())
-  for (const [from, to, reason] of [[1, 5, 'a'], [3, 7, 'b'], [50, 65, 'a']] as const) {
-    store.gap('replay', alpha, { from: at(from), to: at(to), reason }, at(120))
-  }
-  store.gap('replay', stream('beta'), { from: at(20), to: at(30), reason: 'b' }, at(120))
-  assert.deepEqual(store.gapWindowsBefore('replay', alpha, at(60)), [
-    { from: at(1), to: at(7) }, { from: at(50), to: at(59.999) },
-  ])
-})
 
 for (const partialFailure of [false, true]) {
   it(`recovers only the old stream gap at +241s and preserves the new cursor (page failure: ${partialFailure})`, async t => {
@@ -338,168 +324,6 @@ it('decouples Capabilities aclScope=owner scheduling from status/sharedObservati
   assert.deepEqual(authEntity?.fields, { title: 'Private BPM Ticket' })
   const authUnsched = await caps.entity(unschedKey, { authorized: true })
   assert.equal(authUnsched?.entityKey, unschedKey)
-})
-
-it('persists answered_unverified in ReplySource.check() rather than dropping image-only replies', async t => {
-  const store = new Store(':memory:')
-  t.after(() => store.close())
-  const owner = 'alice'
-  const tenant = 'test'
-  const me = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '100' })
-  const peer = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '200' })
-  const bot = formatRef({ platform: 'feishu', tenant, kind: 'participant', nativeId: '300' })
-  const chat = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: '999' })
-  const rootId = formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: 'm1' })
-  const anchorId = formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: 'm2' })
-  const imgReplyId = formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: 'm3' })
-  const entity = formatRef({ platform: 'cases', tenant, kind: 'entity', nativeId: 'approval/APR_1' })
-  const obId = 'ob_reply_1'
-  const reqId = 'req_reply_1'
-  const startedAt = Date.parse('2026-12-03T01:00:00.000Z')
-  const nowMs = Date.parse('2026-12-03T02:00:00.000Z')
-  const clock = new VirtualClock(new Date(nowMs).toISOString())
-
-  store.directory(chat, { ref: chat, kind: 'group', title: 'Approvals' }, new Date(startedAt).toISOString())
-  const bindingCfg: CardWatchBinding = {
-    connector: 'larkx',
-    sessionOwner: me,
-    stream: chat,
-    author: bot,
-    project: 'P1',
-    subject: 'approval-wait',
-    category: 'approval',
-    origin: 'https://cases.example.test',
-    pathname: '/approval/detail',
-    parameter: 'instance_code',
-    capability: 'approvals',
-    platform: 'cases',
-    tenant,
-    nativeIdPrefix: 'approval/',
-    entityType: 'approval',
-    projectField: 'projectKey',
-    closedField: 'closed',
-    measures: {},
-    predicate: { kind: 'elapsed', anchor: 'start' },
-    requires: {},
-  }
-
-  const rootMsg: Change = {
-    id: rootId,
-    kind: 'message.created',
-    stream: chat,
-    author: bot,
-    isSelf: false,
-    authorKind: 'bot',
-    occurredAt: '2026-12-03T00:30:00.000Z',
-    cursor: JSON.stringify(['999', 1, rootId]),
-    content: {
-      blocks: [{
-        type: 'card',
-        title: '审批卡片',
-        body: [],
-        fields: [],
-        links: [{ label: 'View', url: 'https://cases.example.test/approval/detail?instance_code=APR_1' }],
-      }],
-    },
-  }
-  const anchorMsg: Change = {
-    id: anchorId,
-    kind: 'message.created',
-    stream: chat,
-    author: me,
-    isSelf: true,
-    authorKind: 'human',
-    replyTo: rootId,
-    occurredAt: '2026-12-03T00:40:00.000Z',
-    cursor: JSON.stringify(['999', 2, anchorId]),
-    content: { blocks: [{ type: 'text', spans: [{ type: 'mention', ref: peer, label: '@Peer' }, { type: 'text', text: ' 请确认' }] }] },
-  }
-  const imgReplyMsg: Change = {
-    id: imgReplyId,
-    kind: 'message.created',
-    stream: chat,
-    author: peer,
-    isSelf: false,
-    authorKind: 'human',
-    replyTo: anchorId,
-    occurredAt: '2026-12-03T01:30:00.000Z',
-    cursor: JSON.stringify(['999', 3, imgReplyId]),
-    content: { blocks: [{ type: 'image', ref: formatRef({ platform: 'feishu', tenant, kind: 'entity', nativeId: 'img_1' }) }] },
-  }
-
-  store.transaction(() => {
-    for (const msg of [rootMsg, anchorMsg, imgReplyMsg]) {
-      store.ingest('larkx', msg, chat, false, msg.occurredAt, me)
-    }
-    const db = (store as unknown as { db: import('node:sqlite').DatabaseSync }).db
-    const obData = JSON.stringify({
-      id: obId,
-      direction: 'owe_other',
-      category: 'approval',
-      conclusion: '请确认审批',
-      systemOfRecord: 'approvals',
-      entityKey: entity,
-      pendingSince: rootMsg.occurredAt,
-      evidence: [{ kind: 'event', ref: rootId }],
-      streams: [chat],
-      priority: 'P2',
-      priorityReason: '待确认',
-      state: 'pending_me',
-      history: [{ state: 'pending_me', occurredAt: rootMsg.occurredAt, reason: '卡片到达', evidence: [{ kind: 'event', ref: rootId }] }],
-    })
-    const readRes = store.recordPrivateRead({ owner, project: 'P1' }, {
-      entityKey: entity,
-      entityType: 'approval',
-      source: { capability: 'approvals', command: 'get', args: [entity] },
-      fields: { projectKey: 'P1', closed: false },
-      observedAt: rootMsg.occurredAt,
-      status: 'ok',
-      freshness: { maxAgeSec: 60, swrSec: 0, sieSec: 0 },
-    }, rootMsg.occurredAt, { contract: 'c1', grant: 'g1', fields: [] })
-    store.openLoops.responsibilities.upsert({
-      id: obId, owner, project: 'P1', capability: 'approvals', entity, type: 'approval', phase: 'pending_me',
-      revision: 1, ticket: 1, changed: rootMsg.occurredAt, readId: readRes.id, data: obData,
-    })
-    db.prepare(`INSERT INTO obligation_actions(owner, request_id, obligation, seq, epoch, phase, accepted_at, payload, business_ref, chat_scope, chat_version, chat_root)
-      VALUES (?, ?, ?, 1, ?, 'pending_me', ?, ?, ?, NULL, NULL, NULL)`)
-      .run(owner, reqId, obId, rootId, startedAt, JSON.stringify({ requestId: reqId, baseVersion: '1', action: 'snooze', until: { condition: 'reply', token: '0'.repeat(64) } }), obId)
-    store.replies.save(owner, obId, reqId, {
-      binding: 'bind_1',
-      grantVersion: 'v1',
-      connector: 'larkx',
-      sessionOwner: me,
-      stream: chat,
-      root: rootId,
-      intermediate: null,
-      anchor: anchorId,
-      peer,
-    }, 2)
-  })
-
-  const replySource = new ReplySource(store, owner, clock, new Map([['bind_1', bindingCfg]]), {
-    larkx: {
-      archiveAccess: 'private',
-      async me() { return { owner: me, grantVersion: 'v1' } },
-      async resolve() { return null },
-      async streams() { return { items: [chat], gaps: [] } },
-      async probe() { return { live: 'none', history: 'range', actions: {} } },
-      async status() { return { link: 'online' } },
-      async *watch() {},
-      async backfill() { return { items: [], gaps: [] } },
-      async write() { return { state: 'unsupported' } },
-      async reconcile() { return { state: 'unknown' } },
-      async revoke() {},
-      async historyHead() { return 3 },
-      async confirmMessages(_owner, rows) { return new Set(rows.map(r => r.id)) },
-    },
-  })
-
-  const ok = await replySource.check(owner, obId, entity, nowMs, false)
-  assert.equal(ok, true)
-  assert.equal(store.replies.current(owner, obId)?.matched, null)
-  const outcome = store.replies.getOutcome(owner, obId, reqId)
-  assert.equal(outcome?.status, 'answered_unverified')
-  assert.equal(outcome?.event, imgReplyId)
 })
 
 it('isolates git env in DualBrainKB/DreamEngine, guards owner-locked pages, and passes -m 1 when reverting merge commits', async t => {

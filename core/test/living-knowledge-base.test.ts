@@ -2,7 +2,7 @@ import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -15,7 +15,6 @@ import { formatRef } from '../domain.ts'
 import { createEngine } from '../main.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { createHarnessTools } from '../harness/tools.ts'
-import { AnchorIndex } from '../knowledge/anchors.ts'
 import { DreamEngine, formatDreamBriefSummary, formatMorningNoteSummary } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { PageSearchStore } from '../knowledge/page-search.ts'
@@ -307,93 +306,6 @@ describe('Living Knowledge Base & Autonomous Memory Engine (B4)', () => {
     }
     assert.ok(p1.page?.compiledTruth.includes('Core Infra'))
     assert.ok(p2.page?.compiledTruth.includes('Product Ops'))
-  })
-
-  it('implements Surpass 1 bidirectional code<->discourse anchors with JIT line-hash verification and self-healing', t => {
-    const dir = mkdtempSync(join(tmpdir(), 'lkb-anchors-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'super.sqlite'))
-    t.after(() => store.close())
-
-    const workspaceRoot = join(dir, 'repo')
-    mkdirSync(join(workspaceRoot, 'src'), { recursive: true })
-    const targetFile = join(workspaceRoot, 'src', 'rate-limiter.ts')
-    writeFileSync(
-      targetFile,
-      [
-        'import { strict as assert } from "node:assert"',
-        '',
-        'export function enforceLimit(count: number, cap: number): boolean {',
-        '  assert.ok(cap > 0)',
-        '  return count <= cap',
-        '}',
-        '',
-      ].join('\n'),
-      'utf8',
-    )
-
-    const anchors = new AnchorIndex({ store })
-    const linked = anchors.linkAnchor({
-      owner: OWNER,
-      brain: 'work',
-      pageSlug: 'projects/rate-limiter',
-      codeAnchor: 'aiu-spy@abc1234:src/rate-limiter.ts#enforceLimit:L3-L6',
-      discourseRef: 'feishu:msg/om_rl_42',
-      workspaceRoot,
-      at: 5_000,
-    })
-    assert.equal(linked.status, 'verified')
-    assert.equal(anchors.findByDiscourseRef(OWNER, 'feishu:msg/om_rl_42').length, 1)
-
-    // 1. Unchanged file -> verified
-    const v1 = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot, nowMs: 6_000 })
-    assert.equal(v1.status, 'verified')
-
-    // 2. Insert 3 header lines above enforceLimit -> shifted lines match hash -> healed!
-    writeFileSync(
-      targetFile,
-      [
-        '// Copyright header 1',
-        '// Copyright header 2',
-        '// Copyright header 3',
-        'import { strict as assert } from "node:assert"',
-        '',
-        'export function enforceLimit(count: number, cap: number): boolean {',
-        '  assert.ok(cap > 0)',
-        '  return count <= cap',
-        '}',
-        '',
-      ].join('\n'),
-      'utf8',
-    )
-    const v2 = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot, nowMs: 7_000 })
-    assert.equal(v2.status, 'healed')
-    assert.deepEqual(v2.previousRange, { startLine: 3, endLine: 6 })
-    assert.deepEqual(v2.healedRange, { startLine: 6, endLine: 9 })
-    assert.equal(v2.anchor.codeAnchor, 'aiu-spy@abc1234:src/rate-limiter.ts#enforceLimit:L6-L9')
-
-    // Subsequent verification on healed anchor -> verified
-    const v3 = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot, nowMs: 8_000 })
-    assert.equal(v3.status, 'verified')
-
-    // 3. Modify function body while keeping symbol -> drifted
-    writeFileSync(
-      targetFile,
-      [
-        '// Copyright header 1',
-        'export function enforceLimit(count: number, cap: number): boolean {',
-        '  return count < cap',
-        '}',
-      ].join('\n'),
-      'utf8',
-    )
-    const v4 = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot, nowMs: 9_000 })
-    assert.equal(v4.status, 'drifted')
-
-    // 4. Remove symbol -> stale
-    writeFileSync(targetFile, 'export const OTHER = 1\n', 'utf8')
-    const v5 = anchors.verifyAndHeal(OWNER, linked.anchorId, { workspaceRoot, nowMs: 10_000 })
-    assert.equal(v5.status, 'stale')
   })
 
   it('runs network-disabled worktree dream, respects pause toggle, auto-reverts on eval regression (Surpass 2), and generates regression sample on manual revert', async t => {

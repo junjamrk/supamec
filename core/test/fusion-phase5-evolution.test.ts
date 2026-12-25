@@ -407,7 +407,7 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
   })
 
   it('5. Adversarial circuit breaker: 2 consecutive failures OR 1 Verdict downgrade -> instant 14-day tombstone & anti-resurrection', async (t) => {
-    const { clock, store, router, skillsDir, evo } = makeEvolutionFixture(t, {
+    const { clock, router, evo } = makeEvolutionFixture(t, {
       skillEpisodeRunner: (arm, episode) => [{
         kind: 'test_run', rerunByHost: true, exitCode: arm === 'with' ? 0 : 1, observedAt: 1000,
         command: 'check-risky-workflow', subject: episode.episodeId, source: 'test:' + episode.episodeId,
@@ -459,46 +459,6 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
     const allowed1 = await evo.observeImplicit({ owner: OWNER, scopeKey: 'room_kind:external', sourceKind: 'style_rule', ruleText: badText, nowMs: after14d })
     assert.equal(allowed1.outcome, 'accumulating')
 
-    const skillEntered = await evo.registerSkillCandidate({
-      owner: OWNER, scopeKey: 'repo:aiu-spy', slug: 'risky-skill', title: 'Risky', description: 'Risky workflow',
-      skillMarkdown: '---\nname: risky-skill\nallowed-tools: query_kb\n---\n1. query_kb\n',
-      runCount: 2, episodes: Array.from({ length: 6 }, (_, i) => ({ episodeId: 'case-' + i })), nowMs: baseMs + 50,
-    })
-    assert.equal(skillEntered.outcome, 'probation_entered')
-    const riskyId = skillEntered.rule.ruleId
-    for (let i = 0; i < 3; i++) {
-      const adopted = evo.recordAdoption(OWNER, riskyId, { positive: true, scopeKey: 'repo:aiu-spy' })
-      assert.equal(adopted.rule?.status, 'probation')
-    }
-    assert.equal(evo.lockRule(OWNER, riskyId)?.status, 'probation')
-    assert.equal(existsSync(join(skillsDir, 'risky-skill', 'SKILL.md')), false)
-
-    evo.enqueuePostTurnEvolution({
-      owner: OWNER, runId: 'r_verdict', sessionId: 'sess_v', scopeKey: 'repo:aiu-spy',
-      question: 'Run risky skill', rawAnswer: 'Unverified claim', validatedAnswer: '[UNVERIFIED] Unverified claim',
-      validationOutcome: 'degraded', violations: [{ code: 'ungrounded_claim' }],
-      turnSensitivity: 'normal', toolCalls: [], failedCallsAndFixes: [], draftKeys: [],
-      stoppedReason: 'completed', appliedRuleIds: [riskyId], verdictDowngrade: true,
-      dispatchedAtMs: baseMs + 1000,
-    })
-    await evo.flush()
-    const tombSkill = evo.listRules(OWNER).find(r => r.ruleId === riskyId)!
-    assert.equal(tombSkill.status, 'tombstoned')
-    assert.equal(tombSkill.tombstonedUntilMs, baseMs + 1000 + TOMBSTONE_DURATION_MS)
-
-    for (let i = 0; i < 2; i++) {
-      router.claims.recordLearningSignal({
-        owner: OWNER, kind: 'harness_trajectory', brain: 'work', signalId: 'risk-' + i,
-        payload: { patternSlug: 'risky-skill', verdict: 'verified', steps: ['Read KB', 'Check results'] },
-      })
-    }
-    const blockedDrafts = await distillSkillCandidatesAsync({
-      claims: router.claims, owner: OWNER, skillsDir, db: router.db, evolutionService: evo, nowMs: baseMs + 2000,
-    })
-    assert.equal(blockedDrafts.some(d => d.slug === 'risky-skill'), false)
-    assert.equal(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: 'skill:risky-skill' }).length, 0)
-    assert.equal(existsSync(join(skillsDir, 'candidates', 'risky-skill', 'SKILL.md')), false)
-    assert.equal(existsSync(join(skillsDir, 'risky-skill', 'SKILL.md')), false)
   })
 
   it('6. HTTP Surface 5 endpoints: GET /api/learnings & /api/proposals, POST /api/proposals/evolution/{explicit,:id/lock,:id/blacklist,:id/undo}, and /api/desk/feedback quick dismissal', async (t) => {

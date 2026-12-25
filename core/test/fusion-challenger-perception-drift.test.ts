@@ -7,15 +7,9 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { PassThrough } from 'node:stream'
 import { describe, it } from 'node:test'
-import { ContextAssembler } from '../chief/context-assembler.ts'
-import { IntentRouter } from '../chief/intent-router.ts'
-import { TurnContextStage } from '../chief/stages/turn-context.ts'
-import { createExtendedChiefTools, toModelToolSpecs } from '../chief/tools.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
-import { MemoryRouter } from '../knowledge/memory/router.ts'
-import type { ChatModelPort } from '../ports.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { AhoCorasickMatcher, scanOutboundDrift } from '../outbound/drift-guard.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
@@ -40,12 +34,6 @@ class MockSpawnProcess extends EventEmitter implements NdjsonSpawnLike {
     this.killed = true
     return true
   }
-}
-
-function p95(values: readonly number[]): number {
-  const sorted = [...values].sort((a, b) => a - b)
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * 0.95) - 1))
-  return sorted[idx]!
 }
 
 describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW, Drift Guard & fast_path Regressions', () => {
@@ -403,96 +391,5 @@ describe('Gate 2 Challenger Shard 1 — Perception, Concurrency, OOB, DEEP_FLOW,
       ownerHasPostedInTarget: true,
     })
     assert.equal(draft.op.kind === 'send' ? draft.op.text : '', draftBody)
-  })
-
-  it('6. fast_path TurnContextStage P95 <= 15ms under large seeded graph/memory (60 KB pages + 1200 situation_edges) without per-turn CSR rebuilds', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'g2-s1-large-fp-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-
-    const clock = new VirtualClock('2026-12-09T09:00:00.000Z')
-    const router = new MemoryRouter({
-      store,
-      dualBrainOptions: { baseDir: join(dir, 'brains') },
-      nowMs: () => clock.now().getTime(),
-    })
-    t.after(() => router.dualBrain.close())
-    await router.init('o1')
-
-    for (let i = 0; i < 60; i += 1) {
-      await router.dualBrain.writePage({
-        brain: 'work',
-        slug: `proj/page_${i}`,
-        title: `Service Module ${i} Canary Spec`,
-        compiledTruth: `Service ${i} quota ${(i % 10) * 100} req/s p99 < ${20 + i}ms. [[proj/page_${(i + 1) % 60}|depends_on]]`,
-        wikilinks: [`proj/page_${(i + 1) % 60}`],
-        trustTag: 'owner_verified',
-        sensitivity: 'normal',
-        nowMs: clock.now().getTime(),
-      })
-    }
-    await router.dualBrain.flushBrainWrites()
-
-    const nowMs = clock.now().getTime()
-    const insEdge = store.rawDb.prepare(`
-      INSERT INTO situation_edges(
-        edge_id, owner, src_node, dst_node, relation_kind, trust_tier, confidence,
-        rationale, source_episode_id, source_audience_scope, sensitivity, t_valid_from, t_valid_to, t_created_at, t_expired_at
-      ) VALUES (?, 'o1', ?, ?, 'REFERENCES', 'hard_structural', 0.9, 'seed', NULL, 'group:g', 'normal', ?, NULL, ?, NULL)
-    `)
-    store.rawDb.exec('BEGIN IMMEDIATE')
-    for (let i = 0; i < 1200; i += 1) {
-      insEdge.run(`e_lg_${i}`, `page:proj/page_${i % 60}`, `page:proj/page_${(i * 13 + 5) % 60}`, nowMs, nowMs)
-    }
-    store.rawDb.exec('COMMIT')
-
-    const dummyModel: ChatModelPort & { firstParty: boolean } = {
-      model: 'internal/chief-test',
-      firstParty: true,
-      async turn() {
-        return { text: 'ok', toolCalls: [], usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 }, model: 'internal/chief-test', latencyMs: 1 }
-      },
-    }
-    const baseTools = createExtendedChiefTools()
-    const baseToolSpecs = toModelToolSpecs(baseTools)
-    const stage1 = new TurnContextStage(new ContextAssembler(), new IntentRouter())
-
-    for (let i = 0; i < 15; i += 1) {
-      await stage1.execute({
-        input: { question: `查一下 Service Module ${i % 60} 发布状态` },
-        baseCtx: { owner: 'o1', store, clock, origin: 'owner_local', memoryRouter: router, dualBrain: router.dualBrain },
-        requestId: undefined,
-        bootEpoch: 'boot_b',
-        model: dummyModel,
-        baseTools,
-        baseToolSpecs,
-        now: () => clock.now().getTime(),
-      })
-    }
-
-    const rebuildsBefore = router.getCsrPprStats('work')[0]!.rebuilds
-    const samplesMs: number[] = []
-    for (let i = 0; i < 60; i += 1) {
-      const t0 = performance.now()
-      const res = await stage1.execute({
-        input: { question: `查一下 Service Module ${i % 60} 发布状态` },
-        baseCtx: { owner: 'o1', store, clock, origin: 'owner_local', memoryRouter: router, dualBrain: router.dualBrain },
-        requestId: undefined,
-        bootEpoch: 'boot_b',
-        model: dummyModel,
-        baseTools,
-        baseToolSpecs,
-        now: () => clock.now().getTime(),
-      })
-      samplesMs.push(performance.now() - t0)
-      assert.ok('state' in res)
-    }
-    const rebuildsAfter = router.getCsrPprStats('work')[0]!.rebuilds
-    const measuredP95 = p95(samplesMs)
-    t.diagnostic(`Large seeded fast_path TurnContextStage: p95=${measuredP95.toFixed(2)}ms, rebuildsDelta=${rebuildsAfter - rebuildsBefore}`)
-
-    assert.equal(rebuildsAfter - rebuildsBefore, 0, `CSR graph must not rebuild on clean TurnContextStage turns (rebuilt ${rebuildsAfter - rebuildsBefore} times)`)
-    assert.ok(measuredP95 <= 15, `Expected large-graph fast_path P95 <= 15ms, got ${measuredP95.toFixed(2)}ms`)
   })
 })

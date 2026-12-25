@@ -38,7 +38,6 @@ import {
   PageSearch,
   type PageIndexStats,
   type KBIndexDocument,
-  type KBSearchHit,
   type TypedWikilink,
   type WikilinkRelation,
 } from './page-search.ts'
@@ -298,11 +297,6 @@ export class DualBrainKB {
       frontmatter: fm,
       updatedAt: parsed.updatedAt,
     }
-  }
-
-  refreshMemoryIndex(brain: BrainKind): string {
-    const repoDir = this.repoDirFor(brain)
-    return buildCappedMemoryIndex(repoDir, brain).memoryPath
   }
 
   async reindexBrain(brain: BrainKind): Promise<{ indexed: number }> {

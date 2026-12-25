@@ -295,7 +295,7 @@ describe('Phase 3 M3.1: Dual-Temporal topic_key Reconciliation & 14d Tombstones'
       },
     })
 
-    const slot = claims.listSlotClaims(OWNER, 'work', 'proj:launch', 'decision', 'cutover_date', true)
+    const slot = claims.queryClaims({ owner: OWNER, subjectId: 'proj:launch', predicate: 'decision', status: 'all' })
     assert.equal(slot.length, 1)
     assert.equal(slot[0]?.status, 'active')
     assert.equal(slot[0]?.trustTag, 'owner_verified')
@@ -350,8 +350,6 @@ describe('Phase 3 M3.1: Dual-Temporal topic_key Reconciliation & 14d Tombstones'
 
     // 5a. blocked_edge_tombstones blocks resurrection for 14 days in ClaimsStore, unblocks after 14 days
     assert.equal(claims.recordBlockedEdgeTombstone(OWNER, 'svc:edge-test', 'cache_ttl', { nowMs }), true)
-    assert.equal(claims.isEdgeTombstoned(OWNER, 'svc:edge-test', 'cache_ttl', { nowMs: nowMs + 7 * 86_400_000 }), true)
-    assert.equal(claims.listActiveBlockedEdgeTombstones(OWNER, nowMs).length, 1)
 
     const blockedByEdge = claims.reconcileClaim({
       owner: OWNER,

@@ -129,8 +129,6 @@ CREATE INDEX IF NOT EXISTS idx_app_registry_sources_owner
   ON app_registry_sources(owner, enabled);
 `
 
-export const APP_HOST_STORAGE_SQL = `${APP_HOST_TABLES_SQL}\n${APP_HOST_INDEXES_SQL}`
-
 interface TableColumnInfo {
   readonly name: string
   readonly pk: number
