@@ -125,6 +125,4 @@ export type VerdictValidationResult =
   | { ok: true, verdict: Verdict }
   | { ok: false, violations: VerdictViolation[] }
 
-export type OutputContractKind = 'compact_triage_card' | 'conversational_evidence'
-export const COMPACT_TRIAGE_CARD_CONTRACT_ID = 'CompactTriageCardContract' as const
 export const CONVERSATIONAL_EVIDENCE_CONTRACT_ID = 'ConversationalEvidenceContract' as const

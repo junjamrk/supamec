@@ -56,10 +56,6 @@ export function classifyEntity(entry: EntityFreshnessEntry, now: Date): EntityAv
   return 'stale'
 }
 
-export function isEntityUsable(entry: EntityFreshnessEntry, now: Date): boolean {
-  return classifyEntity(entry, now) === 'usable'
-}
-
 export function validateVerdict(raw: unknown, context: VerdictContext): VerdictValidationResult {
   const parsed = verdictShapeSchema.safeParse(raw)
   if (!parsed.success) {
