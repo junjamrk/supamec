@@ -36,7 +36,7 @@ MuchLater == 3  \* at least another 30 minutes after that
 
 NoRow == [state |-> "none", level |-> "ask", post |-> FALSE, rev |-> 1, age |-> InWindow,
           levelMoved |-> FALSE, stopSeen |-> FALSE, rejected |-> FALSE, linked |-> TRUE,
-          calls |-> 0, copies |-> 0, asked |-> TRUE, hadTime |-> FALSE, wrong |-> {}]
+          calls |-> 0, copies |-> 0, asked |-> TRUE, returned |-> FALSE, wrong |-> {}]
 Idle == [at |-> "idle", d |-> 0, by |-> "clock", rev |-> 1, level |-> "ask", approved |-> FALSE, told |-> "none"]
 
 Has(g) == g \notin Break
@@ -100,7 +100,7 @@ End(a) == att' = [att EXCEPT ![a] = Idle]
 Goto(a, step) == att' = [att EXCEPT ![a].at = step]
 
 (* autoRefusal / holdFailed -> downgradeToAsk: only a draft that is still automatic goes back to the owner.      *)
-Asked(d) == IF Pending(d) /\ Automatic(row[d].level) THEN [row EXCEPT ![d].level = "ask"] ELSE row
+Asked(d) == IF Pending(d) /\ Automatic(row[d].level) THEN [row EXCEPT ![d].level = "ask", ![d].returned = TRUE] ELSE row
 HandBack(a, d) == row' = Asked(d) /\ End(a)
 
 -------------------------------------------------------------------------------
@@ -264,7 +264,7 @@ OwnerCancels(d) ==
 (* editDraftBody: a new revision, and an automatic draft becomes one that asks.                                  *)
 OwnerEdits(d) ==
   /\ OwnerDoes /\ Pending(d) /\ row[d].rev = 1
-  /\ row' = [row EXCEPT ![d].rev = 2, ![d].level = "ask"]
+  /\ row' = [row EXCEPT ![d].rev = 2, ![d].level = "ask", ![d].returned = TRUE]
   /\ UNCHANGED <<att, reading, conv>>
 
 (* SessionPreferences.apply: lowering the level or muting, and putting it back. Both move autonomy_at.           *)
@@ -279,7 +279,7 @@ OwnerStops ==
   /\ OwnerDoes /\ ~conv.stopped
   /\ conv' = [conv EXCEPT !.stopped = TRUE]
   /\ row' = [o \in Drafts |-> IF ~Pending(o) THEN row[o]
-               ELSE [row[o] EXCEPT !.stopSeen = TRUE,
+               ELSE [row[o] EXCEPT !.stopSeen = TRUE, !.returned = @ \/ (Automatic(row[o].level) /\ Has("stopHolds")),
                                    !.level = IF Automatic(@) /\ Has("stopHolds") THEN "ask" ELSE @]]
   /\ UNCHANGED <<att, reading>>
 
@@ -320,14 +320,13 @@ TimePasses ==
        /\ \A d \in Drafts : age[d] >= row[d].age /\ (~Pending(d) => age[d] = row[d].age)
        /\ \A d, e \in Drafts : (Pending(d) /\ Pending(e) /\ row[d].age > row[e].age) => age[d] >= age[e]
        /\ \E d \in Drafts : age[d] # row[d].age
-       /\ row' = [d \in Drafts |-> [row[d] EXCEPT !.age = age[d],
-                    !.hadTime = @ \/ (age[d] # row[d].age /\ row[d].level = "ask")]]
+       /\ row' = [d \in Drafts |-> [row[d] EXCEPT !.age = age[d]]]
   /\ UNCHANGED <<att, reading, conv, core, left>>
 
-(* expireUnattendedIntents: 30 minutes from creation, except a draft that is still automatic.                    *)
+(* expireUnattendedIntents: 30 minutes from creation, for a draft that asked from the start and was not edited.  *)
 Expires(d) ==
   /\ Turn /\ Pending(d) /\ ~Automatic(row[d].level) /\ row[d].age >= Overdue
-  /\ Fixed("handback") => row[d].hadTime
+  /\ ~row[d].returned \/ ~Has("keepReturned")
   /\ row' = [row EXCEPT ![d] = Settled(@, "expired")]
   /\ UNCHANGED <<att, reading, conv, core, left>>
 
@@ -392,7 +391,8 @@ DraftHasAKeeper == core = "up" => \A d \in Drafts : Pending(d) => row[d].level #
 
 OneReviewAtATime == \A d \in Drafts : Cardinality({a \in On(d) : att[a].at = "reviewing"}) <= 1
 
-NotExpiredUnseen == \A d \in Drafts : row[d].state = "expired" => row[d].hadTime
+(* What the product took on and gave back, or the owner edited, waits for the owner or for a newer message.      *)
+NotExpiredUnseen == \A d \in Drafts : row[d].state = "expired" => ~row[d].returned
 
 SourceAskedBeforeUnknown == \A d \in Drafts : row[d].state = "unknown" => row[d].asked
 

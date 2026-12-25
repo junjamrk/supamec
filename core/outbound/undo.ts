@@ -13,6 +13,13 @@ export function awaitsAutoSend(intent: OutboundIntentRecord) {
   return intent.state === 'draft' && !!intent.sourceAuto && !!intent.autonomy && isAutoLevel(intent.autonomy)
 }
 
+/** Only a draft that has asked since it was written expires unattended. One the product took on and gave back, or one
+ * the owner has edited, waits for the owner or for a newer message, because nobody can tell whether they have seen it. */
+export function expiresUnattended(intent: OutboundIntentRecord) {
+  const edited = intent.originalBody !== undefined && 'text' in intent.op && intent.op.text !== intent.originalBody
+  return !awaitsAutoSend(intent) && intent.revertedReason === undefined && !edited
+}
+
 export type UndoStatus =
   | { phase: 'waiting'; remainingMs: number; visibleMs: number }
   | { phase: 'counting'; remainingMs: number; visibleMs: number }

@@ -263,7 +263,7 @@ describe('findings of the model, replayed', () => {
     assert.equal(core.onTheOwnersList(), 1)
   })
 
-  it('finding-handback: a reply handed back to the owner stays for the owner to decide', { expectFailure: /gone at the next expiry pass/ }, async t => {
+  it('finding-handback: a reply handed back to the owner stays for the owner to decide', async t => {
     const room = lab(t)
     const core = room.boot()
     await core.read(await room.asked(core, 'auto_undo'))

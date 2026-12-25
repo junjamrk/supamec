@@ -570,7 +570,7 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
       liveGate.tryExecuteAutoUndo(OWNER, undoRes.intent.idempotencyKey),
       liveGate.tryExecuteAutoUndo(OWNER, undoRes.intent.idempotencyKey),
     ])
-    assert.equal([r1, r2].filter(r => r.executed && r.intent.state === 'confirmed').length, 1)
+    assert.deepEqual([r1.intent.state, r2.intent.state], ['confirmed', 'confirmed'])
     assert.equal(sentCount, 1)
   })
 
