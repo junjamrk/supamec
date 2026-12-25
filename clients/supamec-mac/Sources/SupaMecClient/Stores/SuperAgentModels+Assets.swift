@@ -21,16 +21,6 @@ public struct PendingEpisodeDispatch: Equatable, Identifiable, Sendable {
 public enum SuperSettingsTab: String, CaseIterable, Identifiable, Sendable {
   case general, appearance, vault, privacy, remote, about
   public var id: String { rawValue }
-  public var label: String {
-    switch self {
-    case .general: return L10n.text("通用", "General")
-    case .appearance: return L10n.text("外观", "Appearance")
-    case .vault: return "Vault"
-    case .privacy: return L10n.text("隐私与记录", "Privacy & Logs")
-    case .remote: return L10n.text("远程访问", "Remote Access")
-    case .about: return L10n.text("关于", "About")
-    }
-  }
 }
 
 public enum SuperProfileTab: String, CaseIterable, Identifiable, Sendable {
@@ -47,14 +37,6 @@ public enum OwnerAvatarKind: String, Codable, Equatable, Sendable {
 public enum OwnerAvatarPreset: String, CaseIterable, Codable, Identifiable, Equatable, Sendable {
   case aurora, mint, dusk, slate
   public var id: String { rawValue }
-  public var label: String {
-    switch self {
-    case .aurora: return "达喀尔朱砂"
-    case .mint: return "晨雾薄荷"
-    case .dusk: return "暮霞赤陶"
-    case .slate: return "大西洋蓝"
-    }
-  }
   public var colors: [Color] {
     switch self {
     case .aurora: return [Color(rgb: 0xe04f33), Color(rgb: 0xeaa825), Color(rgb: 0xf7cb9e)]
@@ -158,22 +140,6 @@ public struct SuperProfile: Codable, Equatable, Sendable {
 
 public enum LivePageKind: String, Codable, Equatable, Sendable {
   case tracker, briefing, report, custom
-  public var accentColors: [Color] {
-    switch self {
-    case .tracker: return [Color(rgb: 0xe04f33), Color(rgb: 0xeaa825)]
-    case .briefing: return [Color(rgb: 0x17634e), Color(rgb: 0x54a88d)]
-    case .report: return [Color(rgb: 0xd4892a), Color(rgb: 0xf0b86b)]
-    case .custom: return [Color(rgb: 0x3b5f8a), Color(rgb: 0x7da1cf)]
-    }
-  }
-  public var dotColor: Color {
-    switch self {
-    case .tracker: return Color(rgb: 0xe04f33)
-    case .briefing: return Color(rgb: 0x17634e)
-    case .report: return Color(rgb: 0xd4892a)
-    case .custom: return Color(rgb: 0x3b5f8a)
-    }
-  }
 }
 
 public struct LivePageSection: Codable, Equatable, Identifiable, Sendable {
@@ -193,24 +159,6 @@ public struct LivePage: Codable, Equatable, Identifiable, Sendable {
   public var summary: String
   public var sections: [LivePageSection]
   public var sourceLabel: String
-}
-
-public struct SharedFileEntry: Identifiable, Equatable, Sendable {
-  public let id: String
-  public let name: String
-  public let folder: String
-  public let url: URL
-  public let sizeBytes: Int64
-  public let updatedAt: Date
-  public var preview: String
-  public var sizeLabel: String {
-    if sizeBytes < 1024 { return "\(max(1, sizeBytes)) B" }
-    return String(format: "%.1f KB", Double(sizeBytes) / 1024.0)
-  }
-  public var badgeExt: String {
-    let ext = url.pathExtension.uppercased()
-    return ext.isEmpty ? "FILE" : String(ext.prefix(4))
-  }
 }
 
 public enum RoutineTriggerKind: String, Codable, Equatable, Sendable {
@@ -258,20 +206,6 @@ public struct SuperSkill: Codable, Equatable, Identifiable, Sendable {
 
 public enum ConnectorLevel: String, Codable, CaseIterable, Equatable, Sendable {
   case off, read, interact
-  public var rank: Int {
-    switch self {
-    case .off: return 0
-    case .read: return 1
-    case .interact: return 2
-    }
-  }
-  public var label: String {
-    switch self {
-    case .off: return "关闭"
-    case .read: return "只读"
-    case .interact: return "可交互"
-    }
-  }
 }
 
 public struct SuperConnector: Codable, Equatable, Identifiable, Sendable {
@@ -345,11 +279,6 @@ public enum SuperImageHelper {
     return Color(rgb: val)
   }
 
-  public static func sha256Short(_ value: String, length: Int = 8) -> String {
-    let digest = SHA256.hash(data: Data(value.utf8))
-    return String(digest.map { String(format: "%02x", $0) }.joined().prefix(length))
-  }
-
   /// Center-crops any supported local image file (PNG/JPEG/WebP/HEIC) to a square retina JPEG.
   public static func cropToSquareJPEG(sourceURL: URL, targetPixels: Int = 160) throws -> Data {
     guard let src = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
@@ -393,15 +322,5 @@ public enum SuperImageHelper {
       throw NSError(domain: "SuperAgent", code: 14, userInfo: [NSLocalizedDescriptionKey: "写入裁切图片失败"])
     }
     return data as Data
-  }
-
-  public static func relativeTime(_ date: Date, now: Date = Date()) -> String {
-    let diff = max(0, now.timeIntervalSince(date))
-    let mins = Int(diff / 60)
-    if mins < 1 { return "刚刚" }
-    if mins < 60 { return "\(mins) 分钟前" }
-    let hrs = mins / 60
-    if hrs < 24 { return "\(hrs) 小时前" }
-    return "\(hrs / 24) 天前"
   }
 }

@@ -5,42 +5,6 @@ import SupaMecAPI
 
 public enum AgentSpecKind: String, Codable, Equatable, Sendable {
   case configured, ephemeral, externalService = "external_service"
-  public var label: String {
-    switch self {
-    case .configured: return "已配置"
-    case .ephemeral: return "临时子 Agent"
-    case .externalService: return "外部服务 · V2"
-    }
-  }
-}
-
-extension JSONValue {
-  public var anyValue: Any {
-    switch self {
-    case .string(let s): return s
-    case .number(let d):
-      if d.rounded() == d, d >= Double(Int.min), d <= Double(Int.max) { return Int(d) }
-      return d
-    case .bool(let b): return b
-    case .array(let arr): return arr.map(\.anyValue)
-    case .object(let obj): return obj.mapValues(\.anyValue)
-    case .null: return NSNull()
-    }
-  }
-
-  public static func fromAny(_ raw: Any?) -> JSONValue {
-    guard let raw else { return .null }
-    if raw is NSNull { return .null }
-    if let b = raw as? Bool { return .bool(b) }
-    if let n = raw as? NSNumber {
-      if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
-      return .number(n.doubleValue)
-    }
-    if let s = raw as? String { return .string(s) }
-    if let arr = raw as? [Any] { return .array(arr.map { fromAny($0) }) }
-    if let obj = raw as? [String: Any] { return .object(obj.mapValues { fromAny($0) }) }
-    return .string(String(describing: raw))
-  }
 }
 
 public enum AgentEffort: String, Codable, CaseIterable, Equatable, Sendable {
@@ -56,18 +20,6 @@ public struct AgentSpecBudget: Codable, Equatable, Sendable {
   public var maxTurns: Int?
   public var timeoutMs: Int?
   public var maxCostUsd: Double?
-
-  public init(
-    maxTokens: Int? = nil,
-    maxTurns: Int? = nil,
-    timeoutMs: Int? = nil,
-    maxCostUsd: Double? = nil
-  ) {
-    self.maxTokens = maxTokens
-    self.maxTurns = maxTurns
-    self.timeoutMs = timeoutMs
-    self.maxCostUsd = maxCostUsd
-  }
 
   private enum CodingKeys: String, CodingKey {
     case maxTokens, max_tokens, tokens
@@ -97,25 +49,11 @@ public struct AgentSpecBudget: Codable, Equatable, Sendable {
     try c.encodeIfPresent(timeoutMs, forKey: .timeoutMs)
     try c.encodeIfPresent(maxCostUsd, forKey: .maxCostUsd)
   }
-
-  public var jsonDictionary: [String: Any]? {
-    var out: [String: Any] = [:]
-    if let maxTokens { out["maxTokens"] = maxTokens }
-    if let maxTurns { out["maxTurns"] = maxTurns }
-    if let timeoutMs { out["timeoutMs"] = timeoutMs }
-    if let maxCostUsd { out["maxCostUsd"] = maxCostUsd }
-    return out.isEmpty ? nil : out
-  }
 }
 
 public struct AgentSpecEgress: Codable, Equatable, Sendable {
   public var allowedDomains: [String]
   public var secrets: [String]
-
-  public init(allowedDomains: [String] = [], secrets: [String] = []) {
-    self.allowedDomains = allowedDomains.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-    self.secrets = secrets.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-  }
 
   private enum CodingKeys: String, CodingKey {
     case allowedDomains, allowed_domains, secrets
@@ -134,13 +72,6 @@ public struct AgentSpecEgress: Codable, Equatable, Sendable {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encode(allowedDomains, forKey: .allowedDomains)
     try c.encode(secrets, forKey: .secrets)
-  }
-
-  public var jsonDictionary: [String: Any] {
-    [
-      "allowedDomains": allowedDomains.filter { !$0.isEmpty },
-      "secrets": secrets.filter { !$0.isEmpty },
-    ]
   }
 }
 
@@ -486,23 +417,5 @@ public struct SuperAgentSpec: Codable, Equatable, Identifiable, Sendable {
       return "work"
     }
     return normalized
-  }
-
-  public static func sandboxTier(for runtimeId: String?, sandbox: SandboxMode) -> String {
-    let rt = (runtimeId ?? "").lowercased()
-    if rt.contains("opencode") || rt.contains("pty") {
-      return "srt"
-    }
-    if rt.contains("microvm") {
-      return "microvm"
-    }
-    return sandbox == .readOnly ? "seatbelt_ro" : "seatbelt_rw"
-  }
-
-  public var sandboxTierString: String {
-    if let sandboxTier, !sandboxTier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return sandboxTier
-    }
-    return Self.sandboxTier(for: defaultRuntimeId, sandbox: sandbox)
   }
 }

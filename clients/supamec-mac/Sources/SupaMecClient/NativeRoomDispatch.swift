@@ -73,16 +73,6 @@ struct NativeRoomBoard {
       return Self(runs: runs, assistants: [], probeFailed: true, approvalsFailed: approvals == nil)
     }
   }
-
-  func canDelegate(_ tree: SessionRecord, cwd: String?) -> Bool {
-    guard let foreground = tree.foregroundSpecId, let cwd else { return false }
-    return runs.contains { run in
-      run.record.state != .stopped && !run.record.outboxFrozen && run.executions.contains {
-        $0.agentSpecId == foreground && $0.parentSessionId == nil && $0.state != .stopped &&
-          ($0.worktreePath ?? $0.cwd) == cwd
-      }
-    }
-  }
 }
 
 struct NativeRoomHandoff {

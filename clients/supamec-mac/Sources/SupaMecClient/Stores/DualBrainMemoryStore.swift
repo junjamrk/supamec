@@ -16,7 +16,6 @@ public final class DualBrainMemoryStore: ObservableObject {
   @Published public var assistantAvatarData: Data?
 
   @Published public var pages: [LivePage] = []
-  @Published public var sharedFiles: [SharedFileEntry] = []
   @Published public var skills: [SuperSkill] = []
 
   @Published public var memorySentences: [MemorySentence] = []
@@ -35,14 +34,9 @@ public final class DualBrainMemoryStore: ObservableObject {
   @Published public var evolutionRules: [EvolutionRule] = []
   @Published public var memoryPaused: Bool = false
 
-  @Published public var lastActionError: String?
-  @Published public var coreOfflineReason: String?
-
   public let transport: CoreConnection
   public var onToast: ((String) -> Void)?
   public var onAudit: ((String) -> Void)?
-
-  private var memoryUndoTask: Task<Void, Never>?
 
   public init(transport: CoreConnection, demoMode: Bool = false) {
     self.transport = transport
@@ -50,8 +44,6 @@ public final class DualBrainMemoryStore: ObservableObject {
       seedDemoAssets()
     }
   }
-
-  public var activeProfileAvatar: SuperProfile { profile }
 
   public func ownerAvatarImage() -> NSImage? {
     guard let data = ownerAvatarData else { return nil }
@@ -153,22 +145,6 @@ public final class DualBrainMemoryStore: ObservableObject {
 
   // MARK: - Dream & Morning Note
 
-  public var activeDreamBrief: DreamBriefSummary? {
-    if let latestDreamBrief { return latestDreamBrief }
-    guard let note = morningNote else { return nil }
-    return DreamBriefSummary(
-      dreamId: note.dreamId ?? note.id,
-      pagesUpdated: max(1, note.pagesChanged.count),
-      summaryText: note.summary.isEmpty ? note.title : note.summary,
-      status: note.status == "reverted" ? "manual_reverted" : "committed"
-    )
-  }
-
-  public static func extractPageCount(from text: String) -> Int {
-    let digits = text.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()
-    return max(1, Int(digits) ?? 1)
-  }
-
   public func syncFromDeskSnapshot(
     dreamRuns: [DreamRun],
     dreamDiffs: [String: String],
@@ -192,115 +168,6 @@ public final class DualBrainMemoryStore: ObservableObject {
     if let evolutionRules, !evolutionRules.isEmpty {
       self.evolutionRules = evolutionRules
     }
-  }
-
-  public func setPauseMemory(_ paused: Bool, reason: String = "owner_ui") async -> Bool {
-    guard transport.isCoreAPIConfigured else {
-      memoryPaused = paused
-      profile.pauseMemory = paused
-      onToast?(paused ? "已暂停记忆提取（离线模式）" : "已恢复记忆提取")
-      return false
-    }
-    lastActionError = nil
-    do {
-      let payload: [String: Any] = ["paused": paused, "reason": reason]
-      _ = try await transport.performCoreRequest(method: "POST", segments: ["api", "memory", "pause"], jsonBody: payload)
-      memoryPaused = paused
-      profile.pauseMemory = paused
-      onAudit?(paused ? "已暂停记忆提取（Core /api/memory/pause）" : "已恢复记忆提取")
-      onToast?(paused ? "已暂停记忆提取" : "已恢复记忆提取")
-      return true
-    } catch {
-      lastActionError = "切换记忆暂停状态失败：\(error.localizedDescription)"
-      onToast?("暂停/恢复记忆失败")
-      return false
-    }
-  }
-
-  public func organizeMemoryNow() async -> Bool {
-    guard transport.isCoreAPIConfigured else {
-      lastActionError = "未连接 Core 服务，无法触发整理。"
-      onToast?("请先连接 Core 服务")
-      return false
-    }
-    lastActionError = nil
-    do {
-      let payload: [String: Any] = ["triggerKind": "manual", "trigger_kind": "manual", "trigger": "manual"]
-      let data = try await transport.performCoreRequest(method: "POST", segments: ["api", "memory", "dream"], jsonBody: payload)
-      if let run = decodeDreamRunResponse(from: data) {
-        upsertDreamRun(run)
-      }
-      await refreshMemoryStatus()
-      onAudit?("已触发一次立即整理（/api/memory/dream）")
-      onToast?("整理完成：已更新个人记忆页")
-      return true
-    } catch {
-      lastActionError = "触发整理失败：\(error.localizedDescription)"
-      onToast?("触发整理失败")
-      return false
-    }
-  }
-
-  public func revertDreamRun(dreamId: String) async -> Bool {
-    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty, transport.isCoreAPIConfigured else { return false }
-    lastActionError = nil
-    do {
-      let data: Data
-      do {
-        data = try await transport.performCoreRequest(
-          method: "POST",
-          segments: ["api", "kb", "dream", cleanId, "revert"],
-          jsonBody: ["reason": "owner_ui_revert"]
-        )
-      } catch {
-        data = try await transport.performCoreRequest(
-          method: "POST",
-          segments: ["api", "memory", "dream", cleanId, "revert"],
-          jsonBody: ["reason": "owner_ui_revert"]
-        )
-      }
-      if let updated = decodeDreamRunResponse(from: data) {
-        upsertDreamRun(updated)
-      } else if let idx = dreamRuns.firstIndex(where: { $0.dreamId == cleanId }) {
-        dreamRuns[idx].status = "manual_reverted"
-        dreamRuns[idx].revertedAt = Int64(Date().timeIntervalSince1970 * 1000)
-      }
-      morningNote?.status = "reverted"
-      rebuildLatestDreamBrief()
-      onAudit?("已撤销夜间整理记录（\(cleanId)）")
-      onToast?("已一键撤销昨晚整理")
-      return true
-    } catch {
-      lastActionError = "撤销整理失败：\(error.localizedDescription)"
-      onToast?("撤销整理失败")
-      return false
-    }
-  }
-
-  public func fetchDreamDiff(dreamId: String) async -> String? {
-    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty, transport.isCoreAPIConfigured else { return dreamDiffs[cleanId] }
-    do {
-      let data: Data
-      do {
-        data = try await transport.performCoreRequest(method: "GET", segments: ["api", "kb", "dream", cleanId, "diff"])
-      } catch {
-        data = try await transport.performCoreRequest(method: "GET", segments: ["api", "memory", "dream", cleanId, "diff"])
-      }
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let diff = (obj["diff"] as? String) ?? (obj["patch"] as? String) ?? (obj["summary"] as? String) {
-        dreamDiffs[cleanId] = diff
-        return diff
-      }
-      if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-        dreamDiffs[cleanId] = text
-        return text
-      }
-    } catch {
-      lastActionError = "读取 Dream diff 失败：\(error.localizedDescription)"
-    }
-    return dreamDiffs[cleanId]
   }
 
   public func refreshMemoryStatus() async {
@@ -336,49 +203,6 @@ public final class DualBrainMemoryStore: ObservableObject {
     } catch {
       // Keep cached status if offline.
     }
-  }
-
-  public func keepMorningNote() async -> Bool {
-    guard let note = morningNote, transport.isCoreAPIConfigured else { return false }
-    let targetId = note.dreamId ?? note.id
-    do {
-      _ = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "proposals", "dream", targetId, "keep"],
-        jsonBody: ["noteId": note.id]
-      )
-      morningNote?.status = "kept"
-      onToast?("已保留昨晚知识整理")
-      return true
-    } catch {
-      lastActionError = "保留晨报失败：\(error.localizedDescription)"
-      return false
-    }
-  }
-
-  public func revertMorningNote() async -> Bool {
-    guard let note = morningNote else { return false }
-    let targetId = note.dreamId ?? dreamRuns.first?.dreamId ?? note.id
-    return await revertDreamRun(dreamId: targetId)
-  }
-
-  public func decodeDreamRunResponse(from data: Data) -> DreamRun? {
-    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-       let inner = obj["dream"] ?? obj["run"] ?? obj["dreamRun"],
-       let innerData = try? JSONSerialization.data(withJSONObject: inner),
-       let decoded = try? JSONDecoder().decode(DreamRun.self, from: innerData) {
-      return decoded
-    }
-    return try? JSONDecoder().decode(DreamRun.self, from: data)
-  }
-
-  public func upsertDreamRun(_ run: DreamRun) {
-    if let idx = dreamRuns.firstIndex(where: { $0.dreamId == run.dreamId }) {
-      dreamRuns[idx] = run
-    } else {
-      dreamRuns.insert(run, at: 0)
-    }
-    rebuildLatestDreamBrief()
   }
 
   public func rebuildLatestDreamBrief() {

@@ -13,7 +13,6 @@ extension Color {
 
 enum Theme {
   // Palette follows the active workbench theme (default: Option C Ligne Claire).
-  static var bg: Color { Color(rgb: WorkbenchThemeStore.shared.active.bgHex) }
   static var surface: Color { Color(rgb: WorkbenchThemeStore.shared.active.surfaceHex) }
   static var ink: Color { Color(rgb: WorkbenchThemeStore.shared.active.inkHex) }
   static var muted: Color { Color(rgb: WorkbenchThemeStore.shared.active.mutedHex) }
@@ -21,7 +20,6 @@ enum Theme {
   static var agent: Color { Color(rgb: WorkbenchThemeStore.shared.active.agentHex) }
   static var purple: Color { Color(rgb: WorkbenchThemeStore.shared.active.badgeBgHex) }
   static var green: Color { Color(rgb: WorkbenchThemeStore.shared.active.greenHex) }
-  static var rail: LinearGradient { WorkbenchThemeStore.shared.active.railGradient }
   static var sidebar: LinearGradient { WorkbenchThemeStore.shared.active.sidebarGradient }
 
   static func registerFont() {

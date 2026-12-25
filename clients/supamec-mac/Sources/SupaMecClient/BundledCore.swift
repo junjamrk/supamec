@@ -151,11 +151,6 @@ public final class BundledCore: @unchecked Sendable {
   public var url: URL { stateLock.lock(); defer { stateLock.unlock() }; return _url }
   public var token: String { stateLock.lock(); defer { stateLock.unlock() }; return _token }
   public var liveMode: Bool { stateLock.lock(); defer { stateLock.unlock() }; return _liveMode }
-  public var launch: Launch {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return Launch(url: _url, token: _token, liveMode: _liveMode)
-  }
   public var onRestarted: (@Sendable (Launch) -> Void)? {
     get { stateLock.lock(); defer { stateLock.unlock() }; return _onRestarted }
     set { stateLock.lock(); _onRestarted = newValue; stateLock.unlock() }

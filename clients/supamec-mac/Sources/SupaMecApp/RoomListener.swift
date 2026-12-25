@@ -24,13 +24,6 @@ struct RoomJob: Codable {
   var status: String
   var output: String = ""
 }
-struct AgentReceipt: Decodable {
-  let id: String
-  let status: String
-  let output: String
-  let detail: String
-}
-private struct AgentSnapshot: Decodable { let jobs: [AgentReceipt] }
 
 @MainActor
 final class RoomListener: ObservableObject {

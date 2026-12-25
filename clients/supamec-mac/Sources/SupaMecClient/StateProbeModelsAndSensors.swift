@@ -334,11 +334,6 @@ extension StateProbe {
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   }
 
-  public static func queryPowerState() -> (charging: Bool?, onAcPower: Bool?) {
-    let details = queryPowerDetails()
-    return (details.charging, details.onAcPower)
-  }
-
   public static func queryPowerDetails() -> (charging: Bool?, onAcPower: Bool?, batteryPercent: Int?) {
     #if os(macOS)
     guard !isHeadlessEnvironment(), let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return (nil, nil, nil) }

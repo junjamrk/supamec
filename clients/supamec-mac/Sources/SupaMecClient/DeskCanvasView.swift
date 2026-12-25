@@ -1,20 +1,6 @@
 import SupaMecAPI
 import SwiftUI
 
-/// A task drawn with its session's avatar; without a person or group session, the counterpart's first character.
-struct DeskEpisodeAvatar: View {
-  let episode: DeskEpisode
-  let size: CGFloat
-
-  var body: some View {
-    if let room = episode.room, room.kind == .person || room.kind == .group {
-      NativeSessionIcon(row: room, size: size)
-    } else {
-      DeskAssetAvatar(assetName: nil, label: episode.person, color: Color(rgb: 0xe04f33), size: size)
-    }
-  }
-}
-
 /// The web's .progress-track: a filled share of the time allowed, or a pulsing bar while an assistant works.
 struct DeskProgressBar: View {
   let value: Double?
@@ -41,8 +27,6 @@ struct DeskProgressBar: View {
 }
 
 struct DeskCanvasView: View {
-  static let zoomRange: ClosedRange<CGFloat> = 0.75...1.25
-
   @ObservedObject var desk: DeskStore
   let store: SuperAgentStore
   @ObservedObject var navigation: SessionNavigation

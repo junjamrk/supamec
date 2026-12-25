@@ -28,7 +28,6 @@ public final class DeskStore: ObservableObject {
   @Published public var chiefUnread = true
   @Published public var paletteOpen = false
   @Published public var walSheetOpen = false
-  @Published public var paperWindowId: Int64?
   @Published public var pulseNodeId: String?
 
   @Published private(set) var episodes: [DeskEpisode] = []
@@ -84,19 +83,6 @@ public final class DeskStore: ObservableObject {
     return l4 ? "l4" : "normal"
   }
 
-  public var activeDreamBrief: DreamBriefSummary? {
-    if let latestDreamBrief { return latestDreamBrief }
-    guard let item = deskBriefItems.first(where: { $0.kind == "dream" }) else { return nil }
-    return DreamBriefSummary(
-      dreamId: item.id,
-      pagesUpdated: Self.extractPageCount(from: item.title),
-      summaryText: item.title,
-      status: "committed",
-      diffSummary: item.reason,
-      createdAt: nil
-    )
-  }
-
   private var lastPage: LedgerPage?
   private var noticeKnowledgeByObl: [String: String] = [:]
   private var projectedEnglish = L10n.isEnglish
@@ -110,7 +96,6 @@ public final class DeskStore: ObservableObject {
   private var cancelledEpisodeIds: Set<String> = []
 
   public var pendingCount: Int { episodes.filter { $0.status == .pending }.count }
-  public var runningCount: Int { episodes.filter { $0.job?.status == .running }.count }
   public var walCount: Int { overlay.walReceipts.count }
   @Published private(set) var pause: OutboundPause = .initial
   private var pauseRequest = UUID()
@@ -222,19 +207,6 @@ public final class DeskStore: ObservableObject {
     inbox?.loadedSuperAgent?.navigation.chiefFocus = nil
     api = next
     coreApiReady = false
-  }
-
-  public func ensureCoreApiReady() async -> Bool {
-    if coreApiReady {
-      syncCoreToSuperAgent()
-      return true
-    }
-    guard let health: DeskHealthResponse = try? await api.request(["api", "health"]), health.ok else {
-      return false
-    }
-    coreApiReady = true
-    syncCoreToSuperAgent()
-    return true
   }
 
   public func syncCoreToSuperAgent() {
@@ -350,77 +322,6 @@ public final class DeskStore: ObservableObject {
     latestDreamBrief = nil
   }
 
-  @discardableResult
-  public func fetchDreamDiff(dreamId: String) async -> String? {
-    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty else { return nil }
-    do {
-      let res: DeskDreamDiffResponse
-      do {
-        res = try await api.request(["api", "kb", "dream", cleanId, "diff"])
-      } catch CoreError.missing {
-        res = try await api.request(["api", "memory", "dream", cleanId, "diff"])
-      }
-      let diff = res.resolvedDiff
-      dreamDiffs[cleanId] = diff
-      syncCoreToSuperAgent()
-      return diff
-    } catch {
-      errorMessage = sessionText("macDeskDiffError", ["error": error.localizedDescription])
-      return nil
-    }
-  }
-
-  @discardableResult
-  public func revertDreamRun(dreamId: String) async -> Bool {
-    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty else { return false }
-    do {
-      let res: DeskDreamRevertResponse
-      do {
-        res = try await api.request(
-          ["api", "kb", "dream", cleanId, "revert"],
-          body: Data("{}".utf8)
-        )
-      } catch CoreError.missing {
-        res = try await api.request(
-          ["api", "memory", "dream", cleanId, "revert"],
-          body: Data("{}".utf8)
-        )
-      }
-      if let updated = res.resolvedDreamRun {
-        if let idx = dreamRuns.firstIndex(where: { $0.dreamId == updated.dreamId }) {
-          dreamRuns[idx] = updated
-        } else {
-          dreamRuns.insert(updated, at: 0)
-        }
-      } else if let idx = dreamRuns.firstIndex(where: { $0.dreamId == cleanId }) {
-        dreamRuns[idx].status = "manual_reverted"
-        dreamRuns[idx].revertedAt = Int64(Date().timeIntervalSince1970 * 1000)
-      } else {
-        dreamRuns.insert(
-          DreamRun(
-            dreamId: cleanId,
-            status: "manual_reverted",
-            pagesUpdated: activeDreamBrief?.pagesUpdated ?? 1,
-            diffSummary: activeDreamBrief?.diffSummary ?? "",
-            revertedAt: Int64(Date().timeIntervalSince1970 * 1000)
-          ),
-          at: 0
-        )
-      }
-      deskBriefItems.removeAll { $0.kind == "dream" && $0.id == cleanId }
-      rebuildLatestDreamBrief()
-      syncCoreToSuperAgent()
-      superAgentToast = sessionText("macDeskChangesUndone")
-      await refreshSuperAgent()
-      return true
-    } catch {
-      errorMessage = sessionText("macDeskRevertError", ["error": error.localizedDescription])
-      return false
-    }
-  }
-
   func setCustomDraft(_ text: String?, for episodeId: String, feedback: String? = nil) {
     guard let index = episodes.firstIndex(where: { $0.id == episodeId }) else { return }
     if selectedId == episodeId { dismissPendingRedLineApproval() }
@@ -466,37 +367,6 @@ public final class DeskStore: ObservableObject {
     }
     if pendingRedLineApproval != nil && currentRedLineApproval == nil {
       dismissPendingRedLineApproval()
-    }
-  }
-
-  @discardableResult
-  public func actOnEvolutionRule(id ruleId: String, action: String) async -> Bool {
-    let cleanId = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !cleanId.isEmpty, ["lock", "blacklist", "undo"].contains(cleanAction) else { return false }
-    do {
-      let body = try JSONSerialization.data(withJSONObject: [:])
-      let (data, _) = try await api.requestData(["api", "proposals", "evolution", cleanId, cleanAction], method: "POST", body: body)
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let raw = obj["rule"],
-         let rData = try? JSONSerialization.data(withJSONObject: raw),
-         let updated = try? JSONDecoder().decode(EvolutionRule.self, from: rData),
-         let idx = evolutionRules.firstIndex(where: { $0.id == cleanId }) {
-        evolutionRules[idx] = updated
-      } else if let idx = evolutionRules.firstIndex(where: { $0.id == cleanId }) {
-        switch cleanAction {
-        case "lock": evolutionRules[idx].status = "owner_locked"
-        case "blacklist": evolutionRules[idx].status = "tombstoned"
-        default: evolutionRules[idx].status = "active"; evolutionRules[idx].tombstonedUntil = nil
-        }
-      }
-      syncCoreToSuperAgent()
-      superAgentToast = cleanAction == "lock" ? sessionText("macDeskRuleLocked") : (cleanAction == "blacklist" ? sessionText("macDeskRuleBlocked") : sessionText("macDeskRuleReverted"))
-      return true
-    } catch {
-      errorMessage = sessionText("macDeskRuleError", ["error": error.localizedDescription])
-      superAgentToast = errorMessage
-      return false
     }
   }
 

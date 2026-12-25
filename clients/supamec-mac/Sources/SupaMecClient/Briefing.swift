@@ -1,32 +1,6 @@
 import SwiftUI
 import SupaMecAPI
 
-struct BriefingPage: Decodable {
-  struct Window: Decodable, Identifiable {
-    struct Change: Decodable {
-      let group: String
-      let item: LedgerItem
-    }
-    let slot, since, cut: Int64
-    let timeZone:String
-    func stamp(_ ms:Int64,english:Bool)->String {
-      let format=DateFormatter()
-      format.locale=Locale(identifier:english ? "en_US" : "zh_CN")
-      format.timeZone=TimeZone(identifier:timeZone) ?? .current
-      format.setLocalizedDateFormatFromTemplate("MMMdHHmm")
-      return format.string(from:Date(timeIntervalSince1970:Double(ms)/1000))
-    }
-    let items: [Change]
-    let watches: [CoreDecision]
-    var id: Int64 { slot }
-  }
-  let windows: [Window]
-  var items: [LedgerItem] { windows.flatMap { $0.items.map(\.item) } }
-  func watch(_ id: Int) -> CoreDecision? {
-    windows.lazy.compactMap { $0.watches.first { $0.id == id } }.first
-  }
-}
-
 struct BriefingReason: View {
   let decision: CoreDecision
   let api: CoreClient

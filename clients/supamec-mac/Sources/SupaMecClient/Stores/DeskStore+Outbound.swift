@@ -472,20 +472,6 @@ extension DeskStore {
     }
   }
 
-  func reviseKnowledge(_ summary: DeskKnowledgeSummary, hours: Int, episodeId: String?) async {
-    do {
-      let receipt = try await api.correct(summary.version, value: String(hours * 3_600_000), requestId: UUID())
-      if let episodeId {
-        overlay.customDrafts.removeValue(forKey: episodeId)
-        overlay.feedback[episodeId] = "真实 Core 知识已修订：\(summary.id) 更新为 \(hours) 小时（v\(receipt.version.revision)），影响关注 \(receipt.impact.watches.count) 条。"
-      }
-      await refresh()
-      await inbox?.refresh()
-    } catch {
-      errorMessage = "知识修订失败：\(error.localizedDescription)"
-    }
-  }
-
   public func reportOutboundVisible(idempotencyKey: String) async {
     let cleanKey = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanKey.isEmpty, reportedVisibleIntentKeys.insert(cleanKey).inserted else { return }
@@ -567,7 +553,6 @@ extension DeskStore {
     return true
   }
 
-
   public func resetOverlays() {
     dismissPendingRedLineApproval()
     cancelUndo(runCancel: false)
@@ -596,62 +581,8 @@ extension DeskStore {
     if runCancel, let cancelFn { Task { @MainActor in await cancelFn() } }
   }
 
-  @discardableResult
-  public func cancelOutboundIntent(idempotencyKey: String, reason: String = "owner_undo") async -> Bool {
-    let cleanKey = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanKey.isEmpty else { return false }
-    let payloadData = (try? JSONSerialization.data(withJSONObject: ["reason": reason])) ?? Data("{}".utf8)
-    do {
-      let (data, _) = try await api.requestData(
-        ["api", "intents", cleanKey, "cancel"],
-        method: "POST",
-        body: payloadData
-      )
-      if let decoded = try? JSONDecoder().decode(DeskCancelIntentResponse.self, from: data) {
-        let state = (decoded.state ?? decoded.intent?.state ?? "").lowercased()
-        if !state.isEmpty && !["rejected", "cancelled", "canceled", "abandoned"].contains(state) {
-          let msg = "撤回响应状态异常：\(state)"
-          errorMessage = msg
-          superAgentToast = msg
-          return false
-        }
-      }
-      errorMessage = nil
-      superAgentToast = "已撤回外发意图"
-      reproject()
-      return true
-    } catch {
-      let msg = "撤回外发意图失败：\(error.localizedDescription)"
-      errorMessage = msg
-      superAgentToast = msg
-      return false
-    }
-  }
-
   public func handleChiefSSEEvent(eventName: String, dataString: String) {
     inbox?.loadedSuperAgent?.chief.handleProactiveTurnSSE(eventName: eventName, dataString: dataString)
-  }
-
-  public func presentOutboundUndoToast(
-    idempotencyKey: String,
-    text: String,
-    duration: TimeInterval = 60,
-    onCancel: (@MainActor () async -> Void)? = nil
-  ) {
-    startUndo(
-      text: text,
-      isWal: true,
-      duration: duration,
-      idempotencyKey: idempotencyKey,
-      commit: {},
-      cancel: {
-        if let onCancel {
-          await onCancel()
-        } else {
-          _ = await self.cancelOutboundIntent(idempotencyKey: idempotencyKey)
-        }
-      }
-    )
   }
 
   func startUndo(

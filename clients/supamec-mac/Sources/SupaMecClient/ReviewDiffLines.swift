@@ -17,15 +17,6 @@ struct ReviewDiffLine: Identifiable, Hashable {
   var anchor: Int? { kind == .header ? nil : newLine ?? oldLine }
 
   static func parse(_ diff: String) -> [Self] {
-    scan(diff, targetFile: nil, stripPrefix: true)
-  }
-
-  static func lines(in diff: String, file: String) -> [Self] {
-    guard !file.isEmpty else { return [] }
-    return scan(diff, targetFile: file, stripPrefix: false)
-  }
-
-  private static func scan(_ diff: String, targetFile: String?, stripPrefix: Bool) -> [Self] {
     var rows: [Self] = []
     var currentFile: String?
     var oldPath: String?
@@ -33,36 +24,27 @@ struct ReviewDiffLine: Identifiable, Hashable {
     var oldNum = 0
     var newNum = 0
 
-    func emit(offset: Int, kind: Kind, oldLine: Int?, newLine: Int?, text: String) {
-      if let targetFile, currentFile != targetFile { return }
-      let rowId = stripPrefix ? rows.count : offset
-      rows.append(Self(id: rowId, kind: kind, oldLine: oldLine, newLine: newLine, text: text, file: currentFile))
+    func emit(kind: Kind, oldLine: Int?, newLine: Int?, text: String) {
+      rows.append(Self(id: rows.count, kind: kind, oldLine: oldLine, newLine: newLine, text: text, file: currentFile))
     }
 
-    for (offset, raw) in diff.components(separatedBy: "\n").enumerated() {
+    for raw in diff.components(separatedBy: "\n") {
       if raw.hasPrefix("diff --git ") {
         inHunk = false
         oldPath = nil
-        if let targetFile, raw == "diff --git a/\(targetFile) b/\(targetFile)" {
-          currentFile = targetFile
-          if !stripPrefix { emit(offset: offset, kind: .context, oldLine: nil, newLine: nil, text: raw) }
-        } else {
-          currentFile = nil
-        }
+        currentFile = nil
         continue
       }
 
       if !inHunk {
         if raw.hasPrefix("rename to ") {
           currentFile = decodedPath(raw.dropFirst(10))
-          if !stripPrefix { emit(offset: offset, kind: .context, oldLine: nil, newLine: nil, text: raw) }
           continue
         }
         if raw.hasPrefix("--- ") {
           if let old = decodedPath(raw.dropFirst(4)), old != "/dev/null" {
             oldPath = old.hasPrefix("a/") ? String(old.dropFirst(2)) : old
           }
-          if !stripPrefix { emit(offset: offset, kind: .context, oldLine: nil, newLine: nil, text: raw) }
           continue
         }
         if raw.hasPrefix("+++ ") {
@@ -72,16 +54,15 @@ struct ReviewDiffLine: Identifiable, Hashable {
             } else if name.hasPrefix("b/") {
               currentFile = String(name.dropFirst(2))
             } else {
-              currentFile = stripPrefix ? name : nil
+              currentFile = name
             }
           }
-          let headerText = stripPrefix ? (currentFile ?? String(raw.dropFirst(4))) : raw
-          emit(offset: offset, kind: .header, oldLine: nil, newLine: nil, text: headerText)
+          let headerText = currentFile ?? String(raw.dropFirst(4))
+          emit(kind: .header, oldLine: nil, newLine: nil, text: headerText)
           continue
         }
         if raw.hasPrefix("index ") || raw.hasPrefix("new file ") || raw.hasPrefix("deleted file ") ||
             raw.hasPrefix("similarity index ") || raw.hasPrefix("rename from ") {
-          if !stripPrefix { emit(offset: offset, kind: .context, oldLine: nil, newLine: nil, text: raw) }
           continue
         }
       }
@@ -94,21 +75,21 @@ struct ReviewDiffLine: Identifiable, Hashable {
         oldNum = from
         newNum = to
         inHunk = true
-        emit(offset: offset, kind: .header, oldLine: nil, newLine: nil, text: raw)
+        emit(kind: .header, oldLine: nil, newLine: nil, text: raw)
       } else if inHunk && raw.hasPrefix("+") {
         let n = newNum
         newNum += 1
-        emit(offset: offset, kind: .add, oldLine: nil, newLine: n, text: stripPrefix ? String(raw.dropFirst()) : raw)
+        emit(kind: .add, oldLine: nil, newLine: n, text: String(raw.dropFirst()))
       } else if inHunk && raw.hasPrefix("-") {
         let o = oldNum
         oldNum += 1
-        emit(offset: offset, kind: .del, oldLine: o, newLine: nil, text: stripPrefix ? String(raw.dropFirst()) : raw)
+        emit(kind: .del, oldLine: o, newLine: nil, text: String(raw.dropFirst()))
       } else if inHunk && raw.hasPrefix(" ") {
         let o = oldNum
         let n = newNum
         oldNum += 1
         newNum += 1
-        emit(offset: offset, kind: .context, oldLine: o, newLine: n, text: stripPrefix ? String(raw.dropFirst()) : raw)
+        emit(kind: .context, oldLine: o, newLine: n, text: String(raw.dropFirst()))
       }
     }
     return rows
@@ -134,19 +115,5 @@ struct ReviewDiffLine: Identifiable, Hashable {
       bytes = decoded
     }
     return String(bytes: bytes, encoding: .utf8)
-  }
-}
-
-struct ReviewLineSelection {
-  private(set) var anchor: Int?
-  private(set) var range = 1...1
-
-  mutating func select(_ line: Int, extending: Bool) {
-    if extending, let anchor {
-      range = min(anchor, line)...max(anchor, line)
-    } else {
-      anchor = line
-      range = line...line
-    }
   }
 }

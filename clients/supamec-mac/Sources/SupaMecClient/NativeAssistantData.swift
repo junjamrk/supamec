@@ -60,17 +60,7 @@ struct NativeAssistantExecution {
 
   var id: String { session.sessionId }
   var title: String { run.title.isEmpty ? session.role : run.title }
-  var ended: Bool { run.state == .stopped || session.state == .stopped }
   var turns: Int { max(session.turns ?? 0, 1) }
-  var canSend: Bool {
-    !ended && !run.outboxFrozen && approval == nil && session.stopRequestedAt == nil &&
-      [.running, .waiting, .blocked].contains(session.state)
-  }
-  var canResume: Bool {
-    canSend && session.hasLiveExec != true &&
-      (session.state == .waiting || session.state == .blocked || session.hasLiveExec == false) &&
-      (session.runtimeId == "internal" || session.nativeSessionId?.isEmpty == false)
-  }
 
   /// web data/runtime-model.js sessionStatus.
   var status: NativeAssistantStatus {
@@ -84,10 +74,6 @@ struct NativeAssistantExecution {
 
   /// Core's branch; absent when Core does not know it, and a folder name is never shown as one.
   var branch: String? { session.branch }
-
-  func matches(_ response: SupaMecAPI.HarnessSession) -> Bool {
-    response.sessionId == id && response.runId == run.runId && response.agentSpecId == session.agentSpecId
-  }
 }
 
 enum NativeAssistantStatus: String {
@@ -98,17 +84,6 @@ enum NativeAssistantStatus: String {
   case done = "rtui_done"
   case failed = "rtui_failed"
   case offline = "status_offline"
-
-  var symbol: String {
-    switch self {
-    case .ready: return "checkmark.circle"
-    case .running: return "waveform"
-    case .waiting: return "clock"
-    case .blocked: return "hand.raised.fill"
-    case .done: return "checkmark.circle.fill"
-    case .failed, .offline: return "exclamationmark.triangle"
-    }
-  }
 
   var tint: Color {
     switch self {
@@ -127,17 +102,6 @@ enum NativeAssistantStatus: String {
     case .done: return .green
     default: return .gray
     }
-  }
-
-  @MainActor var badge: some View {
-    Label {
-      Text(sessionText(rawValue))
-    } icon: {
-      Image(systemName: symbol).foregroundStyle(tint)
-    }
-      .font(.caption.weight(.medium))
-      .padding(.horizontal, 7).padding(.vertical, 3)
-      .background(tint.opacity(0.1), in: Capsule())
   }
 }
 
