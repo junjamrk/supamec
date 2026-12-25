@@ -73,10 +73,6 @@ export class InMemoryTestVault implements SecretVault {
     return this.secrets.has(normalized)
   }
 
-  listKeys(): string[] {
-    return [...this.secrets.keys()].sort()
-  }
-
   clear(): void {
     this.secrets.clear()
   }
@@ -522,10 +518,6 @@ export class HeadlessFileVault implements SecretVault {
 
   hasSecret(key: string): boolean {
     return this.getSecret(key) !== null
-  }
-
-  listKeys(): string[] {
-    return Object.keys(this.readMap()).sort()
   }
 }
 

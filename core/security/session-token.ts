@@ -124,35 +124,9 @@ export function isTokenRevoked(
   return Boolean(db.prepare('SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1').get(jti))
 }
 
-export function pruneExpiredRevokedTokens(
-  db: DatabaseSync,
-  nowSeconds = Math.floor(Date.now() / 1000),
-): number {
-  if (!hasRevokedTokensTable(db)) return 0
-  const res = db.prepare('DELETE FROM revoked_tokens WHERE expires_at <= ?').run(nowSeconds)
-  return Number(res.changes)
-}
-
 export type VerifySessionTokenResult =
   | { ok: true; claims: SessionTokenClaims }
   | { ok: false; reason: SessionTokenFailureReason; error: string }
-
-export interface ProvenanceFromToken {
-  verified: true
-  origin: 'agent_inferred'
-  sourceLabel: 'session_token'
-  untrusted: true
-  sessionId: string
-  runId: string
-  owner: string
-  maxSensitivity: TokenSensitivity
-  allowedTools: string[]
-  jti?: string
-  scope?: string[]
-  allowedDomains?: string[]
-  egressAllowedSecrets?: string[]
-  exp: number
-}
 
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/
 
@@ -327,18 +301,6 @@ export function verifySessionToken(
   return { ok: true, claims }
 }
 
-export function assertValidSessionToken(
-  token: string | undefined | null,
-  secret: SessionTokenSecretInput,
-  opts: VerifySessionTokenOptions = {},
-): SessionTokenClaims {
-  const result = verifySessionToken(token, secret, opts)
-  if (!result.ok) {
-    throw new Error(result.error)
-  }
-  return result.claims
-}
-
 function firstHeaderValue(value: string | string[] | undefined): string | undefined {
   if (typeof value === 'string') {
     const trimmed = value.trim()
@@ -378,45 +340,4 @@ export function extractSessionTokenFromHeaders(headers: IncomingHttpHeaders): st
   }
 
   return undefined
-}
-
-/**
- * Derives caller provenance strictly from a verified HMAC session token.
- * Deliberately ignores spoofable headers like `x-mec-source`.
- */
-export function provenanceFromToken(
-  tokenOrHeaders: string | IncomingHttpHeaders | undefined | null,
-  secret: SessionTokenSecretInput,
-  opts: VerifySessionTokenOptions = {},
-): { ok: true; provenance: ProvenanceFromToken } | { ok: false; reason: SessionTokenFailureReason; error: string } {
-  const token = typeof tokenOrHeaders === 'string' || tokenOrHeaders == null
-    ? tokenOrHeaders
-    : extractSessionTokenFromHeaders(tokenOrHeaders)
-
-  const verified = verifySessionToken(token, secret, opts)
-  if (!verified.ok) {
-    return verified
-  }
-  const { claims } = verified
-  return {
-    ok: true,
-    provenance: {
-      verified: true,
-      origin: 'agent_inferred',
-      sourceLabel: 'session_token',
-      untrusted: true,
-      sessionId: claims.sessionId,
-      runId: claims.runId,
-      owner: claims.owner,
-      maxSensitivity: claims.maxSensitivity,
-      allowedTools: claims.allowedTools,
-      ...(claims.jti !== undefined ? { jti: claims.jti } : {}),
-      ...(claims.scope !== undefined ? { scope: claims.scope } : {}),
-      ...(claims.allowedDomains !== undefined ? { allowedDomains: claims.allowedDomains } : {}),
-      ...(claims.egressAllowedSecrets !== undefined
-        ? { egressAllowedSecrets: claims.egressAllowedSecrets }
-        : {}),
-      exp: claims.exp,
-    },
-  }
 }

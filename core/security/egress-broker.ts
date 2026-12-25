@@ -205,7 +205,6 @@ export class EgressBroker {
   }
 
   getAuditLog(): readonly EgressAuditEntry[] { return [...this.auditLog] }
-  clearAuditLog(): void { this.auditLog.length = 0 }
   getCredentialRules(): readonly CredentialRule[] { return [...this.credentialRules] }
 
   registerCredentialRule(rule: CredentialRule): void {

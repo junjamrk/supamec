@@ -28,7 +28,7 @@ import { MCP_SERVER_NAME } from '../mcp/server/env.ts'
 import { ConnectionError } from '../model/connection-types.ts'
 import type { ProviderAccess } from '../model/provider-access.ts'
 import {
-  guessProvider, isLocalEndpoint, isPrivateLanEndpoint, pickRecommendedModel, providerPresets,
+  guessProvider, isLocalEndpoint, pickRecommendedModel, providerPresets,
 } from '../model/provider-catalog.ts'
 import { ProviderConnections, resolveUnattendedRoutingPriority } from '../model/provider-connections.ts'
 import { ProviderKeychain } from '../model/provider-keychain.ts'
@@ -410,8 +410,6 @@ describe('Plan-to-Nine Track A: A5 Dual-Native Execution + A7 Pricing, Quota Fai
     assert.ok(providerPresets.some(p => p.id === 'aliyun-bailian'))
     assert.equal(pickRecommendedModel('https://dashscope.aliyuncs.com/compatible-mode/v1', ['text-embedding-v3', 'qwen-turbo', 'qwen-max']), 'qwen-max')
     assert.equal(pickRecommendedModel('https://unknown.example/v1', ['text-embedding-3-small', 'gpt-5-mini']), 'gpt-5-mini')
-    assert.equal(isPrivateLanEndpoint('http://192.168.1.50:11434/v1'), true)
-    assert.equal(isPrivateLanEndpoint('http://100.64.0.5:11434/v1'), true)
     assert.equal(guessProvider('http://169.254.169.254/latest/meta-data'), undefined)
     assert.equal(guessProvider('http://example.com/v1'), undefined)
     assert.equal(isLocalEndpoint('http://127.0.0.1:11434/v1'), true)

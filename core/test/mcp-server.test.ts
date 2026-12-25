@@ -1,5 +1,6 @@
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import assert from 'node:assert/strict'
+import { createHash, createHmac } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request as httpRequest, Server as HttpServer } from 'node:http'
@@ -38,7 +39,6 @@ import { OutboundError } from '../outbound/intents.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { HookBus } from '../hooks/bus.ts'
 import {
-  signWebhookPayload,
   verifyWebhookRequest,
   WebhookDeduplicator,
 } from '../security/webhook.ts'
@@ -1289,27 +1289,27 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const payload = JSON.stringify({ event: 'pr.opened', id: 'evt_1' })
     const nowMs = 1_765_000_000_000
     const tsSec = Math.floor(nowMs / 1000)
-    const signed = signWebhookPayload({ secret, body: payload, timestampSec: tsSec })
+    const signature = `t=${tsSec},v1=${createHmac('sha256', secret).update(`${tsSec}.${payload}`).digest('hex')}`
     const dedupe = new WebhookDeduplicator({ ttlMs: 60_000, maxEntries: 64 })
 
     const okRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-MEC-Signature'],
-      timestampHeader: signed.headers['X-MEC-Timestamp'],
+      signatureHeader: signature,
+      timestampHeader: String(tsSec),
       eventId: 'evt_1',
       nowMs,
       deduplicator: dedupe,
     })
     assert.equal(okRes.ok, true)
-    assert.equal(okRes.bodyHash, signed.bodySha256)
+    assert.equal(okRes.bodyHash, createHash('sha256').update(payload).digest('hex'))
 
     // Replay with same body/eventId must be rejected
     const replayRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-MEC-Signature'],
-      timestampHeader: signed.headers['X-MEC-Timestamp'],
+      signatureHeader: signature,
+      timestampHeader: String(tsSec),
       eventId: 'evt_1',
       nowMs: nowMs + 1000,
       deduplicator: dedupe,
@@ -1321,7 +1321,7 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const tamperedRes = verifyWebhookRequest({
       secret,
       rawBody: JSON.stringify({ event: 'pr.opened', id: 'evt_2' }),
-      signatureHeader: signed.headers['X-MEC-Signature'],
+      signatureHeader: signature,
       nowMs,
     })
     assert.equal(tamperedRes.ok, false)
@@ -1331,7 +1331,7 @@ async function loopbackFetchForTest(t: TestContext): Promise<typeof fetch> {
     const staleRes = verifyWebhookRequest({
       secret,
       rawBody: payload,
-      signatureHeader: signed.headers['X-MEC-Signature'],
+      signatureHeader: signature,
       nowMs: nowMs + 600_000,
     })
     assert.equal(staleRes.ok, false)

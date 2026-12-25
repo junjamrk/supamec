@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { ConnectionError } from '../model/connection-types.ts'
-import { ModelFailure, ProgramMissingError } from '../model/structured.ts'
 import type { ProviderAccess } from '../model/provider-access.ts'
 import { ProviderConnections } from '../model/provider-connections.ts'
 import { UsageLedger } from '../model/usage.ts'
@@ -125,19 +124,6 @@ describe('更新前就保存好的密钥连接', () => {
     await blocked.connections.ensurePrograms()
     assert.deepEqual(blocked.asked, ['pi'])
     assert.deepEqual(blocked.resumes, [], '没装上就没有新的判断能力')
-  })
-
-  it('程序还没装好时幕僚说的是人话，而不是一句 route', () => {
-    for (const failure of [new ProgramMissingError(true), new ProgramMissingError(false)]) {
-      assert.ok(failure instanceof ModelFailure)
-      assert.equal(failure.kind, 'route', '仍按路由失败处理，不改变调用方的判断')
-      assert.doesNotMatch(failure.message, /Structured model/u, '本人读到的不能是内部代号')
-      assert.match(failure.message, /本机程序/u)
-    }
-    // 只有真的在装才能说在装；没在装就要说没装上，并告诉本人怎么再来一次。
-    assert.match(new ProgramMissingError(true).message, /正在/u)
-    assert.doesNotMatch(new ProgramMissingError(false).message, /正在/u)
-    assert.match(new ProgramMissingError(false).message, /「发送测试消息」/u, '要说界面上真有的那个按钮')
   })
 
   it('接入表单里的这句话也不许说正在装，它是装失败之后才出现的', () => {
