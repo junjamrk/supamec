@@ -197,10 +197,12 @@ SameRow(a, d) ==
   /\ row[d].rev = att[a].rev \/ ~Has("revision")
 WindowPassed(a, d) == att[a].level # "undo" \/ row[d].age >= Elapsed \/ ~Has("window")
 FinalGuard(a, d) ==
-  \/ ~Has("finalGuard")
-  \/ IF att[a].by = "owner" THEN ~conv.stopped /\ (conv.live \/ ~Has("observe")) /\ OwnerPermit(d)
-     ELSE /\ ~PolicyBlocks /\ AutoPermit(d)
-          /\ ~(Fixed("late") /\ row[d].age >= Overdue)
+  IF att[a].by = "owner"
+  THEN /\ ~conv.stopped /\ (conv.live \/ ~Has("observe"))
+       /\ OwnerPermit(d) \/ ~Has("claimPermit")
+  ELSE /\ ~PolicyBlocks \/ ~Has("claimPolicy")
+       /\ AutoPermit(d) \/ ~Has("claimPermit")
+       /\ ~(Fixed("late") /\ row[d].age >= Overdue)
 
 Claim(a) ==
   /\ Turn /\ att[a].at = "claiming"

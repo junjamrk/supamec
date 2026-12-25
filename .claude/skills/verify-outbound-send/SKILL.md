@@ -46,7 +46,7 @@ The first drives the real code, and is what notices a guard you removed by accid
 Do this before you trust a pass:
 
 1. Find the step in the README's table and compare it with your code, `await` by `await`. A new `await` splits a step in two. A check that moved, went away or appeared changes a guard. A new place that starts, claims, ends or hides a draft is a new action.
-2. A guard you removed on purpose: name it in `Break` in `OutboundSend.cfg` (the names are the `Has("...")` in the spec) and run `check.mjs code`. If a rule breaks, that is what the guard was for.
+2. A guard you removed on purpose: name it in `Break` in `OutboundSend.cfg` (the names are the `Has("...")` in the spec) and run `check.mjs code`. If a rule breaks, that is what the guard was for. If no name fits exactly what you removed, wrap that condition in its own `Has("...")` first.
 3. Otherwise edit the spec from the code, not from the result you want. Then run `check.mjs`.
 4. Confirm the changed part can still fail: take its guard out with a `broken-*` check in `check.mjs`.
 
