@@ -29,9 +29,7 @@ import { workPack } from '../../packs/work/index.ts'
 
 /*
  * Ties the TLA+ model in formal/outbound-send to the code: the real reader, permit, gate and store, with only the
- * source, the clock and the reviewer's answer supplied. A test marked `expectFailure` replays a finding of the model.
- * The pattern is the way it fails today. Once the defect
- * is fixed the test reports itself: remove the mark and update the model.
+ * source, the clock and the reviewer's answer supplied. Each `finding-*` test replays an ordering the model once found.
  */
 const owner = 'owner'
 const ref = (kind: string, id: string) => ('ref:slack/demo/' + kind + '/' + id) as Ref
@@ -317,7 +315,7 @@ describe('findings of the model, replayed', () => {
     assert.equal(room.source.arrived.length, 1, `arrived ${room.source.arrived.length} times`)
   })
 
-  it('finding-resend: the owner can send the reply that "resend" puts in front of them', { expectFailure: /Session delivery unavailable/ }, async t => {
+  it('finding-resend: the owner can send the reply that "resend" puts in front of them', async t => {
     const { core } = await stoppedWhileSending(t, false, false)
     await core.gate.sweepAutoUndo(owner)
     assert.equal(core.draft().state, 'unknown')

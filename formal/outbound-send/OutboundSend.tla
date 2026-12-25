@@ -15,8 +15,7 @@ CONSTANTS
   OwnerActs,    \* owner actions in one run
   Crashes,      \* crashes in one run
   CheckErrors,  \* checks that throw in one run
-  Break,        \* names of guards taken out, to show that a property can fail. {} is the real code
-  Repair        \* names of findings repaired, to show that nothing hides behind them. {} is the real code
+  Break         \* names of guards taken out, to show that a property can fail. {} is the real code
 
 VARIABLES
   row,     \* row[d]: the stored draft
@@ -40,7 +39,6 @@ NoRow == [state |-> "none", level |-> "ask", post |-> FALSE, rev |-> 1, age |-> 
 Idle == [at |-> "idle", d |-> 0, by |-> "clock", rev |-> 1, level |-> "ask", approved |-> FALSE, told |-> "none"]
 
 Has(g) == g \notin Break
-Fixed(f) == f \in Repair
 
 Automatic(l) == l \in {"undo", "silent"}
 Pending(d) == row[d].state = "draft"
@@ -304,14 +302,14 @@ OwnerApproves(a, d) ==
   /\ UNCHANGED <<row, reading, conv>>
 
 (* resendUnknown asks the source. If it shows the message, the row is settled and nothing is made. Otherwise the *)
-(* old row closes and a new one asks. A source can fail to show a message that arrived. The copy leaves out the  *)
-(* link of a reply.                                                                                              *)
+(* old row closes and a new one asks. A source can fail to show a message that arrived. The copy keeps the link  *)
+(* of a reply to its conversation.                                                                               *)
 OwnerResends(d, shown) ==
   /\ OwnerDoes /\ row[d].state = "unknown" /\ On(d) = {}
   /\ shown => row[d].copies > 0 /\ Has("askFirst")
   /\ row' = IF shown THEN [row EXCEPT ![d].state = "confirmed", ![d].asked = TRUE]
             ELSE [row EXCEPT ![d] = [NoRow EXCEPT !.state = "draft", !.post = row[d].post, !.rev = row[d].rev,
-                                             !.linked = Fixed("resend"), !.copies = row[d].copies,
+                                             !.linked = row[d].linked /\ Has("link"), !.copies = row[d].copies,
                                              !.blind = row[d].blind \/ (~Has("askFirst") /\ ~row[d].asked),
                                              !.wrong = row[d].wrong]]
   /\ UNCHANGED <<att, reading, conv>>

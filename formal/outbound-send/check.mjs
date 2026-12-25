@@ -12,8 +12,6 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const base = readFileSync(join(here, 'OutboundSend.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['AskedDraftCanBeSent']
-const Repair = ['resend']
 const small = { Drafts: '{1}', Messages: 1, Kinds: ['undo'] }
 
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
@@ -23,10 +21,7 @@ const checks = {
   breaker: { Limit: 1 },
   'no-crash': { Limit: 1, Crashes: 0 },
   resend: { ...small, Kinds: ['undo', 'post'], OwnerActs: 4, Crashes: 2 },
-  repaired: { Kinds: ['undo', 'silent', 'post'], CheckErrors: 1, Repair, rules: [...kept, ...found] },
-  'repaired-breaker': { Kinds: ['undo', 'silent'], Limit: 1, Repair, rules: [...kept, ...found] },
-
-  'finding-resend': { ...small, OwnerActs: 1, Crashes: 0, fails: 'AskedDraftCanBeSent' },
+  'all-kinds': { Kinds: ['undo', 'silent', 'ask', 'post'], CheckErrors: 1 },
 
   'broken-silent-restart': { ...small, Kinds: ['silent'], OwnerActs: 0, Break: ['orphans'], fails: 'DraftHasAKeeper' },
   'broken-silent-error': { ...small, Kinds: ['silent'], OwnerActs: 0, Crashes: 0, CheckErrors: 1, Break: ['orphans', 'catch'], fails: 'DraftHasAKeeper' },
@@ -46,6 +41,7 @@ const checks = {
   'broken-handback': { ...small, OwnerActs: 0, Crashes: 0, Break: ['keepReturned'], fails: 'NotExpiredUnseen' },
   'broken-ask': { ...small, OwnerActs: 0, Break: ['ask'], fails: 'UnknownGetsAsked' },
   'broken-ask-first': { ...small, Kinds: ['post'], OwnerActs: 3, Break: ['askFirst'], fails: 'SecondCopyOnlyAfterAsking' },
+  'broken-link': { ...small, OwnerActs: 1, Crashes: 0, Break: ['link'], fails: 'AskedDraftCanBeSent' },
   'broken-review': { ...small, Break: ['review'], fails: 'OnlyWithReview' },
   'broken-refusal': { ...small, Break: ['refusal'], fails: 'OnlyWithReview' },
   'broken-breaker': { Kinds: ['undo'], Limit: 1, OwnerActs: 0, Break: ['breaker'], fails: 'SendsInARowLimited' },

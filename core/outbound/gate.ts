@@ -711,6 +711,7 @@ export class OutboundGate {
     if (answer.state === 'confirmed') return { action: 'mark_sent', intent: recordOutcome(this.ctx, owner, key, answer) }
     const at = this.ctx.nowMs()
     const nextResendIndex = existing.resendIndex + 1
+    const { sourceReply } = existing
     const newKey = computeIntentIdempotencyKey({
       owner: existing.owner,
       sourceRef: existing.sourceRef,
@@ -752,6 +753,9 @@ export class OutboundGate {
         claimRevisions: existing.claimRevisions,
         runId: existing.runId,
         ...(existing.appliedRules !== undefined ? { appliedRules: existing.appliedRules } : {}),
+        // Without it nothing can check that the conversation still stands where the reply was written, so no reply could
+        // be approved. The card the first send replaced is already closed.
+        ...(sourceReply && { sourceReply: { ...sourceReply, replaces: undefined } }),
       },
       at,
       note,
