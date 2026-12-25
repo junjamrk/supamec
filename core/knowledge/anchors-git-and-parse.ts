@@ -1,12 +1,9 @@
-import { execFile, execFileSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
-import { promisify } from 'node:util'
 import type { KbAnchorRecord, KbAnchorStatus } from '../storage/knowledge-journal.ts'
 import type { BrainKind } from './trust.ts'
-
-const execFileAsync = promisify(execFile)
 
 export interface ParsedCodeAnchor {
   repo: string
@@ -43,24 +40,6 @@ export interface KbAnchorV2Record {
   decisionState: AnchorDecisionState
   verifyStatus: KbAnchorStatus
   lastVerifiedAt: string
-}
-
-export interface LinkAnchorInput {
-  owner: string
-  brain?: BrainKind
-  pageSlug: string
-  codeAnchor: string
-  discourseRef: string
-  workspaceRoot?: string
-  startLine?: number
-  endLine?: number
-  lineHash?: string
-  symbolId?: string | null
-  speakerId?: string | null
-  discourseTs?: string
-  quote?: string
-  decisionState?: AnchorDecisionState
-  at?: number
 }
 
 export interface VerifyAnchorResult {
@@ -272,29 +251,3 @@ export function findRenamedPathViaGit(workspaceRoot: string, oldRelPath: string)
   return null
 }
 
-export async function findRenamedPathViaGitAsync(workspaceRoot: string, oldRelPath: string): Promise<string | null> {
-  if (!existsSync(resolve(workspaceRoot, '.git'))) return null
-  const gitEnv = anchorGitEnv()
-  try {
-    const { stdout: renameOut } = await execFileAsync(
-      'git',
-      ['-C', workspaceRoot, 'log', '-M', '--diff-filter=R', '--name-status', '--pretty=format:', '-n', '100'],
-      { encoding: 'utf8', env: gitEnv, timeout: 5_000 },
-    )
-    const mapped = resolveFromRenameMap(parseRenameMapFromLog(renameOut), workspaceRoot, oldRelPath)
-    if (mapped) return mapped
-
-    const { stdout: followOut } = await execFileAsync(
-      'git',
-      ['-C', workspaceRoot, 'log', '--follow', '--name-only', '--pretty=format:', '-n', '5', '--', oldRelPath],
-      { encoding: 'utf8', env: gitEnv, timeout: 5_000 },
-    )
-    for (const candidate of followOut.split(/\r?\n/u).map(s => s.trim()).filter(Boolean)) {
-      const resolved = safeWorkspaceFile(workspaceRoot, candidate)
-      if (resolved && existsSync(resolved)) return candidate
-    }
-  } catch {
-    // Fallback cleanly
-  }
-  return null
-}

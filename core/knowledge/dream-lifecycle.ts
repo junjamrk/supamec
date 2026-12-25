@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
 import type { Store } from '../storage/store.ts'
-import { extractRegressionPhrasesFromDiff } from '../tools/eval/eval-harness-v3.ts'
+import { extractRegressionPhrasesFromDiff } from './nightly-gate.ts'
 import {
   appendReaddTombstone,
   isSafeDisclosureRegex,

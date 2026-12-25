@@ -441,14 +441,6 @@ export class PageIndex {
     return join(this.indexDir, `${normalized}.tree.json`)
   }
 
-  readSection(slug: string, startLine: number, endLine: number): string {
-    const normalized = slug.trim().replace(/^\/+/u, '').replace(/\.md$/iu, '')
-    if (!normalized || normalized.includes('..') || normalized.startsWith('.')) {
-      return ''
-    }
-    return extractMarkdownSection(this.repoDir, `${normalized}.md`, startLine, endLine)
-  }
-
   readSignposts(): MemorySignpost[] {
     const signposts: MemorySignpost[] = []
     const memPath = join(this.repoDir, 'MEMORY.md')

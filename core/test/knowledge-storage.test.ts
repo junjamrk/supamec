@@ -85,7 +85,7 @@ it('migrates every project revision, extra citation and reader withdrawal into t
     assert.deepEqual(store.projectClaims.select({...query,reader:'bob',asOf:50}),[])
     assert.deepEqual(store.projectClaims.select({...query,asOf:60,validAt:54}).map(row=>row.value),['72h'])
     assert.deepEqual(store.projectClaims.select({...query,asOf:60,validAt:55}),[])
-    assert.equal(store.listClaimSources(base.id+'@r1').some(src=>src.sourceRef==='second-doc@a0#L4'),true)
+    assert.equal(db.prepare('SELECT 1 AS ok FROM kb_claim_sources WHERE claim_id=? AND source_ref=?').get(base.id+'@r1','second-doc@a0#L4')?.ok,1)
     assert.equal(store.getClaim('alice',base.id+'@r2')?.brain,'private')
     assert.equal(store.getClaim('alice',base.id+'@r3')?.status,'retracted')
     assert.equal(store.getClaim('alice', shadow.claim!.claimId)?.brain,'private')

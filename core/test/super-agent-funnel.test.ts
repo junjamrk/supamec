@@ -65,13 +65,6 @@ it('enforces all 4 OutboundGate red lines, contextRev stale invalidation, and ex
   )
   assert.equal(writes.length, 0)
 
-  // Poison batch dead-letter after 3 attempts.
-  const b1 = store.funnel.recordBatchFailure('s1', 'v1', [msg('x')], 'bad json', 100, 3)
-  const b2 = store.funnel.recordBatchFailure('s1', 'v1', [msg('x')], 'bad json', 200, 3)
-  const b3 = store.funnel.recordBatchFailure('s1', 'v1', [msg('x')], 'bad json', 300, 3)
-  assert.deepEqual([b1.dead, b2.dead, b3.dead], [false, false, true])
-  assert.equal(store.funnel.listDeadLetters('s1').length, 1)
-
   // HTTP /api/funnel and /api/drafts wired cleanly in createEngine!
   const token = 'super-agent-test-token'
   const engine = createEngine({

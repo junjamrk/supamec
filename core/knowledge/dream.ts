@@ -41,12 +41,9 @@ import type { NightlyReading } from './nightly-reading.ts'
 import { runDreamInWorktree } from './dream-worktree.ts'
 import { DualBrainKB, runGit } from './dual-brain.ts'
 import {
-  applyProposal,
-  KnowledgeProposalExecutor,
   ProposalApplier,
   resolveProposalSkillsDir,
   type KnowledgeProposalExecutorDeps,
-  type ProposalApplierDeps,
   type SkillLoaderReloader,
 } from './proposal-applier.ts'
 import type { SkillToolRegistryLike } from './ace-curator.ts'
@@ -54,7 +51,6 @@ import type { BrainKind } from './trust.ts'
 
 export { DREAM_FACT_PROMOTION } from './dream-types.ts'
 export {
-  applyProposal,
   createDefaultDreamEvalRunner,
   createLlmDreamConsolidator,
   DREAM_NIGHTLY_MAX_CPU_LOAD_RATIO,
@@ -66,7 +62,6 @@ export {
   inferDreamLayer,
   isDreamConsolidationAllowed,
   isFirstPartyDreamModel,
-  KnowledgeProposalExecutor,
   MAX_NIGHTLY_DREAM_EDITS,
   ProposalApplier,
   resolveProposalSkillsDir,
@@ -82,7 +77,6 @@ export {
   type KnowledgeProposalExecutorDeps,
   type L0RealtimeCheckResult,
   type NightlyDualBrainResult,
-  type ProposalApplierDeps,
   type RevertDreamResult,
   type RunDreamInput,
   type RunDreamResult,
@@ -383,36 +377,6 @@ export class DreamEngine {
     )
   }
 
-  async runCatchUpIfMissed(opts: Omit<RunDreamInput, 'triggerKind' | 'brain' | 'layer'> & {
-    workModelPort?: ChatModelPort & { firstParty?: boolean }
-    privateModelPort?: ChatModelPort & { firstParty?: boolean }
-    maxStaleMs?: number
-    minLowPeakIdleSeconds?: number
-  }): Promise<{ due: boolean; reason?: string; result?: NightlyDualBrainResult }> {
-    const now = opts.nowMs ?? this.nowMs()
-    const maxStaleMs = Math.max(3_600_000, opts.maxStaleMs ?? 24 * 3_600_000)
-    const db = this.getDb()
-    let lastNightlyAt = 0
-    if (db) {
-      try {
-        const row = db.prepare("SELECT MAX(created_at) AS ts FROM kb_dream_runs WHERE owner = ? AND trigger_kind = 'nightly' AND status = 'committed'").get(opts.owner) as { ts?: number | null } | undefined
-        lastNightlyAt = Number(row?.ts ?? 0)
-      } catch { /* optional */ }
-    }
-    if (lastNightlyAt > 0 && now - lastNightlyAt < maxStaleMs) {
-      return { due: false, reason: 'recent_dream_exists' }
-    }
-    const dev = opts.deviceState ?? this.deviceStateProvider?.()
-    if (dev) {
-      const idleOk = dev.idleSeconds !== undefined ? dev.idleSeconds >= (opts.minLowPeakIdleSeconds ?? 120) : (dev.isIdle ?? true)
-      const lowCpuOk = dev.lowCpuLoad !== undefined ? dev.lowCpuLoad : (dev.cpuLoadRatio !== undefined ? dev.cpuLoadRatio <= DREAM_NIGHTLY_MAX_CPU_LOAD_RATIO : true)
-      const batteryOk = Boolean(dev.isCharging ?? dev.charging) || dev.batteryPercent === undefined || dev.batteryPercent >= DREAM_NIGHTLY_MIN_BATTERY_PERCENT
-      if (!idleOk || !lowCpuOk || !batteryOk) return { due: true, reason: 'waiting_for_low_peak' }
-    }
-    const result = await this.runNightlyDualBrain({ ...opts, requireIdleAndCharging: false, nowMs: now })
-    return { due: true, ...(result.skipped && result.reason ? { reason: result.reason } : {}), result }
-  }
-
   private persistMorningNote(owner: string, brain: BrainKind, morningNote: string, atMs: number): void {
     const db = this.getDb()
     if (!db) return
@@ -423,15 +387,6 @@ export class DreamEngine {
         ON CONFLICT(owner, brain, note_key) DO UPDATE SET note_value = excluded.note_value, updated_at = excluded.updated_at
       `).run(owner, brain, morningNote, atMs)
     } catch { /* kb_brain_notes optional in pre-041 mocks */ }
-  }
-
-  getMorningNote(owner: string, brain: BrainKind = 'work'): string | null {
-    const db = this.getDb()
-    if (!db) return null
-    try {
-      const row = db.prepare("SELECT note_value FROM kb_brain_notes WHERE owner = ? AND brain = ? AND note_key = 'morning_note'").get(owner, brain) as { note_value?: string } | undefined
-      return row?.note_value ?? null
-    } catch { return null }
   }
 
   getDreamDiff(owner: string, dreamId: string): DreamDiffResult {

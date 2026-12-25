@@ -363,7 +363,6 @@ const KB_INDEXES_SQL = `
     PRIMARY KEY (network, external_id)
   ) STRICT;
 
-
 `
 
 const CLAIMS_AUXILIARY_SQL = `
@@ -445,18 +444,6 @@ export function ensureKbClaimsV4Columns(db: DatabaseSync): void {
   if (!cols.has('legacy_claim_json')) {
     db.exec('ALTER TABLE kb_claims ADD COLUMN legacy_claim_json TEXT;')
   }
-}
-
-export function ensureKbLegacyClaimColumn(db: DatabaseSync): boolean {
-  const hasKbClaims = Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'kb_claims'").get())
-  if (!hasKbClaims) return false
-  const hasCol = Boolean(
-    db.prepare("SELECT 1 FROM pragma_table_info('kb_claims') WHERE name = 'legacy_claim_json'").get(),
-  )
-  if (!hasCol) {
-    db.exec('ALTER TABLE kb_claims ADD COLUMN legacy_claim_json TEXT;')
-  }
-  return true
 }
 
 export function ensureClaimsSchema(db: DatabaseSync): void {

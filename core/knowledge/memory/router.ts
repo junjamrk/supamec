@@ -28,7 +28,6 @@ import {
   isDocumentImportTombstoned,
   isMemorySystemPaused,
   listSpeakingStyles,
-  resolveEffectiveSpeakingStyle,
   upsertSpeakingStyle,
   type CascadingForgetInput,
   type ExternalMemoryImportInput,
@@ -38,16 +37,16 @@ import { MemoryAttributionLedger } from './attribution.ts'
 import { collectAnchorHits, listCompatMemoryImpl, migrateOwnerMemoryOnStartupImpl, retrieveClaimsAndConflicts, undoCompatMemoryImpl, writeCompatMemoryImpl, type CompatDeps } from './conflicts.ts'
 import { BrainCsrGraphSlot } from './csr-brain-slot.ts'
 import { runBrainFastRetrievalLanes, runBrainSlowExpansionAndSidecar, scoreAndFinalizeRetrievedSections, tryRunBrainFastRetrievalLanesSync } from './router-lanes.ts'
-import { buildAssembledPromptFromRetrieval, documentEvidence, expandQueryLocally, expandQueryWithPersistentCache, sourcesInspect } from './signals.ts'
+import { buildAssembledPromptFromRetrieval, documentEvidence, expandQueryLocally, expandQueryWithPersistentCache } from './signals.ts'
 import { buildBilingualSparseSketch, projectSketchTo256, readDbMutationStamp, type ParsedPageCache } from './sketch-and-cache.ts'
 import type {
-  AssembledPromptContext, AssemblePromptContextInput, CsrPprBrainStats, MemoryConflictGroup, MemoryRouterOptions,
+  AssembledPromptContext, AssemblePromptContextInput, MemoryConflictGroup, MemoryRouterOptions,
   PageCandidateAcc, RetrieveMemoryInput, RetrieveMemoryResult, RetrievedAnchorHit,
-  RetrievedClaimHit, RetrievedSectionHit, SlotBudgetBreakdown, SourcesInspectResult,
+  RetrievedClaimHit, RetrievedSectionHit, SlotBudgetBreakdown,
 } from './types.ts'
 
 export {
-  estimateTokens, type AssembledPromptContext, type AssemblePromptContextInput, type CsrPprBrainStats,
+  estimateTokens, type AssembledPromptContext, type AssemblePromptContextInput,
   type MemoryConflictGroup, type MemoryRouterOptions, type RetrievedAnchorHit,
   type RetrievedClaimHit, type RetrievedSectionHit, type RetrieveMemoryInput, type RetrieveMemoryResult,
   type SlotBudgetBreakdown,
@@ -183,10 +182,6 @@ export class MemoryRouter {
     }
   }
 
-  getCacheStats(): { hits: number; misses: number; size: number; maxEntries: number; ttlMs: number; revision: number } {
-    return { hits: this.cacheHits, misses: this.cacheMisses, size: this.queryCache.size, maxEntries: ROUTER_CACHE_MAX_ENTRIES, ttlMs: ROUTER_CACHE_TTL_MS, revision: this.cacheRevision }
-  }
-
   private adapterDbFor(brain: BrainKind): DatabaseSync | undefined {
     const adapter = this.dualBrain.adapterFor(brain) as object
     if ('getDatabase' in adapter && typeof (adapter as { getDatabase?: unknown }).getDatabase === 'function') {
@@ -232,20 +227,8 @@ export class MemoryRouter {
     this.csrGraphs.private.markDirty()
   }
 
-  getCsrPprStats(brain?: BrainKind): CsrPprBrainStats[] {
-    const targets: BrainKind[] = brain ? [brain] : ['work', 'private']
-    return targets.map((b) => {
-      const s = this.csrGraphs[b]
-      return { brain: b, rebuilds: s.rebuilds, queries: s.queries, lastPprMs: s.lastPprMs, lastRebuildMs: s.lastRebuildMs }
-    })
-  }
-
   pageIndexFor(brain: BrainKind): PageIndex {
     return this.dualBrain.pageIndexFor(brain)
-  }
-
-  sourcesInspect(dirPath: string): SourcesInspectResult {
-    return sourcesInspect(dirPath)
   }
 
   async init(owner = 'owner'): Promise<void> {
@@ -297,10 +280,6 @@ export class MemoryRouter {
   listSpeakingStyles(owner: string, filter?: Parameters<typeof listSpeakingStyles>[2]) {
     if (this.isPaused(owner)) return []
     return listSpeakingStyles(this.db, owner, filter)
-  }
-  resolveSpeakingStyle(owner: string, opts?: Parameters<typeof resolveEffectiveSpeakingStyle>[2]) {
-    if (this.isPaused(owner)) return ''
-    return resolveEffectiveSpeakingStyle(this.db, owner, opts)
   }
 
   async searchResearchSources(query: string, limit: number, owner = 'owner') {
@@ -536,7 +515,7 @@ export class MemoryRouter {
     input: RetrieveMemoryInput; query: string; isExternal: boolean; maxSensitivity: SensitivityLevel
     brainsQueried: BrainKind[]; allowedTags: Set<import('../trust.ts').TrustTag> | null; isFastPath: boolean
   }) {
-    const { input, query, isExternal, maxSensitivity, brainsQueried, allowedTags, isFastPath } = params
+    const { input, query, isExternal, maxSensitivity, brainsQueried, allowedTags } = params
     const queryTokens = [...new Set(
       segmentForCjkFts(query, { forQuery: true }).split(/\s+/u).filter(t => t.length >= 2 || /[\u3400-\u9fff]/u.test(t)),
     )]

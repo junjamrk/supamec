@@ -1,4 +1,3 @@
-import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import type { PeopleDirectory } from '../pack-ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { ClaimsStore, KbClaimRecord } from './claims-store.ts'
@@ -387,28 +386,3 @@ export function readCounterpartyMarkdown(params: {
   return parts.length > 0 ? parts.join('\n\n') : null
 }
 
-export function exportScopedConsolidatedFacts(params: {
-  owner: string
-  claims: ClaimsStore
-  store?: Store
-  subjectIds?: readonly string[]
-  limit?: number
-}): ScopedAutoAuthorityFact[] {
-  if (params.store?.knowledgeJournal.isMemoryPaused(params.owner).paused) return []
-  const rows = params.claims.queryClaims({
-    owner: params.owner,
-    brain: 'work',
-    ...(params.subjectIds && params.subjectIds.length > 0 ? { subjectIds: params.subjectIds } : {}),
-    status: 'open',
-    maxSensitivity: 'normal',
-    limit: params.limit ?? 24,
-  })
-  return rows
-    .filter(c => c.trustTag === 'owner_verified' || c.consolidationScope === 'agent_consolidated')
-    .map(c => ({
-      factId: c.claimId,
-      scope: c.trustTag === 'owner_verified' ? 'about_owner' : 'agent_consolidated',
-      content: `${c.subjectId} ${c.predicate}${c.qualifier ? ` (${c.qualifier})` : ''}: ${typeof c.value === 'string' ? c.value : c.valueJson}`,
-      revision: c.tRecordedAt,
-    }))
-}

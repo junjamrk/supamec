@@ -13,7 +13,6 @@ import {
   claimAt,
   getClaimDb,
   isMemoryPausedInDb,
-  listSlotClaimsDb,
   queryClaimsInDb,
   reconcileClaimInDb,
 } from './claims-store/reconcile.ts'
@@ -23,12 +22,8 @@ import {
   computeClaimDecayFactor,
   CUSTOM_PREDICATE_RE,
   DECAY_TIER_TTL_MS,
-  ensureClaimsSchema,
   ensureMemoryV3Schema,
-  epochMsToIso,
   formatClaimProvenanceFootnote,
-  isoToEpochMs,
-  isCustomClaimPredicate,
   isValidClaimPredicate,
   mapClaimRow,
   mapSignalRow,
@@ -48,7 +43,6 @@ import {
   type DisclosureRuleRecord,
   type KbClaimProvenance,
   type KbClaimRecord,
-  type KbClaimSourceRecord,
   type LearningSignalKind,
   type LearningSignalRecord,
   type ReconcileClaimInput,
@@ -56,7 +50,6 @@ import {
 } from './claims-schema.ts'
 import {
   normalizeSensitivity,
-  normalizeTrustTag,
   type BrainKind,
   type SensitivityLevel,
 } from './trust.ts'
@@ -67,12 +60,8 @@ export {
   computeClaimDecayFactor,
   CUSTOM_PREDICATE_RE,
   DECAY_TIER_TTL_MS,
-  ensureClaimsSchema,
   ensureMemoryV3Schema,
-  epochMsToIso,
   formatClaimProvenanceFootnote,
-  isoToEpochMs,
-  isCustomClaimPredicate,
   isValidClaimPredicate,
   MEMORY_V3_MIGRATION_SQL,
   memoryV3Migration,
@@ -89,7 +78,6 @@ export {
   type DisclosureRuleRecord,
   type KbClaimProvenance,
   type KbClaimRecord,
-  type KbClaimSourceRecord,
   type LearningSignalKind,
   type LearningSignalRecord,
   type ReconcileClaimInput,
@@ -164,20 +152,6 @@ export class ClaimsStore extends ClaimQueries {
     }
   }
 
-  listClaimSources(claimId: string): KbClaimSourceRecord[] {
-    const rows = this.db.prepare(`
-      SELECT * FROM kb_claim_sources WHERE claim_id = ? ORDER BY observed_at DESC, id ASC
-    `).all(claimId)
-    return rows.map(r => ({
-      id: String(r.id),
-      claimId: String(r.claim_id),
-      sourceRef: String(r.source_ref),
-      quote: r.quote == null ? null : String(r.quote),
-      trustTag: normalizeTrustTag(r.trust_tag),
-      observedAt: String(r.observed_at),
-    }))
-  }
-
   listEvidenceRows(owner: string, subjectId?: string, predicate?: string) {
     if (isMemoryPausedInDb(this.db, owner)) return []
     return this.db.prepare(`
@@ -201,18 +175,6 @@ export class ClaimsStore extends ClaimQueries {
     if (isMemoryPausedInDb(this.db, owner)) return null
     const row = this.getEvidenceRow(owner, claimId)
     return row ? claimAt(row, at, at) : null
-  }
-
-  listSlotClaims(
-    owner: string,
-    brain: BrainKind,
-    subjectId: string,
-    predicate: ClaimPredicate | string,
-    qualifier = '',
-    includeInactive = false,
-  ): KbClaimRecord[] {
-    if (isMemoryPausedInDb(this.db, owner)) return []
-    return listSlotClaimsDb(this.db, owner, brain, subjectId, predicate, qualifier, includeInactive)
   }
 
   reconcileClaim(input: ReconcileClaimInput): ReconcileClaimResult {
@@ -276,64 +238,6 @@ export class ClaimsStore extends ClaimQueries {
       return true
     } catch {
       return false
-    }
-  }
-
-  isEdgeTombstoned(
-    owner: string,
-    nodeA: string,
-    nodeB: string,
-    opts: { nowMs?: number; ttlDays?: number } = {},
-  ): boolean {
-    try {
-      const hasTable = Boolean(
-        this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocked_edge_tombstones'").get(),
-      )
-      if (!hasTable) return false
-      const [a, b] = nodeA <= nodeB ? [nodeA, nodeB] : [nodeB, nodeA]
-      const row = this.db.prepare(`
-        SELECT created_at FROM blocked_edge_tombstones WHERE owner = ? AND node_a = ? AND node_b = ?
-      `).get(owner, a, b) as { created_at?: number } | undefined
-      if (!row || row.created_at == null) return false
-      const ttlMs = (opts.ttlDays ?? 14) * 86_400_000
-      const now = opts.nowMs ?? this.nowMs()
-      return Number(row.created_at) + ttlMs > now
-    } catch {
-      return false
-    }
-  }
-
-  listActiveBlockedEdgeTombstones(
-    owner: string,
-    nowMsArg?: number,
-    ttlDays = 14,
-  ): Array<{ owner: string; nodeA: string; nodeB: string; reason: string; createdAtMs: number; readdBlockedUntilIso: string }> {
-    if (isMemoryPausedInDb(this.db, owner)) return []
-    try {
-      const hasTable = Boolean(
-        this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'blocked_edge_tombstones'").get(),
-      )
-      if (!hasTable) return []
-      const now = nowMsArg ?? this.nowMs()
-      const ttlMs = ttlDays * 86_400_000
-      const rows = this.db.prepare(`
-        SELECT owner, node_a, node_b, reason, created_at
-        FROM blocked_edge_tombstones
-        WHERE owner = ?
-        ORDER BY created_at DESC
-      `).all(owner) as Array<{ owner: string; node_a: string; node_b: string; reason: string; created_at: number }>
-      return rows
-        .filter(r => Number(r.created_at) + ttlMs > now)
-        .map(r => ({
-          owner: String(r.owner),
-          nodeA: String(r.node_a),
-          nodeB: String(r.node_b),
-          reason: String(r.reason),
-          createdAtMs: Number(r.created_at),
-          readdBlockedUntilIso: new Date(Number(r.created_at) + ttlMs).toISOString(),
-        }))
-    } catch {
-      return []
     }
   }
 
@@ -419,31 +323,6 @@ export class ClaimsStore extends ClaimQueries {
       owner,
       targetQueryOrId,
       opts,
-    })
-  }
-
-  resolveContested(
-    owner: string,
-    winnerClaimId: string,
-    opts: { atIso?: string } = {},
-  ): KbClaimRecord | null {
-    if (isMemoryPausedInDb(this.db, owner)) throw new Error('Memory is paused by owner')
-    const winner = this.getClaim(owner, winnerClaimId)
-    if (!winner || (winner.status !== 'contested' && winner.status !== 'active')) return null
-    const atIso = new Date(opts.atIso ?? this.nowMs()).toISOString()
-    return this.withSavepoint(() => {
-      const peers = this.listSlotClaims(owner, winner.brain, winner.subjectId, winner.predicate, winner.qualifier, false)
-      for (const peer of peers) {
-        if (peer.claimId === winner.claimId) continue
-        this.db.prepare(`
-          UPDATE kb_claims
-          SET status = 'superseded', t_valid_to = MAX(t_valid_from, MIN(COALESCE(t_valid_to, :at), :at)), t_expired_at = :at
-          WHERE claim_id = ?
-        `).run({ at: atIso }, peer.claimId)
-      }
-      this.db.prepare("UPDATE kb_claims SET status = 'active' WHERE claim_id = ?").run(winner.claimId)
-      this.notifyChanged(winner.brain)
-      return this.getClaim(owner, winner.claimId)
     })
   }
 

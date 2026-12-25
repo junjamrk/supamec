@@ -46,18 +46,6 @@ class GapReplay extends ReplayConnector {
   }
 }
 
-it('merges overlapping gap reasons per stream and clips a gap at the forward window', t => {
-  const store = new Store(':memory:')
-  t.after(() => store.close())
-  for (const [from, to, reason] of [[1, 5, 'a'], [3, 7, 'b'], [50, 65, 'a']] as const) {
-    store.gap('replay', alpha, { from: at(from), to: at(to), reason }, at(120))
-  }
-  store.gap('replay', stream('beta'), { from: at(20), to: at(30), reason: 'b' }, at(120))
-  assert.deepEqual(store.gapWindowsBefore('replay', alpha, at(60)), [
-    { from: at(1), to: at(7) }, { from: at(50), to: at(59.999) },
-  ])
-})
-
 for (const partialFailure of [false, true]) {
   it(`recovers only the old stream gap at +241s and preserves the new cursor (page failure: ${partialFailure})`, async t => {
     const clock = new VirtualClock(at(120))

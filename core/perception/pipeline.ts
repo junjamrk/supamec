@@ -87,10 +87,6 @@ export class PerceptionPipeline {
     this.rawChatById.clear()
   }
 
-  getRawChatCacheSize(): number {
-    return this.rawChatById.size
-  }
-
   private rememberRawChat(event: ChatPerceptionEvent): void {
     const key = JSON.stringify([event.owner, event.accountId, event.streamId, event.eventId])
     this.rawChatById.delete(key)
@@ -192,34 +188,6 @@ export class PerceptionPipeline {
       opts.afterSyncCommit?.(out)
       return out
     })
-  }
-
-  async ingestBatch(events: readonly PerceptionEvent[], opts: { flushAtEnd?: boolean } = {}): Promise<IngestResult> {
-    const sorted = [...events].sort((a, b) => a.timestampMs - b.timestampMs)
-    const assimilatedSituations: SituationRecord[] = []
-    const urgentLoops: UrgentLoop[] = []
-    let workflowState: WorkflowStateKind = 'NORMAL_ACTIVE'
-
-    for (const ev of sorted) {
-      const r = await this.ingest(ev)
-      workflowState = r.workflowState
-      assimilatedSituations.push(...r.assimilatedSituations)
-      urgentLoops.push(...r.urgentLoops)
-    }
-
-    if (opts.flushAtEnd !== false) {
-      const flushed = await this.flushWarmMicroBatch()
-      workflowState = flushed.workflowState
-      assimilatedSituations.push(...flushed.assimilatedSituations)
-      urgentLoops.push(...flushed.urgentLoops)
-    }
-
-    return {
-      workflowState,
-      assimilatedSituations,
-      urgentLoops,
-      disposition: 'batch_completed',
-    }
   }
 
   /** Flush buffered evidence at a source boundary or its idle deadline. */

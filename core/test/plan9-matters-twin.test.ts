@@ -16,7 +16,7 @@ import { MatterCycleError, UnifiedMatterLedger } from '../personal/matters.ts'
 import { buildDeskView, PersonalLedger } from '../personal/ledger.ts'
 import { Capabilities } from '../capabilities.ts'
 import { acknowledgeScheduleChange, markChanges } from '../perception/clues/task-schedule.ts'
-import { projectCanvas, taskCanvas } from '../perception/clues/task-canvas.ts'
+import { taskCanvas } from '../perception/clues/task-canvas.ts'
 import { ClueIndex } from '../perception/clues/clue-index.ts'
 import { decodeChat } from '../reading/codecs.ts'
 import { validateProposedDeadlineIso, verifyEvidenceQuotes } from '../reading/decision.ts'
@@ -64,7 +64,7 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     const now = Date.parse('2026-12-24T04:00:00.000Z')
     const ledger = new UnifiedMatterLedger(store.rawDb, { nowMs: () => now })
 
-    // 1. Upstream + downstream wait chain + 3 timers + bound draft -> MCP resolve cascades atomically
+    // 1. Upstream + downstream wait chain + bound draft -> MCP resolve cascades atomically
     const contract = ledger.applySourceItem({
       owner: OWNER, sourceId: 'mcp:linear', trustedSource: true, sessionId: 'work:person:sess-legal',
       item: {
@@ -84,12 +84,6 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
       kind: 'wait', origin: 'owner', enforcedOnOutbound: true, updatedAtMs: now - 1_500_000,
     })
     assert.equal(ledger.evaluateReadiness(OWNER, payment.matterId).canStart, false)
-    for (const kind of ['follow_up', 'reminder', 'proactive_opening'] as const) {
-      ledger.bindTimer({
-        timerId: UnifiedMatterLedger.timerIdFor(contract.matter.matterId, kind),
-        owner: OWNER, matterId: contract.matter.matterId, kind, dueAtMs: now + 60_000, createdAtMs: now - 1_000,
-      })
-    }
     const dmTarget = ref('feishu', 'acme', 'conversation', 'dm-legal')
     store.outbound.saveDraftIntent({
       owner: OWNER, idempotencyKey: 'draft-contract', project: 'session/work:person:sess-legal',
@@ -110,7 +104,6 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
       nowMs: now,
     })
     assert.equal(resolved.effect, 'resolved')
-    assert.equal(resolved.cancelledTimerIds.length, 3)
     assert.equal(store.outbound.getIntent(OWNER, 'draft-contract')?.state, 'denied')
     assert.equal(ledger.evaluateReadiness(OWNER, payment.matterId).canStart, true)
 
@@ -130,22 +123,10 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     assert.equal(ledger.getMatter(OWNER, ambA.matterId)?.status, 'pending_owner')
     assert.equal(ledger.getMatter(OWNER, ambB.matterId)?.status, 'pending_owner')
 
-    // 3. Blocker #7: Cross-owner matter_id & timer_id collisions fail closed (Owner B NEVER corrupts Owner A!)
+    // 3. Blocker #7: Cross-owner matter_id collisions fail closed (Owner B NEVER corrupts Owner A!)
     const ownerAMatter = ledger.upsertMatter({ matterId: 'mat_shared_collision', owner: OWNER, title: 'Owner A 机密事项', nowMs: now })
-    const ownerATimer = ledger.bindTimer({
-      timerId: 'tm_shared_collision', owner: OWNER, matterId: ownerAMatter.matterId, kind: 'reminder', dueAtMs: now + 60_000, createdAtMs: now,
-    })
     assert.throws(() => ledger.upsertMatter({ matterId: 'mat_shared_collision', owner: 'owner-B', title: 'Hijacked', nowMs: now + 50 }), /Cross-owner/)
-    const ownerBMatter = ledger.upsertMatter({ owner: 'owner-B', title: 'Owner B 事项', nowMs: now + 50 })
-    assert.throws(() => ledger.bindTimer({
-      timerId: ownerATimer.timerId, owner: 'owner-B', matterId: ownerBMatter.matterId, kind: 'reminder', dueAtMs: now + 1000, createdAtMs: now + 50,
-    }), /Cross-owner/)
-    // #10: bindTimer rejects same-owner `(matter_id, kind)` mismatch!
-    assert.throws(() => ledger.bindTimer({
-      timerId: ownerATimer.timerId, owner: OWNER, matterId: payment.matterId, kind: 'follow_up', dueAtMs: now + 1000, createdAtMs: now + 50,
-    }), /already bound/)
     assert.equal(ledger.getMatter(OWNER, ownerAMatter.matterId)?.title, 'Owner A 机密事项')
-    assert.equal(ledger.listBoundTimers(OWNER, ownerAMatter.matterId)[0]?.dueAtMs, now + 60_000)
 
     // 4. Blocker #6, #7 & #8: Source-backed chat/responsibility matters NEVER leak into Ledger/Desk/pausedBecause/similarityPort;
     //    eraseBySourceRefs deletes ONLY directly tied matter (preserving unrelated matter sharing entity_key)!
@@ -177,10 +158,8 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     })
     const mErase = ledger.upsertMatter({ matterId: 'loop-erase-1', owner: OWNER, title: '即将擦除事项', entityRefs: ['ent:shared-erase'], nowMs: now })
     const mSurvivor = ledger.upsertMatter({ owner: OWNER, title: '共享entity的无关事项', entityRefs: ['ent:shared-erase'], nowMs: now })
-    ledger.bindTimer({ timerId: 'tm-erase-1', owner: OWNER, matterId: mErase.matterId, kind: 'follow_up', dueAtMs: now + 1000, createdAtMs: now })
     store.openLoops.eraseBySourceRefs(OWNER, [eraseLoopRef])
     assert.equal(ledger.getMatter(OWNER, mErase.matterId), null)
-    assert.equal(ledger.listBoundTimers(OWNER, mErase.matterId).length, 0)
     assert.ok(ledger.getMatter(OWNER, mSurvivor.matterId), 'eraseBySourceRefs must NOT delete unrelated active matter sharing entity_key')
 
     // 5. Major #14 (M6): Mid-check-in matter closure stops candidate creation cleanly

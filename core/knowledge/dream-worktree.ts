@@ -7,7 +7,7 @@ import { withStoreSavepoint } from '../storage/savepoint.ts'
 import {
   isShardedTopicIndexRel,
   runDreamShadowReplayGate,
-} from '../tools/eval/eval-harness-v3.ts'
+} from './nightly-gate.ts'
 import {
   applyAceDeltas,
   distillSkillCandidates,

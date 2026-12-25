@@ -688,7 +688,6 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       await callApi(apiDeps, 'PUT', '/api/memory/styles', { scopeKind: 'channel', scopeId: 'slack', styleText: 'Bullets', append: true })
       assert.ok((((await callApi(apiDeps, 'PUT', '/api/memory/styles', { scopeKind: 'channel', scopeId: 'slack', styleText: 'Brevity', append: true })).json.style as { styleText: string }).styleText).includes('Bullets'))
       await callApi(apiDeps, 'PUT', '/api/memory/styles', { scopeKind: 'session', scopeId: 'slack:group:eng', styleText: longStyle })
-      assert.ok(memRouter.resolveSpeakingStyle(OWNER, { sessionId: 'slack:group:eng' }).includes(longStyle))
 
       // `#14`: Long >18k-char L4 note (secret only in head, benign tail) routes ALL split parts to `private-brain` (`0` work pages)!
       const longL4Note = `Header key sk-ant-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n` + 'Benign architecture paragraph without keywords.\n'.repeat(420)

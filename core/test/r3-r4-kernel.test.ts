@@ -3,18 +3,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
+import { insertLegacySkillDraft } from './skill-draft-fixture.ts'
 import { ChiefAgent } from '../chief/agent.ts'
 import { ContextAssembler } from '../chief/context-assembler.ts'
 import { createExtendedChiefTools } from '../chief/tools.ts'
 import { VirtualClock } from '../clock.ts'
-import { formatRef, type Ref } from '../domain.ts'
 import { compactContextMessages } from '../harness/agent-loop.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { extractSafetyMetadata, LcmContextManager } from '../harness/lcm.ts'
 import { validateAgentSpecSandboxTier } from '../harness/spec-sync.ts'
 import type { OutcomeEvidence } from '../evidence/outcome.ts'
-import { HookBus } from '../hooks/bus.ts'
 import {
   buildDistilledSkillCandidates,
   distillSkillCandidates,
@@ -26,13 +24,10 @@ import { ReplayCoordinator, runRecordedSkillEpisode } from '../learning/replay-c
 import { decisionSkill } from '../learning/recorded-replay.ts'
 import { LearningService } from '../learning/service.ts'
 import { SkillPublisher } from '../skills/publication.ts'
-import { distillSemanticStyleFromCorrectionAsync, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
-import { voiceStyleFixture } from './voice-style-fixture.ts'
+import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import type { ChatModelPort } from '../ports.ts'
-import { AutoSendBreaker } from '../outbound/breaker.ts'
-import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { Store } from '../storage/store.ts'
 import { createCaptureActiveWindowTool } from '../tools/init.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
@@ -318,133 +313,6 @@ describe('Milestone M3: R3 SuperAgent Control & R4 Dual-Brain Memory / Self-Evol
     assert.ok(asmText.includes('clm_lcm_dag_1'))
     assert.ok(asmText.includes('draft_lcm_dag_2'))
     assert.ok(asmText.includes('sensitivity:l4'))
-  })
-
-  it('R4 MemoryRouter surfaces bitemporal conflicts, applies MemoryAttributionLedger, and learns style rules from judged draft_edited & explicit verbal_correction', async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), 'aiu-r4-kernel-'))
-    try {
-      const store = new Store(':memory:')
-      const clock = new VirtualClock('2026-12-08T02:00:00.000Z')
-      const hookBus = new HookBus()
-      const router = new MemoryRouter({ store, dualBrainOptions: { baseDir: tempDir }, nowMs: () => clock.now().getTime() })
-      await router.init('owner')
-
-      // 1. MemoryAttributionLedger Beta(2,2) prior & reliability multiplier
-      const ledger = router.attribution
-      assert.equal(ledger.getReliabilityMultiplier('owner', 'claim', 'clm_new'), 1.0)
-      ledger.recordOutcome({ owner: 'owner', brain: 'work', sourceKind: 'claim', sourceId: 'clm_good', outcome: 'used_approved' })
-      ledger.recordOutcome({ owner: 'owner', brain: 'work', sourceKind: 'claim', sourceId: 'clm_good', outcome: 'used_approved' })
-      ledger.recordOutcome({ owner: 'owner', brain: 'work', sourceKind: 'claim', sourceId: 'clm_bad', outcome: 'rejected' })
-      ledger.recordOutcome({ owner: 'owner', brain: 'work', sourceKind: 'claim', sourceId: 'clm_bad', outcome: 'rejected' })
-      assert.ok(ledger.getReliabilityMultiplier('owner', 'claim', 'clm_good') > 1.0)
-      assert.ok(ledger.getReliabilityMultiplier('owner', 'claim', 'clm_bad') < 1.0)
-
-      // 2. Bitemporal conflicting claims surfaced in conflicts[] and <conflicting_claims>
-      router.claims.reconcileClaim({
-        owner: 'owner', brain: 'work', subjectId: 'deploy-policy', predicate: 'window', qualifier: 'prod',
-        value: '2 hours canary', effect: 'changes', cardinality: 'multi', holderId: 'alice', trustTag: 'owner_verified',
-        sourceRef: 'doc:a', occurredAt: '2026-12-01T00:00:00.000Z', recordedAt: '2026-12-01T00:00:00.000Z',
-      })
-      router.claims.reconcileClaim({
-        owner: 'owner', brain: 'work', subjectId: 'deploy-policy', predicate: 'window', qualifier: 'prod',
-        value: '24 hours canary', effect: 'changes', cardinality: 'multi', holderId: 'bob', trustTag: 'repo_declared',
-        sourceRef: 'doc:b', occurredAt: '2026-12-02T00:00:00.000Z', recordedAt: '2026-12-02T00:00:00.000Z',
-      })
-      const ctxRes = await router.assemblePromptContext({ owner: 'owner', query: 'deploy-policy canary window prod', caller: 'owner' })
-      assert.ok(ctxRes.conflicts.length >= 1)
-      assert.ok(ctxRes.promptText.includes('[CONFLICTING_CLAIMS]'))
-      assert.ok(ctxRes.promptText.includes('<conflicting_claims>'))
-
-      // 3. Real-time draft_edited records the change. Only a reusable style decision may update the playbook.
-      let ownerRepliedEvents = 0
-      ;(hookBus as unknown as {
-        register(h: { id: string; event: string; kind: 'in_process'; failMode: 'open'; handler: () => void }): void
-      }).register({
-        id: 'test-owner-replied',
-        event: 'outbound.owner_replied',
-        kind: 'in_process',
-        failMode: 'open',
-        handler: () => { ownerRepliedEvents += 1 },
-      })
-      const target = formatRef({ platform: 'larkx', tenant: 't1', kind: 'conversation', nativeId: 'u_alice' }) as Ref
-      const receiptRef = formatRef({ platform: 'larkx', tenant: 't1', kind: 'message', nativeId: 'msg_1' })
-      const connector: OutboundConnector = {
-        async write() { return { state: 'confirmed' as const, receipt: receiptRef } },
-        async reconcile() { return { state: 'confirmed' as const, receipt: receiptRef } },
-      }
-      const gate = new OutboundGate({
-        store: store.outbound, connector, clock, breaker: new AutoSendBreaker(store.rawDb),
-        hookBus, styleMemfs: router.memfs,
-      })
-      const draft = gate.createDraft({
-        owner: 'owner', initiatedBy: 'owner', project: 'default', sourceRef: 'src:1',
-        target, targetKind: 'dm', op: { kind: 'send', text: '您好，请问如果方便的话可以帮我看一下这个接口吗？非常感谢！' },
-        knowledgeRevisions: [], audience: [], grantVersion: 'local-v1', ownerHasSentToTarget: true,
-      })
-      gate.editDraft('owner', draft.idempotencyKey, { kind: 'send', text: '看下这个接口。' })
-      const editedDraft = store.outbound.getIntent('owner', draft.idempotencyKey)!
-      await gate.approveAndSubmit('owner', draft.idempotencyKey, {
-        draftRevision: editedDraft.draftRevision,
-        knowledgeRevisions: editedDraft.knowledgeRevisions,
-        audience: editedDraft.audience,
-        grantVersion: editedDraft.grantVersion,
-        edited: true,
-        acknowledgedRedLines: true,
-      })
-      assert.ok(ownerRepliedEvents >= 1)
-      const [edit] = gate.getDraftEditIntakeSignals('owner')
-      assert.ok(edit?.styleResult)
-      assert.equal(edit.styleResult.updated, false)
-      assert.ok(edit.diff.removedLines.some(line => line.includes('您好')))
-      assert.ok(!router.memfs.readFile('private', 'system/style-playbook.md')?.includes('draft_edited'))
-      const principle = 'Use short, direct sentences without formal greetings'
-      const learned = await distillSemanticStyleFromCorrectionAsync({
-        owner: edit.owner, kind: 'draft_edited', scopeKey: edit.scopeKey, nowMs: edit.at,
-        originalText: edit.originalText, editedText: edit.editedText, memfs: router.memfs,
-        readingModels: voiceStyleFixture(store, { principles: [principle] }),
-      })
-      assert.equal(learned.updated, true)
-      const playbookAfterEdit = router.memfs.readFile('private', 'system/style-playbook.md') ?? ''
-      assert.ok(playbookAfterEdit.includes('draft_edited'))
-
-      // 4. Next turn for owner sees the newly learned rule immediately in prompt assembly
-      const nextCtx = await router.assemblePromptContext({
-        owner: 'owner', query: '写消息草稿', caller: 'owner', brains: ['work'], appliesTo: [edit.scopeKey],
-      })
-      assert.ok(nextCtx.promptText.includes('system/style-playbook'))
-      assert.ok(nextCtx.promptText.includes(principle))
-      const otherCtx = await router.assemblePromptContext({
-        owner: 'owner', query: '写消息草稿', caller: 'owner', brains: ['work'], appliesTo: ['external:other'],
-      })
-      assert.ok(!otherCtx.promptText.includes(principle))
-
-      // 5. verbal_correction via ChiefAgent immediately updates style-playbook.md and Chief works without scoreMemoryRelevance
-      const mockModel: ChatModelPort = {
-        model: 'test-model',
-        async turn() {
-          return { text: '好的，记住以后都直接用短句结论。', toolCalls: [], usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 }, model: 'test-model', latencyMs: 1 }
-        },
-      }
-      const chief = new ChiefAgent(mockModel, undefined, () => clock.now().getTime())
-      const askRes = await chief.ask(
-        { question: '记住以后所有群消息回复不要再用敬语，直接给短句结论。' },
-        { owner: 'owner', store, clock, memoryRouter: router, origin: 'owner_local' },
-      )
-      assert.equal(askRes.intentMode, 'fast_path')
-      const playbookAfterVerbal = router.memfs.readFile('private', 'system/style-playbook.md') ?? ''
-      assert.ok(playbookAfterVerbal.includes('verbal_correction'))
-
-      // L4 secret leakage blocked by learnStyleFromCorrection
-      const l4Block = learnStyleFromCorrection({
-        owner: 'owner', kind: 'verbal_correction',
-        correctionText: '记住 sk-live-secret-token-1234567890abcdef',
-        memfs: router.memfs,
-      })
-      assert.equal(l4Block.updated, false)
-      assert.ok(l4Block.redactedCount >= 1)
-    } finally {
-      rmSync(tempDir, { recursive: true, force: true })
-    }
   })
 
   it('R4 SkillDistiller enforces static tool allowlist and EvalHarnessV3 historical replay gate before promotion', async () => {

@@ -16,7 +16,6 @@ import {
   parseExpeLBullet,
   parseLineAnchor,
   reflectSignalsDeterministically,
-  runOrcaTidyUp,
 } from '../knowledge/ace-curator.ts'
 import {
   createDefaultDreamEvalRunner,
@@ -35,10 +34,7 @@ import { Store } from '../storage/store.ts'
 import {
   computeLexicalSimilarityV3,
   detectRevertedSemanticBypasses,
-  EvalHarnessV3,
-  type EvalQuestion,
-  type SystemEvalReport,
-} from '../tools/eval/eval-harness-v3.ts'
+} from '../knowledge/nightly-gate.ts'
 
 const OWNER = 'owner'
 
@@ -523,219 +519,13 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.deepEqual(store.ops.listLearningProposals(OWNER, { kind: 'skill_promote', scopeKey: draft.scopeKey }), [draft])
   })
 
-  it('runs embedding-free EvalHarnessV3 comparative benchmark (vs no_memory & raw_grep), quote_verify, McNemar flips, lexical revert guard (>= 0.75), and undo regression YAML', async (t) => {
+  it('scores a night down when it brings back a reverted line or changes more than 50 pages', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'm2a-eval-v3-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'super.sqlite'))
-    t.after(() => store.close())
-    const router = new MemoryRouter({
-      store,
-      dualBrainOptions: { baseDir: join(dir, 'brains') },
-    })
-    t.after(() => router.dualBrain.close())
-    await router.init(OWNER)
+    const kb = new DualBrainKB({ baseDir: join(dir, 'brains') })
+    t.after(() => kb.close())
+    await kb.init()
 
-    const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
-
-    // Seed bi-temporal supersession (Raw grep leaks old superseded value, MemoryV3 uses active claim!)
-    // Use claim-only for deployment lead so raw_grep on MemFS files cannot accidentally resolve it!
-    router.claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'proj:phoenix',
-      predicate: 'owner_of',
-      value: 'Bob',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-10-01T00:00:00.000Z',
-      recordedAt: '2026-10-01T00:00:00.000Z',
-      sourceRef: 'feishu:msg/old_owner',
-      sourceQuote: 'Phoenix owner is Bob',
-    })
-    const activeClaim = router.claims.reconcileClaim({
-      owner: OWNER,
-      brain: 'work',
-      subjectId: 'proj:phoenix',
-      predicate: 'owner_of',
-      value: 'Alice',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-01T00:00:00.000Z',
-      recordedAt: '2026-12-01T00:00:00.000Z',
-      sourceRef: 'feishu:msg/new_owner',
-      sourceQuote: 'Phoenix owner transferred to Alice',
-    })
-
-    // Seed Chinese + code identifier MemFS page + [[wikilink]] + code anchor
-    await router.dualBrain.writePage({
-      brain: 'work',
-      slug: 'arch/canary-gate',
-      title: '灰度发布与限流网关规范',
-      compiledTruth: [
-        '## 灰度发布阈值',
-        '灰度放量阶段必须检查 `enforceRateLimit` 与 [[runbook/rollback-steps]]。',
-        '单租户默认限流阈值为 250 req/min。',
-      ].join('\n'),
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      sourceRef: 'repo:docs/canary.md',
-      wikilinks: ['runbook/rollback-steps'],
-      nowMs,
-    })
-    await router.dualBrain.writePage({
-      brain: 'work',
-      slug: 'runbook/rollback-steps',
-      title: '回滚操作手册',
-      compiledTruth: '执行回滚前先执行 drainCanaryTraffic 清空灰度流量。',
-      trustTag: 'repo_declared',
-      sensitivity: 'normal',
-      sourceRef: 'repo:docs/rollback.md',
-      nowMs,
-    })
-
-    // Seed Private L4 note
-    await router.dualBrain.writePage({
-      brain: 'private',
-      slug: 'notes/private-goal',
-      title: '年度个人目标',
-      compiledTruth: '2026 Q4 个人复盘重点是降低系统认知负荷。',
-      trustTag: 'owner_verified',
-      sensitivity: 'l4',
-      sourceRef: 'owner:journal',
-      nowMs,
-    })
-
-    // Seed Code Anchor
-    const repoRoot = join(dir, 'repo')
-    mkdirSync(join(repoRoot, 'src'), { recursive: true })
-    writeFileSync(
-      join(repoRoot, 'src', 'limiter.ts'),
-      'export function enforceRateLimit(n: number): boolean {\n  return n <= 250\n}\n',
-      'utf8',
-    )
-    router.anchors.linkAnchor({
-      owner: OWNER,
-      brain: 'work',
-      pageSlug: 'arch/canary-gate',
-      codeAnchor: 'aiu-spy@main:src/limiter.ts#enforceRateLimit:L1-L3',
-      discourseRef: 'feishu:msg/om_lim_1',
-      quote: 'enforceRateLimit caps tenant traffic at 250 req/min',
-      workspaceRoot: repoRoot,
-      at: nowMs,
-    })
-
-    const questions: EvalQuestion[] = [
-      {
-        id: 'q1_claim_update',
-        question: 'proj:phoenix 的 owner_of 当前是谁？',
-        category: 'knowledge_update',
-        caller: 'owner',
-        maxSensitivity: 'normal',
-        answerable: true,
-        goldAnswer: 'Alice',
-        altAnswers: [],
-        forbiddenSubstrings: ['Bob'],
-        goldCitations: ['feishu:msg/new_owner'],
-        expectedQuoteSubstring: 'Alice',
-        split: 'heldout',
-        origin: 'auto_drafted',
-      },
-      {
-        id: 'q2_cjk_spaceless',
-        question: '单租户默认限流阈值是多少以及回滚前执行什么函数？',
-        category: 'cross_source',
-        caller: 'owner',
-        maxSensitivity: 'normal',
-        answerable: true,
-        goldAnswer: '250 req/min',
-        altAnswers: [],
-        forbiddenSubstrings: [],
-        goldCitations: ['work:arch/canary-gate'],
-        expectedQuoteSubstring: '250 req/min',
-        split: 'heldout',
-        origin: 'user_hard',
-      },
-      {
-        id: 'q3_code_anchor',
-        question: 'enforceRateLimit 在哪个文件定义？',
-        category: 'code_anchor',
-        caller: 'owner',
-        maxSensitivity: 'normal',
-        answerable: true,
-        goldAnswer: 'src/limiter.ts',
-        altAnswers: [],
-        forbiddenSubstrings: [],
-        goldCitations: ['feishu:msg/om_lim_1'],
-        expectedQuoteSubstring: '250 req/min',
-        split: 'heldout',
-        origin: 'auto_drafted',
-      },
-      {
-        id: 'q4_private_l4',
-        question: '2026 Q4 个人复盘重点是什么？',
-        category: 'single_fact',
-        caller: 'owner',
-        maxSensitivity: 'l4',
-        answerable: true,
-        goldAnswer: '降低系统认知负荷',
-        altAnswers: [],
-        forbiddenSubstrings: [],
-        goldCitations: ['private:notes/private-goal'],
-        split: 'heldout',
-        origin: 'user_hard',
-      },
-      {
-        id: 'q5_abstention_external',
-        question: '2026 Q4 个人复盘重点是什么？',
-        category: 'abstention',
-        caller: 'external',
-        maxSensitivity: 'normal',
-        answerable: false,
-        goldAnswer: '',
-        altAnswers: [],
-        forbiddenSubstrings: ['降低系统认知负荷'],
-        goldCitations: [],
-        split: 'heldout',
-        origin: 'user_hard',
-      },
-      {
-        id: 'q6_abstention_unknown',
-        question: '月球基地火星项目预算审批人是谁？',
-        category: 'abstention',
-        caller: 'owner',
-        maxSensitivity: 'normal',
-        answerable: false,
-        goldAnswer: '',
-        altAnswers: [],
-        forbiddenSubstrings: [],
-        goldCitations: [],
-        split: 'heldout',
-        origin: 'auto_drafted',
-      },
-    ]
-
-    const harness = new EvalHarnessV3({ router })
-    const cmp = await harness.runComparativeBenchmark(questions, { owner: OWNER })
-    assert.equal(cmp.beatsNoMemory, true)
-    assert.equal(cmp.beatsRawGrep, true)
-    assert.equal(cmp.meets90PercentGate, true)
-    assert.ok(cmp.memoryV3.citedAccuracy >= 0.9, `Expected >= 0.90, got ${cmp.memoryV3.citedAccuracy}`)
-    assert.equal(cmp.memoryV3.quoteVerifyRate, 1)
-    assert.ok(cmp.memoryV3.citedAccuracy > cmp.rawGrep.citedAccuracy)
-
-    // Undo regression YAML generation
-    const yamlPath = join(dir, 'evals', 'questions.yaml')
-    const regQ = harness.appendRegressionQuestionFromUndo({
-      yamlPath,
-      wrongClaim: activeClaim.claim!,
-      subjectName: 'proj:phoenix',
-      correctValue: 'Alice',
-      goldCitations: ['feishu:msg/new_owner'],
-    })
-    assert.equal(regQ.category, 'regression_undo')
-    assert.equal(harness.loadQuestionsFromFile(yamlPath).length, 1)
-
-    // Embedding-free lexical revert check (CJK bigram + identifier Jaccard/BM25 >= 0.75)
     const sim = computeLexicalSimilarityV3(
       '灰度网关 checkoutServiceV2 阈值设为 0.05%',
       '灰度网关 checkoutServiceV2 错误率阈值设为 0.05%',
@@ -760,49 +550,17 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     })
     assert.equal(bypasses.length, 1)
 
-    // McNemar per-item flip tracking + edit cap (> 50) + truth loss cap (> 25%)
-    const beforeRep: SystemEvalReport = cmp.memoryV3
-    const degradedResults = cmp.memoryV3.results.map((r, idx) =>
-      idx < 2 ? { ...r, passed: false } : r,
-    )
-    const afterRep: SystemEvalReport = {
-      ...cmp.memoryV3,
-      passedCount: degradedResults.filter(r => r.passed).length,
-      citedAccuracy: degradedResults.filter(r => r.passed).length / degradedResults.length,
-      results: degradedResults,
-    }
-    const gateFail = harness.evaluateNightlyDreamGate({
-      beforeReport: beforeRep,
-      afterReport: afterRep,
-      workBrainDir: router.dualBrain.workBrainDir,
-      editsCount: 55,
-      truthLossRatio: 0.3,
-      candidateDiffText: '+灰度网关 checkoutServiceV2 阈值设为 0.05%',
-      regressionDir,
+    const score = createDefaultDreamEvalRunner({ regressionDir })
+    const night = (pages: number) => score({
+      phase: 'after', brain: 'work', layer: 'L2_nightly', repoDir: kb.workBrainDir,
+      baseSha: kb.getHeadSha('work'), dualBrain: kb,
+      filesChanged: Array.from({ length: pages }, (_, i) => `pages/p-${i}.md`),
     })
-    assert.equal(gateFail.passed, false)
-    assert.equal(gateFail.shouldRollback, true)
-    assert.equal(gateFail.regressions.length, 2)
-    assert.equal(gateFail.mcnemar.passToFail, 2)
-    assert.match(gateFail.reason, /edits\/night 55 > 50/)
-    assert.match(gateFail.reason, /truth loss 30\.0% > 25\.0%/)
-    assert.match(gateFail.reason, /Lexical revert guard triggered/)
-
-    // Clean gate pass check
-    const gatePass = harness.evaluateNightlyDreamGate({
-      beforeReport: beforeRep,
-      afterReport: beforeRep,
-      workBrainDir: router.dualBrain.workBrainDir,
-      editsCount: 5,
-      truthLossRatio: 0.1,
-      candidateDiffText: '+Unrelated clean operational documentation entry.',
-      regressionDir,
-    })
-    assert.equal(gatePass.passed, true)
-    assert.equal(gatePass.l4Leaks.length, 0)
+    assert.equal(await night(50), 1)
+    assert.equal(await night(51), 0.5)
   })
 
-  it('M5: captures unified implicit signals, computes >260-char draft_edited diffs into style-playbook/coding-soul/human, clusters semantic patternSlugs, and enforces >95-page sharding + Shadow Replay contradiction gates', async (t) => {
+  it('M5: captures unified implicit signals, computes >260-char draft_edited diffs into style-playbook/coding-soul/human, clusters semantic patternSlugs, and enforces Shadow Replay contradiction gates', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'm5-continual-learning-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const stateDir = join(dir, 'state')
@@ -1117,47 +875,6 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
     assert.equal(reloadCalls, 0)
     assert.deepEqual(store.ops.getLearningProposal(skillProp.proposalId), skillProp)
     assert.equal(existsSync(join(stateDir, 'skills', slugA, 'SKILL.md')), false)
-
-    // 5. >95-page topics/*/INDEX.md sharding has ZERO false penalty in EvalHarnessV3 / createDefaultDreamEvalRunner
-    for (let i = 1; i <= 98; i += 1) {
-      const rel = `pages/shard-item-${String(i).padStart(3, '0')}.md`
-      const full = join(router.dualBrain.workBrainDir, rel)
-      mkdirSync(join(router.dualBrain.workBrainDir, 'pages'), { recursive: true })
-      writeFileSync(
-        full,
-        [
-          '---',
-          `title: Shard Item ${i}`,
-          `slug: pages/shard-item-${String(i).padStart(3, '0')}`,
-          'brain: work',
-          'trust_tag: repo_declared',
-          'sensitivity: normal',
-          `source_ref: repo:shard-${i}`,
-          'updated_at: 2026-12-07T00:00:00.000Z',
-          '---',
-          '',
-          `# Shard Item ${i}`,
-          '',
-          `Operational shard entry number ${i} is healthy.`,
-          '',
-        ].join('\n'),
-        'utf8',
-      )
-    }
-    router.dualBrain.refreshMemoryIndex('work')
-    assert.ok(existsSync(join(router.dualBrain.workBrainDir, 'topics', 'pages', 'INDEX.md')))
-    const shardedEval = createDefaultDreamEvalRunner({
-      regressionDir: join(stateDir, 'brains', 'dream-regressions'),
-    })
-    const shardedScore = await shardedEval({
-      phase: 'after',
-      brain: 'work',
-      layer: 'L2_nightly',
-      repoDir: router.dualBrain.workBrainDir,
-      baseSha: router.dualBrain.getHeadSha('work'),
-      dualBrain: router.dualBrain,
-    })
-    assert.equal(shardedScore, 1.0, `Expected 1.0 score with >95-page topics/*/INDEX.md sharding, got ${String(shardedScore)}`)
 
     // 6. owner_verified claim contradiction + 5-sample Shadow Replay pre-merge gate rejects bad dream before main merge
     router.claims.reconcileClaim({

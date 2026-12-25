@@ -6,7 +6,6 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { migrate } from '../storage/migrate.ts'
 import {
-  applyUnifiedSchemaModules,
   ensurePerceptionFusionSchema,
   MIGRATIONS,
 } from '../storage/migrations/index.ts'
@@ -115,11 +114,10 @@ describe('M2.1 Migration 042-perception-fusion & V6 Single-Source Convergence', 
     const loopBefore = db.prepare('SELECT * FROM open_loops WHERE loop_id = ?').get('loop_existing_1')
     const claimBefore = db.prepare('SELECT * FROM kb_claims WHERE claim_id = ?').get('claim_existing_1')
 
-    // Apply 042, then run again + applyUnifiedSchemaModules to prove idempotency
+    // Apply 042, then run again to prove idempotency
     migrate(db, MIGRATIONS)
     migrate(db, MIGRATIONS)
     ensurePerceptionFusionSchema(db)
-    applyUnifiedSchemaModules(db)
 
     const loopAfter = db.prepare('SELECT * FROM open_loops WHERE loop_id = ?').get('loop_existing_1')
     const claimAfter = db.prepare('SELECT * FROM kb_claims WHERE claim_id = ?').get('claim_existing_1')

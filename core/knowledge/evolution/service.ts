@@ -13,14 +13,13 @@ import {
   detectOwnerVerifiedClaimContradictions,
   detectRevertedSemanticBypasses,
   scanWorkBrainForL4Leaks,
-} from '../../tools/eval/eval-harness-v3.ts'
+} from '../nightly-gate.ts'
 import {
   runSkillPromotionGate,
   type SkillEpisodeRunner,
   type SkillPromotionGateResult,
   type SkillReplayEpisode,
 } from '../../learning/skill-gate.ts'
-import type { ChatModelPort } from '../../ports.ts'
 import type { ReplayReport } from '../../learning/replay-coordinator.ts'
 import type { SkillLoader } from '../../skills/loader.ts'
 import {
@@ -335,39 +334,6 @@ export class EvolutionService {
 
   async observeImplicit(input: ImplicitObservationInput): Promise<ObserveImplicitResult> {
     return this.store.observeCandidate(input, (evalInput) => this.runZeroRegressionCheck(evalInput))
-  }
-
-  async registerSkillCandidate(opts: {
-    owner: string
-    slug: string
-    scopeKey?: string
-    title: string
-    description: string
-    skillMarkdown: string
-    runCount: number
-    episodes?: readonly SkillReplayEpisode[]
-    nowMs?: number
-  }): Promise<ObserveImplicitResult> {
-    const now = opts.nowMs ?? this.nowMs()
-    const scopeKey = opts.scopeKey?.trim() || `skill:${opts.slug}`
-    return this.observeImplicit({
-      owner: opts.owner,
-      scopeKey,
-      sourceKind: 'skill_candidate',
-      ruleText: `/${opts.slug}: ${opts.description}`,
-      title: opts.title || `/${opts.slug}`,
-      occurrenceCount: opts.runCount,
-      signalKind: 'skill_distill',
-      payload: {
-        skillSlug: opts.slug,
-        title: opts.title || `/${opts.slug}`,
-        summary: opts.description,
-        skillMarkdown: opts.skillMarkdown,
-        runCount: opts.runCount,
-        ...(opts.episodes ? { episodes: opts.episodes } : {}),
-      },
-      nowMs: now,
-    })
   }
 
   applyExplicitRule(input: ExplicitRuleInput): EvolutionRuleApiView {

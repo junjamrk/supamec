@@ -8,15 +8,10 @@ import { describe, it } from 'node:test'
 import { PerceptionEngine } from '../perception/engine.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Ref } from '../domain.ts'
-import {
-  isPublicSafeStyleRule,
-  learnStyleFromCorrection,
-} from '../knowledge/curator/style-learner.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
-import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { AhoCorasickMatcher, scanOutboundDrift } from '../outbound/drift-guard.ts'
-import { OutboundGate, type DraftEditIntakeSignal, type OutboundConnector } from '../outbound/gate.ts'
+import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { handleOutboundRoute, type OutboundAccess } from '../outbound/http.ts'
 import { OutboundError, ensurePolicyAndChannelsSchema, policyAndChannelsMigration } from '../outbound/intents.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
@@ -512,120 +507,5 @@ describe('Phase 3 M3.3: Outbound Drift Guard, previewDiff & Style/Attribution In
     })
     assert.equal(echoDowngraded.executed, false)
     assert.equal(echoDowngraded.transportPlan.downgradedReason, 'anti_pingpong_outbound_echo')
-  })
-
-  it('3. OutboundGate.editDraft dispatches StyleLearner + isPublicSafeStyleRule L4 isolation + MemoryAttributionLedger intake', async (t) => {
-    const { dir, store, db } = setupStore(t)
-    migrate(db, [policyAndChannelsMigration])
-    ensurePolicyAndChannelsSchema(db)
-    const router = new MemoryRouter({
-      store,
-      dualBrainOptions: { baseDir: join(dir, 'kb') },
-      nowMs: () => 1_760_200_000_000,
-    })
-    await router.init(OWNER)
-
-    const clock = new VirtualClock(1_760_200_000_000)
-    const { connector } = makeConnector()
-    const breaker = new AutoSendBreaker(db)
-    const policyGate = new UnifiedPolicyGate(db, { nowMs: () => clock.now().getTime() })
-    const intakeEvents: DraftEditIntakeSignal[] = []
-
-    const gate = new OutboundGate({
-      store: store.outbound,
-      connector,
-      clock,
-      breaker,
-      policyGate,
-      styleMemfs: router.memfs,
-      attributionLedger: router.attribution,
-      onDraftEditIntake: (sig) => { intakeEvents.push(sig) },
-    })
-
-    // Seed baseline attribution outcomes so multiplier shifts observably
-    router.attribution.recordOutcome({
-      owner: OWNER,
-      brain: 'work',
-      sourceKind: 'claim',
-      sourceId: 'clm_release_eta',
-      outcome: 'used_approved',
-    })
-    const beforeStats = router.attribution.getReliability(OWNER, 'claim', 'clm_release_eta')
-    assert.equal(beforeStats.sampleCount, 1)
-
-    // 3a. Draft with L4 private marker + verbose greeting -> edit removes L4 marker & greeting
-    const draft = gate.createDraft({
-      owner: OWNER,
-      initiatedBy: 'owner',
-      project: PROJECT,
-      sourceRef: 'src:edit_intake',
-      contextScopeKey: 'scope:release',
-      target: DM_CHAT,
-      targetKind: 'dm',
-      op: {
-        kind: 'send',
-        text: '您好，请问如果方便的话：\n<private>内部底价 $50000 绝密</private>\n请看下周五发版接口。\n非常感谢！',
-      },
-      knowledgeRevisions: ['clm_release_eta@1', 'work:runbooks/release@sha1'],
-      claimRevisions: { clm_release_eta: '1' },
-      kbPageShas: { 'work:runbooks/release': 'sha1' },
-      audience: [USER_1],
-      grantVersion: 'g1',
-      ownerHasSentToTarget: true,
-    })
-
-    gate.editDraft(OWNER, draft.idempotencyKey, {
-      kind: 'send',
-      text: '请看下周五发版接口。',
-    })
-
-    // Intake signal logged with full diff & public-safe rules (no L4 leak)
-    assert.equal(intakeEvents.length, 1)
-    assert.equal(gate.getDraftEditIntakeSignals(OWNER).length, 1)
-    const intake = intakeEvents[0]!
-    assert.ok(intake.diff.toneTrims.length >= 1)
-    assert.ok(intake.diff.sensitiveRedactions.length >= 1)
-    assert.ok(intake.publicSafeRules.length >= 1)
-    assert.equal(intake.publicSafeRules.some(r => /private|L4|50000|内部|底价/iu.test(r)), false)
-
-    // A protected edit cannot teach a rule synchronously, even when it also shortens the text.
-    const workStyle = router.memfs.readFile('work', 'system/style-playbook.md') ?? ''
-    assert.equal(intake.styleResult?.updated, false)
-    assert.ok(!workStyle.includes('draft_edited:scope:release'))
-    assert.equal(workStyle.includes('50000'), false)
-    assert.equal(workStyle.includes('内部底价'), false)
-    assert.equal(workStyle.includes('<private>'), false)
-
-    // MemoryAttributionLedger recorded 'edited' for both cited claim and cited KB page
-    const afterClaim = router.attribution.getReliability(OWNER, 'claim', 'clm_release_eta')
-    const afterPage = router.attribution.getReliability(OWNER, 'page', 'work:runbooks/release')
-    assert.equal(afterClaim.sampleCount, 2)
-    assert.ok(afterClaim.mean < beforeStats.mean)
-    assert.equal(afterPage.sampleCount, 1)
-
-    // Direct isPublicSafeStyleRule isolation check
-    assert.equal(isPublicSafeStyleRule('[draft_edited] Omit formal greeting/salutation line when messaging directly'), true)
-    assert.equal(isPublicSafeStyleRule('[draft_edited] <private>secret</private> keep short'), false)
-    assert.equal(isPublicSafeStyleRule('[verbal_correction] [L4] never expose salary $120000'), false)
-    const blockedSecret = learnStyleFromCorrection({
-      owner: OWNER,
-      kind: 'draft_edited',
-      originalText: 'Draft text',
-      editedText: 'Use sk-live-secret-token-1234567890abcdef',
-      memfs: router.memfs,
-    })
-    assert.equal(blockedSecret.updated, false)
-    assert.ok(blockedSecret.redactedCount >= 1)
-
-    // Approve still emits exactly 1 draft_edited signal in learning_signals (no duplicate)
-    await gate.approveAndSubmit(OWNER, draft.idempotencyKey, {
-      draftRevision: 1,
-      knowledgeRevisions: ['clm_release_eta@1', 'work:runbooks/release@sha1'],
-      audience: [USER_1],
-      grantVersion: 'g1',
-      acknowledgedRedLines: true,
-    })
-    const editSignals = policyGate.listLearningSignals(OWNER, { kind: 'draft_edited' })
-    assert.equal(editSignals.length, 1)
   })
 })

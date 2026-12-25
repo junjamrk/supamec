@@ -2,7 +2,6 @@ import { ownerProfile, removeOwnerProfileField, updateOwnerProfile } from '../ow
 import { ClaimsStore } from '../claims-store.ts'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import { withStoreSavepoint } from '../../storage/savepoint.ts'
 import type { MemorySection, OwnerMemoryRecord, OwnerMemoryWrite } from '../../storage/owner-memory.ts'
@@ -585,50 +584,4 @@ export function collectAnchorHits(params: {
   }
   anchorHits.sort((a, b) => b.score - a.score)
   return anchorHits
-}
-
-const QUERY_EXPANSION_CACHE_TTL_MS = 10 * 60_000
-const QUERY_EXPANSION_CACHE_MAX = 256
-
-export async function expandQueryWithTriageModelImpl(params: {
-  cache: Map<string, { terms: string[]; expiresAt: number }>
-  query: string
-  modelPort: ChatModelPort
-  maxSensitivity: SensitivityLevel
-  nowMs: () => number
-}): Promise<string[]> {
-  const { cache, query, modelPort, maxSensitivity, nowMs } = params
-  const cacheKey = `${maxSensitivity}:${query.trim().toLowerCase()}`
-  const now = nowMs()
-  const cached = cache.get(cacheKey)
-  if (cached && cached.expiresAt > now) {
-    cache.delete(cacheKey)
-    cache.set(cacheKey, cached)
-    return cached.terms
-  }
-  try {
-    const resp = await modelPort.turn({
-      usageContext: { origin: 'reading', stage: 'digest', purpose: 'memory_conflict' },
-      instructions: 'Expand the search query into up to 6 concise bilingual/synonym search keywords or phrases. Return strict JSON: {"terms":["..."]}.',
-      messages: [{ role: 'user', content: query }],
-      tools: [],
-      sensitivity: maxSensitivity === 'l4' ? 'l4' : 'normal',
-    })
-    const trimmed = resp.text.trim()
-    const first = trimmed.indexOf('{')
-    const last = trimmed.lastIndexOf('}')
-    let terms: string[] = []
-    if (first >= 0 && last > first) {
-      const parsed = JSON.parse(trimmed.slice(first, last + 1)) as { terms?: unknown }
-      if (Array.isArray(parsed.terms)) terms = parsed.terms.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6)
-    }
-    if (cache.size >= QUERY_EXPANSION_CACHE_MAX) {
-      const oldestKey = cache.keys().next().value
-      if (oldestKey !== undefined) cache.delete(oldestKey)
-    }
-    cache.set(cacheKey, { terms, expiresAt: now + QUERY_EXPANSION_CACHE_TTL_MS })
-    return terms
-  } catch {
-    return []
-  }
 }

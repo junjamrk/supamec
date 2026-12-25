@@ -64,10 +64,6 @@ export class PageSearch {
     return this.store.remove(slug)
   }
 
-  async getDocument(slug: string): Promise<KBSearchHit | null> {
-    return this.store.get(slug)
-  }
-
   async listDocuments(opts?: { maxSensitivity?: 'normal' | 'l4' | 'unknown', isExternalCaller?: boolean }): Promise<KBSearchHit[]> {
     return this.store.list(opts)
   }

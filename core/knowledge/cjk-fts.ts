@@ -3,7 +3,6 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   buildCjkFtsMatchQuery,
-  buildCjkFtsQuery,
   buildTrigramFtsQuery,
   segmentForCjkFts,
   splitCodeIdentifier,
@@ -11,7 +10,6 @@ import {
 
 export {
   buildCjkFtsMatchQuery,
-  buildCjkFtsQuery,
   buildTrigramFtsQuery,
   segmentForCjkFts,
   splitCodeIdentifier,
@@ -35,8 +33,6 @@ export interface CjkFtsHit {
   rankScore: number
   bm25Raw: number
 }
-
-export const FTS_BM25_WEIGHTS = [0.0, 2.0, 3.5, 4.0, 3.0, 2.5, 1.0] as const
 
 export function computeFtsContentSha256(
   doc: Pick<CjkFtsDocInput, 'slug' | 'title' | 'aliasesQueries' | 'compiledTruth' | 'factsTable' | 'bodyTimeline' | 'body'>,

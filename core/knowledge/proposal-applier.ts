@@ -26,8 +26,6 @@ export interface KnowledgeProposalExecutorDeps {
   policyGate?: UnifiedPolicyGate
 }
 
-export type ProposalApplierDeps = KnowledgeProposalExecutorDeps
-
 export function resolveProposalSkillsDir(deps: {
   skillsDir?: string
   stateDir?: string
@@ -181,12 +179,3 @@ export class ProposalApplier implements ProposalExecutor {
   }
 }
 
-export const KnowledgeProposalExecutor = ProposalApplier
-
-export function applyProposal(
-  proposal: ProposalRecord,
-  deps: KnowledgeProposalExecutorDeps,
-  opts?: { nowMs?: number },
-): Promise<ProposalExecutionResult> {
-  return new ProposalApplier(deps).applyProposal(proposal, opts)
-}

@@ -200,20 +200,3 @@ export function runRetentionPrune(
   }
 }
 
-export class RetentionManager {
-  private readonly db: DatabaseSync
-  private readonly defaultOpts: Omit<RetentionPruneOptions, 'nowMs'>
-
-  constructor(db: DatabaseSync, opts: Omit<RetentionPruneOptions, 'nowMs'> = {}) {
-    this.db = db
-    this.defaultOpts = opts
-  }
-
-  prune(nowMs = Date.now(), overrides: Omit<RetentionPruneOptions, 'nowMs'> = {}): RetentionPruneReport {
-    return runRetentionPrune(this.db, {
-      ...this.defaultOpts,
-      ...overrides,
-      nowMs,
-    })
-  }
-}

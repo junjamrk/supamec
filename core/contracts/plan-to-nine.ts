@@ -307,7 +307,6 @@ export interface MatterLedgerPort {
   getMatter(owner: string, matterId: string): MatterRecord | null
   listMatters(owner: string, filter?: { readonly statuses?: readonly MatterStatus[]; readonly sessionId?: string; readonly clueFrameId?: string; readonly includeResolvedSinceMs?: number }): readonly MatterRecord[]
   applySourceItem(input: MatterSourceTransitionInput): { readonly matter: MatterRecord; readonly effect: 'opened' | 'updated' | 'resolved' | 'noop'; readonly cancelledTimerIds: readonly string[] }
-  bindTimer(input: Omit<MatterBoundTimer, 'status'>): MatterBoundTimer
   listBoundTimers(owner: string, matterId: string): readonly MatterBoundTimer[]
   /** Atomically closes a matter and cancels every bound timer, reminder, follow-up, and pending draft (C1, E7). */
   resolveMatter(input: { readonly owner: string; readonly matterId: string; readonly status?: 'resolved' | 'cancelled' | 'ignored'; readonly reason: MatterResolutionReason; readonly evidence?: MatterEvidence; readonly nowMs: number }): { readonly matter: MatterRecord; readonly cancelledTimerIds: readonly string[] }

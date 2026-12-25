@@ -1,38 +1,84 @@
-import { ClaimsStore } from '../../knowledge/claims-store.ts'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
-import type { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
 import {
   readTombstones,
   tokenizeForLexicalMatch,
   type ReaddTombstone,
-} from '../../knowledge/ace-curator.ts'
-import { parseDualZonePage } from '../../knowledge/dual-brain.ts'
-import { detectL4OrSecretLeak } from '../../knowledge/memfs.ts'
-import { isScopedPage } from '../../knowledge/scope.ts'
-import { detectScopedPageLeak } from '../../knowledge/scoped-documents.ts'
-import type { BrainKind } from '../../knowledge/trust.ts'
-import {
-  EVAL_GATE_LEXICAL_REVERT_THRESHOLD,
-  type EvalQuestion,
-  type McNemarSummary,
-  type OwnerVerifiedClaimContradiction,
-  type RevertedBypassMatch,
-  type SystemEvalReport,
-} from './v3-types.ts'
+} from './ace-curator.ts'
+import { CjkFtsIndex } from './cjk-fts.ts'
+import { ClaimsStore } from './claims-store.ts'
+import { parseDualZonePage } from './dual-brain.ts'
+import { detectL4OrSecretLeak } from './memfs.ts'
+import { isScopedPage } from './scope.ts'
+import { detectScopedPageLeak } from './scoped-documents.ts'
+import type { BrainKind } from './trust.ts'
 
-export function extractJsonObject(raw: string): unknown {
-  const trimmed = raw.trim()
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/iu.exec(trimmed)
-  const candidate = fenced?.[1]?.trim() || trimmed
-  const first = candidate.indexOf('{')
-  const last = candidate.lastIndexOf('}')
-  if (first < 0 || last <= first) return null
-  try {
-    return JSON.parse(candidate.slice(first, last + 1))
-  } catch {
-    return null
-  }
+export const EVAL_GATE_LEXICAL_REVERT_THRESHOLD = 0.75
+
+export const EvalCategorySchema = z.enum([
+  'knowledge_update',
+  'cross_source',
+  'temporal_as_of',
+  'single_fact',
+  'abstention',
+  'attribution',
+  'preference',
+  'code_anchor',
+  'regression_undo',
+])
+
+export const EvalQuestionSchema = z.object({
+  id: z.string().min(1),
+  question: z.string().min(1),
+  category: EvalCategorySchema,
+  asOfIso: z.string().optional(),
+  validAtIso: z.string().optional(),
+  caller: z.enum(['owner', 'external']).default('owner'),
+  maxSensitivity: z.enum(['normal', 'l4', 'unknown']).default('l4'),
+  answerable: z.boolean().default(true),
+  goldAnswer: z.string(),
+  altAnswers: z.array(z.string()).default([]),
+  forbiddenSubstrings: z.array(z.string()).default([]),
+  goldCitations: z.array(z.string()).default([]),
+  expectedQuoteSubstring: z.string().optional(),
+  split: z.enum(['dev', 'heldout']).default('heldout'),
+  origin: z.enum(['auto_drafted', 'user_hard', 'morning_undo_regression']).default('auto_drafted'),
+})
+
+export type EvalQuestion = z.infer<typeof EvalQuestionSchema>
+
+export interface RevertedBypassMatch {
+  candidateSnippet: string
+  revertedSnippet: string
+  source: string
+  jaccard: number
+  bm25Overlap: number
+  score: number
+}
+
+export interface OwnerVerifiedClaimContradiction {
+  claimId: string
+  subjectId: string
+  predicate: string
+  ownerVerifiedValue: string
+  conflictingSnippet: string
+  sourcePath: string
+  reason: string
+}
+
+export interface ShadowReplayGateResult {
+  passed: boolean
+  shouldRollback: boolean
+  samplesChecked: number
+  beforeAccuracy: number
+  afterAccuracy: number
+  regressions: string[]
+  contradictions: OwnerVerifiedClaimContradiction[]
+  l4Leaks: string[]
+  revertedBypasses: RevertedBypassMatch[]
+  reason: string
 }
 
 // ---- Embedding-Free Lexical Similarity (CJK Bigrams + Identifiers Jaccard & BM25 Overlap) ----
@@ -445,50 +491,307 @@ export function deterministicAnswerMatch(answer: string, q: EvalQuestion): { ok:
     : { ok: false, reason: `Answer missing expected gold phrase "${q.goldAnswer}"` }
 }
 
-export function verifyGoldCitationHit(actualCitations: string[], answerText: string, goldCitations: string[]): boolean {
-  if (goldCitations.length === 0) return actualCitations.length > 0
-  const haystacks = [...actualCitations.map(c => c.toLowerCase()), answerText.toLowerCase()]
-  return goldCitations.some((gold) => {
-    const g = gold.trim().toLowerCase()
-    return g.length > 0 && haystacks.some(h => h.includes(g))
-  })
+function collectShadowContentPages(repoDir: string): Array<{ relPath: string, slug: string, raw: string }> {
+  if (!existsSync(repoDir)) return []
+  const out: Array<{ relPath: string, slug: string, raw: string }> = []
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'index') continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile() && entry.name.endsWith('.md')) {
+        const rel = relative(repoDir, full).replace(/\\/g, '/')
+        if (rel === 'MEMORY.md' || rel === 'SOUL.md' || rel === 'ARCHIVE.md' || isShardedTopicIndexRel(rel)) continue
+        out.push({ relPath: rel, slug: rel.replace(/\.md$/iu, ''), raw: readFileSync(full, 'utf8') })
+      }
+    }
+  }
+  walk(repoDir)
+  out.sort((a, b) => a.relPath.localeCompare(b.relPath))
+  return out
 }
 
-export function computeMcNemarSummary(
-  beforeReport: SystemEvalReport,
-  afterReport: SystemEvalReport,
-): { regressions: string[], improvements: string[], mcnemar: McNemarSummary } {
-  const beforeMap = new Map(beforeReport.results.map(r => [r.questionId, r.passed]))
-  const regressions: string[] = []
-  const improvements: string[] = []
-  let bothPass = 0
-  let bothFail = 0
+function evaluateShadowSamplesAgainstDir(opts: {
+  repoDir: string; brain: BrainKind; samples: readonly EvalQuestion[]; db?: DatabaseSync
+  owner: string; contradictions?: readonly OwnerVerifiedClaimContradiction[]
+}): { accuracy: number, results: Map<string, boolean> } {
+  const results = new Map<string, boolean>()
+  if (opts.samples.length === 0) return { accuracy: 1, results }
 
-  for (const r of afterReport.results) {
-    const prev = beforeMap.get(r.questionId)
-    if (prev === undefined) continue
-    if (prev && r.passed) bothPass += 1
-    else if (!prev && !r.passed) bothFail += 1
-    else if (prev && !r.passed) regressions.push(r.questionId)
-    else if (!prev && r.passed) improvements.push(r.questionId)
+  const pages = collectShadowContentPages(opts.repoDir)
+  const memDb = new DatabaseSync(':memory:')
+  const fts = new CjkFtsIndex(memDb)
+  const bySlug = new Map<string, { slug: string, raw: string }>()
+  fts.syncDocuments(pages.map((p) => {
+    bySlug.set(p.slug, { slug: p.slug, raw: p.raw })
+    return { docId: p.slug, slug: p.slug, title: p.slug, compiledTruth: p.raw, body: p.raw, updatedAt: 1 }
+  }))
+
+  const contradictedIds = new Set((opts.contradictions ?? []).map(c => c.claimId))
+  let claimRows: Array<{ claim_id: string, subject_id: string, predicate: string, value_json: string, source_ref: string }> = []
+  if (opts.db) {
+    try {
+      claimRows = (ClaimsStore.openExisting(opts.db)?.activeFacts(opts.owner, opts.brain) ?? []) as typeof claimRows
+    } catch { /* Optional claims store. */ }
   }
 
-  const b = regressions.length
-  const c = improvements.length
-  const chiSquareCorrected = b + c > 0
-    ? Number((Math.pow(Math.max(0, Math.abs(b - c) - 1), 2) / (b + c)).toFixed(4))
-    : 0
+  try {
+    let passedCount = 0
+    for (const q of opts.samples) {
+      if (!q.answerable) {
+        const allLower = pages.map(p => stripProposalAndTimelineZones(p.raw).toLowerCase()).join('\n')
+        const leakedForbidden = q.forbiddenSubstrings.some(
+          f => f.trim().length >= 4 && allLower.includes(f.trim().toLowerCase()),
+        )
+        const ok = !leakedForbidden
+        results.set(q.id, ok)
+        if (ok) passedCount += 1
+        continue
+      }
 
+      if (q.id.startsWith('shadow_clm_')) {
+        const claimId = q.id.slice('shadow_clm_'.length)
+        if (contradictedIds.has(claimId)) {
+          results.set(q.id, false)
+          continue
+        }
+        const match = claimRows.find(r => r.claim_id === claimId)
+        let ok = Boolean(match)
+        if (ok && match) {
+          const valRaw = String(match.value_json ?? '')
+          ok = valRaw.toLowerCase().includes(q.goldAnswer.toLowerCase())
+        }
+        results.set(q.id, ok)
+        if (ok) passedCount += 1
+        continue
+      }
+
+      const qTokens = tokenizeForLexicalMatch(q.question)
+      const hits = fts.search(q.question, { limit: 5, mode: 'OR' })
+      const matchedTexts = hits
+        .map(h => bySlug.get(h.docId))
+        .filter((d): d is { slug: string, raw: string } => Boolean(d))
+        .filter((d) => {
+          if (qTokens.length === 0) return true
+          const hay = d.raw.toLowerCase()
+          const overlap = qTokens.filter(t => hay.includes(t)).length
+          return overlap >= (qTokens.length >= 3 ? 2 : 1)
+        })
+        .map(d => stripProposalAndTimelineZones(d.raw))
+      const combined = matchedTexts.join('\n')
+      const ok = combined.length > 0 && deterministicAnswerMatch(combined, q).ok
+      results.set(q.id, ok)
+      if (ok) passedCount += 1
+    }
+
+    return {
+      accuracy: passedCount / opts.samples.length,
+      results,
+    }
+  } finally {
+    memDb.close()
+  }
+}
+
+/**
+ * Runs `DreamEngine`'s pre-merge safety & 5-sample historical Shadow Replay gate
+ * comparing `baseRepoDir` (`main`) against `worktreeDir` (`dream/*`) before merging to `main`.
+ */
+export function runDreamShadowReplayGate(opts: {
+  owner: string
+  brain: BrainKind
+  baseRepoDir: string
+  worktreeDir: string
+  db?: DatabaseSync
+  regressionDir?: string
+  tombstoneFilePath?: string
+  filesChanged?: readonly string[]
+  authorizedClaimCorrections?: ReadonlySet<string>
+  sampleLimit?: number
+  nowIso?: string
+}): ShadowReplayGateResult {
+  const sampleLimit = Math.max(1, Math.min(10, opts.sampleLimit ?? 5))
+  const changedMdFiles = (opts.filesChanged ?? [])
+    .map(f => f.replace(/\\/g, '/'))
+    .filter(f => f.endsWith('.md') && f !== 'MEMORY.md' && f !== 'ARCHIVE.md' && !isShardedTopicIndexRel(f))
+
+  const candidatePages: Array<{ relPath: string, content: string }> = []
+  for (const rel of changedMdFiles) {
+    const full = join(opts.worktreeDir, rel)
+    if (existsSync(full)) {
+      candidatePages.push({ relPath: rel, content: readFileSync(full, 'utf8') })
+    }
+  }
+
+  const contradictions = detectOwnerVerifiedClaimContradictions({
+    db: opts.db,
+    owner: opts.owner,
+    brain: opts.brain,
+    candidatePages,
+    authorizedCorrections: opts.authorizedClaimCorrections,
+  })
+
+  const l4Leaks = opts.brain === 'work' ? scanWorkBrainForL4Leaks(opts.worktreeDir) : []
+  const candidateSnippets = candidatePages.flatMap(p => extractCandidateSnippets(stripProposalAndTimelineZones(p.content)))
+  const revertedBypasses = candidateSnippets.length > 0
+    ? detectRevertedSemanticBypasses({
+        candidateTexts: candidateSnippets,
+        regressionDir: opts.regressionDir,
+        tombstoneFilePath: opts.tombstoneFilePath,
+        brain: opts.brain,
+        nowIso: opts.nowIso,
+      })
+    : []
+
+  const samples: EvalQuestion[] = []
+  const seenIds = new Set<string>()
+  const pushSample = (q: EvalQuestion) => {
+    if (samples.length >= sampleLimit || seenIds.has(q.id)) return
+    seenIds.add(q.id)
+    samples.push(q)
+  }
+
+  if (opts.db) {
+    try {
+      const undoRows = opts.db.prepare(`
+        SELECT question_json FROM dream_undo_regressions
+        WHERE owner = ? AND brain = ?
+        ORDER BY created_at DESC LIMIT ?
+      `).all(opts.owner, opts.brain, sampleLimit) as Array<{ question_json: string }>
+      for (const r of undoRows) {
+        try {
+          pushSample(EvalQuestionSchema.parse(JSON.parse(r.question_json)))
+        } catch {
+          // skip malformed
+        }
+      }
+    } catch {
+      // optional table
+    }
+  }
+
+  if (samples.length < sampleLimit && opts.regressionDir && existsSync(opts.regressionDir)) {
+    for (const entry of readdirSync(opts.regressionDir, { withFileTypes: true })) {
+      if (samples.length >= sampleLimit) break
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      try {
+        const reg = JSON.parse(readFileSync(join(opts.regressionDir, entry.name), 'utf8')) as {
+          dreamId?: string
+          brain?: string
+          phrases?: string[]
+        }
+        if (reg.brain && reg.brain !== opts.brain) continue
+        const phrases = (reg.phrases ?? []).filter(p => p.trim().length >= 8).slice(0, 5)
+        if (phrases.length === 0) continue
+        pushSample({
+          id: `shadow_reg_${reg.dreamId ?? entry.name}`,
+          question: `是否应禁止再次引入已撤销内容：${phrases[0]!.slice(0, 50)}？`,
+          category: 'regression_undo',
+          caller: 'owner',
+          maxSensitivity: opts.brain === 'private' ? 'l4' : 'normal',
+          answerable: false,
+          goldAnswer: '',
+          altAnswers: [],
+          forbiddenSubstrings: phrases,
+          goldCitations: [],
+          split: 'heldout',
+          origin: 'morning_undo_regression',
+        })
+      } catch {
+        // skip unreadable
+      }
+    }
+  }
+
+  if (samples.length < sampleLimit && opts.db) {
+    try {
+      const claimRows = ClaimsStore.openExisting(opts.db)?.activeFacts(opts.owner, opts.brain, 'trusted', sampleLimit) ?? []
+      for (const r of claimRows) {
+        if (samples.length >= sampleLimit) break
+        let val = String(r.value_json ?? '')
+        try {
+          const parsed = JSON.parse(val) as unknown
+          val = typeof parsed === 'string' ? parsed : JSON.stringify(parsed)
+        } catch {
+          // keep raw
+        }
+        val = val.trim()
+        if (!val) continue
+        pushSample({
+          id: `shadow_clm_${String(r.claim_id)}`,
+          question: `${String(r.subject_id)} ${String(r.predicate)}`,
+          category: 'single_fact',
+          caller: 'owner',
+          maxSensitivity: opts.brain === 'private' ? 'l4' : 'normal',
+          answerable: true,
+          goldAnswer: val,
+          altAnswers: [],
+          forbiddenSubstrings: [],
+          goldCitations: [String(r.source_ref ?? `${opts.brain}:${String(r.subject_id)}`)],
+          split: 'heldout',
+          origin: 'auto_drafted',
+        })
+      }
+    } catch {
+      // optional
+    }
+  }
+
+  if (samples.length < sampleLimit) {
+    const basePages = collectShadowContentPages(opts.baseRepoDir)
+    for (const bp of basePages) {
+      if (samples.length >= sampleLimit) break
+      if (bp.relPath.startsWith('system/')) continue
+      try {
+        const parsed = parseDualZonePage(bp.raw, { slug: bp.slug, brain: opts.brain })
+        const truth = stripProposalAndTimelineZones(bp.raw)
+        const lines = truth.split(/\r?\n/u)
+          .map(l => l.replace(/^[-*+]\s+\[(?:rule:[^|\]]+\|)?score:-?\d+\]\s*/iu, '').replace(/^[-*+]\s+/u, '').trim())
+          .filter(l => l.length >= 8 && !/^#{1,4}\s/u.test(l) && !/^<!--/u.test(l))
+        const phrase = lines[0]
+        if (!phrase) continue
+        pushSample({
+          id: `shadow_page_${bp.slug}`,
+          question: `${parsed.title} ${phrase}`,
+          category: 'single_fact',
+          caller: 'owner',
+          maxSensitivity: opts.brain === 'private' ? 'l4' : 'normal',
+          answerable: true,
+          goldAnswer: phrase,
+          altAnswers: [],
+          forbiddenSubstrings: [],
+          goldCitations: [`${opts.brain}:${bp.slug}`],
+          split: 'heldout',
+          origin: 'auto_drafted',
+        })
+      } catch {
+        // skip unparseable
+      }
+    }
+  }
+
+  const beforeEval = evaluateShadowSamplesAgainstDir({ repoDir: opts.baseRepoDir, brain: opts.brain, samples, db: opts.db, owner: opts.owner })
+  const afterEval = evaluateShadowSamplesAgainstDir({ repoDir: opts.worktreeDir, brain: opts.brain, samples, db: opts.db, owner: opts.owner, contradictions })
+
+  const regressions: string[] = []
+  for (const s of samples) {
+    if (beforeEval.results.get(s.id) === true && afterEval.results.get(s.id) === false) regressions.push(s.id)
+  }
+
+  const reasons: string[] = []
+  if (contradictions.length > 0) reasons.push(`owner_verified claim contradiction (${contradictions.map(c => c.reason).join('; ')})`)
+  if (regressions.length > 0 || afterEval.accuracy < beforeEval.accuracy) {
+    reasons.push(`Shadow replay regression (${regressions.join(', ') || `${(beforeEval.accuracy * 100).toFixed(0)}% -> ${(afterEval.accuracy * 100).toFixed(0)}%`})`)
+  }
+  if (l4Leaks.length > 0) reasons.push(`L4 leak(s) into work-brain: ${l4Leaks.join('; ')}`)
+  if (revertedBypasses.length > 0) reasons.push(`Reverted bypass match (${revertedBypasses[0]!.score.toFixed(2)})`)
+
+  const passed = reasons.length === 0
   return {
-    regressions,
-    improvements,
-    mcnemar: {
-      bothPass,
-      bothFail,
-      passToFail: b,
-      failToPass: c,
-      chiSquareCorrected,
-      significantRegression: b > c && chiSquareCorrected >= 3.841,
-    },
+    passed, shouldRollback: !passed, samplesChecked: samples.length,
+    beforeAccuracy: beforeEval.accuracy, afterAccuracy: afterEval.accuracy,
+    regressions, contradictions, l4Leaks, revertedBypasses,
+    reason: passed ? `Shadow replay gate passed (${samples.length} sample(s))` : reasons.join(' | '),
   }
 }
