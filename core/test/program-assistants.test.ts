@@ -34,7 +34,7 @@ function fixture(t: TestContext) {
   const assistants = new ProgramAssistants({ store, owner, runtime, now })
   const agent = {
     id: 'acp:codex', command: process.execPath, env: { DEMO_WORKSPACE: root },
-    args: [fileURLToPath(new URL('../../scripts/session-model/agent.mjs', import.meta.url))],
+    args: [fileURLToPath(new URL('./drive/agent.mjs', import.meta.url))],
   }
   const find = () => {
     const id = assistants.view()[0]?.specId

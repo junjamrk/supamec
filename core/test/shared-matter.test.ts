@@ -146,7 +146,7 @@ test('two approved private threads reschedule only a pinned personal reservation
   if (live) {
     const dir=mkdtempSync(join(tmpdir(),'shared-calendar-'))
     t.after(()=>rmSync(dir,{recursive:true,force:true}))
-    const {startRadicaleServer}=await import(new URL('../../scripts/live-9plus/infra.mjs',import.meta.url).href)
+    const {startRadicaleServer}=await import(new URL('./radicale-server.mjs',import.meta.url).href)
     const daemon=await startRadicaleServer(dir)
     t.after(()=>daemon.stop())
     collectionUrl=daemon.collectionUrl

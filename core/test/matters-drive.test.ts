@@ -5,8 +5,8 @@ import { describe, it } from 'node:test'
  * These run the real Core over a loopback chat source and a stand-in agent program, and touch it only
  * through its HTTP API, the way the clients do. Nothing here inserts a matter, a line or a timer.
  */
-const fixture = new URL('../../scripts/twin-direction/fixture.mjs', import.meta.url).href
-const driver = new URL('../../scripts/session-model/demo-driver.mjs', import.meta.url).href
+const fixture = new URL('./drive/fixture.mjs', import.meta.url).href
+const driver = new URL('./drive/demo-driver.mjs', import.meta.url).href
 
 interface Card { id: string; title: string; state: string; readiness: string; waitingFor: string[]; frameId?: string
   actionVersion: string; dueAt?: string; progress?: { event: string } }
