@@ -30,7 +30,7 @@ VARIABLES
   seen,        \* ObservedWrite: "unused", "waiting", "ok", "refused", "lost"
   \* AppProcessHost, in memory
   proc,        \* "asleep", "spawning", "running", "stopping"
-  loaded,      \* the version of the code the worker holds, 0 for none
+  loaded,      \* the version of the code the worker was started from, 0 for none
   queue,       \* lifecycleQueue, the head is being carried out
   idle,        \* idleTimer: "off", "long" (5 min), "short" (5 s after a poll)
   poll,        \* "none", "wake", "asked"
@@ -68,7 +68,7 @@ Init ==
 -----------------------------------------------------------------------------
 (* A lifecycle job that finds the worker already up, or has nothing to stop,
    ends in the same turn of the event loop. Nothing else runs in between.
-   A restart waits for the actions the worker has not answered, unless the owner switches the app off: actionsEnded. *)
+   A restart (also one that a waking row needs, because the worker holds another version) waits for the actions the worker has not answered, unless the owner switches the app off: actionsEnded. *)
 Head1 == Head(queue)
 Running == {r \in Rows : work[r] = "running"}
 SwitchingOff == \E i \in 1..Len(queue) : queue[i].why = "disable"
@@ -181,7 +181,7 @@ SwitchOff ==
 (* From the approval to the worker *)
 
 (* The awaits of runApproveAndSubmitFlow end: a check or a pack's hook refuses, or the channel writer
-   registered in ensureGateChannel runs. It reads the install again and does not compare the snapshot. *)
+   registered in ensureGateChannel runs. It reads the install again and compares the version. *)
 GateRefuses(r) ==
   /\ Quiet /\ work[r] = "gate"
   /\ Settle([x \in {r} |-> "refused"])
@@ -191,6 +191,7 @@ GateRefuses(r) ==
 GatePasses(r) ==
   /\ Quiet /\ work[r] = "gate" /\ draft[r]
   /\ enabled \/ "enabled" \in Break
+  /\ installed = snap[r] \/ "version" \in Break
   /\ work' = [work EXCEPT ![r] = "wake"]
   /\ queue' = Append(queue, [op |-> "wake", who |-> r, why |-> "action"])
   /\ grant' = [grant EXCEPT ![r] = IF Kind = "order" THEN "live" ELSE "none"]
@@ -203,35 +204,41 @@ AfterWake(who, code) ==
   /\ idle' = "long"
   /\ poll' = IF who = Poll THEN "asked" ELSE poll
   /\ IF who \in Rows
-     THEN IF "code" \in Repair /\ code # snap[who]
-          THEN Settle([x \in {who} |-> "refused"]) /\ UNCHANGED <<runs, ran, offence>>
-          ELSE /\ work' = [work EXCEPT ![who] = "running"]
-               /\ runs' = [runs EXCEPT ![who] = @ + 1] /\ ran' = [ran EXCEPT ![who] = code]
-               /\ offence' = offence \cup (IF enabled THEN {} ELSE {"ran while off"})
-               /\ UNCHANGED <<row, told, grant>>
+     THEN /\ work' = [work EXCEPT ![who] = "running"]
+          /\ runs' = [runs EXCEPT ![who] = @ + 1] /\ ran' = [ran EXCEPT ![who] = code]
+          /\ offence' = offence \cup (IF enabled THEN {} ELSE {"ran while off"})
+          /\ UNCHANGED <<row, told, grant>>
      ELSE UNCHANGED <<row, told, work, grant, runs, ran, offence>>
 
 WakeFails(who) ==
   /\ poll' = IF who = Poll THEN "none" ELSE poll
-  /\ IF who \in Rows THEN Settle([x \in {who} |-> "silent"]) ELSE UNCHANGED <<row, told, work, grant>>
+  /\ IF who \in Rows THEN Settle([x \in {who} |-> "refused"]) ELSE UNCHANGED <<row, told, work, grant>>
   /\ UNCHANGED <<runs, ran, offence>>
 
 LifecycleRest == UNCHANGED <<day, snap, sentNote, draft, seen, server, today, requests, approvedFor, saidNo, settledNo, pollSlept,
                              installed, disk, diskValid, reloadDue, workerTouched>>
 
-(* wakeAppProcessUnlocked. A folder that cannot be validated or a disabled app is refused, also when the worker is up. *)
+(* wakeAppProcessUnlocked. A folder that cannot be validated or a disabled app is refused, also when the worker is up.
+   A row is only for the version it was approved for: a worker with another one is replaced, and files that are
+   another one are refused. The new worker gets a copy of the files as they are at this moment. *)
+OtherVersion(who, code) == who \in Rows /\ "version" \notin Break /\ code # snap[who]
 Wake ==
   /\ queue # <<>> /\ Head1.op = "wake" /\ proc \in {"asleep", "running"}
   /\ IF ~CanWake THEN queue' = Tail(queue) /\ WakeFails(Head1.who) /\ UNCHANGED <<proc, loaded, idle>>
-     ELSE IF proc = "running" THEN queue' = Tail(queue) /\ AfterWake(Head1.who, loaded) /\ UNCHANGED <<proc, loaded>>
-     ELSE proc' = "spawning" /\ UNCHANGED <<queue, loaded, idle, poll, row, told, work, grant, runs, ran, offence>>
+     ELSE IF proc = "running" /\ ~OtherVersion(Head1.who, loaded)
+     THEN queue' = Tail(queue) /\ AfterWake(Head1.who, loaded) /\ UNCHANGED <<proc, loaded>>
+     ELSE IF OtherVersion(Head1.who, disk) THEN queue' = Tail(queue) /\ WakeFails(Head1.who) /\ UNCHANGED <<proc, loaded, idle>>
+     ELSE /\ IF proc = "running"
+             THEN queue' = <<[op |-> "restart", who |-> Head1.who, why |-> "version"]>> \o Tail(queue) /\ UNCHANGED <<proc, loaded>>
+             ELSE proc' = "spawning" /\ loaded' = disk /\ UNCHANGED queue
+          /\ UNCHANGED <<idle, poll, row, told, work, grant, runs, ran, offence>>
   /\ LifecycleRest /\ UNCHANGED <<enabled, left>>
 
-(* spawnWorker: lifecycle/init has made the worker import its code from the app's folder, as it is by then. *)
+(* spawnWorker: lifecycle/init has made the worker import its code. *)
 WorkerReady ==
   /\ proc = "spawning"
-  /\ proc' = "running" /\ loaded' = disk /\ queue' = Tail(queue)
-  /\ AfterWake(Head1.who, disk)
+  /\ LET code == IF "copy" \in Break THEN disk ELSE loaded
+     IN proc' = "running" /\ loaded' = code /\ queue' = Tail(queue) /\ AfterWake(Head1.who, code)
   /\ LifecycleRest /\ UNCHANGED <<enabled, left>>
 
 (* stopIdleAppProcessUnlocked: the worker is asked to stop, then killed. It can still write and answer until then. *)
@@ -241,7 +248,7 @@ StopStarts ==
   /\ UNCHANGED <<ledger, exec, loaded, queue, poll, pollSlept, folder, server, today, left, past>>
 
 AfterStop ==
-  /\ queue' = IF Head1.op = "restart" THEN <<[op |-> "wake", who |-> Nobody, why |-> "restart"]>> \o Tail(queue) ELSE Tail(queue)
+  /\ queue' = IF Head1.op = "restart" THEN <<[op |-> "wake", who |-> Head1.who, why |-> "restart"]>> \o Tail(queue) ELSE Tail(queue)
   /\ enabled' = IF Head1.why = "disable" THEN FALSE ELSE enabled
 
 (* Every call the worker had not answered is rejected: handleProcessExit. *)
@@ -261,7 +268,7 @@ WorkerDies ==
   /\ LET waiting == IF proc = "spawning" THEN Head1.who ELSE Nobody
      IN /\ queue' = IF proc = "spawning" THEN Tail(queue) ELSE queue
         /\ poll' = IF poll = "asked" \/ waiting = Poll THEN "none" ELSE poll
-        /\ Settle([x \in Running \cup ({waiting} \cap Rows) |-> "silent"])
+        /\ Settle([x \in Running \cup ({waiting} \cap Rows) |-> IF x = waiting THEN "refused" ELSE "silent"])
   /\ LifecycleRest /\ UNCHANGED <<enabled, runs, ran, offence>>
 
 (* resetIdleTimer. There is no timer while an action runs, and one of 5 minutes once the last has ended. The model
@@ -340,11 +347,12 @@ ActionTimesOut(r) ==
 -----------------------------------------------------------------------------
 (* The app's folder and hot reload *)
 
-(* An agent or the owner saves the worker file, with the rest of the folder valid or not yet. *)
+(* An agent or the owner saves code the worker uses, with the rest of the folder valid or not yet. The reloader takes
+   only files under worker/ for such code, and the worker may import others. *)
 WorkerFileSaved ==
   /\ Quiet /\ left.edit > 0 /\ disk = 1
   /\ left' = [left EXCEPT !.edit = @ - 1]
-  /\ disk' = 2 /\ diskValid' \in BOOLEAN /\ reloadDue' = TRUE /\ workerTouched' = TRUE
+  /\ disk' = 2 /\ diskValid' \in BOOLEAN /\ reloadDue' = TRUE /\ workerTouched' \in BOOLEAN
   /\ UNCHANGED <<ledger, exec, process, enabled, installed, server, today, past>>
 
 OtherFileSaved ==
@@ -352,12 +360,12 @@ OtherFileSaved ==
   /\ diskValid' = TRUE /\ reloadDue' = TRUE
   /\ UNCHANGED <<ledger, exec, process, enabled, installed, disk, workerTouched, server, today, left, past>>
 
-(* AppHotReloader.reconcile, 120 ms after the last file event. The list of changed files is gone afterwards,
-   also when the folder could not be validated. *)
+(* AppHotReloader.reconcile, 120 ms after the last file event. The list of changed files is kept while the folder
+   cannot be validated. *)
 Reload ==
   /\ Quiet /\ reloadDue
   /\ reloadDue' = FALSE
-  /\ workerTouched' = IF ~diskValid /\ "code" \in Repair THEN workerTouched ELSE FALSE
+  /\ workerTouched' = IF ~diskValid THEN workerTouched ELSE FALSE
   /\ IF diskValid /\ disk # installed
      THEN /\ installed' = disk
           /\ queue' = IF workerTouched /\ proc # "asleep"
@@ -426,6 +434,8 @@ OrdersRunOnlyApproved == \A r \in Rows : Kind = "order" /\ runs[r] > 0 => approv
 NothingAfterNo == \A r \in Rows : saidNo[r] => requests[r] = 0 /\ runs[r] = 0
 NothingRunsWhileOff == "ran while off" \notin offence
 ApprovalIsForTheFilesOnDisk == \A r \in Rows : approvedFor[r] # 0 => approvedFor[r] = snap[r]
+RunsNoNewerCode == \A r \in Rows : ran[r] <= snap[r]
+RunsNoOlderCode == \A r \in Rows : ran[r] # 0 => ran[r] >= snap[r]
 DeniedMeansNothingHappened == \A r \in Rows : row[r] = "denied" /\ ~settledNo[r] => server[r] \notin {"travelling", "took"}
 LedgerWithinLimit ==
   \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ row[r] \in {"executing", "unknown", "executed"}}) <= Limit
@@ -436,8 +446,6 @@ ExecutingWillEnd == \A r \in Rows : row[r] = "executing" => work[r] # "idle"
 EveryExecutionEnds == \A r \in Rows : row[r] = "executing" ~> row[r] # "executing"
 
 (* Rules the code breaks today. Each is a finding in README.md. *)
-RunsNoNewerCode == \A r \in Rows : ran[r] <= snap[r]
-RunsNoOlderCode == \A r \in Rows : ran[r] # 0 => ran[r] >= snap[r]
 NothingSentOverUnknown == "sent over unknown" \notin offence
 AnswerIsKept == \A r \in Rows : row[r] = "denied" => seen[r] # "ok"
 OutsideWithinLimit == \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ server[r] = "took"}) <= Limit

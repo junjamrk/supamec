@@ -47,7 +47,7 @@ export class AppActionExecutor {
     })
     let reply: WorkerReply
     try {
-      const { handled, data } = await this.deps.processHost.invokeWorkerAction(appId, action.id, meta.args, {
+      const { handled, data, reason } = await this.deps.processHost.invokeWorkerAction(appId, meta.snapshotSha256, action.id, meta.args, {
         caller: meta.caller,
         approvedByOwner: meta.approvedByOwner,
         simulatedPaperExecution: meta.simulatedPaperExecution,
@@ -55,7 +55,7 @@ export class AppActionExecutor {
         outboundIntentId,
       }, grant?.token)
       const refused = data && typeof data === 'object' && (data as { ok?: unknown }).ok === false
-      if (!handled) reply = { kind: 'refused', error: `Worker for '${appId}' did not handle action '${action.id}'` }
+      if (!handled) reply = { kind: 'refused', error: reason ?? `Worker for '${appId}' did not handle action '${action.id}'` }
       else if (refused) reply = { kind: 'refused', data, error: String((data as { error?: unknown }).error ?? `Action '${action.id}' rejected by worker`) }
       else reply = { kind: 'done', data }
     } catch (err) {

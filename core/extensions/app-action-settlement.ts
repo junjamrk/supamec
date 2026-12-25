@@ -5,6 +5,8 @@ export interface PendingDispatchMeta {
   readonly actionLogId: string
   readonly appId: string
   readonly actionId: string
+  /** The version of the app this action was approved for. */
+  readonly snapshotSha256: string
   readonly args: Readonly<Record<string, unknown>>
   readonly caller: 'app_ui' | 'chief' | 'app_worker'
   readonly approvedByOwner: boolean

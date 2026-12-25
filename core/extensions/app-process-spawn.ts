@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +12,7 @@ import type {
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
 import { diffGrant } from './app-grants.ts'
-import { validateAppDirectory } from './directory-app-manifest.ts'
+import { validateAppDirectory, type DirectoryFileEntry } from './directory-app-manifest.ts'
 import {
   buildLinuxBwrapSandboxSpec,
   buildSeatbeltProfile,
@@ -111,25 +111,32 @@ export interface AppWorkerSpawnSpec {
 }
 
 /**
- * Builds an OS-isolated child-process spawn spec for a single `supamec.app.v2` worker:
- * - macOS: Seatbelt `(deny default)` allowing read-only access ONLY to the app directory + Node runtime,
+ * Builds an OS-isolated child-process spawn spec for a single `supamec.app.v2` worker. It runs from a private copy of
+ * `files`, so what is saved in the app's folder later never becomes part of the version that was started.
+ * - macOS: Seatbelt `(deny default)` allowing read-only access ONLY to that copy + Node runtime,
  *   denying `.mec`, `private-brain`, vault, `.ssh`, `.env`, and direct network (`(deny network*)`).
  * - Linux: bubblewrap (`bwrap`) with matching read-only isolation.
  * - Sanitized environment stripping every host secret & token.
  */
 export function buildAppWorkerSpawnSpec(
   install: InstalledDirectoryAppRecord,
+  files: readonly DirectoryFileEntry[],
   opts: {
     readonly sandboxMode?: 'seatbelt' | 'none'
     readonly binaryResolver?: SandboxBinaryResolver
     readonly egressBroker?: EgressBroker
   } = {},
 ): AppWorkerSpawnSpec {
-  const appDir = realpathSync(resolve(install.directoryPath))
   const bootstrapDir = realpathSync(dirname(WORKER_BOOTSTRAP_PATH))
-  const cleanupDirs: string[] = []
   const sessionTmpDir = mkdtempSync(join(tmpdir(), `supamec-app-${install.appId}-`))
-  cleanupDirs.push(sessionTmpDir)
+  // Apart from the folder the worker may write to.
+  const codeDir = realpathSync(mkdtempSync(join(tmpdir(), `supamec-app-${install.appId}-code-`)))
+  const cleanupDirs = [sessionTmpDir, codeDir]
+  const appDir = join(codeDir, 'app')
+  for (const file of files) {
+    mkdirSync(dirname(join(appDir, file.relativePath)), { recursive: true })
+    writeFileSync(join(appDir, file.relativePath), file.bytes)
+  }
 
   const allowedDomains = reachableHosts(install.approvedPermissions.egressDomains)
   const hasEgressDomains = Boolean(opts.egressBroker && allowedDomains.length > 0)
@@ -256,7 +263,7 @@ function normalizeLifecycleStatus(val: unknown): SourceItemLifecycleStatus {
  * - `owner_authored` / `builtin_sample`: unapproved permission growth on disk reports `'unapproved_permission_growth'`.
  */
 export function inspectDiskSnapshotIntegrity(install: InstalledDirectoryAppRecord):
-  | { readonly ok: true; readonly snapshotSha256: string }
+  | { readonly ok: true; readonly snapshotSha256: string; readonly files: readonly DirectoryFileEntry[] }
   | { readonly ok: false; readonly kind: 'signed_mismatch' | 'unapproved_permission_growth'; readonly actualSha: string; readonly message: string } {
   try {
     const validated = validateAppDirectory(install.directoryPath)
@@ -269,7 +276,7 @@ export function inspectDiskSnapshotIntegrity(install: InstalledDirectoryAppRecor
           message: `Integrity mismatch: signed package '${install.appId}' was modified on disk and has been suspended`,
         }
       }
-      return { ok: true, snapshotSha256: validated.snapshotSha256 }
+      return { ok: true, snapshotSha256: validated.snapshotSha256, files: validated.files }
     }
     if (validated.snapshotSha256 !== install.snapshotSha256) {
       if (diffGrant(install, validated.manifest).grew) {
@@ -281,7 +288,7 @@ export function inspectDiskSnapshotIntegrity(install: InstalledDirectoryAppRecor
         }
       }
     }
-    return { ok: true, snapshotSha256: validated.snapshotSha256 }
+    return { ok: true, snapshotSha256: validated.snapshotSha256, files: validated.files }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
     if (install.provenance === 'signed_package') {

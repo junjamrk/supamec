@@ -11,9 +11,9 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const base = readFileSync(join(here, 'AppActions.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['RunsNoNewerCode', 'RunsNoOlderCode', 'NothingSentOverUnknown', 'AnswerIsKept',
+const found = ['NothingSentOverUnknown', 'AnswerIsKept',
   'OutsideWithinLimit', 'OwnerIsTold', 'PendingCanBeApproved']
-const Repair = ['code', 'unknown', 'settle', 'told', 'pid', 'expiry']
+const Repair = ['unknown', 'settle', 'told', 'pid', 'expiry']
 
 // Nothing goes wrong outside unless a check says so. This keeps each path to the steps that matter.
 const calm = { Crashes: 0, Deaths: 0, Edits: 0, Polls: 0, Disables: 0, Expiries: 0 }
@@ -32,8 +32,6 @@ const checks = {
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Crashes: 1 },
 
-  'finding-newer-code': { ...one, Edits: 1, fails: 'RunsNoNewerCode' },
-  'finding-older-code': { ...one, Polls: 1, Edits: 1, fails: 'RunsNoOlderCode' },
   'finding-sent-over-unknown': { ...two, fails: 'NothingSentOverUnknown' },
   'finding-late-answer': { ...one, fails: 'AnswerIsKept' },
   'finding-late-answer-limit': { ...two, Limit: 1, fails: 'OutsideWithinLimit' },
@@ -47,6 +45,9 @@ const checks = {
   'broken-cancel': { ...one, Kind: 'paper', Break: ['cancel'], fails: 'NothingAfterNo' },
   'broken-enabled': { ...one, Disables: 1, Break: ['enabled'], fails: 'NothingRunsWhileOff' },
   'broken-drift': { ...one, Edits: 1, Break: ['drift'], fails: 'ApprovalIsForTheFilesOnDisk' },
+  'broken-version-newer': { ...one, Edits: 1, Break: ['version'], fails: 'RunsNoNewerCode' },
+  'broken-version-older': { ...one, Polls: 1, Edits: 1, Break: ['version'], fails: 'RunsNoOlderCode' },
+  'broken-copy': { ...one, Edits: 1, Break: ['copy'], fails: 'RunsNoNewerCode' },
   'broken-observed': { ...one, Break: ['observed'], fails: 'DeniedMeansNothingHappened' },
   'broken-revoke': { ...one, Break: ['revoke'], fails: 'DeniedMeansNothingHappened' },
   'broken-note': { ...one, Crashes: 1, Break: ['note'], fails: 'DeniedMeansNothingHappened' },

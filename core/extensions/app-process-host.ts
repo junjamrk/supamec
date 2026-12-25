@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { realpathSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { rmSync } from 'node:fs'
+import { join } from 'node:path'
 import type {
   AppDataSseFrame,
   AppPermissionManifest,
@@ -48,6 +48,8 @@ interface ManagedProcess {
   pendingForceRestart: boolean
   child: ChildProcess | null
   pid: number | null
+  /** The version of the app the worker was started from. */
+  snapshotSha256: string | null
   cleanupDirs: string[]
   pendingRpcs: Map<string, PendingRpc>
   pendingPollRpcKeys: Map<string, string>
@@ -69,6 +71,8 @@ interface ManagedProcess {
   stopsWanted: number
   onStopWanted: (() => void) | null
 }
+
+type RunnableSnapshot = Extract<ReturnType<typeof inspectDiskSnapshotIntegrity>, { ok: true }>
 
 export class AppProcessHost {
   private readonly deps: AppProcessHostDeps
@@ -103,7 +107,7 @@ export class AppProcessHost {
     if (!proc) {
       proc = {
         appId, state: 'idle_stopped', generation: 0, desiredConfigRevision: 0, appliedConfigRevision: 0,
-        pendingForceRestart: false, child: null, pid: null, cleanupDirs: [],
+        pendingForceRestart: false, child: null, pid: null, snapshotSha256: null, cleanupDirs: [],
         pendingRpcs: new Map(), pendingPollRpcKeys: new Map(), workerTopicUnsubs: new Map(), nextRpcSeq: 1,
         idleTimer: null, restartTimer: null, crashTimestamps: [],
         intentionalStop: false, lastError: null, lastActivityMs: this.now(),
@@ -274,9 +278,9 @@ export class AppProcessHost {
     }
   }
 
-  private assertSnapshotReadyForExecution(install: InstalledDirectoryAppRecord): void {
+  private readRunnableSnapshot(install: InstalledDirectoryAppRecord): RunnableSnapshot {
     const check = inspectDiskSnapshotIntegrity(install)
-    if (check.ok) return
+    if (check.ok) return check
     if (check.kind === 'signed_mismatch') {
       this.clearSourcePollSchedules(install.appId)
       this.deps.storage.setInstallEnabled(this.deps.owner, install.appId, false, 'integrity_mismatch', this.now())
@@ -295,7 +299,9 @@ export class AppProcessHost {
 
   private async wakeAppProcessUnlocked(
     proc: ManagedProcess,
-    _trigger: 'open_ui' | 'source_poll_due' | 'inbox_event' | 'chief_tool_call',
+    trigger: 'open_ui' | 'source_poll_due' | 'inbox_event' | 'chief_tool_call',
+    /** The one version that may answer. Without it, any version the owner's grant covers. */
+    approvedSnapshot?: string,
   ): Promise<{ readonly state: AppProcessState; readonly pid: number | null }> {
     const appId = proc.appId
     if (this.closed) throw new Error('AppProcessHost is closed')
@@ -308,25 +314,35 @@ export class AppProcessHost {
       }
       throw new Error(`Directory app '${appId}' is disabled${install.disabledReason ? ` (${install.disabledReason})` : ''}`)
     }
-    this.assertSnapshotReadyForExecution(install)
+    const disk = this.readRunnableSnapshot(install)
     if (!install.manifest.workerEntryPath) {
       proc.state = 'idle_stopped'
       return { state: 'idle_stopped', pid: null }
     }
     if (proc.state === 'disabled_repeated_crash') return { state: 'disabled_repeated_crash', pid: null }
-    if (proc.state === 'running' && proc.child && !proc.child.killed) {
+    const running = proc.state === 'running' && proc.child !== null && !proc.child.killed
+    if (running && (approvedSnapshot === undefined || proc.snapshotSha256 === approvedSnapshot)) {
       proc.lastActivityMs = this.now()
       this.resetIdleTimer(proc)
       return { state: 'running', pid: proc.pid }
     }
+    if (approvedSnapshot !== undefined && disk.snapshotSha256 !== approvedSnapshot) {
+      throw new Error('The files of this app changed after the action was approved, so nothing was run. Ask for it again')
+    }
+    if (running) {
+      await this.actionsEnded(proc)
+      await this.stopIdleAppProcessUnlocked(proc)
+      return this.wakeAppProcessUnlocked(proc, trigger, approvedSnapshot)
+    }
     if (proc.bootPromise) return proc.bootPromise
-    proc.bootPromise = this.spawnWorker(proc, install).finally(() => { proc.bootPromise = null })
+    proc.bootPromise = this.spawnWorker(proc, install, disk).finally(() => { proc.bootPromise = null })
     return proc.bootPromise
   }
 
   private async spawnWorker(
     proc: ManagedProcess,
     install: InstalledDirectoryAppRecord,
+    snapshot: RunnableSnapshot,
   ): Promise<{ readonly state: AppProcessState; readonly pid: number | null }> {
     if (proc.restartTimer) { clearTimeout(proc.restartTimer); proc.restartTimer = null }
     const gen = ++proc.generation
@@ -336,7 +352,7 @@ export class AppProcessHost {
     proc.stderrTail = []
     this.emitState(proc)
 
-    const spec = buildAppWorkerSpawnSpec(install, {
+    const spec = buildAppWorkerSpawnSpec(install, snapshot.files, {
       sandboxMode: this.deps.sandboxMode,
       binaryResolver: this.deps.binaryResolver,
       egressBroker: this.deps.egressBroker,
@@ -347,6 +363,7 @@ export class AppProcessHost {
     const child = spawn(spec.command, spec.args, { cwd: spec.cwd, env: spec.env, stdio: ['pipe', 'pipe', 'pipe'] })
     proc.child = child
     proc.pid = child.pid ?? null
+    proc.snapshotSha256 = snapshot.snapshotSha256
     proc.lastActivityMs = this.now()
 
     let stdoutBuf = ''
@@ -415,7 +432,7 @@ export class AppProcessHost {
     })
 
     try {
-      const entryPath = join(realpathSync(resolve(install.directoryPath)), install.manifest.workerEntryPath!)
+      const entryPath = join(spec.cwd, install.manifest.workerEntryPath!)
       await this.sendRpcToWorker(proc, 'lifecycle/init', {
         appId: install.appId, version: install.version, entryPath, permissions: install.approvedPermissions,
       })
@@ -565,15 +582,20 @@ export class AppProcessHost {
     })
   }
 
+  /** Runs an action in the version of the app it was approved for, and in no other. */
   async invokeWorkerAction(
-    appId: string, actionId: string, args: Readonly<Record<string, unknown>>, meta: Readonly<Record<string, unknown>> = {},
-    writeGrant?: string,
-  ): Promise<{ handled: boolean; data?: unknown }> {
+    appId: string, approvedSnapshot: string, actionId: string, args: Readonly<Record<string, unknown>>,
+    meta: Readonly<Record<string, unknown>> = {}, writeGrant?: string,
+  ): Promise<{ handled: boolean; data?: unknown; reason?: string }> {
     const install = this.deps.storage.getInstall(this.deps.owner, appId)
     if (!install?.manifest.workerEntryPath) return { handled: false }
-    const status = await this.wakeAppProcess(appId, 'chief_tool_call')
-    if (status.state !== 'running') throw new Error(`Worker '${appId}' unavailable (state=${status.state})`)
-    const proc = this.procs.get(appId)!
+    const proc = this.getOrCreate(appId)
+    try {
+      const { state } = await this.enqueueLifecycle(proc, () => this.wakeAppProcessUnlocked(proc, 'chief_tool_call', approvedSnapshot))
+      if (state !== 'running') return { handled: false, reason: `Worker '${appId}' unavailable (state=${state})` }
+    } catch (err) {
+      return { handled: false, reason: err instanceof Error ? err.message : String(err) }
+    }
     proc.lastActivityMs = this.now()
     const answer = this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(
       proc, 'worker/action', { actionId, args, meta, ...(writeGrant ? { writeGrant } : {}) }, { timeoutMs: ACTION_TIMEOUT_MS },
@@ -649,7 +671,7 @@ export class AppProcessHost {
           : `Cannot reset circuit breaker: app '${appId}' is disabled for '${install.disabledReason ?? 'owner_disabled'}'`,
       )
     }
-    this.assertSnapshotReadyForExecution(install)
+    this.readRunnableSnapshot(install)
     const activeProc = this.getOrCreate(appId)
     activeProc.crashTimestamps = []
     activeProc.lastError = null

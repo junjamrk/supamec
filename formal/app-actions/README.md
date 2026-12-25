@@ -30,6 +30,7 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `NothingAfterNo` | After a rejection or a cancel nothing runs. | the undo timer does not claim its row (`broken-cancel`) |
 | `NothingRunsWhileOff` | Nothing runs once the app is switched off. | the writer and the wake do not look at `enabled` (`broken-enabled`) |
 | `ApprovalIsForTheFilesOnDisk` | An approval counts only if the files are still those of the request. | the snapshot check is gone (`broken-drift`) |
+| `RunsNoNewerCode`, `RunsNoOlderCode` | The code that runs is the version the owner approved. | the version is not compared when the action is handed to the worker (`broken-version-newer`, `broken-version-older`), the worker imports from the app's folder and not from a copy (`broken-copy`) |
 | `DeniedMeansNothingHappened` | `denied` means nothing took effect, unless the owner said so. | the app's word is trusted (`broken-observed`), the write right outlives the action (`broken-revoke`), the request is not noted before it leaves (`broken-note`) |
 | `LedgerWithinLimit` | Running, unknown and executed amounts of a day stay within the limit. | the limit is not checked at approval (`broken-cap`), unknown does not count (`broken-cap-unknown`) |
 | `NoApprovalOverUnknown` | While one outcome is unknown, the same action cannot be approved. | that check is gone (`broken-unresolved`) |
@@ -39,20 +40,6 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 ## Findings
 
 Each one was replayed against the real gate, worker process and proxy by the test of the same name in `core/test/app-actions-model.test.ts`. Those tests are marked as expected failures.
-
-**newer-code** (`RunsNoNewerCode`). Code changed after the approval runs the order.
-1. The owner approves. The files match the snapshot of the request.
-2. The app is asleep, so its worker has to start first.
-3. An agent or the owner saves a new worker file.
-4. The worker imports the new file and gets the order together with the right to send.
-
-Nothing compares the snapshot again after the approval. From reading, not replayed: the same happens when a hot reload is taken while the outbound gate waits for a pack's hook. A signed package is not affected: its files are checked again when the worker starts.
-
-**older-code** (`RunsNoOlderCode`). The worker keeps running the old code after a new version was accepted.
-1. The worker is up with version 1.
-2. The worker file is saved while the folder is not valid for a moment, for example without its page. `AppHotReloader.reconcile` reports an error and forgets which files had changed.
-3. The page is saved. `reconcile` sees only that file, stores version 2 and does not restart the worker.
-4. An order is requested and approved for version 2. Version 1 runs it.
 
 **sent-over-unknown** (`NothingSentOverUnknown`). A second order leaves although the first is in doubt.
 1. The owner approves two orders for the same action. Neither outcome is unknown yet.
@@ -94,8 +81,8 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `DraftExpires` | `UnifiedPolicyGate.expireUnattendedIntents` in `core/policy/gate.ts` |
 | `SwitchOff`, `StopEnds` | `DirectoryAppRuntime.disableApp` |
 | `GateRefuses`, `GatePasses` | `AppActionGate.dispatchThroughGate`, `runApproveAndSubmitFlow` in `core/outbound/gate-flows.ts`, the channel writer in `ensureGateChannel`, `AppActionExecutor.execute` up to its wait |
-| `Wake`, `WorkerReady` | `AppProcessHost.wakeAppProcessUnlocked`, `spawnWorker`, then `invokeWorkerAction` or `runScheduledSourcePoll`; `lifecycle/init` in `app-worker-bootstrap.mjs` |
-| `Holding` | `AppProcessHost.actionsEnded`, in `restartAppProcess` |
+| `Wake`, `WorkerReady` | `AppProcessHost.wakeAppProcessUnlocked`, `spawnWorker`, the copy made in `buildAppWorkerSpawnSpec`, then `invokeWorkerAction` or `runScheduledSourcePoll`; `lifecycle/init` in `app-worker-bootstrap.mjs` |
+| `Holding` | `AppProcessHost.actionsEnded`, in `restartAppProcess` and `wakeAppProcessUnlocked` |
 | `StopStarts`, `StopEnds`, `WorkerDies` | `AppProcessHost.stopIdleAppProcessUnlocked`, `handleProcessExit` |
 | `IdleTimerEnds` | `AppProcessHost.resetIdleTimer` |
 | `PollDue`, `PollAnswered` | `AppProcessHost.runScheduledSourcePoll` |

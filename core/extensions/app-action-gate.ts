@@ -250,6 +250,11 @@ export class AppActionGate {
               this.lastWorkerResult.set(key, { outcome: 'denied', error: 'Application or action is no longer active' })
               return { state: 'denied' }
             }
+            // Limits and domains belong to the version too: the ones the owner approved, or none.
+            if (currentInstall.installationId !== install.installationId || currentInstall.snapshotSha256 !== meta.snapshotSha256) {
+              this.lastWorkerResult.set(key, { outcome: 'denied', error: 'The app changed after the action was approved, so nothing was run. Ask for it again' })
+              return { state: 'denied' }
+            }
             const execRes = await this.executor.execute(currentInstall, action, meta, key)
             this.lastWorkerResult.set(key, execRes)
             if (execRes.outcome !== 'executed') return { state: execRes.outcome }
@@ -480,7 +485,7 @@ export class AppActionGate {
       action,
       outboundIntentId,
       meta: {
-        actionLogId: execLog.actionLogId, appId: install.appId, actionId: action.id, args: input.args,
+        actionLogId: execLog.actionLogId, appId: install.appId, actionId: action.id, snapshotSha256: install.snapshotSha256, args: input.args,
         caller: input.caller, approvedByOwner: false, simulatedPaperExecution,
         ...(amountInfo ? { authorizedAmount: amountInfo.amount } : {}),
       },
@@ -589,7 +594,7 @@ export class AppActionGate {
       action,
       outboundIntentId: entry.outboundIntentId ?? undefined,
       meta: {
-        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, args: entry.args,
+        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, snapshotSha256: install.snapshotSha256, args: entry.args,
         caller: entry.caller, approvedByOwner: false, simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
       },
@@ -733,7 +738,7 @@ export class AppActionGate {
       action,
       outboundIntentId: entry.outboundIntentId ?? undefined,
       meta: {
-        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, args: entry.args,
+        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, snapshotSha256: install.snapshotSha256, args: entry.args,
         caller: entry.caller, approvedByOwner: true, simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
       },

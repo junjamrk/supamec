@@ -114,7 +114,7 @@ test('idle-stop: a poll that ends during an order does not stop the order', asyn
   assert.deepEqual([result.outcome, seen.length], ['executed', 1], `The order was cut off: ${result.reason}`)
 })
 
-test('newer-code: an order runs the code it was approved for', { expectFailure: /other code/ }, async t => {
+test('newer-code: an order runs the code it was approved for', async t => {
   const { order, decide, save, seen } = await broker(t)
   const id = await order('a')
   const running = decide(id, 'approve')
@@ -123,7 +123,7 @@ test('newer-code: an order runs the code it was approved for', { expectFailure: 
   assert.deepEqual(seen.filter(sent => sent.version !== 1), [], 'The order was sent by other code than the approved one')
 })
 
-test('older-code: a new version of the worker is loaded although the folder was briefly invalid', { expectFailure: /other code/ }, async t => {
+test('older-code: a new version of the worker is loaded although the folder was briefly invalid', async t => {
   const { app, order, decide, save, dir, seen } = await broker(t)
   const events: AppHotReloadEvent['type'][] = []
   app.runtime.hotReloader.onEvent(event => { events.push(event.type) })
