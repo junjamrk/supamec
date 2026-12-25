@@ -11,9 +11,8 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const base = readFileSync(join(here, 'AppActions.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['AnswerIsKept',
-  'OutsideWithinLimit', 'OwnerIsTold', 'PendingCanBeApproved']
-const Repair = ['settle', 'told', 'pid', 'expiry']
+const found = ['OwnerIsTold', 'PendingCanBeApproved']
+const Repair = ['told', 'pid', 'expiry']
 
 // Nothing goes wrong outside unless a check says so. This keeps each path to the steps that matter.
 const calm = { Crashes: 0, Deaths: 0, Edits: 0, Polls: 0, Disables: 0, Expiries: 0 }
@@ -32,8 +31,6 @@ const checks = {
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Crashes: 1 },
 
-  'finding-late-answer': { ...one, fails: 'AnswerIsKept' },
-  'finding-late-answer-limit': { ...two, Limit: 1, fails: 'OutsideWithinLimit' },
   'finding-not-told': { ...one, Crashes: 1, fails: 'OwnerIsTold' },
   'finding-stuck': { ...one, Crashes: 1, PidReuse: true, fails: 'ExecutingWillEnd' },
   'finding-expired': { ...one, Expiries: 1, fails: 'PendingCanBeApproved' },
@@ -52,6 +49,8 @@ const checks = {
   'broken-note': { ...one, Crashes: 1, Break: ['note'], fails: 'DeniedMeansNothingHappened' },
   'broken-cap': { ...two, Limit: 1, Days: 2, Break: ['cap'], fails: 'LedgerWithinLimit' },
   'broken-cap-unknown': { ...two, Kind: 'paper', Limit: 1, Break: ['capUnknown'], fails: 'LedgerWithinLimit' },
+  'broken-settle': { ...one, Break: ['settle'], fails: 'AnswerIsKept' },
+  'broken-settle-limit': { ...two, Limit: 1, Break: ['settle'], fails: 'OutsideWithinLimit' },
   'broken-unresolved': { ...two, Break: ['unresolved'], fails: 'NoApprovalOverUnknown' },
   'broken-held': { ...two, Break: ['held'], fails: 'NothingSentOverUnknown' },
   'broken-idle': { ...one, Polls: 1, Break: ['idle'], fails: 'OnlySwitchingOffStopsAnOrder' },

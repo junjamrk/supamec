@@ -158,10 +158,11 @@ UndoWindowEnds(r) ==
      ELSE row' = [row EXCEPT ![r] = "executing"] /\ work' = [work EXCEPT ![r] = "gate"]
   /\ UNCHANGED <<snap, sentNote, draft, grant, seen, process, folder, server, today, left, past>>
 
-(* resolveUnknown. The owner looks at the account and says what is there now. *)
+(* resolveUnknown. The owner looks at the account and says what is there now. Refused while Core still waits for the
+   server (awaitsAnswer). *)
 OwnerSettles(r) ==
   /\ Quiet /\ row[r] = "unknown"
-  /\ "settle" \in Repair => seen[r] # "waiting"
+  /\ seen[r] # "waiting" \/ "settle" \in Break
   /\ \E happened \in IF Kind = "order" THEN {server[r] = "took"} ELSE BOOLEAN :
        /\ row' = [row EXCEPT ![r] = IF happened THEN "executed" ELSE "denied"]
        /\ settledNo' = [settledNo EXCEPT ![r] = ~happened]
@@ -445,6 +446,8 @@ RunsNoOlderCode == \A r \in Rows : ran[r] # 0 => ran[r] >= snap[r]
 DeniedMeansNothingHappened == \A r \in Rows : row[r] = "denied" /\ ~settledNo[r] => server[r] \notin {"travelling", "took"}
 LedgerWithinLimit ==
   \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ row[r] \in {"executing", "unknown", "executed"}}) <= Limit
+AnswerIsKept == \A r \in Rows : row[r] = "denied" => seen[r] # "ok"
+OutsideWithinLimit == \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ server[r] = "took"}) <= Limit
 NoApprovalOverUnknown == "approved over unknown" \notin offence
 OnlySwitchingOffStopsAnOrder == proc = "stopping" /\ Running # {} => SwitchingOff
 NothingSentOverUnknown == "sent over unknown" \notin offence
@@ -453,8 +456,6 @@ ExecutingWillEnd == \A r \in Rows : row[r] = "executing" => work[r] # "idle"
 EveryExecutionEnds == \A r \in Rows : row[r] = "executing" ~> row[r] # "executing"
 
 (* Rules the code breaks today. Each is a finding in README.md. *)
-AnswerIsKept == \A r \in Rows : row[r] = "denied" => seen[r] # "ok"
-OutsideWithinLimit == \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\ server[r] = "took"}) <= Limit
 PendingCanBeApproved == \A r \in Rows : row[r] = "pending" => draft[r]
 OwnerIsTold == \A r \in Rows : row[r] = "unknown" => told[r]
 =============================================================================

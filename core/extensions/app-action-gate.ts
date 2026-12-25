@@ -211,6 +211,9 @@ export class AppActionGate {
   /** The owner looked at the account and says whether an action with an unknown outcome took effect. */
   resolveUnknown(input: { readonly owner: string; readonly appId: string; readonly actionLogId: string; readonly happened: boolean }): InvokeDirectoryAppActionResult {
     this.assertOwnerScope(input.owner)
+    if (this.executor.awaitsAnswer(input.actionLogId)) {
+      throw new OutboundError(409, 'invalid_state', 'The server has not answered yet. Its answer settles this action by itself; if none comes, say what happened in a minute')
+    }
     const outcome = input.happened ? 'executed' : 'denied'
     if (!this.deps.storage.claimActionOutcome(input.owner, input.appId, input.actionLogId, 'unknown', outcome)) {
       throw new OutboundError(409, 'invalid_state', 'This action has no unknown outcome to settle')

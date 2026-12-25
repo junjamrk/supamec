@@ -150,7 +150,7 @@ test('sent-over-unknown: a second order is held once the outcome of the first is
   assert.deepEqual([outcome(second), seen.length], ['denied', 1], 'The second order left')
 })
 
-test('late-answer: an order the server confirms is not kept as denied', { expectFailure: /thrown away/ }, async t => {
+test('late-answer: an order the server confirms is not kept as denied', async t => {
   const { app, order, decide, server, outcome } = await broker(t)
   let answer = () => {}
   server.answer = () => new Promise(done => { answer = () => done({ statusCode: 201, body: '' }) })
@@ -159,10 +159,9 @@ test('late-answer: an order the server confirms is not kept as denied', { expect
   await until(() => app.runtime.storage.listExecutingActions('alice').some(row => (row.result as { _sentWrite?: unknown })._sentWrite), 'the order to leave')
   process.kill(app.runtime.processHost.getStatus('trader').pid!, 'SIGKILL')
   assert.equal((await running).outcome, 'unknown')
-  await decide(id, 'did_not_happen').catch(() => undefined)
+  await assert.rejects(decide(id, 'did_not_happen'), /has not answered yet/)
   answer()
-  await sleep(300)
-  assert.notEqual(outcome(id), 'denied', 'The answer of the server was thrown away')
+  await until(() => outcome(id) === 'executed', 'the answer of the server to be kept')
 })
 
 test('not-told: the owner hears about an order whose outcome was lost in a restart', { expectFailure: /not told/ }, async t => {

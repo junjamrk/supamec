@@ -33,6 +33,7 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `RunsNoNewerCode`, `RunsNoOlderCode` | The code that runs is the version the owner approved. | the version is not compared when the action is handed to the worker (`broken-version-newer`, `broken-version-older`), the worker imports from the app's folder and not from a copy (`broken-copy`) |
 | `DeniedMeansNothingHappened` | `denied` means nothing took effect, unless the owner said so. | the app's word is trusted (`broken-observed`), the write right outlives the action (`broken-revoke`), the request is not noted before it leaves (`broken-note`) |
 | `LedgerWithinLimit` | Running, unknown and executed amounts of a day stay within the limit. | the limit is not checked at approval (`broken-cap`), unknown does not count (`broken-cap-unknown`) |
+| `AnswerIsKept`, `OutsideWithinLimit` | A late answer of the server is recorded, and what really was spent in a day stays within the limit. | the owner can settle an order while its answer can still come (`broken-settle`, `broken-settle-limit`) |
 | `NoApprovalOverUnknown` | While one outcome is unknown, no further order can be approved. | that check is gone (`broken-unresolved`) |
 | `NothingSentOverUnknown` | An order that was already approved does not leave either. | the check before sending is gone (`broken-held`) |
 | `OnlySwitchingOffStopsAnOrder` | A running action is not cut off by the idle timer or by new files. Only switching the app off stops it. | the idle timer runs during an action (`broken-idle`), a restart does not wait for it (`broken-hold`) |
@@ -41,13 +42,6 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 ## Findings
 
 Each one was replayed against the real gate, worker process and proxy by the test of the same name in `core/test/app-actions-model.test.ts`. Those tests are marked as expected failures.
-
-**late-answer** (`AnswerIsKept`, `OutsideWithinLimit`). A payment that went through stays recorded as not done.
-1. The request is out and the worker ends. The row becomes `unknown`.
-2. The owner looks at the account, sees nothing yet, and settles it as "did not happen". `resolveUnknown` accepts that while Core still waits for the server.
-3. The server answers 201. `settleLateAnswer` changes only `unknown` rows, so the answer is dropped.
-
-The amount no longer counts. In `finding-late-answer-limit` a second order then takes the real spending past the limit.
 
 **not-told** (`OwnerIsTold`). Nobody tells the owner about an order lost in a restart.
 1. The request has left, and Core stops.
@@ -96,6 +90,7 @@ One app, two actions that move money, of cost 1 each, and at most one of each: r
 - The owner approves nothing they did not mean to, and says truthfully what the account shows at that moment.
 - An answer of 4xx (except 408, 409, 425, 429) means the server did nothing. `forwardApprovedAppWrite` reports "not sent" only if no connection was made.
 - An action is given up after 45 seconds and a poll after 15, so a restart waits a bounded time, and the normal 5 minute idle timer cannot end during a poll.
+- The proxy stops waiting for a server that sends nothing for 30 seconds, so the wait before the owner may settle an order ends.
 - A request that is out when Core stops is decided by the server before Core is back.
 
 **Left out:** a write that does not move money (only an unknown outcome of the same action holds it back), what an amount is and in which currency, a worker that reports a higher amount than was approved, limits and permissions that change with a new version, signed packages, an open page (it keeps the worker up), uninstalling, restarts after a permission change, the wait before a crashed worker starts again, two Core processes on one database, and a worker so stuck that it has to be killed with SIGKILL. The model does not count time, so it does not check that the undo window lasts 60 seconds.

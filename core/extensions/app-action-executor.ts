@@ -18,6 +18,8 @@ export interface AppActionExecutorDeps {
 export class AppActionExecutor {
   private readonly deps: AppActionExecutorDeps
   private readonly writes: AppOutboundWrites
+  /** Actions whose request is out while the proxy still waits for the server. */
+  private readonly awaitingAnswer = new Set<string>()
 
   constructor(deps: AppActionExecutorDeps) {
     this.deps = deps
@@ -47,8 +49,12 @@ export class AppActionExecutor {
         this.deps.storage.updateActionOutcome(
           owner, meta.actionLogId, 'executing', { ...(row?.result as object | null), _sentWrite: sent }, { expectedOutcome: 'executing' },
         )
+        this.awaitingAnswer.add(meta.actionLogId)
       },
-      onSettled: (observed) => this.settleLateAnswer(owner, meta.actionLogId, observed),
+      onSettled: (observed) => {
+        this.awaitingAnswer.delete(meta.actionLogId)
+        this.settleLateAnswer(owner, meta.actionLogId, observed)
+      },
     })
     let reply: WorkerReply
     try {
@@ -79,6 +85,11 @@ export class AppActionExecutor {
     if (happened || refused) {
       this.deps.storage.updateActionOutcome(owner, actionLogId, happened ? 'executed' : 'denied', undefined, { expectedOutcome: 'unknown' })
     }
+  }
+
+  /** The server may still say what happened to this action. */
+  awaitsAnswer(actionLogId: string): boolean {
+    return this.awaitingAnswer.has(actionLogId)
   }
 
   sendWrite(owner: string, appId: string, request: AppWriteRequest): Promise<unknown> {
