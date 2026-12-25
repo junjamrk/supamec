@@ -401,7 +401,7 @@ export class TurnContextStage {
       toolNames: shelveChiefTools(spec, turnTools).carried.map(t => t.name), skillIndexBlock, subagentsIndexBlock,
       fixedContextText: fixedEnvelope.fixedText,
       rawMemoryContext, memoryLines,
-      maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts, intentClassification,
+      maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts,
       workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: localTimestamp(startedAt),
     })
     const instructions = [spec?.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')

@@ -148,17 +148,4 @@ export class IntentRouter {
       readOnlyWorkers: true,
     }
   }
-
-  formatRoutingHint(classification: ChiefIntentClassification): string {
-    if (classification.status === 'unavailable') return ''
-    return [
-      `<orchestration_guidance hint="${classification.mode}">`,
-      'You (Lead Agent) own decomposition. Use only host-granted tools and built-in orchestration skills (`read_skill`):',
-      '- Direct lookups, memory queries, or local drafts: call read/KB/desk tools directly without spawning helpers.',
-      '- Delegated work: call `list_agent_specs` to inspect available assistants (including writable isolated-worktree coding assistants), then `invoke_subagent` (reuse `sessionId` via `send_message` for follow-ups).',
-      '- Multi-source research or generator->verifier DAGs: consult `multi-source-research` or `worktree-generator-verifier` skills and use `run_workflow` or `invoke_subagent` (`tasks` / `worktree`).',
-      '- Host Verification Gate (`HOST_FACTS`): Any mutating/high-stakes execution automatically enforces an independent `VerificationReceipt` (`verifierSessionId !== claimedBySessionId`).',
-      '</orchestration_guidance>',
-    ].join('\n')
-  }
 }
