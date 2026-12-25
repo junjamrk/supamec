@@ -360,18 +360,3 @@ export interface AgentSituationContext {
   latencyMs: number
 }
 
-export type FeedbackSignal =
-  | {
-      kind: 'unlink_edge' | 'pin_edge'
-      owner: string
-      nodeA: string
-      nodeB: string
-      timestampMs?: number
-    }
-  | {
-      kind: 'retract_claim'
-      owner: string
-      claimId: string
-      blockDays?: number
-      timestampMs?: number
-    }

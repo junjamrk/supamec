@@ -12,7 +12,6 @@ import type {
   SensitivityLevel,
   SituationClaimRecord,
   SituationEdgeRecord,
-  SituationLoopRecord,
   SituationRecord,
 } from '../types.ts'
 import { canonicalNodePair } from './situation-mappers.ts'
@@ -343,17 +342,6 @@ export class SituationGraph {
         }
       }
     }
-    this.ppr.markDirty()
-  }
-
-  pinEdge(owner: string, nodeA: string, nodeB: string): void {
-    this.db
-      .prepare(
-        `UPDATE situation_edges
-         SET trust_tier = 'owner_pinned', confidence = 1.0
-         WHERE owner = ? AND ((src_node = ? AND dst_node = ?) OR (src_node = ? AND dst_node = ?))`,
-      )
-      .run(owner, nodeA, nodeB, nodeB, nodeA)
     this.ppr.markDirty()
   }
 

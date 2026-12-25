@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { PerceptionEngine } from '../../perception/engine.ts'
-import { noAction, replayReading } from './eval/recorded-model.ts'
 
 test('SQLite WAL retains a pending request and its explicit artifact across restart until a matching merge', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perception-core-wal-'))
@@ -81,73 +80,6 @@ test('SQLite WAL retains a pending request and its explicit artifact across rest
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
-})
-
-test('1-Click unlink_edge writes permanent tombstone and blocks future re-merging', async () => {
-  const engine = new PerceptionEngine({ defaultOwner: 'u_owner' })
-  engine.registerActor({ personId: 'u_owner', canonicalName: '我', isOwner: true })
-  engine.registerActor({ personId: 'u_niu', canonicalName: '牛旭东' })
-
-  const t0 = Date.parse('2026-12-08T07:00:00Z')
-  await engine.ingest(
-    {
-      kind: 'chat',
-      eventId: 'm_a',
-      owner: 'u_owner',
-      streamId: 'oc_oncall',
-      audienceScope: 'group:oc_oncall',
-      senderId: 'u_niu',
-      isSelf: false,
-      text: 'iOS无法扫码，华北息流服务无反应，麻烦看下',
-      mentions: ['u_owner'],
-      timestampMs: t0,
-    },
-    { immediateFlush: true },
-  )
-
-  await engine.ingest(
-    {
-      kind: 'chat',
-      eventId: 'm_b',
-      owner: 'u_owner',
-      streamId: 'dm_niu',
-      audienceScope: 'dm:u_owner:u_niu',
-      senderId: 'u_niu',
-      isSelf: false,
-      text: '帮忙部署一下华北息流扫码服务',
-      timestampMs: t0 + 120_000,
-    },
-    { immediateFlush: true },
-  )
-
-  const original = { stream: 'oc_oncall', eventId: 'm_a' }
-  const next = { stream: 'dm_niu', eventId: 'm_b' }
-  assert.equal(engine.graph.listSituations('u_owner').length, 2)
-  const labels = await replayReading([{ id: 'm_b', evidence: '帮忙部署一下华北息流扫码服务', answers: { ...noAction, same_matter: 'A' } }])
-  assert.equal(labels.m_b?.same_matter, 'A')
-  engine.graph.bindReading('u_owner', next, original, t0 + 122_000)
-  const sitsBefore = engine.graph.listSituations('u_owner', { lifecycles: ['active'] })
-  assert.equal(sitsBefore.length, 1, 'Initially soft-merged into 1 Situation')
-  const eps = engine.graph.listEpisodesForSituation(sitsBefore[0]!.situationId)
-  assert.equal(eps.length, 2)
-
-  // User clicks "Unlink" on the second episode
-  engine.recordFeedback({
-    kind: 'unlink_edge',
-    owner: 'u_owner',
-    nodeA: `ep:${eps[1]!.episodeId}`,
-    nodeB: `sit:${sitsBefore[0]!.situationId}`,
-    timestampMs: t0 + 180_000,
-  })
-
-  engine.graph.bindReading('u_owner', next, original, t0 + 181_000)
-  const sitsAfter = engine.graph.listSituations('u_owner', { lifecycles: ['active'] })
-  assert.equal(sitsAfter.length, 2, 'Detached episode must split into its own Situation')
-  assert.equal(
-    engine.resolver.isTombstoned('u_owner', `ep:${eps[1]!.episodeId}`, `sit:${sitsBefore[0]!.situationId}`),
-    true,
-  )
-  engine.close()
 })
 
 test('PresenceSynthesizer: 15s heartbeat_merge, <4s glance debounce, no P0 breakthrough during DEEP_FLOW', async () => {

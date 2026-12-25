@@ -6,7 +6,7 @@ import { revisionRef } from '../correction.ts'
 import { detectClaimConflict, selectClaims } from '../select.ts'
 import { claimAt, KB_CLAIM_WITH_PROVENANCE_SELECT } from './reconcile.ts'
 import type { Claim, Query } from '../select.ts'
-import type { DocumentAuthority, DocumentPosition } from '../project-document.ts'
+import type { DocumentAuthority } from '../project-document.ts'
 import type { DocumentExcerpt } from '../markdown-agreement.ts'
 
 const key = z.string().trim().min(1)
@@ -77,12 +77,6 @@ export class ProjectClaims {
     return r?{claimId:String(r.claim_id),scope:String(r.scope),owner:String(r.owner),
       position:{version:String(r.source_version),authority:r.authority as DocumentAuthority}}:null
   }
-  acceptDocumentPosition(id:string,candidate:string,owner:string,scope:string,position:DocumentPosition) {
-    this.db.prepare(`INSERT INTO project_documents(claim_id,candidate_id,owner,scope,source_version,authority) VALUES(?,?,?,?,?,?)
-      ON CONFLICT(claim_id) DO UPDATE
-      SET source_version=excluded.source_version,authority=excluded.authority`)
-      .run(id,candidate,owner,scope,position.version,position.authority)
-  }
   documentIds(owner:string) {
     return this.db.prepare('SELECT claim_id FROM project_documents WHERE owner=?').all(owner).map(row=>String(row.claim_id))
   }
@@ -92,11 +86,6 @@ export class ProjectClaims {
     const generation=Number(current.grant_generation)+1
     this.db.prepare('UPDATE project_documents SET readable=?,grant_generation=? WHERE claim_id=?').run(Number(readable),generation,id)
     return current.readable===null?null:generation
-  }
-  recordDocumentEdition(id:string,position:DocumentPosition,at:number,outcome:'accepted'|'candidate'|'absent'|'ambiguous',claim?:Claim,excerpt?:DocumentExcerpt) {
-    this.db.prepare(`INSERT INTO document_editions(binding,source_version,authority,recorded_at,outcome,claim_id,revision,excerpt)
-      VALUES(?,?,?,?,?,?,?,?)`).run(id,position.version,position.authority,at,outcome,claim?.id ?? null,claim?.revision ?? null,
-        excerpt?JSON.stringify(excerpt):null)
   }
   documentEdition(id:string,rev:number) {
     const row=this.db.prepare('SELECT outcome,excerpt FROM document_editions WHERE claim_id=? AND revision=?').get(id,rev)

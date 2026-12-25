@@ -222,15 +222,6 @@ export class Store {
   // A private source permanently marks this database, including across config changes and restarts.
   protectArchive() { ensurePrivateSourceArchiveSchema(this.db) }
   privateArchive() { return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='private_source_archive'").get() }
-  hintDiscovery(owner:string,binding:string) {
-    this.db.prepare('INSERT INTO private_discovery_hints VALUES(?,?,1) ON CONFLICT(owner,binding) DO UPDATE SET revision=revision+1').run(owner,binding)
-  }
-  discoveryHint(owner:string,binding:string) {
-    return this.db.prepare('SELECT revision FROM private_discovery_hints WHERE owner=? AND binding=?').get(owner,binding)?.revision as number|undefined
-  }
-  acknowledgeDiscovery(owner:string,binding:string,revision:number) {
-    this.db.prepare('DELETE FROM private_discovery_hints WHERE owner=? AND binding=? AND revision=?').run(owner,binding,revision)
-  }
   close() { this.db.close() }
   transaction<T>(body: () => T): T {
     this.db.exec('BEGIN IMMEDIATE')
@@ -308,10 +299,6 @@ export class Store {
     this.db.prepare('INSERT INTO signals VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING')
       .run(signal.id,signal.kind,signal.category,signal.entityKey,JSON.stringify(signal),signal.occurredAt,at)
     this.db.prepare('INSERT INTO signal_events VALUES(?,?) ON CONFLICT DO NOTHING').run(signal.id,signal.events[0])
-  }
-  signalsForEvent(event: Ref): CardSignal[] {
-    return this.db.prepare('SELECT s.data FROM signals s JOIN signal_events e ON s.id=e.signal_id WHERE e.event=? ORDER BY s.id')
-      .all(event).map(row => JSON.parse(String(row.data)) as CardSignal)
   }
   finishPage(source: string, stream: Ref, gaps: Gap[], watermark: string, cursor: string | undefined, at: string,
     completedFrom?: string) {
@@ -549,28 +536,6 @@ export class Store {
       contract:String(row.contract),fields:JSON.parse(String(row.fields)) as EvidenceReceipt['fields']}
   }
   hasEvidence(id: number) { return !!this.db.prepare('SELECT 1 FROM private_evidence WHERE read_id=?').get(id) }
-  // The caller commits membership transitions and Watch wakeups in one transaction.
-  reconcileMembers(binding:string,scope:ReadScope,keys:readonly string[]) {
-    const previous=this.db.prepare('SELECT entity,listed,revision FROM private_discovery_members WHERE binding=? AND owner=? AND project=?')
-      .all(binding,scope.owner,scope.project)
-    const old=new Map(previous.map(row=>[String(row.entity),row]))
-    const listed=new Set(keys), changes:{entity:string,listed:boolean,revision:number}[]=[]
-    for (const entity of new Set([...listed,...old.keys()])) {
-      const entry=old.get(entity), now=listed.has(entity)
-      if (entry && Boolean(entry.listed)===now) continue
-      const revision=Number(entry?.revision ?? 0)+1
-      this.db.prepare(`INSERT INTO private_discovery_members VALUES(?,?,?,?,?,?)
-        ON CONFLICT(binding,owner,project,entity) DO UPDATE SET listed=excluded.listed,revision=excluded.revision`)
-        .run(binding,scope.owner,scope.project,entity,Number(now),revision)
-      changes.push({entity,listed:now,revision})
-    }
-    return changes
-  }
-  isCurrentRead(scope: ReadScope, capability: string, key: string, id: number) {
-    const row = this.db.prepare(`SELECT id FROM personal_source_reads WHERE owner=? AND project=? AND capability=? AND entity_key=?
-      ORDER BY occurred_at DESC,id DESC LIMIT 1`).get(scope.owner,scope.project,capability,key)
-    return row?.id === id
-  }
   observations(key: string): Recorded[] {
     return this.db.prepare('SELECT id, data, recorded_at FROM observations WHERE entity_key=? ORDER BY occurred_at DESC,id DESC')
       .all(key).map(r => ({ ...JSON.parse(String(r.data)), id: r.id, recorded_at: r.recorded_at }))

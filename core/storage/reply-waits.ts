@@ -180,12 +180,4 @@ export class ReplyWaits {
     if(changed)this.db.prepare('INSERT INTO reply_wait_checks(owner,request_id,at,confirmed,event) VALUES(?,?,?,?,?)')
       .run(owner,requestId,at,Number(event!==null),event)
   }
-  watchesForReply(source:string,member:string,row:Change) {
-    if(!row.replyTo || row.isSelf || row.authorKind!=='human' || row.kind!=='message.created')return []
-    return this.db.prepare(`SELECT o.id,o.owner,o.project,o.entity FROM reply_waits w JOIN responsibility_loops o ON o.id=w.obligation
-      WHERE w.connector=? AND w.session_owner=? AND w.stream=? AND w.anchor=? AND w.peer=?
-      AND o.phase IN ('pending_me','waiting_other') AND ${matterOpen} AND w.request_id=(
-        SELECT request_id FROM obligation_actions WHERE obligation=w.obligation ORDER BY seq DESC LIMIT 1)`)
-      .all(source,member,row.stream,row.replyTo,row.author)
-  }
 }

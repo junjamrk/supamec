@@ -450,9 +450,4 @@ export const actionIntentSchema: z.ZodType<ActionIntent, z.ZodTypeDef, unknown> 
   baseActionIntentSchema,
   domainActionIntentSchema.transform(domainActionIntentToActionIntent),
 ])
-export const outboundIntentSchema = z.object({
-  idempotencyKey: z.string().min(1), target: streamSchema, op: opSchema, grant: z.string(), state: z.enum(outboundStates),
-  occurredAt: instantSchema, receipt: refSchema.optional(), deeplink: z.string().optional(),
-})
-export type OutboundIntent = z.infer<typeof outboundIntentSchema>
 export type { Verdict } from './contract/verdict.ts'

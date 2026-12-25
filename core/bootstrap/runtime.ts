@@ -257,7 +257,6 @@ export function createEngine(configured: EngineOptions) {
         options.clock,
         [],
         300_000,
-        config?.onError ?? (error => console.error('Project document refresh failed', error)),
       )
       refs.documents = bound
 

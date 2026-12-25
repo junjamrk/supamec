@@ -9,7 +9,6 @@ import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
   AgentSituationContext,
-  FeedbackSignal,
   PerceptionEvent,
   PullContextQuery,
   RegisteredActor,
@@ -122,22 +121,6 @@ export class PerceptionEngine {
   pullContext(query: PullContextQuery): AgentSituationContext {
     const { workflowState } = this.presence.getCurrentState(query.owner)
     return this.assembler.assemble(query, workflowState)
-  }
-
-  /** Owner corrections to the situation graph: unlink or pin an edge, retract a claim. */
-  recordFeedback(signal: FeedbackSignal): void {
-    const now = signal.timestampMs ?? Date.now()
-    switch (signal.kind) {
-      case 'unlink_edge':
-        this.graph.unlinkNodes(signal.owner, signal.nodeA, signal.nodeB, now)
-        return
-      case 'pin_edge':
-        this.graph.pinEdge(signal.owner, signal.nodeA, signal.nodeB)
-        return
-      case 'retract_claim':
-        this.graph.claims.retractClaim(signal.owner, signal.claimId, signal.blockDays ?? 30, now)
-        return
-    }
   }
 
   /** Nightly: re-applies anchor union-find over the whole index and archives finished clues. */
