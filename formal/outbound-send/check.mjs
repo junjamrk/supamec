@@ -12,9 +12,9 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const base = readFileSync(join(here, 'OutboundSend.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['NotAfterThirtyMinutes', 'NotExpiredUnseen', 'SourceAskedBeforeUnknown',
+const found = ['NotExpiredUnseen', 'SourceAskedBeforeUnknown',
   'SecondCopyOnlyAfterAsking', 'AskedDraftCanBeSent']
-const Repair = ['late', 'handback', 'reconcile', 'resend']
+const Repair = ['handback', 'reconcile', 'resend']
 const small = { Drafts: '{1}', Messages: 1, Kinds: ['undo'] }
 
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
@@ -26,7 +26,6 @@ const checks = {
   repaired: { Kinds: ['undo', 'silent', 'post'], CheckErrors: 1, Repair, rules: [...kept, ...found] },
   'repaired-breaker': { Kinds: ['undo', 'silent'], Limit: 1, Repair, rules: [...kept, ...found] },
 
-  'finding-late': { ...small, OwnerActs: 0, Crashes: 0, fails: 'NotAfterThirtyMinutes' },
   'finding-handback': { ...small, OwnerActs: 0, Crashes: 0, fails: 'NotExpiredUnseen' },
   'finding-never-asked': { ...small, OwnerActs: 0, fails: 'SourceAskedBeforeUnknown' },
   'finding-second-copy': { ...small, Kinds: ['post'], OwnerActs: 3, fails: 'SecondCopyOnlyAfterAsking' },
@@ -45,6 +44,8 @@ const checks = {
   'broken-observe': { ...small, Break: ['claimPolicy'], fails: 'NotWhileObserving' },
   'broken-newer': { Kinds: ['undo'], Break: ['claimPermit'], fails: 'NotAfterNewerMessage' },
   'broken-window': { ...small, Break: ['window'], fails: 'NotInsideUndoWindow' },
+  'broken-late': { ...small, OwnerActs: 0, Crashes: 0, Break: ['claimPolicy'], fails: 'NotAfterThirtyMinutes' },
+  'broken-late-silent': { ...small, Kinds: ['silent'], OwnerActs: 0, Crashes: 0, Break: ['overdue'], fails: 'NotAfterThirtyMinutes' },
   'broken-review': { ...small, Break: ['review'], fails: 'OnlyWithReview' },
   'broken-refusal': { ...small, Break: ['refusal'], fails: 'OnlyWithReview' },
   'broken-breaker': { Kinds: ['undo'], Limit: 1, OwnerActs: 0, Break: ['breaker'], fails: 'SendsInARowLimited' },

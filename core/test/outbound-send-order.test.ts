@@ -250,7 +250,7 @@ describe('findings of the model, replayed', () => {
     assert.ok(room.source.arrived.length === 1 || core.onTheOwnersList() === 1, "neither sent nor on the owner's list after an error")
   })
 
-  it('finding-late: a reply is not sent by itself more than 30 minutes after it was written', { expectFailure: /sent eight hours late/ }, async t => {
+  it('finding-late: a reply is not sent by itself more than 30 minutes after it was written', async t => {
     const room = lab(t)
     const core = room.boot()
     await core.read(await room.asked(core, 'auto_undo'))
@@ -260,6 +260,7 @@ describe('findings of the model, replayed', () => {
     await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
     await core.gate.sweepAutoUndo(owner)
     assert.deepEqual(room.source.arrived, [], 'sent eight hours late')
+    assert.equal(core.onTheOwnersList(), 1)
   })
 
   it('finding-handback: a reply handed back to the owner stays for the owner to decide', { expectFailure: /gone at the next expiry pass/ }, async t => {

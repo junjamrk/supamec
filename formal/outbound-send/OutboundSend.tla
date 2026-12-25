@@ -65,11 +65,12 @@ Init ==
 
 Tripped == conv.count >= Limit
 
-(* autoPolicyBlock: settings, breaker. Stop makes it throw, which also ends the attempt.                         *)
+(* autoPolicyBlock: settings, the 30-minute limit, breaker. Stop makes it throw, which also ends the attempt.    *)
 PolicyBlocks ==
   \/ conv.stopped
   \/ ~conv.live /\ Has("observe")
   \/ Tripped /\ Has("breaker")
+AutoBlocks(d) == PolicyBlocks \/ (row[d].age >= Overdue /\ Has("overdue"))
 
 (* sessionAllowed(..., 'auto'): level, mute, and that the conversation still ends where the draft was written.   *)
 AutoPermit(d) ==
@@ -92,7 +93,7 @@ WrongNow(a, d) ==
       \cup (IF ~conv.live THEN {"observe"} ELSE {})
       \cup (IF ~r.post /\ conv.newest # d THEN {"newer"} ELSE {})
       \cup (IF att[a].level = "undo" /\ r.age = InWindow THEN {"early"} ELSE {})
-      \cup (IF auto /\ att[a].level = "undo" /\ r.age >= Overdue THEN {"late"} ELSE {})
+      \cup (IF auto /\ r.age >= Overdue THEN {"late"} ELSE {})
       \cup (IF auto /\ (~att[a].approved \/ r.rejected) THEN {"unreviewed"} ELSE {})
 
 End(a) == att' = [att EXCEPT ![a] = Idle]
@@ -146,12 +147,12 @@ ClockStarts(a, d) ==
   /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "firing", !.d = d, !.level = "undo", !.rev = row[d].rev]]
   /\ UNCHANGED <<row, reading, conv, core, left>>
 
-(* tryExecuteAutoUndoFlow after its permit: read the row again, then policy, then the 30-minute limit.           *)
+(* tryExecuteAutoUndoFlow after its permit: read the row again, then policy.                                     *)
 ClockChecks(a) ==
   /\ Turn /\ att[a].at = "firing"
   /\ LET d == att[a].d IN
      IF ~Pending(d) \/ row[d].level # "undo" THEN End(a) /\ UNCHANGED row
-     ELSE IF ~AutoPermit(d) \/ PolicyBlocks \/ (row[d].age >= Overdue /\ Has("overdue"))
+     ELSE IF ~AutoPermit(d) \/ AutoBlocks(d)
           THEN HandBack(a, d)
           ELSE Goto(a, "checking") /\ UNCHANGED row
   /\ UNCHANGED <<reading, conv, core, left>>
@@ -160,7 +161,7 @@ ClockChecks(a) ==
 ChecksDone(a) ==
   /\ Turn /\ att[a].at = "checking"
   /\ LET d == att[a].d IN
-     IF AutoPermit(d) /\ ~PolicyBlocks
+     IF AutoPermit(d) /\ ~AutoBlocks(d)
      THEN (IF Has("review") THEN Goto(a, "reviewing") ELSE Goto(a, "rechecking")) /\ UNCHANGED row
      ELSE HandBack(a, d)
   /\ UNCHANGED <<reading, conv, core, left>>
@@ -208,9 +209,8 @@ FinalGuard(a, d) ==
   IF att[a].by = "owner"
   THEN /\ ~conv.stopped /\ (conv.live \/ ~Has("observe"))
        /\ OwnerPermit(d) \/ ~Has("claimPermit")
-  ELSE /\ ~PolicyBlocks \/ ~Has("claimPolicy")
+  ELSE /\ ~AutoBlocks(d) \/ ~Has("claimPolicy")
        /\ AutoPermit(d) \/ ~Has("claimPermit")
-       /\ ~(Fixed("late") /\ row[d].age >= Overdue)
 
 Claim(a) ==
   /\ Turn /\ att[a].at = "claiming"
