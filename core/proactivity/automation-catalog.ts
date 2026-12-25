@@ -1,43 +1,12 @@
 import { createHash } from 'node:crypto'
 import type { RoutineRecord, RoutineScheduler } from './routines.ts'
-import { dailyTimes, evaluateCronCatchUp, nextScheduledMinute, validSchedule } from './scheduler/cron.ts'
+import { dailyTimes, nextScheduledMinute, validSchedule } from './scheduler/cron.ts'
 
 export function nextBriefingAt(scheduler: RoutineScheduler | undefined, owner: string, nowMs: number) {
   const briefing = scheduler?.listRoutines(owner, { kind: 'cron' }).find(row =>
     row.plan?.origin === 'builtin' && row.match?.builtin === 'briefing' && row.state === 'active')
   if (!briefing?.scheduleExpr || !briefing.match?.timeZone) return
   return nextScheduledMinute(briefing.scheduleExpr, nowMs, briefing.match.timeZone)
-}
-
-/**
- * Inspect whether any built-in periodic routine (`briefing`, `dream`, `look_around`)
- * missed one or more slots while the Mac slept and is eligible for a single coalesced catch-up run (B7).
- */
-export function pendingSleepCatchUps(scheduler: RoutineScheduler, owner: string, nowMs: number) {
-  return scheduler.listRoutines(owner, { kind: 'cron', state: 'active' }).flatMap(routine => {
-    if (!routine.scheduleExpr) return []
-    const tz = routine.match?.timeZone ?? 'UTC'
-    const metaUpdatedAt = scheduler.getScheduleUpdatedAt(routine.routineId)
-    const legacyMatchUpdatedAt = typeof routine.match?.scheduleUpdatedAt === 'number'
-      ? routine.match.scheduleUpdatedAt
-      : null
-    const scheduleUpdatedAtMs = metaUpdatedAt !== null && legacyMatchUpdatedAt !== null
-      ? Math.max(metaUpdatedAt, legacyMatchUpdatedAt)
-      : (metaUpdatedAt ?? legacyMatchUpdatedAt)
-    const match = evaluateCronCatchUp(routine.scheduleExpr, nowMs, routine.lastRunAt, tz, {
-      createdAtMs: routine.createdAt,
-      scheduleUpdatedAtMs,
-    })
-    if (!match.matches || !match.catchUp) return []
-    return [{
-      routineId: routine.routineId,
-      builtin: typeof routine.match?.builtin === 'string' ? routine.match.builtin : null,
-      title: routine.title,
-      occurrenceIso: match.occurrenceIso,
-      delayedByMs: match.delayedByMs ?? 0,
-      coalescedMissCount: match.coalescedMissCount ?? 1,
-    }]
-  })
 }
 
 const defaultBriefingTimes = ['09:00']

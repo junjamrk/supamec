@@ -3,12 +3,9 @@ import type { Obligation } from '../domain.ts'
 import { briefingMigration, BriefingStore, changeGroup, captureBriefing } from './briefing-store.ts'
 import {
   buildUnifiedBriefing,
-  buildUnifiedBriefingAsync,
   ensureUnifiedBriefingsSchema,
 } from './unified-briefing-builder.ts'
 import {
-  detectBriefingScenarioTrigger,
-  formatBriefingSseFrame,
   type BriefingScenarioTrigger,
   type BriefingTriggerKind,
   type BuildUnifiedBriefingInput,
@@ -27,11 +24,8 @@ export {
   briefingMigration,
   BriefingStore,
   buildUnifiedBriefing,
-  buildUnifiedBriefingAsync,
   changeGroup,
-  detectBriefingScenarioTrigger,
   ensureUnifiedBriefingsSchema,
-  formatBriefingSseFrame,
   captureBriefing,
 }
 export type {
@@ -56,16 +50,13 @@ export class UnifiedBriefingService {
   private readonly sequenceByOwner = new Map<string, number>()
   private readonly onNotify?: (briefing: UnifiedBriefing) => void
   private readonly db?: DatabaseSync
-  private readonly summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
 
   constructor(opts: {
     db?: DatabaseSync
     onNotify?: (briefing: UnifiedBriefing) => void
-    summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
   } = {}) {
     this.db = opts.db
     this.onNotify = opts.onNotify
-    this.summarize = opts.summarize
     if (this.db) {
       ensureUnifiedBriefingsSchema(this.db)
       this.hydrateFromDb()
@@ -166,23 +157,6 @@ export class UnifiedBriefingService {
     const prevSeq = this.sequenceByOwner.get(input.owner) ?? 0
     const nextSeq = prevSeq + 1
     const candidate = buildUnifiedBriefing({ ...input, sequence: nextSeq })
-    return this.commitCandidate(input.owner, nextSeq, candidate, opts)
-  }
-
-  async emitAsync<T extends Obligation & { project?: string }>(
-    input: BuildUnifiedBriefingInput<T> & {
-      summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
-    },
-    opts: { forceEmit?: boolean } = {},
-  ): Promise<{ briefing: UnifiedBriefing; emitted: boolean }> {
-    const prevSeq = this.sequenceByOwner.get(input.owner) ?? 0
-    const nextSeq = prevSeq + 1
-    const summarize = input.summarize ?? this.summarize
-    const candidate = await buildUnifiedBriefingAsync({
-      ...input,
-      sequence: nextSeq,
-      ...(summarize ? { summarize } : {}),
-    })
     return this.commitCandidate(input.owner, nextSeq, candidate, opts)
   }
 

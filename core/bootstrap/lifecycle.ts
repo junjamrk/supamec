@@ -17,10 +17,6 @@ export class LifecycleRegistry {
     return this.stack.length
   }
 
-  get isDisposed(): boolean {
-    return this.disposed
-  }
-
   defer(label: string, dispose: LifecycleCleanupFn | null | undefined): () => void {
     if (!dispose) return () => {}
     const entry: LifecycleEntry = { label, dispose }
@@ -29,13 +25,6 @@ export class LifecycleRegistry {
       const idx = this.stack.indexOf(entry)
       if (idx >= 0) this.stack.splice(idx, 1)
     }
-  }
-
-  deferInterval(label: string, handle: ReturnType<typeof setInterval> | undefined): void {
-    if (!handle) return
-    this.defer(label, () => {
-      clearInterval(handle)
-    })
   }
 
   async disposeAll(onError?: (label: string, error: unknown) => void): Promise<void> {

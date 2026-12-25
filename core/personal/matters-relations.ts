@@ -3,7 +3,6 @@ import type {
   MatterReadinessView,
   MatterRecord,
   MatterRelationEdge,
-  MatterRelationKind,
 } from '../contracts/plan-to-nine.ts'
 import { TaskLines, type SavedLine } from '../storage/task-lines.ts'
 import { MatterCycleError } from './matters-types.ts'
@@ -27,20 +26,6 @@ export function upsertMatterRelation(host: RelationHost, owner: string, edge: Ma
   const drawn = host.withTx(() => new TaskLines(host.db, owner)
     .draw({ from, to, kind: edge.kind }, edge.updatedAtMs, due == null ? undefined : new Date(due).toISOString()))
   if (!drawn) throw new MatterCycleError(from, to, edge.kind)
-}
-
-export function removeMatterRelation(host: RelationHost, input: {
-  readonly owner: string
-  readonly fromMatterId: string
-  readonly toMatterId: string
-  readonly kind: MatterRelationKind
-  readonly nowMs: number
-}): void {
-  new TaskLines(host.db, input.owner).erase({
-    from: host.resolveCanonicalMatterId(input.owner, input.fromMatterId),
-    to: host.resolveCanonicalMatterId(input.owner, input.toMatterId),
-    kind: input.kind,
-  }, input.nowMs)
 }
 
 export function listMatterRelations(

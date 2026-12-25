@@ -125,8 +125,6 @@ export interface InboxPort {
   enqueue(input: InboxEnqueueInput): InboxEnqueueResult
   enqueueBatch(inputs: readonly InboxEnqueueInput[]): readonly InboxEnqueueResult[]
   leaseNextDomainBatch(options: { readonly owner: string; readonly nowMs: number; readonly excludeDomainIds?: readonly string[]; readonly maxEntries?: number }): InboxBatchLease | null
-  commitBatch(input: InboxBatchCommitInput): void
-  inspectBacklog(owner: string): { readonly queuedCount: number; readonly leasedCount: number; readonly activeDomainIds: readonly string[]; readonly oldestQueuedAtMs: number | null }
 }
 
 export interface OutboxSchedulePolicy {
@@ -315,7 +313,6 @@ export interface MatterLedgerPort {
   resolveMatter(input: { readonly owner: string; readonly matterId: string; readonly status?: 'resolved' | 'cancelled' | 'ignored'; readonly reason: MatterResolutionReason; readonly evidence?: MatterEvidence; readonly nowMs: number }): { readonly matter: MatterRecord; readonly cancelledTimerIds: readonly string[] }
   evaluateReadiness(owner: string, matterId: string): MatterReadinessView
   upsertRelation(owner: string, edge: MatterRelationEdge): void
-  removeRelation(input: { readonly owner: string; readonly fromMatterId: string; readonly toMatterId: string; readonly kind: MatterRelationKind; readonly nowMs: number }): void
   listRelations(owner: string, filter?: { readonly clueFrameId?: string; readonly matterId?: string }): readonly MatterRelationEdge[]
   assignClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): MatterRecord
   detachFromClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly nowMs: number }): MatterRecord
@@ -426,52 +423,11 @@ export interface ChiefMcpToolSpec {
   readonly inputJsonSchema: Readonly<Record<string, unknown>>
 }
 
-export interface ChiefToolsetContract {
-  readonly mcpMountName: 'supamec-core'
-  readonly chiefAuthority: DecoupledAgentAuthority
-  listDefaultTools(owner: string, options?: { readonly includeAppActions?: boolean }): readonly ChiefMcpToolSpec[]
-  buildFixedTurnContext(owner: string, options: { readonly sessionId?: string; readonly counterpartRef?: Ref | string; readonly chiefFocus?: ChiefSurfaceFocus }): Promise<FixedTurnContextEnvelope>
-  executeTool(input: { readonly owner: string; readonly callerSessionId: string; readonly callerAuthority: DecoupledAgentAuthority; readonly toolName: string; readonly arguments: Readonly<Record<string, unknown>>; readonly signal?: AbortSignal }): Promise<{ readonly ok: boolean; readonly result?: unknown; readonly verifiedEvidenceRefs: readonly string[]; readonly error?: string }>
-}
-
 export type DualNativeExecutionLane = 'warm_acp_cli' | 'fast_cached_wire_rpc'
-export type WarmSessionRole = 'chief' | 'inbox_worker' | 'independent_reviewer' | 'delegated_assistant' | 'app_sdk_agent'
-
-export type WarmAgentStreamEvent =
-  | { readonly type: 'heartbeat'; readonly warmSessionId: string; readonly elapsedMs: number }
-  | { readonly type: 'text_delta' | 'reasoning_delta'; readonly warmSessionId: string; readonly delta: string }
-  | { readonly type: 'tool_start'; readonly warmSessionId: string; readonly callId: string; readonly toolName: string; readonly inputPreview: string }
-  | { readonly type: 'tool_end'; readonly warmSessionId: string; readonly callId: string; readonly toolName: string; readonly ok: boolean; readonly durationMs: number }
-  | { readonly type: 'self_check_retry'; readonly warmSessionId: string; readonly attempt: number; readonly missingEvidenceReason: string }
-
-export interface WarmAgentSessionDescriptor {
-  readonly warmSessionId: string; readonly owner: string; readonly role: WarmSessionRole; readonly lane: DualNativeExecutionLane
-  readonly runtimeId: string; readonly nativeSessionId: string | null; readonly trustDomainId: string
-  readonly state: 'starting' | 'warm_idle' | 'busy' | 'recovering' | 'terminated'; readonly authority: DecoupledAgentAuthority
-  readonly worktreePath?: string; readonly createdAtMs: number; readonly lastTurnAtMs: number | null
-}
-
-export interface WarmAgentTurnResult {
-  readonly warmSessionId: string; readonly text: string
-  readonly stopReason: 'completed' | 'aborted' | 'timeout' | 'budget_exceeded' | 'error'
-  readonly threadPreserved: true; readonly verifiedEvidenceRefs: readonly string[]
-  readonly usage: { readonly inputTokens: number; readonly cachedInputTokens: number; readonly outputTokens: number; readonly totalTokens: number; readonly estimatedCostUsd?: number }
-  readonly latencyToFirstTokenMs?: number; readonly errorMessage?: string
-}
-
-export interface WarmAgentSessionPort {
-  ensureWarmSession(input: { readonly owner: string; readonly role: WarmSessionRole; readonly lane: DualNativeExecutionLane; readonly runtimeId?: string; readonly trustDomain?: TrustDomain; readonly authority: DecoupledAgentAuthority; readonly worktreePath?: string; readonly mountCoreMcpTools?: boolean }): Promise<WarmAgentSessionDescriptor>
-  executeTurn(input: { readonly warmSessionId: string; readonly prompt: string; readonly fixedContext?: FixedTurnContextEnvelope; readonly enforceSelfCheckAndEvidence?: boolean; readonly onStreamEvent?: (event: WarmAgentStreamEvent) => void | Promise<void>; readonly timeoutMs?: number; readonly signal?: AbortSignal }): Promise<WarmAgentTurnResult>
-  executeStructuredDecision<QKey extends string>(input: { readonly owner: string; readonly spec: TypedDecisionSpec<QKey>; readonly trustDomain?: TrustDomain; readonly isolatedCleanContext?: boolean; readonly timeoutMs?: number }): Promise<TypedDecisionResult<QKey>>
-  listWarmSessions(owner: string): readonly WarmAgentSessionDescriptor[]
-  recycleWarmSession(warmSessionId: string, reason: string): Promise<void>
-}
 
 // ============================================================================
 // 6. Directory Apps (`supamec.app.v2`) & Per-App Process Host RPC (H1–H10, H12)
 // ============================================================================
-
-export type AppChiefToolName<AppId extends string = string, ActionId extends string = string> = `app.${AppId}.${ActionId}` | `app_${AppId}_${ActionId}`
 
 export interface AppTabManifest { readonly id: string; readonly title: string; readonly entryPath: string; readonly icon?: string; readonly default?: boolean }
 
@@ -513,26 +469,6 @@ export interface DirectoryAppManifest {
 export type AppProcessState = 'idle_stopped' | 'spawning' | 'running' | 'crash_backoff' | 'disabled_repeated_crash'
 export interface AppPublishAuditReport { readonly passed: boolean; readonly embeddedSecretFindings: readonly string[]; readonly undeclaredEgressFindings: readonly string[]; readonly undeclaredPermissionFindings: readonly string[] }
 export interface AppDataSseFrame { readonly appId: string; readonly topic: string; readonly seq: number; readonly payload: unknown; readonly pushedAtMs: number }
-
-export type AppChildIpcMessage =
-  | { readonly type: 'data.subscribe'; readonly requestId: string; readonly topic: string; readonly params?: unknown }
-  | { readonly type: 'data.push'; readonly topic: string; readonly payload: unknown; readonly emitToCoreInbox?: { readonly eventName: string; readonly summary: string; readonly status?: SourceItemLifecycleStatus } }
-  | { readonly type: 'storage.op'; readonly requestId: string; readonly op: 'get' | 'set' | 'delete' | 'list'; readonly key?: string; readonly prefix?: string; readonly value?: unknown }
-  | { readonly type: 'actions.invoke'; readonly requestId: string; readonly actionId: string; readonly caller: 'ui' | 'worker' | 'chief'; readonly args: Readonly<Record<string, unknown>>; readonly structuredAmount?: { readonly currency: string; readonly amount: number } }
-  | { readonly type: 'agent.invoke'; readonly requestId: string; readonly mode: 'ask' | 'decide'; readonly prompt?: string; readonly rubric?: TypedDecisionSpec }
-  | { readonly type: 'permissions.request'; readonly requestId: string; readonly requested: Partial<AppPermissionManifest>; readonly reason: string }
-
-export interface AppHostRpcContract {
-  registerOrReloadDirectoryApp(input: { readonly owner: string; readonly directoryPath: string; readonly manifest: DirectoryAppManifest; readonly approvedPermissions?: AppPermissionManifest; readonly nowMs: number }): Promise<{ readonly appId: string; readonly activeSnapshotSha256: string; readonly permissionApprovalRequired: boolean; readonly hotReloadApplied: boolean; readonly audit: AppPublishAuditReport }>
-  wakeAppProcess(appId: string, trigger: 'open_ui' | 'source_poll_due' | 'inbox_event' | 'chief_tool_call'): Promise<{ readonly state: AppProcessState; readonly pid: number | null }>
-  stopIdleAppProcess(appId: string): Promise<void>
-  subscribeDataStream(input: { readonly owner: string; readonly appId: string; readonly topic: string; readonly params?: Readonly<Record<string, unknown>>; readonly onFrame: (frame: AppDataSseFrame) => void; readonly signal?: AbortSignal }): Promise<void>
-  storage(input: { readonly owner: string; readonly appId: string; readonly op: 'get' | 'set' | 'delete' | 'list'; readonly key?: string; readonly prefix?: string; readonly value?: unknown }): Promise<unknown>
-  invokeGatedAction(input: { readonly owner: string; readonly appId: string; readonly actionId: string; readonly caller: 'app_ui' | 'chief' | 'app_worker'; readonly args: Readonly<Record<string, unknown>>; readonly structuredAmount?: { readonly currency: string; readonly amount: number } }): Promise<{ readonly outcome: 'executed' | 'scheduled_auto_undo' | 'pending_owner_approval' | 'denied' | 'unknown'; readonly simulatedPaperExecution: boolean; readonly outboundIntentId?: string; readonly data?: unknown; readonly reason?: string }>
-  invokeScopedAgent(input: { readonly owner: string; readonly appId: string; readonly prompt?: string; readonly rubricSpec?: TypedDecisionSpec }): Promise<{ readonly text?: string; readonly decision?: TypedDecisionResult; readonly consumedTokens: number }>
-  requestPermissions(input: { readonly owner: string; readonly appId: string; readonly requested: Partial<AppPermissionManifest>; readonly reason: string }): Promise<{ readonly granted: boolean; readonly effectivePermissions: AppPermissionManifest }>
-  exportChiefActionTools(owner: string): readonly ChiefMcpToolSpec[]
-}
 
 // ============================================================================
 // 7. Decision Audit Log & Autonomy Calibration (B5, E4)

@@ -34,8 +34,6 @@ export interface SkillSummary extends SkillEntryLike {
   readonly updatedAt: number
 }
 
-export type SkillEntry = SkillSummary
-
 export interface SkillScriptEntry {
   readonly name: string
   readonly relPath: string

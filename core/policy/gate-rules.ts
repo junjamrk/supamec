@@ -3,7 +3,7 @@ import { brainStoragePath } from '../knowledge/scope.ts'
 import { canonicalizePath } from '../runtime/sandbox/env.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { resolve as resolvePath, relative as relativePath, isAbsolute as isAbsolutePath, sep as pathSep } from 'node:path'
-import { legacyInitiativeFromLevel, normalizeInitiative, type Initiative, type InitiativeLevel } from '../domain.ts'
+import { normalizeInitiative, type InitiativeLevel } from '../domain.ts'
 import { autonomyLevels, type AutonomyLevel } from './autonomy.ts'
 import type { EvaluateToolCallInput as PortEvaluateToolCallInput, ToolGateVerdict as PortToolGateVerdict } from '../ports.ts'
 import { OutboundError, type RedLineHit } from '../outbound/intents.ts'
@@ -51,7 +51,6 @@ export interface ToolGateVerdict extends PortToolGateVerdict {
   redLines: RedLineHit[]; taintNarrowed: boolean; effectiveLevel: AutonomyLevel; dials: ResolvedDials
 }
 
-export interface ToolBatchVerdict { decision: ToolRuleEffect; strictestIndex: number; verdicts: ToolGateVerdict[] }
 export interface DisclosureRuleRecord { ruleId: string; owner: string; scopeKey: ScopeKey; pattern: string; label: string; action: DisclosureRuleAction; createdAt: string }
 export interface DisclosureCheckHit { ruleId: string; label: string; action: DisclosureRuleAction; pattern: string; matches: string[] }
 export interface DisclosureCheckResult { blocked: boolean; redacted: boolean; redactedText: string; hits: DisclosureCheckHit[] }
@@ -70,8 +69,6 @@ export const FACTORY_DEFAULTS = {
 
 export const UNTRUSTED_TAINT_TAGS = immutableSet(['external_untrusted', 'agent_dreamed', 'third_party_untrusted'])
 
-export function initiativeToLevel(initiative: Initiative | InitiativeLevel): InitiativeLevel { return normalizeInitiative(initiative) }
-export function levelToInitiative(level: InitiativeLevel): Initiative { return legacyInitiativeFromLevel(level) }
 
 export function normalizeDialLevel(raw: unknown): AutonomyLevel {
   if (typeof raw === 'string' && (autonomyLevels as readonly string[]).includes(raw)) return raw as AutonomyLevel

@@ -15,7 +15,6 @@ import {
 import {
   actionIntentSchema,
   initiativeSchema,
-  legacyInitiativeFromLevel,
   normalizeInitiative,
 } from '../domain.ts'
 import {
@@ -32,7 +31,6 @@ import { learningSignalSchema, proposalKindSchema, PROPOSAL_KINDS } from '../kno
 import { hasConfiguredProviderToken } from '../model/credentials.ts'
 import { estimateTokens } from '../model/tokens.ts'
 import type { PolicyGatePort } from '../ports.ts'
-import { runMigrations } from '../storage/migrations/runner.ts'
 import { migrate } from '../storage/migrate.ts'
 import { MIGRATIONS, Store } from '../storage/store.ts'
 import { revokeToken, signSessionToken, verifySessionToken } from '../security/session-token.ts'
@@ -691,8 +689,6 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
       const parsed = initiativeSchema.parse(raw)
       assert.equal(normalizeInitiative(parsed), expected)
     }
-    assert.equal(legacyInitiativeFromLevel(0), 'strict')
-    assert.equal(legacyInitiativeFromLevel(4), 'proactive')
 
     const legacy = new DatabaseSync(':memory:')
     try {

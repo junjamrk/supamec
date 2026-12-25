@@ -274,10 +274,6 @@ export class AttentionEngine {
     return 1
   }
 
-  scoreToChannel(score: number): AttentionChannel {
-    return scoreToChannel(score)
-  }
-
   isWithinActiveHours(tsMs: number = this.nowMs()): boolean {
     const { dayOfWeek, minuteOfDay } = zonedClockInfo(tsMs, this.config.timeZone)
     if (dayOfWeek === 0 || dayOfWeek === 6) return false

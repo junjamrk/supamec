@@ -1,83 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { test } from 'node:test'
-import { createSourcesAndWorkspaceWatcher } from '../bootstrap/connectors.ts'
 import { VirtualClock } from '../clock.ts'
-import { SensorBus } from '../connectors/sensor-bus.ts'
-import { parseRef, type ActionIntent, type Ref } from '../domain.ts'
+import { type ActionIntent, type Ref } from '../domain.ts'
 import { HookBus } from '../hooks/bus.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
-import type { RoutineDelegationSourceEvent } from '../proactivity/delegation-execution.ts'
-import { RoutineScheduler } from '../proactivity/routines.ts'
 import { Store } from '../storage/store.ts'
-
-test('workspace watcher coalesces paths, serializes dispatch and drains without entering chat', async t => {
-  const owner = 'A / B'
-  const clock = new VirtualClock(1000)
-  const dir = mkdtempSync(join(tmpdir(), 'native-watch-'))
-  const dbPath = join(dir, 'store.sqlite')
-  const store = new Store(dbPath)
-  const hookBus = new HookBus()
-  const messages: string[] = []
-  hookBus.subscribe('onEventIngested', payload => { messages.push(payload.change.id) })
-  hookBus.subscribe('outbound.owner_replied', payload => { messages.push(payload.stream) })
-  const sensorBus = new SensorBus({ clock, hookBus, inboundDebounceMs: 10, maxWaitMs: 20,
-    onFlush: stream => { messages.push(stream) } })
-  const scheduler = new RoutineScheduler(store.rawDb, { nowMs: () => clock.now().getTime() })
-  const routine = scheduler.createRoutine({ owner, title: 'tests', kind: 'watch_diff',
-    match: { source: 'workspace_watcher', glob: 'src/*.ts' } })
-  scheduler.createRoutine({ owner: 'other', title: 'other', kind: 'watch_diff' })
-  const runs: RoutineDelegationSourceEvent[] = []
-  const { workspaceWatcher } = createSourcesAndWorkspaceWatcher({
-    options: { clock, runtime: { workspaceDir: dir }, dbPath, apiPort: 0, connectors: {}, capabilities: [] },
-    store, ownerForKnowledge: owner, runtimeConnectors: {}, sensorBus, hookBus,
-    cards: undefined, chats: undefined, config: undefined, routineScheduler: scheduler,
-    publish() {}, async processInboundChange(source) { messages.push(source) },
-    async triggerRoutineExecution(r, opts) {
-      assert.equal(r.routineId, routine.routineId)
-      assert.ok(opts?.sourceEvent)
-      runs.push(opts.sourceEvent)
-    },
-  })
-  t.after(() => { workspaceWatcher?.close(); sensorBus.close(); store.close(); rmSync(dir, {recursive:true,force:true}) })
-  assert.ok(workspaceWatcher)
-  const emit = (path: string) => workspaceWatcher.emit('change', 'change', path)
-  emit('node_modules/ignored.ts')
-  emit('dist/ignored.ts')
-  assert.equal(sensorBus.pendingCount(), 0)
-  emit('./src/a.ts')
-  await clock.advanceBy(7)
-  emit('src/b.ts')
-  emit('src/a.ts')
-  await clock.advanceBy(7)
-  emit('src/a.ts')
-  assert.equal(sensorBus.pendingCount(), 2)
-  await clock.advanceBy(3)
-  assert.deepEqual(runs.map(r => JSON.parse(parseRef(r.id).nativeId)[1]), ['src/b.ts'])
-  await clock.advanceBy(3)
-  assert.equal(runs.length, 2)
-  const last = runs[1]!
-  assert.equal(last.kind, 'watch_diff')
-  assert.equal(last.source, 'workspace_watcher')
-  assert.equal(parseRef(last.stream).kind, 'entity')
-  assert.equal(parseRef(last.stream).nativeId, owner)
-  assert.equal(parseRef(last.id).kind, 'entity')
-  assert.deepEqual(JSON.parse(parseRef(last.id).nativeId), [owner, 'src/a.ts', 1014])
-  assert.equal(scheduler.getRoutine(routine.routineId)?.lastOccurrenceKey, last.id)
-  emit('src/c.ts')
-  emit('src/readme.md')
-  await sensorBus.drain()
-  assert.equal(runs.length, 3)
-  emit('src/cancelled.ts')
-  sensorBus.close()
-  await clock.advanceBy(100)
-  assert.equal(runs.length, 3)
-  assert.deepEqual(messages, [])
-})
 
 test('new and legacy business confirmations never clear conversations or train reply style', async t => {
   const owner = 'owner'

@@ -11,7 +11,6 @@ import {
 } from '../derive/funnel.ts'
 import type { Obligation } from '../domain.ts'
 import type { UnifiedPolicyGate, ScopeKey } from '../policy/gate.ts'
-import type { Migration } from '../storage/migrations/runner.ts'
 import type { Store } from '../storage/store.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { waitOrInterrupt } from '../reading/rubric.ts'
@@ -27,9 +26,7 @@ import {
   type PresenceSnapshot,
 } from './attention.ts'
 import {
-  DeferredAgency,
   DeferredAgencyCoordinator,
-  isReadOnlyPreResearchTool,
   READ_ONLY_PRE_RESEARCH_TOOLS,
   stableCardId,
   type BoundedResearchResult,
@@ -40,10 +37,8 @@ import {
 import { ensureRoutinesAndAttentionSchema } from './routines.ts'
 
 export {
-  DeferredAgency,
   DeferredAgencyCoordinator,
   isDeepCodingApp,
-  isReadOnlyPreResearchTool,
   READ_ONLY_PRE_RESEARCH_TOOLS,
   type BoundedResearchResult,
   type BoundedResearchWorkerContext,
@@ -62,56 +57,6 @@ export function ensureProactivitySchema(db: DatabaseSync): void {
   ensureProactivitySchemaMigration(db)
 }
 
-export interface TriageCheckpoint {
-  owner: string
-  stream: string
-  lastCursor: string
-  lastRunAt: number
-  modelUsed: string | null
-}
-
-export function getTriageCheckpoint(db: DatabaseSync, owner: string, stream: string): TriageCheckpoint | null {
-  ensureProactivitySchema(db)
-  const row = db
-    .prepare(`
-      SELECT owner, stream, last_cursor, last_run_at, model_used
-      FROM triage_checkpoints
-      WHERE owner = ? AND stream = ?
-    `)
-    .get(owner, stream)
-  if (!row) return null
-  return {
-    owner: String(row.owner),
-    stream: String(row.stream),
-    lastCursor: String(row.last_cursor),
-    lastRunAt: Number(row.last_run_at),
-    modelUsed: row.model_used == null ? null : String(row.model_used),
-  }
-}
-
-export function upsertTriageCheckpoint(
-  db: DatabaseSync,
-  input: { owner: string; stream: string; lastCursor: string; lastRunAt: number; modelUsed?: string | null },
-): TriageCheckpoint {
-  ensureProactivitySchema(db)
-  const modelUsed = input.modelUsed ?? null
-  db.prepare(`
-    INSERT INTO triage_checkpoints(owner, stream, last_cursor, last_run_at, model_used)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(owner, stream) DO UPDATE SET
-      last_cursor = excluded.last_cursor,
-      last_run_at = excluded.last_run_at,
-      model_used = excluded.model_used
-  `).run(input.owner, input.stream, input.lastCursor, input.lastRunAt, modelUsed)
-  return {
-    owner: input.owner,
-    stream: input.stream,
-    lastCursor: input.lastCursor,
-    lastRunAt: input.lastRunAt,
-    modelUsed,
-  }
-}
-
 /**
  * Initiative 0..4 (aligned with UnifiedPolicyGate / send-mode):
  * - 0: silent / archive only
@@ -120,7 +65,6 @@ export function upsertTriageCheckpoint(
  * - 3: requires owner approval via OutboundGate WAL
  * - 4: Deferred Agency — read-only pre-research helper + pre-draft attached to <=1 active card per conversation (never auto-sends without gate approval)
  */
-export const AUTONOMY_MAX_LEVEL = 4 as const
 export type AutonomyLevel = 0 | 1 | 2 | 3 | 4
 export type ProactiveTriggerKind = 'event' | 'sla_time' | 'sor_drift' | 'routine'
 

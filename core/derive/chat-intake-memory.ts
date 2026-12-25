@@ -1,5 +1,3 @@
-import { isScopedPage } from '../knowledge/scope.ts'
-import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { Ref } from '../domain.ts'
 import type { Store } from '../storage/store.ts'
@@ -15,27 +13,6 @@ import type {
 export type IntakeKnowledge = Pick<IntakeMemoryContext, 'entityAliases' | 'memories'>
 
 export type IntakeRecall = (scope: ChatScope, lines: readonly ChatLine[]) => Promise<IntakeKnowledge>
-
-export async function recallForIntake(
-  router: Pick<MemoryRouter, 'retrieve'>, scope: ChatScope, lines: readonly ChatLine[], sessionId?: string,
-): Promise<IntakeKnowledge> {
-  const query = lines.slice(-8).map(line => line.text).join(' ').trim().slice(0, 1600)
-  if (!query || scope.sensitivity === 'l4') return { entityAliases: [], memories: [] }
-  const result = await router.retrieve({
-    owner: scope.owner, query, caller: 'external', maxSensitivity: 'normal', accountId: scope.sessionOwner,
-    brains: ['work'], mode: 'fast', limit: 6, ...(sessionId ? { focus: { sessionId } } : {}),
-  })
-  return {
-    entityAliases: result.matchedPeople.map(person => ({
-      ref: person.openId, name: person.canonicalName, aliases: [...person.aliases], source: 'work-brain',
-    })),
-    memories: result.sections.map(section => ({
-      section: section.trustTag === 'owner_verified' ? 'kb' : 'untrusted_evidence',
-      project: scope.project, key: isScopedPage(section.slug) ? section.sourceRef : section.title,
-      value: isScopedPage(section.slug) ? section.sectionContent : section.sectionContent.slice(0, 220),
-    })),
-  }
-}
 
 function readStreamOpenLoops(db: DatabaseSync | undefined, scope: ChatScope): IntakeOpenLoop[] {
   if (!db) return []

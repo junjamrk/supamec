@@ -160,12 +160,6 @@ export class AppProcessHost {
     }
   }
 
-  listStatuses(): AppProcessSnapshot[] {
-    const installs = this.deps.storage.listInstalls(this.deps.owner)
-    const ids = new Set<string>([...installs.map((i) => i.appId), ...this.procs.keys()])
-    return [...ids].sort().map((id) => this.getStatus(id))
-  }
-
   getLatestData(appId: string, topic?: string): unknown {
     return this.topics.read(appId, topic)
   }
@@ -581,17 +575,6 @@ export class AppProcessHost {
     return this.sendRpcToWorker<{ handled: boolean; data?: unknown }>(
       proc, 'worker/action', { actionId, args, meta, ...(writeGrant ? { writeGrant } : {}) }, { timeoutMs: ACTION_TIMEOUT_MS },
     )
-  }
-
-  async sendWorkerEvent(appId: string, event: Record<string, unknown>): Promise<unknown> {
-    const install = this.deps.storage.getInstall(this.deps.owner, appId)
-    if (!install?.manifest.workerEntryPath) return { handled: false }
-    const status = await this.wakeAppProcess(appId, 'inbox_event')
-    if (status.state !== 'running') return { handled: false, state: status.state }
-    const proc = this.procs.get(appId)!
-    proc.lastActivityMs = this.now()
-    this.resetIdleTimer(proc)
-    return this.sendRpcToWorker(proc, 'worker/event', { event })
   }
 
   async notifyPermissionsUpdated(appId: string, permissions: AppPermissionManifest, forceRestart = false): Promise<void> {

@@ -296,27 +296,6 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
   }
 }
 
-export async function buildUnifiedBriefingAsync<T extends Obligation & { project?: string }>(
-  input: BuildUnifiedBriefingInput<T> & {
-    summarize?: (briefing: UnifiedBriefing) => Promise<string | null | undefined> | string | null | undefined
-  },
-): Promise<UnifiedBriefing> {
-  const base = buildUnifiedBriefing(input)
-  if (!input.summarize) return base
-  try {
-    const raw = await input.summarize(base)
-    if (typeof raw === 'string' && raw.trim().length > 0) {
-      const cleaned = scrubBriefingText(raw.split(/\r?\n/)[0] ?? raw)
-      if (cleaned.length > 0) {
-        return { ...base, summaryLine: cleaned }
-      }
-    }
-  } catch {
-    // Grounded deterministic summary remains in place if optional LLM summarizer fails.
-  }
-  return base
-}
-
 export function ensureUnifiedBriefingsSchema(db: DatabaseSync): void {
   ensureUnifiedBriefingsSchemaMigration(db)
 }

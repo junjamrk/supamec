@@ -307,12 +307,4 @@ export class TimerService {
       return fired
     })
   }
-
-  pruneFinished(owner: string, olderThanMs: number): number {
-    const res = this.db.prepare(`
-      DELETE FROM timers
-      WHERE owner = ? AND status IN ('fired','cancelled','cancelled_with_matter') AND updated_at_ms < ?
-    `).run(owner, olderThanMs)
-    return Number(res.changes ?? 0)
-  }
 }

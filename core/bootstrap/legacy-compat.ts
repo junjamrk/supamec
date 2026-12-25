@@ -69,10 +69,6 @@ export function readMecFetchHeader(headers: Headers, name: `x-mec-${string}`): s
   return headers.get(name) ?? old ?? undefined
 }
 
-export function isLegacyProductWindowTitle(title: string): boolean {
-  return /\bpachat\b/iu.test(title)
-}
-
 export function isProductEnvKey(name: string): boolean {
   return /^(?:MEC_|AIU_GATEWAY_|X_MEC_TOKEN$)/i.test(canonicalEnvKey(name))
 }

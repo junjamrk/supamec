@@ -2,23 +2,6 @@ import { createHash } from 'node:crypto'
 import type { FollowupWatchCapsule, OutboundFollowupDetection } from './routine-types.ts'
 import { validateProposedDeadlineIso, type Answer } from '../reading/decision.ts'
 
-function stableCanonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value)
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((v) => stableCanonicalJson(v)).join(',')}]`
-  }
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableCanonicalJson(v)}`).join(',')}}`
-}
-
-export function hashWatchSnapshot(snapshot: unknown): string {
-  return createHash('sha256').update(stableCanonicalJson(snapshot), 'utf8').digest('hex')
-}
-
 export function formatDayUtcOrZoned(tsMs: number, timeZone?: string): string {
   if (!timeZone) {
     return new Date(tsMs).toISOString().slice(0, 10)

@@ -6,15 +6,12 @@ export {
   createCommandGrammarHelpers,
   isoPattern,
   type Operands,
-  positiveIdPattern,
-  repoPattern,
   type Result,
   type Runner,
   validCursor,
 } from '../adapters/command-grammar.ts'
 export { ExecCommands } from '../adapters/exec.ts'
 export { ReadSlots } from '../adapters/read-slot.ts'
-export { replayCommands } from '../adapters/replay-commands.ts'
 export {
   createWorkspaceSourceReader,
   isPathWithinRoots,
@@ -31,17 +28,11 @@ export type { ChatLine, ChatVerdict } from '../derive/chat-intake.ts'
 export {
   applyQueryOrPathId,
   type CardView,
-  cleanRepo,
   createIdCollector,
   extractEntrySender,
-  hasPathTraversal,
-  isValidHttpsOrigin,
-  isValidRepo,
   makeSubAnchor,
   parseCounterparty,
-  parseDueAt,
   parseSafeUrl,
-  parseSeverity,
   parseTableFromLines,
   readQueryId,
   safeKey,
@@ -176,6 +167,6 @@ export { createManualDelivery, type ManualTarget, type ManualTransport } from '.
 export { appPermissions, type AppGrant } from '../extensions/scenario-compiler.ts'
 export {
   scenarioManifestSchema, catalogScenarioSchema, scenarioActionSchema,
-  type ScenarioManifest, type ScenarioAction, type CatalogScenario,
+  type ScenarioManifest, type CatalogScenario,
 } from '../extensions/scenario-manifest.ts'
 export { defineSource, type SourceAdapter, type SourceContext, type SourceDescription } from '../connectors/source-adapter.ts'

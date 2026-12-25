@@ -55,7 +55,6 @@ export function defineSource(adapter: SourceAdapter): SourceAdapter {
 }
 
 export const connectionPhase = z.enum(['available', 'setup', 'connecting', 'connected', 'failed', 'disconnecting'])
-export type ConnectionPhase = z.infer<typeof connectionPhase>
 /** Chat triage is not running for this source. `model_not_first_party`: the triage model is not first-party and the
  * source's conversations are not marked normal sensitivity, so nothing is sent to it. */
 export const sourceTriage = z.object({ state: z.literal('refused'), reason: z.enum(['model_not_first_party']) })

@@ -143,10 +143,6 @@ export class SourceService {
     this.writeEnabled = Boolean(host.writeEnabled) && host.writeCapable !== false
   }
 
-  isWriteEnabled(): boolean {
-    return this.writeEnabled
-  }
-
   /**
    * Dynamically toggle runtime live write delivery across connected owner sources (E1)
    * without tearing down sockets or mutating `grantVersion` when `writeCapable: true`.

@@ -1,6 +1,5 @@
 import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
-import { modelSchema } from './tool-shelf.ts'
 import type { Capabilities } from '../capabilities.ts'
 import type { ChiefToolContext, McpShapeTool } from '../chief/tools.ts'
 import type { Clock } from '../clock.ts'
@@ -463,17 +462,6 @@ export class ToolRegistry {
       items = items.filter(t => isToolPermittedByLists(t.name, filter.allowedTools, filter.denyTools))
     }
     return items.sort((a, b) => a.name.localeCompare(b.name))
-  }
-
-  toModelToolDefinitions(filter?: {
-    allowedTools?: readonly string[]
-    denyTools?: readonly string[]
-  }): Array<{ name: string; description: string; parameters: Record<string, unknown> }> {
-    return this.list(filter).map(tool => ({
-      name: tool.name,
-      description: tool.description,
-      parameters: modelSchema(tool.inputSchema),
-    }))
   }
 
   async invoke(name: string, rawArgs: unknown, ctx: ToolExecutionContext): Promise<unknown> {

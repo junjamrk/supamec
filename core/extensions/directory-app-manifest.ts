@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join, posix, resolve } from 'node:path'
 import { z } from 'zod'
 import type {
@@ -448,10 +448,6 @@ export function diffPermissions(
   }
 }
 
-export function didPermissionsGrow(approved: AppPermissionManifest, next: AppPermissionManifest): boolean {
-  return diffPermissions(approved, next).grew
-}
-
 export function mergePermissions(
   base: AppPermissionManifest,
   patch: Partial<AppPermissionManifest>,
@@ -588,17 +584,6 @@ export function validateAppDirectory(
     files,
     totalBytes,
     snapshotSha256,
-  }
-}
-
-export function isDirectoryAppPath(directoryPath: string): boolean {
-  const p = join(resolve(directoryPath), DIRECTORY_APP_MANIFEST_FILE)
-  if (!existsSync(p)) return false
-  try {
-    const raw = JSON.parse(readFileSync(p, 'utf8')) as { protocol?: unknown }
-    return raw?.protocol === DIRECTORY_APP_PROTOCOL
-  } catch {
-    return false
   }
 }
 

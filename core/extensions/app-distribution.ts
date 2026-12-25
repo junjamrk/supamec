@@ -1,7 +1,7 @@
 import { publicDownload } from '../security/public-https.ts'
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import {
-  closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, writeFileSync,
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
@@ -584,26 +584,6 @@ export function extractVerifiedBundleToTempDir(verified: VerifiedAppBundle, pare
     return tempDir
   } catch (err) {
     rmSync(tempDir, { recursive: true, force: true })
-    throw err
-  }
-}
-
-export function extractVerifiedBundleToDir(verified: VerifiedAppBundle, targetDir: string): string {
-  const dest = resolve(targetDir)
-  const parent = dirname(dest)
-  const tempDir = extractVerifiedBundleToTempDir(verified, parent)
-  const backupDir = `${dest}.bak-${randomUUID()}`
-  const hadExisting = existsSync(dest)
-  try {
-    if (hadExisting) renameSync(dest, backupDir)
-    renameSync(tempDir, dest)
-    if (hadExisting) rmSync(backupDir, { recursive: true, force: true })
-    return dest
-  } catch (err) {
-    rmSync(tempDir, { recursive: true, force: true })
-    if (hadExisting && existsSync(backupDir) && !existsSync(dest)) {
-      renameSync(backupDir, dest)
-    }
     throw err
   }
 }

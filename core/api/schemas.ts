@@ -65,7 +65,6 @@ export const mecPathsSchema = z.object({
   vmDir: z.string().min(1),
   filesDir: z.string().min(1),
 })
-export type ApiMecPaths = z.infer<typeof mecPathsSchema>
 
 export const statusResponse = z.object({
   connectors: z.array(connectorStatus),
@@ -144,7 +143,6 @@ export const personalCorrectionResponse = z.object({
   version: knowledgeVersionResponse, impact: z.object({ watches:refs, decisions:z.array(z.number().int().positive()), drafts:refs }),
 })
 
-export const deskDispositionSchema = z.enum(['interrupt', 'ledger', 'brief'])
 export const deskReplyStatusSchema = z.enum(['pending', 'verified', 'answered_unverified'])
 
 export const deskSubItemSchema = z.object({
@@ -220,7 +218,6 @@ export type DeskResponse = z.infer<typeof deskResponse>
 export const apiSandboxTierSchema = z.enum(['seatbelt_ro', 'seatbelt_rw', 'seatbelt_egress', 'srt', 'microvm', 'ssh_remote'])
 export const apiSensitivitySchema = z.enum(['normal', 'l4', 'unknown'])
 export const apiWorkspaceModeSchema = z.enum(WORKSPACE_MODES)
-export const apiHarnessStateSchema = z.enum(['running', 'waiting', 'blocked', 'stopped'])
 export const apiDreamTriggerKindSchema = z.enum(['idle', 'session_end', 'nightly', 'manual'])
 
 export const harnessCreateRunRequest = z.object({
@@ -387,12 +384,6 @@ export const harnessRunsResponse = z.object({
   shared_tasks: z.array(z.unknown()),
   tasks: z.array(z.unknown()).optional(),
   specs: z.array(z.unknown()),
-}).strict()
-
-export const harnessStopRunResponse = z.object({
-  run: z.unknown(),
-  stopped_sessions: z.array(z.unknown()).optional(),
-  outbox_frozen: z.literal(true),
 }).strict()
 
 export const harnessBoardPostRequest = z.object({
@@ -645,7 +636,6 @@ export const windowCaptureRequest = z.object({
   v => Boolean(v.requestId ?? v.request_id),
   { message: 'requestId is required' },
 )
-export type WindowCapturePayload = z.infer<typeof windowCaptureRequest>
 
 export const policySimulateToolRequest = z.object({
   mode: z.literal('tool'),
@@ -691,7 +681,6 @@ export const policySimulateRequest = z.discriminatedUnion('mode', [
     })
   }
 })
-export type PolicySimulateRequest = z.infer<typeof policySimulateRequest>
 
 export const policySimulateToolResponse = z.object({
   mode: z.literal('tool'),

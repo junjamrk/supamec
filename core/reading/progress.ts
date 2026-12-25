@@ -76,13 +76,6 @@ export function subjectMatchScore(text: string, conclusion: string, peers?: read
   return score
 }
 
-/**
- * Lexical overlap helper for candidate nomination ordering only (never decides semantic completion).
- */
-export function namesSubject(text: string, conclusion: string, peers?: readonly string[]): boolean {
-  return subjectMatchScore(text, conclusion, peers) > 0
-}
-
 // Structural disambiguation only: explicit replyTo, single candidate, or unique highest IDF lexical match.
 function namesOnly(line: ChatLine, target: ChatItem, choices: ChatItem[]): boolean {
   if (line.replyTo) return line.replyTo === target.anchor

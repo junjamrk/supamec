@@ -136,18 +136,6 @@ export class Capabilities {
     this.onProjectedObligation = projectionOptions?.onProjectedObligation
   }
 
-  setProjectionHandler(
-    selfId: string | undefined,
-    handler?: (event: {
-      capability: string
-      observation: Observation
-      projection: ProjectedObligation
-    }) => void,
-  ): void {
-    this.projectionSelfId = selfId
-    this.onProjectedObligation = handler
-  }
-
   private emitProjectionIfSupported(cap: Capability, observation: Observation, selfId?: string): void {
     if (!cap.projectObligation || observation.status !== 'ok') return
     const targetSelf = selfId ?? this.projectionSelfId

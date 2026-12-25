@@ -430,25 +430,6 @@ export class LoopRecords implements LoopLedgerPort {
     this.written([loopId])
   }
 
-  snoozeLoop(owner: string, loopId: string, untilMs: number, nowMs?: number): UnifiedLoopRecord | null {
-    return this.transitionState(owner, loopId, 'snoozed', { snoozeUntil: untilMs, nowMs }).loop
-  }
-
-  syncFromObligation(
-    owner: string,
-    ob: { id: string; entityKey: string; state: string; summary?: string; title?: string; stream?: string; updatedAt?: number },
-  ): UnifiedLoopRecord {
-    const state: UnifiedLoopState = ob.state === 'waiting_other' || ob.state === 'done' || ob.state === 'ignored' || ob.state === 'snoozed' ? ob.state : 'pending_me'
-    return this.upsertRecord({
-      owner, dedupeKey: `v2_ob:${ob.id}`, stream: ob.stream ?? ob.entityKey,
-      state: toSqlLoopState(state, state === 'waiting_other' ? 'waiting_on' : 'i_owe'),
-      unifiedState: state, kind: 'obligation', direction: state === 'waiting_other' ? 'waiting_on' : 'i_owe',
-      title: ob.title ?? ob.summary ?? ob.entityKey, sourceRef: ob.entityKey, entityKey: ob.entityKey, entityKeys: [ob.entityKey],
-      originSource: 'obligations', originId: ob.id,
-      linkKind: 'v2_obligation', nowMs: ob.updatedAt ?? this.nowMs(),
-    })
-  }
-
   loopRow(loopId: string): Record<string, unknown> | undefined {
     const direct = this.db.prepare('SELECT * FROM open_loops WHERE loop_id=?').get(loopId)
     if (direct) return direct
@@ -469,24 +450,8 @@ export class LoopRecords implements LoopLedgerPort {
     return row ? this.mapUnifiedLoop(row) : null
   }
 
-  getLoopByDedupeKey(dedupeKey: string): OpenLoopRecord | null {
-    const row = this.db.prepare('SELECT * FROM open_loops WHERE dedupe_key = ?').get(dedupeKey)
-    return row ? this.mapLoop(row) : null
-  }
-
   getUnifiedByDedupeKey(dedupeKey: string): UnifiedLoopRecord | null {
     const row = this.db.prepare('SELECT * FROM open_loops WHERE dedupe_key = ?').get(dedupeKey)
-    return row ? this.mapUnifiedLoop(row) : null
-  }
-
-  findByConversationKey(owner: string, conversationKey: string, kind?: UnifiedLoopKind): UnifiedLoopRecord | null {
-    const row = kind
-      ? this.db
-          .prepare("SELECT * FROM open_loops WHERE owner = ? AND conversation_key = ? AND kind = ? AND state NOT IN ('done', 'ignored') ORDER BY updated_at DESC LIMIT 1")
-          .get(owner, conversationKey, kind)
-      : this.db
-          .prepare("SELECT * FROM open_loops WHERE owner = ? AND conversation_key = ? AND state NOT IN ('done', 'ignored') ORDER BY updated_at DESC LIMIT 1")
-          .get(owner, conversationKey)
     return row ? this.mapUnifiedLoop(row) : null
   }
 
@@ -594,26 +559,6 @@ export class LoopRecords implements LoopLedgerPort {
       SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, resolution = COALESCE(resolution, 'stream_cleared')
       WHERE owner = ? AND stream = ? AND state NOT IN ('done', 'ignored') RETURNING loop_id
     `).all(nowMs, nowMs, owner, stream).map(row => String(row.loop_id))
-    this.written(done)
-    return done.length
-  }
-
-  markDoneByEntityKey(owner: string, entityKey: string, kinds?: readonly string[], nowMs = this.nowMs()): number {
-    if (kinds && kinds.length > 0) {
-      const placeholders = kinds.map(() => '?').join(', ')
-      const done = this.db.prepare(`
-        UPDATE open_loops
-        SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, resolution = COALESCE(resolution, 'entity_resolved')
-        WHERE owner = ? AND entity_key = ? AND kind IN (${placeholders}) AND state NOT IN ('done', 'ignored') RETURNING loop_id
-      `).all(nowMs, nowMs, owner, entityKey, ...kinds).map(row => String(row.loop_id))
-      this.written(done)
-      return done.length
-    }
-    const done = this.db.prepare(`
-      UPDATE open_loops
-      SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, resolution = COALESCE(resolution, 'entity_resolved')
-      WHERE owner = ? AND entity_key = ? AND state NOT IN ('done', 'ignored') RETURNING loop_id
-    `).all(nowMs, nowMs, owner, entityKey).map(row => String(row.loop_id))
     this.written(done)
     return done.length
   }

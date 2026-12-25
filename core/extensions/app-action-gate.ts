@@ -87,18 +87,6 @@ export class AppActionGate {
     this.recoverScheduledAutoUndo()
   }
 
-  /** Explicit boot-time recovery hook failing dead/own `'executing'` rows without clobbering other live gates (#3). */
-  recoverInterruptedExecutions(): number {
-    return this.deps.storage.failInterruptedExecutingActions(
-      this.deps.owner,
-      (entry) => {
-        if (this.inFlightExecutions.has(entry.actionLogId)) return false
-        const lease = readExecutionLease(entry.result)
-        return !lease || lease.gateId === this.gateId || !isPidAlive(lease.pid)
-      },
-    )
-  }
-
   private rejectDraftIfPending(owner: string, outboundIntentId: string | null | undefined): void {
     if (!this.deps.outboundGate || !outboundIntentId) return
     try {

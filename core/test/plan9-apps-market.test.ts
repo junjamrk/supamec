@@ -60,8 +60,6 @@ function makeFakeInboxPort() {
     },
     enqueueBatch: (list) => list.map((i) => port.enqueue(i)),
     leaseNextDomainBatch: (): InboxBatchLease | null => null,
-    commitBatch() {},
-    inspectBacklog: () => ({ queuedCount: items.length, leasedCount: 0, activeDomainIds: [], oldestQueuedAtMs: null }),
   }
   return { port, items, get dedupedCount() { return state.dedupedCount } }
 }
@@ -511,14 +509,13 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
         runtime.invokeGatedAction({ owner: 'alice', appId: 'spend-race', actionId: 'normal_capped', caller: 'app_ui', args: { amount: 60 } }),
       ])
       assert.equal([n1, n2].filter((r) => r.outcome === 'executed').length, 1)
-      // #2 & #3: Constructing a second AppActionGate AND calling recoverInterruptedExecutions() never clobber another live gate's executing lease!
+      // #2 & #3: Constructing a second AppActionGate never clobbers another live gate's executing lease!
       const liveExec = runtime.storage.recordAction({
         owner: 'alice', appId: 'spend-race', actionId: 'normal_capped', caller: 'app_ui', outcome: 'executing',
         simulatedPaper: false, involvesMoney: false, amount: 10, day: '2026-12-24', args: {},
         result: { _execLease: { pid: process.pid, gateId: 'live-g', startedAt: clock.now().getTime() } }, nowMs: clock.now().getTime(),
       })
       const secondGate = new AppActionGate({ owner: 'alice', storage: runtime.storage, processHost: runtime.processHost })
-      assert.equal(secondGate.recoverInterruptedExecutions(), 0)
       assert.equal(runtime.storage.getAction('alice', liveExec.actionLogId)?.outcome, 'executing')
       secondGate.close()
       runtime.storage.updateActionOutcome('alice', liveExec.actionLogId, 'denied', { done: true }, { expectedOutcome: 'executing' })

@@ -9,7 +9,6 @@ const origin = z.union([
   z.tuple([z.literal('inbound'), z.string(), z.string(), channel]),
   z.tuple([z.literal('automation'), z.string(), z.string().min(1), z.string().min(1)]),
 ])
-export type CardChannel = z.infer<typeof channel>
 
 export function cardOf(intent: OutboundIntentRecord) {
   if (!intent.sendChannel?.startsWith('source.') || !intent.project.startsWith('session/')) return

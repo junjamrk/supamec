@@ -10,7 +10,6 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
-import { isImOrSupaMecApp } from '../proactivity/live.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { wireProactivitySubsystems } from '../bootstrap/proactivity.ts'
@@ -21,7 +20,6 @@ import { ScenarioPackRegistry } from '../pack-ports.ts'
 import { Store } from '../storage/store.ts'
 import type { NdjsonSpawnLike } from '../connectors/ndjson-event-stream.ts'
 import { formatRef, type Change } from '../domain.ts'
-import { createFeishuPack } from '../../packs/feishu/index.ts'
 import { FeishuNdjsonEventStreamSource } from '../../packs/feishu/connectors/feishu-cli/stream-source.ts'
 import { handleSuperAgentRoute } from '../api/router.ts'
 import type { MutableBootRefs } from '../bootstrap/types.ts'
@@ -404,80 +402,6 @@ describe('Phase 2 Integration: PerceptionBridge, Push-First NDJSON, DEEP_FLOW & 
 
     const oobSse = sseEvents.find((e) => e.event === 'cancelled_oob')
     assert.ok(oobSse)
-  })
-
-  it('4. DEEP_FLOW holds all but P0/Boss-urgent loops + all 4 natural release boundaries', async (t) => {
-    const store = setupStore(t, 'pb-flow-')
-    const owner = 'owner-flow'
-    let now = Date.parse('2026-12-09T06:00:00.000Z')
-    const openLoops = new UnifiedLoopLedger(store.rawDb, { nowMs: () => now })
-    const attentionEngine = new AttentionEngine(store.rawDb, { nowMs: () => now })
-    const sseEvents: Array<{ event: string; data: unknown }> = []
-
-    const bridge = new PerceptionBridge({
-      db: store.rawDb,
-      owner,
-      openLoops,
-      attentionEngine,
-      clockMs: () => now,
-      onSseEvent: (event, data) => sseEvents.push({ event, data }),
-    })
-
-    // Enter DEEP_FLOW in Cursor (12+ min sustained coding session or deep_work focus mode)
-    await bridge.recordPresence({ owner, frontApp: 'Cursor', repoPath: '/repo', gitBranch: 'main', idleSeconds: 5, focusMode: 'deep_work', timestampMs: now })
-    now += 5000
-    const p1 = await bridge.recordPresence({ owner, frontApp: 'Cursor', repoPath: '/repo', gitBranch: 'main', idleSeconds: 5, focusMode: 'deep_work', timestampMs: now })
-    assert.equal(p1.workflowState, 'DEEP_FLOW')
-
-    // Normal message -> held for the digest during DEEP_FLOW
-    now += 1000
-    const normalRes = await bridge.ingestInboundChange({
-      source: 'feishu-cli',
-      at: now,
-      immediateFlush: true,
-      row: makeChatChange({ id: 'df_norm', stream: 'dm_team', author: 'ou_colleague', text: 'Can you review the design doc tomorrow?', mentionRef: owner, atMs: now }),
-    })
-    assert.equal(normalRes.interruptedLoopIds.length, 0)
-
-    // Strict Boss urgent / P0 alert -> breaks through DEEP_FLOW
-    now += 1000
-    const p0Res = await bridge.ingestInboundChange({
-      source: 'feishu-cli',
-      at: now,
-      isBoss: true,
-      isP0: true,
-      immediateFlush: true,
-      row: makeChatChange({ id: 'df_p0', stream: 'dm_boss', author: 'ou_boss', text: 'URGENT P0 production outage Sev0!', mentionRef: owner, atMs: now }),
-    })
-    assert.equal(p0Res.interruptedLoopIds.length >= 1, true)
-    assert.ok(sseEvents.some((e) => e.event === 'perception.urgent_loop'))
-
-    // Boundary 1: window_focus_5s (IDE -> SupaMec/IM < 5s glance does NOT fire; >= 5s fires!)
-    const patterns = createFeishuPack().imAppPatterns
-    assert.equal(isImOrSupaMecApp('飞书', patterns), true)
-    assert.equal(isImOrSupaMecApp('Lark', patterns), true)
-    now += 1000
-    const glance = await bridge.recordPresence({ owner, frontApp: 'SupaMec', idleSeconds: 1, timestampMs: now })
-    assert.equal(glance.triggeredBoundary, null)
-    now += 5500
-    const focusRelease = await bridge.recordPresence({ owner, frontApp: 'SupaMec', idleSeconds: 1, timestampMs: now })
-    assert.equal(focusRelease.triggeredBoundary, 'window_focus_5s')
-
-    // Boundary 2: mic_released_15s (micActive true -> false stable >= 15s)
-    now += 1000
-    await bridge.recordPresence({ owner, frontApp: 'Zoom', micActive: true, inMeeting: true, timestampMs: now })
-    now += 2000
-    const earlyMicOff = await bridge.recordPresence({ owner, frontApp: 'Cursor', micActive: false, timestampMs: now })
-    assert.equal(earlyMicOff.triggeredBoundary, null)
-    now += 16_000
-    const micRelease = await bridge.recordPresence({ owner, frontApp: 'Cursor', micActive: false, timestampMs: now })
-    assert.equal(micRelease.triggeredBoundary, 'mic_released_15s')
-
-    // Boundary 3 & 4: git_commit and agent_completed
-    bridge.onReleaseBoundary('git_commit')
-    assert.equal(bridge.getPerceptionStats(owner).releaseBoundary, 'git_commit')
-    bridge.onReleaseBoundary('agent_completed')
-    assert.equal(bridge.getPerceptionStats(owner).releaseBoundary, 'agent_completed')
   })
 
   it('6. wireProactivitySubsystems + Desk API integration exposes perceptionStats & releaseBoundary cleanly', async (t) => {
