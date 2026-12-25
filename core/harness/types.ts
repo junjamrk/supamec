@@ -278,7 +278,6 @@ export interface HarnessEngineOptions {
   coreMcpServerUrl?: string
   /** What a connected agent may be given. Without it, nothing above `normal`. */
   agentReadCeiling?: (runtimeId: string) => ProviderCeiling
-  enableStdioMcpMount?: boolean
   mcpDbPath?: string
   mcpBrainsDir?: string
   onLearningSignal?: (signal: LearningSignal) => void | Promise<void>
@@ -627,7 +626,6 @@ export interface HarnessCoreState {
   readonly sessionTokenSecret?: string
   readonly coreMcpServerUrl?: string
   readonly agentReadCeiling?: (runtimeId: string) => ProviderCeiling
-  readonly enableStdioMcpMount: boolean
   readonly mcpDbPath?: string
   readonly mcpBrainsDir?: string
   readonly onLearningSignal?: (signal: LearningSignal) => void | Promise<void>

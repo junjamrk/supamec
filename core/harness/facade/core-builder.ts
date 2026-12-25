@@ -1,5 +1,4 @@
 import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
-import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { ChatModelPort } from '../../ports.ts'
@@ -361,7 +360,6 @@ export function createHarnessCoreState(
     sessionTokenSecret: options.sessionTokenSecret,
     get coreMcpServerUrl() { return options.coreMcpServerUrl },
     agentReadCeiling: options.agentReadCeiling,
-    enableStdioMcpMount: options.enableStdioMcpMount ?? existsSync(join(process.cwd(), 'core', 'mcp', 'stdio.ts')),
     mcpDbPath: options.mcpDbPath,
     mcpBrainsDir: options.mcpBrainsDir,
     onLearningSignal: options.onLearningSignal,

@@ -5,7 +5,6 @@ import {
   type ChiefToolContext,
   type McpShapeTool,
 } from '../../chief/tools.ts'
-import type { ChiefMcpToolSpec, ChiefToolCategory } from '../../contracts/plan-to-nine.ts'
 import { isSensitivityPermitted } from '../../harness/schema.ts'
 import type { SensitivityLevel, SkillLoaderPort } from '../../tools/registry.ts'
 import { modelSchema } from '../../tools/tool-shelf.ts'
@@ -207,35 +206,6 @@ export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
     }
   }
   return selected
-}
-
-function categoryForChiefTool(name: string): ChiefToolCategory {
-  if (name.startsWith('app.')) return 'app_action'
-  if (name === 'create_draft') return 'draft'
-  if (name === 'list_matters' || name === 'list_obligations' || name === 'ledger_summary' || name === 'get_entity_status') return 'matter'
-  if (name === 'list_clue_frames') return 'clue_canvas'
-  if (name === 'search_events' || name === 'get_thread') return 'archive_search'
-  if (name === 'query_kb' || name === 'query_knowledge_base' || name === 'manage_memory' || name === 'write_knowledge_page') return 'memory'
-  if (name === 'define_agent' || name === 'delete_agent_spec') return 'author_assistant'
-  if (name === 'create_app' || name === 'modify_app') return 'author_app'
-  if (name === 'source_register_mcp' || name === 'propose_source_declaration') return 'author_source'
-  return 'delegate'
-}
-
-export function toChiefMcpToolSpecs(tools: readonly McpShapeTool[]): readonly ChiefMcpToolSpec[] {
-  return tools.map(tool => {
-    const category = categoryForChiefTool(tool.name)
-    const appMatch = /^app\.([^.]+)\.([^.]+)$/u.exec(tool.name)
-    return {
-      name: tool.name,
-      category,
-      description: tool.description,
-      readOnly: tool.readOnly,
-      ...(category === 'delegate' && !tool.readOnly ? { requiresCanDelegate: true } : {}),
-      ...(appMatch ? { appBinding: { appId: appMatch[1]!, actionId: appMatch[2]! } } : {}),
-      inputJsonSchema: toMcpToolSchema(tool),
-    }
-  })
 }
 
 export function isResourceSensitivityAllowed(

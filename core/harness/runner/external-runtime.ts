@@ -160,11 +160,9 @@ export async function startExternalAdapterHandle(
     mcpUrl && mintedToken
       ? createAcpMcpMountConfig({
           sensitiveEnvPrefixes: core.store.packRegistry?.allSensitiveEnvPatterns(),
-          transport: 'streamable-http',
           url: mcpUrl,
           token: mintedToken,
           maxSensitivity: sessionMaxSens,
-          owner: run.owner,
         })
       : undefined
   const envAllowlist: Record<string, string> = {
