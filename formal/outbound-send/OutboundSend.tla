@@ -36,7 +36,7 @@ MuchLater == 3  \* at least another 30 minutes after that
 
 NoRow == [state |-> "none", level |-> "ask", post |-> FALSE, rev |-> 1, age |-> InWindow,
           levelMoved |-> FALSE, stopSeen |-> FALSE, rejected |-> FALSE, linked |-> TRUE,
-          calls |-> 0, copies |-> 0, asked |-> TRUE, returned |-> FALSE, wrong |-> {}]
+          calls |-> 0, copies |-> 0, asked |-> TRUE, blind |-> FALSE, returned |-> FALSE, wrong |-> {}]
 Idle == [at |-> "idle", d |-> 0, by |-> "clock", rev |-> 1, level |-> "ask", approved |-> FALSE, told |-> "none"]
 
 Has(g) == g \notin Break
@@ -243,7 +243,8 @@ SourceAnswers(a, arrived, told) ==
 RecordOutcome(a) ==
   /\ Turn /\ att[a].at = "recording"
   /\ LET d == att[a].d IN
-     row' = IF row[d].state = "submitted" THEN [row EXCEPT ![d].state = att[a].told] ELSE row
+     row' = IF row[d].state = "submitted"
+            THEN [row EXCEPT ![d].state = att[a].told, ![d].asked = att[a].told # "unknown"] ELSE row
   /\ End(a)
   /\ UNCHANGED <<reading, conv, core, left>>
 
@@ -302,12 +303,17 @@ OwnerApproves(a, d) ==
   /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "claiming", !.d = d, !.by = "owner", !.rev = row[d].rev, !.level = row[d].level]]
   /\ UNCHANGED <<row, reading, conv>>
 
-(* resolveUnknown('resend'): the old row closes and a new one asks. The copy leaves out the link of a reply.     *)
-OwnerResends(d) ==
+(* resendUnknown asks the source. If it shows the message, the row is settled and nothing is made. Otherwise the *)
+(* old row closes and a new one asks. A source can fail to show a message that arrived. The copy leaves out the  *)
+(* link of a reply.                                                                                              *)
+OwnerResends(d, shown) ==
   /\ OwnerDoes /\ row[d].state = "unknown" /\ On(d) = {}
-  /\ row' = [row EXCEPT ![d] = [NoRow EXCEPT !.state = "draft", !.post = row[d].post, !.rev = row[d].rev,
+  /\ shown => row[d].copies > 0 /\ Has("askFirst")
+  /\ row' = IF shown THEN [row EXCEPT ![d].state = "confirmed", ![d].asked = TRUE]
+            ELSE [row EXCEPT ![d] = [NoRow EXCEPT !.state = "draft", !.post = row[d].post, !.rev = row[d].rev,
                                              !.linked = Fixed("resend"), !.copies = row[d].copies,
-                                             !.asked = row[d].asked, !.wrong = row[d].wrong]]
+                                             !.blind = row[d].blind \/ (~Has("askFirst") /\ ~row[d].asked),
+                                             !.wrong = row[d].wrong]]
   /\ UNCHANGED <<att, reading, conv>>
 
 -------------------------------------------------------------------------------
@@ -338,15 +344,21 @@ Crash ==
   /\ left' = [left EXCEPT !.crash = @ - 1]
   /\ UNCHANGED <<row, conv>>
 
-(* recoverOnStartup runs before any source writer is registered, so router.reconcile answers "unknown" itself.   *)
+(* askOpenSends, in the sweep, once the source is connected. It never sends.                                     *)
+SweepAsks(d) == row[d].state = "unknown" /\ ~row[d].asked /\ Has("ask")
+SourceAsked(d, shown) ==
+  /\ Turn /\ SweepAsks(d) /\ On(d) = {}
+  /\ shown => row[d].copies > 0
+  /\ row' = [row EXCEPT ![d].asked = TRUE, ![d].state = IF shown THEN "confirmed" ELSE @]
+  /\ UNCHANGED <<att, reading, conv, core, left>>
+
+(* recoverOnStartup runs before any source is connected. It records "unknown", which the owner is shown.         *)
 Restart ==
   /\ core = "down"
   /\ core' = "up"
   /\ row' = [d \in Drafts |->
        CASE row[d].state = "submitted" /\ Has("recovery") ->
-              IF Fixed("reconcile")
-              THEN [row[d] EXCEPT !.state = IF @ = "submitted" /\ row[d].copies > 0 THEN "confirmed" ELSE "refused"]
-              ELSE [row[d] EXCEPT !.state = "unknown", !.asked = FALSE]
+              [row[d] EXCEPT !.state = "unknown", !.asked = FALSE]
          [] OTHER -> row[d]]
   /\ UNCHANGED <<att, reading, conv, left>>
 
@@ -359,7 +371,8 @@ Next ==
   \/ \E a \in Attempts : ClockChecks(a) \/ ChecksDone(a) \/ CheckThrows(a) \/ ReviewerApproves(a) \/ ReviewerRefuses(a)
                          \/ RechecksDone(a) \/ Claim(a) \/ CountAndCall(a) \/ RecordOutcome(a)
   \/ \E a \in Attempts, arrived \in BOOLEAN, told \in {"confirmed", "unknown", "refused"} : SourceAnswers(a, arrived, told)
-  \/ \E d \in Drafts : OwnerCancels(d) \/ OwnerEdits(d) \/ OwnerResends(d)
+  \/ \E d \in Drafts : OwnerCancels(d) \/ OwnerEdits(d)
+  \/ \E d \in Drafts, shown \in BOOLEAN : OwnerResends(d, shown) \/ SourceAsked(d, shown)
   \/ \E l \in {"auto", "ask"} : OwnerSetsLevel(l)
   \/ OwnerStops \/ OwnerResumes \/ OwnerObserves
   \/ TimePasses \/ Crash \/ Restart
@@ -394,9 +407,10 @@ OneReviewAtATime == \A d \in Drafts : Cardinality({a \in On(d) : att[a].at = "re
 (* What the product took on and gave back, or the owner edited, waits for the owner or for a newer message.      *)
 NotExpiredUnseen == \A d \in Drafts : row[d].state = "expired" => ~row[d].returned
 
-SourceAskedBeforeUnknown == \A d \in Drafts : row[d].state = "unknown" => row[d].asked
+(* An unknown outcome is shown to the owner at once. The source has answered about it, or the sweep will ask.    *)
+UnknownGetsAsked == core = "up" => \A d \in Drafts : row[d].state = "unknown" => row[d].asked \/ SweepAsks(d)
 
-SecondCopyOnlyAfterAsking == \A d \in Drafts : row[d].copies >= 2 => row[d].asked
+SecondCopyOnlyAfterAsking == \A d \in Drafts : row[d].copies >= 2 => ~row[d].blind
 
 (* A reply put in front of the owner can be sent if nothing about the conversation has changed.                  *)
 AskedDraftCanBeSent == \A d \in Drafts : Pending(d) /\ row[d].level = "ask" => row[d].linked \/ row[d].post

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   type Change, type Conversation, type Link, matchesSourceMessage, type Op, type Page, parseRef,
-  type Participant, type Probe, type Ref, sha256Hex, type UserSessionConnector, WatchCursorExpired, type WriteResult,
+  type Participant, type Probe, type Ref, type SentRecord, sha256Hex, type UserSessionConnector, WatchCursorExpired, type WriteResult,
 } from '../../core/sdk/index.ts'
 import {
   reduceTelegramError, type TelegramApi, TelegramApiError, type TelegramMessage, type TelegramPeer, telegramRevokedCodes, type TelegramUpdate,
@@ -13,6 +13,8 @@ const day = 86_400_000
 const pageSize = 100
 const indexLimit = 50_000
 const sendIntervalMs = 5_000
+/** A claimed message is sent within seconds, unless the Mac slept in between. */
+const sendWindowMs = 3_600_000
 const noAccess: Probe = { live: 'none', history: 'none', actions: {} }
 const validId = (id: number) => Number.isSafeInteger(id) && id > 0 && id <= 2_147_483_647
 const parseCursor = (page: string) => {
@@ -450,8 +452,33 @@ export class TelegramUserConnector implements UserSessionConnector {
     }
   }
 
-  async reconcile(idempotencyKey: string): Promise<WriteResult> {
+  /** Telegram keeps no sender id for a message, so the owner's own message with the exact words since the claim counts. */
+  private async lookUp({ target, op, at }: SentRecord): Promise<WriteResult> {
+    const peer = this.peer(target)
+    if (!peer || !this.canSend(peer) || op.kind !== 'send') throw new TelegramApiError('REQUEST_FAILED')
+    const entry: Delivery = { peer, hash: sha256Hex(op.text) }
+    const from = Math.floor((at - 5000) / 1000), to = Math.ceil((at + sendWindowMs) / 1000)
+    let offsetId: number | undefined
+    await this.me(true)
+    for (let i = 0; i < 20; i++) {
+      const batch = await this.call(() => this.#api.history(peer, offsetId === undefined
+        ? { limit: pageSize, offsetDate: to + 1 } : { limit: pageSize, offsetId }))
+      const found = batch.findLast(row => row.date >= from && row.date <= to && this.matchesDelivery(entry, row))
+      if (found) {
+        await this.me(true)
+        const receipt = telegramMessageRef(this.ctx, peer, found.id)
+        return { state: 'confirmed', receipt, evidence: { kind: 'read_back', reference: receipt, version: String(found.id) } }
+      }
+      const oldest = batch.at(-1)
+      if (batch.length < pageSize || !oldest || oldest.date < from || (offsetId !== undefined && oldest.id >= offsetId)) break
+      offsetId = oldest.id
+    }
+    return { state: 'unknown' }
+  }
+
+  async reconcile(idempotencyKey: string, sent?: SentRecord): Promise<WriteResult> {
     const entry = this.deliveries.get(sha256Hex(idempotencyKey))
+    if (sent && !entry?.pending && !entry?.id) return this.lookUp(sent)
     if (!entry || !this.canSend(entry.peer)) return { state: 'unknown' }
     return entry.pending ?? this.inspect(entry)
   }

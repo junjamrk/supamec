@@ -12,9 +12,8 @@ const here = dirname(fileURLToPath(import.meta.url))
 
 const base = readFileSync(join(here, 'OutboundSend.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['SourceAskedBeforeUnknown',
-  'SecondCopyOnlyAfterAsking', 'AskedDraftCanBeSent']
-const Repair = ['reconcile', 'resend']
+const found = ['AskedDraftCanBeSent']
+const Repair = ['resend']
 const small = { Drafts: '{1}', Messages: 1, Kinds: ['undo'] }
 
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
@@ -22,12 +21,11 @@ const checks = {
   code: { CheckErrors: 1 },
   posts: { Kinds: ['undo', 'post'], CheckErrors: 1 },
   breaker: { Limit: 1 },
-  'no-crash': { Limit: 1, Crashes: 0, rules: [...kept, 'SourceAskedBeforeUnknown', 'SecondCopyOnlyAfterAsking'] },
+  'no-crash': { Limit: 1, Crashes: 0 },
+  resend: { ...small, Kinds: ['undo', 'post'], OwnerActs: 4, Crashes: 2 },
   repaired: { Kinds: ['undo', 'silent', 'post'], CheckErrors: 1, Repair, rules: [...kept, ...found] },
   'repaired-breaker': { Kinds: ['undo', 'silent'], Limit: 1, Repair, rules: [...kept, ...found] },
 
-  'finding-never-asked': { ...small, OwnerActs: 0, fails: 'SourceAskedBeforeUnknown' },
-  'finding-second-copy': { ...small, Kinds: ['post'], OwnerActs: 3, fails: 'SecondCopyOnlyAfterAsking' },
   'finding-resend': { ...small, OwnerActs: 1, Crashes: 0, fails: 'AskedDraftCanBeSent' },
 
   'broken-silent-restart': { ...small, Kinds: ['silent'], OwnerActs: 0, Break: ['orphans'], fails: 'DraftHasAKeeper' },
@@ -46,6 +44,8 @@ const checks = {
   'broken-late': { ...small, OwnerActs: 0, Crashes: 0, Break: ['claimPolicy'], fails: 'NotAfterThirtyMinutes' },
   'broken-late-silent': { ...small, Kinds: ['silent'], OwnerActs: 0, Crashes: 0, Break: ['overdue'], fails: 'NotAfterThirtyMinutes' },
   'broken-handback': { ...small, OwnerActs: 0, Crashes: 0, Break: ['keepReturned'], fails: 'NotExpiredUnseen' },
+  'broken-ask': { ...small, OwnerActs: 0, Break: ['ask'], fails: 'UnknownGetsAsked' },
+  'broken-ask-first': { ...small, Kinds: ['post'], OwnerActs: 3, Break: ['askFirst'], fails: 'SecondCopyOnlyAfterAsking' },
   'broken-review': { ...small, Break: ['review'], fails: 'OnlyWithReview' },
   'broken-refusal': { ...small, Break: ['refusal'], fails: 'OnlyWithReview' },
   'broken-breaker': { Kinds: ['undo'], Limit: 1, OwnerActs: 0, Break: ['breaker'], fails: 'SendsInARowLimited' },

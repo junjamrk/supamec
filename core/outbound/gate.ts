@@ -25,9 +25,11 @@ import {
   tryExecuteAutoUndoFlow,
 } from './gate-flows.ts'
 import {
+  askOutcome,
   downgradePlanToManual,
   isChatDelivery,
   labelForSend,
+  recordOutcome,
   type GateContext,
   runtimeDefaults,
 } from './gate-helpers.ts'
@@ -55,6 +57,8 @@ import {
 import { collectCitedSources, hasMemoryAttributionsTable } from './cited-sources.ts'
 import { logOutcome } from './outcome-log.ts'
 import { computeIntentIdempotencyKey, extractDomainIntentText, extractOpText, OutboundError, type IntentFilter, type OutboundIntentRecord, type StopState } from './intents.ts'
+import { isSourceIntent } from './intent-policy.ts'
+import { UNCONFIRMED_SEND_MS } from './intent-types.ts'
 import type { OutboundChannelRouter } from './router.ts'
 import { applyAiCloneSuffix, DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
 
@@ -93,6 +97,8 @@ export class OutboundGate {
   /** Automatic sends being checked or reviewed in this process. A draft in neither has nobody working on it. */
   private readonly undoRuns = new Map<string, Promise<ExecuteAutoUndoResult>>()
   private readonly silentRuns = new Set<string>()
+  /** When to ask a source again about a send nobody confirmed. One that has answered is not asked again by the sweep. */
+  private readonly sourceAsks = new Map<string, { at: number; wait: number }>()
   private readonly attributionLedger?: MemoryAttributionLedger
   private depsEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
   private readonly onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
@@ -135,6 +141,7 @@ export class OutboundGate {
       requireIndependentReview: deps.requireIndependentReview ?? true,
       observeOnly: deps.observeOnly,
       observeByDefault: deps.observeByDefault,
+      sending: new Set(),
       sleep: deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve())),
       nowMs,
     }
@@ -616,6 +623,7 @@ export class OutboundGate {
    * Each card is settled on its own: one that throws waits for the owner at ask, and the others still go.
    * A silent reply nobody is working on was cut short by a restart or an error, so the owner decides. */
   async sweepAutoUndo(owner: string): Promise<ExecuteAutoUndoResult[]> {
+    await this.askOpenSends(owner)
     for (const intent of this.ctx.store.listIntents(owner, { state: 'draft' })) {
       if (awaitsAutoSend(intent) && intent.autonomy === 'silent_auto' && !this.silentRuns.has(`${owner}\0${intent.idempotencyKey}`)) {
         this.holdFailed(intent)
@@ -635,6 +643,27 @@ export class OutboundGate {
     return results
   }
 
+  /** Core stopped before the source answered, or the answer was lost. Asks once the source is connected, never resends. */
+  private async askOpenSends(owner: string): Promise<void> {
+    const { store, channelRouter, sending } = this.ctx
+    for (const intent of store.listIntents(owner, { state: ['submitted', 'unknown'] })) {
+      const { idempotencyKey: key, submittedAt, sendChannel } = intent
+      const now = this.ctx.nowMs()
+      const ask = this.sourceAsks.get(key) ?? { at: 0, wait: 60_000 }
+      if (!isSourceIntent(intent) || sending.has(key) || submittedAt === null || now - submittedAt > UNCONFIRMED_SEND_MS || now < ask.at) continue
+      let answer: Awaited<ReturnType<typeof askOutcome>>
+      if (sendChannel && channelRouter?.hasWriter(sendChannel)) {
+        this.sourceAsks.set(key, { at: Infinity, wait: ask.wait })
+        answer = await askOutcome(this.ctx, intent)
+        if (!answer) this.sourceAsks.set(key, { at: this.ctx.nowMs() + ask.wait, wait: Math.min(ask.wait * 2, 3_600_000) })
+      }
+      const state = store.getIntent(owner, key)?.state
+      if (state === 'submitted' || (state === 'unknown' && (answer?.state === 'confirmed' || answer?.state === 'denied'))) {
+        recordOutcome(this.ctx, owner, key, answer ?? { state: 'unknown' })
+      }
+    }
+  }
+
   /** A claimed card is past this: claimSubmission is atomic, so only an unclaimed draft is held. */
   private holdFailed(intent: OutboundIntentRecord): OutboundIntentRecord {
     try {
@@ -652,15 +681,16 @@ export class OutboundGate {
   resolveUnknown(
     owner: string,
     key: string,
-    action: UnknownResolutionAction,
+    action: Exclude<UnknownResolutionAction, 'resend'>,
     note?: string,
   ): ResolveUnknownResult {
     const at = this.ctx.nowMs()
-    if (action === 'mark_sent' || action === 'abandon') {
-      const intent = this.ctx.store.resolveUnknown(owner, key, action, at, note)
-      if (isChatDelivery(this.ctx, intent)) this.ctx.breaker.recordHumanIntervention(owner, at, intent.target)
-      return { action, intent }
-    }
+    const intent = this.ctx.store.resolveUnknown(owner, key, action, at, note)
+    if (isChatDelivery(this.ctx, intent)) this.ctx.breaker.recordHumanIntervention(owner, at, intent.target)
+    return { action, intent }
+  }
+
+  private unknownIntent(owner: string, key: string): OutboundIntentRecord {
     const existing = this.ctx.store.getIntent(owner, key)
     if (!existing) {
       throw new OutboundError(404, 'not_found', 'Outbound intent not found')
@@ -668,6 +698,18 @@ export class OutboundGate {
     if (existing.state !== 'unknown') {
       throw new OutboundError(409, 'invalid_state', `Cannot resolve intent in state ${existing.state}`)
     }
+    return existing
+  }
+
+  /** The source is asked first. If the message did arrive, it is recorded as sent and there is nothing to approve. */
+  async resendUnknown(owner: string, key: string, note?: string): Promise<ResolveUnknownResult> {
+    const answer = await askOutcome(this.ctx, this.unknownIntent(owner, key))
+    const existing = this.unknownIntent(owner, key)
+    if (!answer) {
+      throw new OutboundError(409, 'conflict', 'Connect the source first, so it can be asked whether the message arrived')
+    }
+    if (answer.state === 'confirmed') return { action: 'mark_sent', intent: recordOutcome(this.ctx, owner, key, answer) }
+    const at = this.ctx.nowMs()
     const nextResendIndex = existing.resendIndex + 1
     const newKey = computeIntentIdempotencyKey({
       owner: existing.owner,

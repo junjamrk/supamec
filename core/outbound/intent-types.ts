@@ -176,6 +176,9 @@ export type SourceReply = {
   replaces?: { id: string; version: number }
 }
 
+/** How long the source is still asked, and the owner still told, about a message whose arrival nobody confirmed. */
+export const UNCONFIRMED_SEND_MS = 7 * 86_400_000
+
 export interface OutboundIntentRecord {
   owner: string
   idempotencyKey: string

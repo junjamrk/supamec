@@ -1,6 +1,6 @@
 import {
   type Change, type Conversation, type Link, matchesSourceMessage, type Op, opSchema, outboundKey, type Page,
-  parseRef, type Participant, type Probe, type Ref, sha256Hex, type UserSessionConnector, WatchCursorExpired, type WriteResult,
+  parseRef, type Participant, type Probe, type Ref, type SentRecord, sha256Hex, type UserSessionConnector, WatchCursorExpired, type WriteResult,
 } from '../../core/sdk/index.ts'
 import { type SlackApi, SlackApiError, slackCall, slackDeniedCodes, type SlackRecord, slackRevokedCodes } from './api.ts'
 import { conversationId, type SlackConfig, type SlackInstallation, slackWriteScope } from './manifest.ts'
@@ -10,6 +10,8 @@ import {
 import { grantedScopes } from './setup.ts'
 
 const day = 86_400_000
+/** A claimed message is posted within seconds, unless the Mac slept in between. */
+const sendWindowMs = 3_600_000
 const noAccess: Probe = { live: 'none', history: 'none', actions: {} }
 const slackTs = (iso: string) => (Date.parse(iso) / 1000).toFixed(6)
 const nextCursor = (page: SlackRecord) => isRecord(page.response_metadata) ? str(page.response_metadata.next_cursor) || undefined : undefined
@@ -631,27 +633,37 @@ export class SlackUserConnector implements UserSessionConnector {
     return this.#inspect(post)
   }
 
-  async #inspect(post: Post): Promise<WriteResult> {
+  /** The post after an interrupted send. Slack may leave the client id out of history, and a message the owner typed
+   * always carries one, so without ours only a single unlabelled post with the exact words counts. */
+  async #findPost({ channel, thread, clientId, sentAt, textHash }: Post): Promise<SlackRecord | undefined> {
+    if (sentAt === undefined) return
+    const unlabelled: SlackRecord[] = []
+    let cursor: string | undefined
+    for (let i = 0; i < 10; i++) {
+      const page = await slackCall(this.#api, thread ? 'conversations.replies' : 'conversations.history', {
+        channel, ...(thread && { ts: thread }), ...(cursor && { cursor }), limit: 100, inclusive: true,
+        oldest: ((sentAt - 5000) / 1000).toFixed(6), latest: ((sentAt + sendWindowMs) / 1000).toFixed(6) })
+      const rows = records(page.messages).filter(row => row.user === this.ctx.selfId && Number(row.ts) * 1000 >= sentAt - 5000)
+      const ours = rows.filter(row => row.client_msg_id === clientId)
+      if (ours.length) return ours.length === 1 ? ours[0] : undefined
+      unlabelled.push(...rows.filter(row => {
+        const text = str(row.text)
+        return !row.client_msg_id && matchesThread(row, thread) && text !== undefined &&
+          [text, unescape(text)].some(value => sha256Hex(value) === textHash)
+      }))
+      cursor = nextCursor(page)
+      if (!cursor) return unlabelled.length === 1 ? unlabelled[0] : undefined
+    }
+  }
+
+  async #inspect(post: Post, mustRead = false): Promise<WriteResult> {
     const { channel, thread, clientId, sentAt } = post
     if (sentAt === undefined || !this.active()) return { state: 'unknown' }
     const accepted = post.ts ? slackMessageRef(this.ctx, channel, post.ts) : undefined
     try {
       await this.identity(true)
-      if (!await this.room(channel, true)) return { state: 'unknown' }
-      let message: SlackRecord | undefined
-      if (post.ts) {
-        message = await this.readMessage(channel, post.ts, thread)
-      } else {
-        // After a timeout only the exact client id can identify the attempted post.
-        const page = await slackCall(this.#api, thread ? 'conversations.replies' : 'conversations.history', {
-          channel, ...(thread && { ts: thread }), limit: 50, inclusive: true,
-          oldest: ((sentAt - 5000) / 1000).toFixed(6), latest: ((sentAt + 60_000) / 1000).toFixed(6) })
-        const candidates = records(page.messages).filter(row => {
-          const at = Number(row.ts) * 1000
-          return row.client_msg_id === clientId && at >= sentAt - 5000 && at <= sentAt + 60_000
-        })
-        if (candidates.length === 1) message = candidates[0]
-      }
+      if (!await this.room(channel, true)) throw new SlackApiError('request_failed')
+      const message = post.ts ? await this.readMessage(channel, post.ts, thread) : await this.#findPost(post)
       const ts = str(message?.ts), text = str(message?.text)
       if (message && ts && tsPattern.test(ts) && text !== undefined && message.user === this.ctx.selfId &&
           (!message.team || message.team === this.ctx.teamId) && (!message.team_id || message.team_id === this.ctx.teamId) &&
@@ -664,13 +676,28 @@ export class SlackUserConnector implements UserSessionConnector {
         const receipt = slackMessageRef(this.ctx, channel, ts)
         return { state: 'confirmed', receipt, evidence: { kind: 'read_back', reference: receipt, version: ts } }
       }
-    } catch { /* An accepted post still needs an independent matching history row. */ }
+    } catch (error) {
+      if (mustRead) throw error
+      /* An accepted post still needs an independent matching history row. */
+    }
     return accepted && this.active() ? { state: 'unknown', evidence: { kind: 'provider_accepted', reference: accepted } }
       : { state: 'unknown' }
   }
 
-  async reconcile(key: string): Promise<WriteResult> {
+  /** The client id is derived from the stored key, so a post made before a restart can still be recognised. */
+  #postOf(key: string, { target, op, at }: SentRecord): Post {
+    const channel = this.channel(target)
+    const thread = channel && op.kind === 'reply' && op.target ? messageTime(this.ctx, channel, op.target) : undefined
+    if (!channel || !this.active() || (op.kind !== 'send' && !(op.kind === 'reply' && thread))) throw new SlackApiError('request_failed')
+    return { channel, thread, textHash: sha256Hex(op.text), clientId: outboundKey(this.grant + ':' + key), sentAt: at }
+  }
+
+  async reconcile(key: string, sent?: SentRecord): Promise<WriteResult> {
     const delivery = this.#deliveries.get(key)
+    if (sent) {
+      const result = await delivery?.result
+      return result?.state === 'denied' ? result : this.#inspect({ ...this.#postOf(key, sent), ts: delivery?.post.ts }, true)
+    }
     if (!delivery || !this.active()) return { state: 'unknown' }
     const result = await delivery.result
     if (result.state === 'denied') return result

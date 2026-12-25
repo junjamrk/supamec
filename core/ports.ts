@@ -44,6 +44,8 @@ export interface ManualDelivery {
   submit(intent: OutboundIntentRecord, op: Op): Promise<WriteResult>
   inspect(intent: OutboundIntentRecord): Promise<WriteResult>
 }
+/** A claimed message as it was stored before the source was called. It outlives the process that sent it. */
+export interface SentRecord { readonly target: Ref, readonly op: Op, readonly grant: string, readonly at: number }
 export interface UserSessionConnector {
   /** A thread reply must stay under its verified root, never fall back to a room post. */
   readonly threadReplies?: true
@@ -74,7 +76,9 @@ export interface UserSessionConnector {
   autoSendDelayMs?(target: Ref): number
   /** The internal audience authorized by the gate. If present, reject any change observed before posting. */
   write(target: Ref, op: Op, idempotencyKey: string, grant: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
-  reconcile(idempotencyKey: string): Promise<WriteResult>
+  /** Did this message arrive? `sent` answers for an earlier process. With it, throw when the source could not be read:
+   * `unknown` means the source was read and does not show the message. */
+  reconcile(idempotencyKey: string, sent?: SentRecord): Promise<WriteResult>
   revoke(): Promise<void>
   conversation?(ref: Ref): Promise<Conversation | null>
   historyHead?(stream:Ref,sessionOwner:Ref,grantVersion:string):Promise<number|null>

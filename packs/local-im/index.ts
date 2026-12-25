@@ -237,13 +237,17 @@ async function connect(
         return await readBack(idempotencyKey, proof, result.messageId)
       } catch { return { state: submitted ? 'unknown' : 'denied' } }
     },
-    async reconcile(idempotencyKey) {
+    // The gateway or the desktop journal keeps the receipt under this key, so a restart changes nothing here.
+    async reconcile(idempotencyKey, sent) {
       if (mode === 'reader') return { state: 'unsupported' }
       if (!nativeId.safeParse(idempotencyKey).success) return { state: 'unknown' }
       try {
         await me()
         return await readBack(idempotencyKey, attempts.get(idempotencyKey))
-      } catch { return { state: 'unknown' } }
+      } catch (error) {
+        if (sent) throw error
+        return { state: 'unknown' }
+      }
     },
     async revoke() { stop.abort(); attempts.clear() },
   }

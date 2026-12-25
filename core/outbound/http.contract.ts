@@ -341,7 +341,7 @@ export const previewIntent = defineRoute({
 })
 
 export const resolveIntent = defineRoute({
-  method: 'POST', path: '/api/intents/{intentKey}/resolve', summary: 'Resolves an intent whose delivery is unknown.',
+  method: 'POST', path: '/api/intents/{intentKey}/resolve', summary: 'Resolves an intent whose delivery is unknown. Resend asks the channel first and answers mark_sent if the message arrived.',
   body: z.object({
     action: z.enum(['mark_sent', 'abandon', 'resend']),
     note: z.string().max(500).optional(),

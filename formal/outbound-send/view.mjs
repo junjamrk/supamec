@@ -60,7 +60,6 @@ const labels = {
   OwnerResumes: "the owner resumes sending",
   OwnerObserves: "the owner turns live sending off",
   OwnerApproves: "the owner approves",
-  OwnerResends: "the owner picks resend",
   TimePasses: "time passes",
   Expires: "the five-minute expiry pass runs",
   Crash: "Core stops",
@@ -69,6 +68,10 @@ const labels = {
 
 export function step(action, from, to) {
   if (action === "OwnerSetsLevel") return to.conv.level === "auto" ? "the owner restores the level" : "the owner lowers the level or mutes";
+  if (action === "OwnerResends" || action === "SourceAsked") {
+    const found = drafts(to).some((d) => from.row[d].state === "unknown" && to.row[d].state === "confirmed");
+    return `${action === "OwnerResends" ? "the owner picks resend" : "the sweep asks the source"}, ${found ? "it shows the message" : "it does not show the message"}`;
+  }
   if (action === "SourceAnswers") {
     const run = Object.values(to.att).find((now) => now.at === "recording" && !Object.values(from.att).some((was) => was.d === now.d && was.at === "recording"));
     const arrived = drafts(to).some((d) => to.row[d].copies > from.row[d].copies);
