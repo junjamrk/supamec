@@ -14,6 +14,7 @@ let calls = 0
 let requests = 0
 const waiting = new Map()
 let cancelled = false
+let usage
 const request = (method, params) => new Promise(resolve => {
   const id = `stub-${++requests}`
   waiting.set(id, resolve)
@@ -33,6 +34,8 @@ async function runStep(step, sessionId) {
   const update = body => send({ method: 'session/update', params: { sessionId, update: body } })
   if (step.op === 'fail') throw new Error(step.message ?? 'simulated turn error')
   if (step.op === 'exit') process.exit(1)
+  // What the turn is reported to have used, in Claude Code's terms: input leaves out what came from its cache.
+  if (step.op === 'usage') { usage = step.usage; return '' }
   if (step.op === 'reply') return step.text
   // Writes its answer a piece at a time, as a real agent does.
   if (step.op === 'say') {
@@ -129,6 +132,7 @@ async function handle(msg) {
   let reply = ''
   let said = false
   cancelled = false
+  usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 }
   for (const step of script ? JSON.parse(script) : []) {
     const text = await runStep(step, sessionId)
     if (text === undefined) said = true
@@ -138,7 +142,7 @@ async function handle(msg) {
     sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply || 'stub answer' },
   } } })
   if (cancelled) return { stopReason: 'cancelled' }
-  return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }
+  return { stopReason: 'end_turn', usage }
 }
 
 createInterface({ input: process.stdin }).on('line', line => {

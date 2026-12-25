@@ -1,3 +1,4 @@
+import { spentTokens } from '../harness/run-controls.ts'
 import { wrapUntrustedData } from './context-assembler.ts'
 import type { ActiveSessionEntry, LoopExecutionOutput, SlowTailConvergenceResult } from './stage-types.ts'
 import type { LoopExecutionStageInput } from './stages/loop-execution.ts'
@@ -216,7 +217,7 @@ export async function executeChiefAcpTurn(
     outputTokens: (current.outputTokens ?? 0) - (previous.outputTokens ?? 0),
     totalTokens: current.usedTokens - previous.usedTokens,
   }
-  if (result.stoppedReason === 'completed' && usage.totalTokens >= turn.maxTotalTokens) {
+  if (result.stoppedReason === 'completed' && spentTokens({ usedTokens: usage.totalTokens, cachedInputTokens: usage.cachedInputTokens }) >= turn.maxTotalTokens) {
     result.stoppedReason = 'budget_exceeded'
   }
   return {

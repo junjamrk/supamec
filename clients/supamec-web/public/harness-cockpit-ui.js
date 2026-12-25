@@ -1,9 +1,10 @@
 import { t } from './i18n.js'
+import { usageText } from './reading-notes.js'
 
 /**
  * Harness Run Cockpit (`G6`, `G3`, `A4`) & graduated `checks.js` `HOST_FACTS` verification receipts.
  * Reads Core's authoritative `GET /api/harness/runs/:id/cockpit` (`paused`, `stage`, `activeHelpers`,
- * `queuedHelpers`, `maxConcurrency`, `tasks`, `cost.{actualCostUsd,projectedCostUsd,unpricedTokens,unpricedTokenLimit,budgetCeilingUsd,budgetTokens,usedTokens}`)
+ * `queuedHelpers`, `maxConcurrency`, `tasks`, `cost.{actualCostUsd,projectedCostUsd,unpricedTokens,unpricedTokenLimit,budgetCeilingUsd,budgetTokens,newTokens,writtenTokens,rereadTokens}`)
  * and `verificationReceipt.commandOutputs` without fabricated pass/exitCode defaults.
  */
 
@@ -80,14 +81,16 @@ export function renderHarnessCockpitHtml(ctx, { runs = [], sessions = [], tasks 
     const receipts = tasks.filter(task => task.runId === run.runId && task.verificationReceipt)
 
     const cost = ck?.cost ?? {}
-    const usedTokens = Number(cost.usedTokens ?? run.usedTokens ?? 0)
+    const reread = Number(cost.rereadTokens ?? 0)
+    const usage = cost.usedTokens > 0
+      ? usageText({ input: Number(cost.newTokens ?? 0) + reread, output: Number(cost.writtenTokens ?? 0), cached: reread }) : ''
     const budgetLimit = Number(cost.budgetTokens ?? run.budgetTokens ?? 0)
     // A missing price is shown as missing. It is never filled in from the token count.
     const costLabels = [
       typeof cost.actualCostUsd === 'number'
         ? t('cockpit_cost_spent', { actual: `$${cost.actualCostUsd.toFixed(4)}` }) : t('cockpit_cost_unknown'),
       ...(typeof cost.projectedCostUsd === 'number' ? [t('cockpit_cost_projected', { projected: `$${cost.projectedCostUsd.toFixed(4)}` })] : []),
-      ...(cost.unpricedTokens > 0 ? [t('cockpit_unpriced_tokens', { n: cost.unpricedTokens })] : []),
+      ...(cost.unpricedTokens > 0 && typeof cost.actualCostUsd === 'number' ? [t('cockpit_unpriced_tokens')] : []),
     ]
     const quietSince = new Map((ck?.activeHelpers ?? []).filter(h => h.quietSinceMs).map(h => [h.sessionId, h.quietSinceMs]))
     const ceilingUsd = cost.budgetCeilingUsd ?? run.budgetCeilingUsd ?? null
@@ -117,7 +120,7 @@ export function renderHarnessCockpitHtml(ctx, { runs = [], sessions = [], tasks 
         <span class="mono muted">${esc(costLabels.join(' · '))}</span>
         ${ceilingUsd != null ? `<span class="mono muted">${esc(t('cockpit_budget_usd_label', { limit: Number(ceilingUsd).toFixed(2) }))}</span>` : ''}
         ${cost.unpricedTokenLimit != null ? `<span class="mono muted">${esc(t('cockpit_unpriced_limit', { limit: cost.unpricedTokenLimit }))}</span>` : ''}
-        ${budgetLimit > 0 ? `<span class="mono muted">${esc(t('cockpit_budget_label', { used: usedTokens, limit: budgetLimit }))}</span>` : ''}
+        ${usage ? `<span class="mono muted">${esc(budgetLimit > 0 ? t('cockpit_budget_label', { usage, limit: budgetLimit.toLocaleString() }) : usage)}</span>` : ''}
       </div>
 
       ${runTasks.length ? `<div class="row-wrap text-xs" style="gap:6px">

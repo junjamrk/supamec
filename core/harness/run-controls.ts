@@ -89,6 +89,14 @@ export function isHarnessRunPaused(core: HarnessCoreState, runId: string): boole
  */
 const UNPRICED_TOKENS_PER_USD = 333_000
 
+/**
+ * What was sent for the first time or written. An agent reads its whole context again at every step, so a sum with
+ * the re-reads grows with the number of steps rather than with the work, and says nothing about a limit.
+ */
+export function spentTokens(s: { usedTokens: number; cachedInputTokens?: number | null }): number {
+  return Math.max(0, s.usedTokens - (s.cachedInputTokens ?? 0))
+}
+
 /** The price the agent or provider reported, or null when it used tokens and reported none. */
 export function reportedCostUsd(s: Pick<HarnessSession, 'costUsd' | 'usedTokens'>): number | null {
   const cost = Number(s.costUsd ?? 0)
@@ -121,6 +129,7 @@ export function computeRunCosts(core: HarnessCoreState, run: HarnessRun, session
     if (cost === null) unpricedTokens += s.usedTokens
     else reported += cost
   }
+  const reread = list.reduce((sum, s) => sum + (s.cachedInputTokens ?? 0), 0)
   const helpers = list.filter(s => s.depth > 0)
   const finished = helpers.filter(s => s.usedTokens > 0 && s.state !== 'running' && !isPending(core, s))
   const finishedCosts = finished.map(reportedCostUsd)
@@ -138,7 +147,7 @@ export function computeRunCosts(core: HarnessCoreState, run: HarnessRun, session
     budgetExceeded:
       (budgetCeilingUsd !== null && reported >= budgetCeilingUsd)
       || (unpricedTokenLimit !== null && unpricedTokens >= unpricedTokenLimit)
-      || (run.budgetTokens > 0 && run.usedTokens >= run.budgetTokens),
+      || (run.budgetTokens > 0 && run.usedTokens - reread >= run.budgetTokens),
   }
 }
 

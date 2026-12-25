@@ -77,9 +77,10 @@ export function depthNotes(
 }
 
 function amount(role: string, usage: z.infer<typeof usageNote>['reading']) {
-  const { calls, input, output, measured, estimated, unreported, pending, costUsd } = usage
+  const { calls, input, output, cached, measured, estimated, unreported, pending, costUsd } = usage
   const details = [role + ' ' + calls + ' 次']
-  if (measured + estimated) details.push((input + output).toLocaleString('zh-CN') + ' Token')
+  if (measured + estimated) details.push('新发 ' + (input - cached).toLocaleString('zh-CN') + '、写出 ' + output.toLocaleString('zh-CN') + ' Token'
+    + (cached ? '，重读旧内容 ' + cached.toLocaleString('zh-CN') : ''))
   if (estimated) details.push(estimated + ' 次为估算')
   if (unreported > pending) details.push((unreported - pending) + ' 次未报告')
   if (pending) details.push(pending + ' 次结算中')

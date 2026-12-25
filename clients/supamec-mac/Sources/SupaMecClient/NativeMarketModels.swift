@@ -353,10 +353,12 @@ private struct NativeUsageLine: View {
 
   private var line: String {
     guard let totals = report?.totals else { return sessionText("onboard_usage_failed") }
-    let tokens = (totals.input + totals.output).formatted(.number.notation(.compactName).locale(NativeReadingText.locale))
+    let usage = nativeUsageText(input: Double(totals.input), output: Double(totals.output), cached: Double(totals.cached)) {
+      $0.formatted(.number.notation(.compactName).locale(NativeReadingText.locale))
+    }
     guard totals.calls > 0 else { return sessionText("agent_usage_none") }
-    guard let cost = totals.costUsd, cost > 0 else { return sessionText("agent_usage", ["tokens": tokens]) }
-    return sessionText("agent_usage_cost", ["tokens": tokens, "cost": String(format: "%.2f", cost)])
+    guard let cost = totals.costUsd, cost > 0 else { return sessionText("agent_usage", ["usage": usage]) }
+    return sessionText("agent_usage_cost", ["usage": usage, "cost": String(format: "%.2f", cost)])
   }
 
   var body: some View {

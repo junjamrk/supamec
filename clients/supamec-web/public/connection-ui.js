@@ -1,4 +1,5 @@
 import { t } from './i18n.js'
+import { usageText } from './reading-notes.js'
 import { readReading, readingSection } from './reading-ui.js'
 
 const path = '/core/models/connections'
@@ -250,12 +251,12 @@ export function connectionSections(ctx, resource, action, open) {
       })
     }
     const totals = live?.totals ?? {}
-    const tokens = (Number(totals.input) || 0) + (Number(totals.output) || 0)
+    const usage = usageText({ input: Number(totals.input) || 0, output: Number(totals.output) || 0, cached: Number(totals.cached) || 0 })
     const cost = Number(totals.costUsd ?? 0).toFixed(4)
     return group(t('onboard_usage_meter')) + item({
       title: t('onboard_usage_meter'),
       badge: badge('badge-green', t('onboard_live_badge')),
-      desc: esc(t('onboard_usage_summary', { tokens, cost, used: usedEvents, limit: limitLabel })),
+      desc: esc(t('onboard_usage_summary', { usage, cost, used: usedEvents, limit: limitLabel })),
     })
   }
 

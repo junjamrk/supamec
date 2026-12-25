@@ -52,7 +52,8 @@ export interface RunCockpitView {
     review: number
     done: number
   }
-  cost: RunCosts & { budgetTokens: number, usedTokens: number }
+  /** `usedTokens` is every token the agents handled. The limit counts `newTokens` and `writtenTokens`. */
+  cost: RunCosts & { budgetTokens: number, usedTokens: number, newTokens: number, writtenTokens: number, rereadTokens: number }
 }
 
 export async function pauseHarnessRun(params: {
@@ -272,6 +273,8 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
   const hasUnfinishedTasks = taskCounts.open > 0 || taskCounts.claimed > 0 || taskCounts.review > 0
 
   const costs = computeRunCosts(core, run, sessions)
+  const rereadTokens = sessions.reduce((sum, s) => sum + (s.cachedInputTokens ?? 0), 0)
+  const writtenTokens = sessions.reduce((sum, s) => sum + (s.outputTokens ?? 0), 0)
   let stage: RunCockpitStage = 'executing'
   if (run.state === 'stopped') stage = 'stopped'
   else if (ctrl.paused) stage = 'paused'
@@ -301,6 +304,9 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
       ...costs,
       budgetTokens: run.budgetTokens,
       usedTokens: run.usedTokens,
+      newTokens: Math.max(0, run.usedTokens - rereadTokens - writtenTokens),
+      writtenTokens,
+      rereadTokens,
     },
   }
 }

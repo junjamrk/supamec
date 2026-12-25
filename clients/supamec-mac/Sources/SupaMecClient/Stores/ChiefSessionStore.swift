@@ -123,7 +123,10 @@ public final class ChiefSessionStore: ObservableObject {
         }
         if let m = res.meter {
           let sec = String(format: "%.1fs", Double(m.elapsedMs) / 1000.0)
-          footers.append("缓存 \(m.cachedInputTokens)/\(m.inputTokens) · \(m.turns) 轮 · \(sec)")
+          let usage = nativeUsageText(input: Double(m.inputTokens), output: Double(m.outputTokens), cached: Double(m.cachedInputTokens)) {
+            $0.formatted(.number.precision(.fractionLength(0)))
+          }
+          footers.append("\(usage) · \(m.turns) 轮 · \(sec)")
         }
         if let drafts = res.draftKeys, !drafts.isEmpty {
           footers.append("已生成 \(drafts.count) 份待审批草稿（未外发）")

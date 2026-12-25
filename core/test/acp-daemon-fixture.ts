@@ -10,6 +10,7 @@ import type { BootCoreOptions } from '../bootstrap/main-config.ts'
 
 export type StubStep =
   | { op: 'tools' } | { op: 'exit' }
+  | { op: 'usage'; usage: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number; totalTokens: number } }
   | { op: 'fail'; message?: string } | { op: 'reply'; text: string }
   | { op: 'say'; chunks: string[]; ms?: number } | { op: 'sleep'; ms: number }
   | { op: 'native'; kind: string; title?: string; input?: Record<string, unknown>; paths?: string[] }

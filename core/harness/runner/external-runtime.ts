@@ -24,6 +24,7 @@ import {
 import { isWarmCapableAdapter } from '../../runtime/warm-acp-pool.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
 import { worktreeHead } from '../host-checks.ts'
+import { spentTokens } from '../run-controls.ts'
 import { recordAgentTurnEvidence, type TurnEvidenceSummary } from './acp-evidence-chain.ts'
 import { createAcpPermissionBridge } from './acp-permissions.ts'
 import {
@@ -544,7 +545,7 @@ export function attachExternalRuntimeExecution(
                 ? Math.max(0, Math.floor(extUsage.totalTokens))
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
           const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
-            && latestBeforeComplete.budgetTokens > 0 && latestBeforeComplete.usedTokens + rawTotalTokens >= latestBeforeComplete.budgetTokens
+            && latestBeforeComplete.budgetTokens > 0 && spentTokens(latestBeforeComplete) + spentTokens({ usedTokens: rawTotalTokens, cachedInputTokens: extUsage?.cachedInputTokens }) >= latestBeforeComplete.budgetTokens
           const costInfo = computeExternalTurnCostDelta(core, {
             runId: session.runId,
             sessionId: session.sessionId,

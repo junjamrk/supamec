@@ -4,7 +4,7 @@ import SwiftUI
 
 /// Harness Run Cockpit controls & `HOST_FACTS` verification receipts (`G6`, `G3`, `A4`):
 /// - Real `/api/harness/runs/:id/cockpit` stage, `paused`, active vs queued (`X/maxConcurrency`) helper counts,
-///   DAG task progress, `cost` (`actualCostUsd`, `projectedCostUsd`, `unpricedTokens`, `unpricedTokenLimit`, `budgetCeilingUsd`, `usedTokens`, `budgetTokens`).
+///   DAG task progress, `cost` (`actualCostUsd`, `projectedCostUsd`, `unpricedTokens`, `unpricedTokenLimit`, `budgetCeilingUsd`, `newTokens`, `writtenTokens`, `rereadTokens`, `budgetTokens`).
 /// - Real Pause / Resume / Stop / USD Budget ceiling controls.
 /// - `HOST_FACTS` Verification Receipt cards showing `commandOutputs` without defaulting missing `passed` or `exitCode`.
 @MainActor
@@ -49,11 +49,12 @@ struct NativeHarnessRunCockpitCard: View {
     return sessions.filter { $0.state == .queued }.count
   }
 
-  private var usedTokens: Int {
-    if case .number(let n) = costObj?["usedTokens"] ?? rawRunDetail?["run"]?["usedTokens"] {
-      return Int(n)
-    }
-    return 0
+  private var usageText: String? {
+    guard case .number(let new) = costObj?["newTokens"], case .number(let written) = costObj?["writtenTokens"],
+          case .number(let reread) = costObj?["rereadTokens"], new + written + reread > 0 else { return nil }
+    let usage = nativeUsageText(input: new + reread, output: written, cached: reread, format: NativeReadingText.number)
+    return budgetTokens > 0
+      ? sessionText("cockpit_budget_label", ["usage": usage, "limit": NativeReadingText.number(Double(budgetTokens))]) : usage
   }
 
   private var budgetTokens: Int {
@@ -79,8 +80,8 @@ struct NativeHarnessRunCockpitCard: View {
     if case .number(let c) = costObj?["projectedCostUsd"] {
       parts.append(sessionText("cockpit_cost_projected", ["projected": String(format: "$%.4f", c)]))
     }
-    if case .number(let n) = costObj?["unpricedTokens"], n > 0 {
-      parts.append(sessionText("cockpit_unpriced_tokens", ["n": String(Int(n))]))
+    if case .number = costObj?["actualCostUsd"], case .number(let n) = costObj?["unpricedTokens"], n > 0 {
+      parts.append(sessionText("cockpit_unpriced_tokens"))
     }
     return parts.joined(separator: " · ")
   }
@@ -139,8 +140,8 @@ struct NativeHarnessRunCockpitCard: View {
             .font(.system(size: 11.5, design: .monospaced))
             .foregroundStyle(.secondary)
         }
-        if budgetTokens > 0 {
-          Text(sessionText("cockpit_budget_label", ["used": String(usedTokens), "limit": String(budgetTokens)]))
+        if let usageText {
+          Text(verbatim: usageText)
             .font(.system(size: 11.5, design: .monospaced))
             .foregroundStyle(.secondary)
         }
