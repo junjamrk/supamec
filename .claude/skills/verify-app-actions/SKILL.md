@@ -12,10 +12,10 @@ The model does not read the code. If you change the code and only rerun the mode
 ## 1. Does the change touch verified code?
 
 ```sh
-git diff 760cb8dd -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-app-actions/SKILL.md)
+git diff 957c3b88 -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-app-actions/SKILL.md)
 ```
 
-Covered code, last confirmed against the model at **sync commit `760cb8dd`**:
+Covered code, last confirmed against the model at **sync commit `957c3b88`**:
 
 - `core/extensions/app-action-gate.ts`: all of `AppActionGate`
 - `core/extensions/app-action-executor.ts`: all of `AppActionExecutor`
@@ -24,7 +24,7 @@ Covered code, last confirmed against the model at **sync commit `760cb8dd`**:
 - `core/extensions/app-action-helpers.ts`: `hasActionSnapshotDrifted`, `makeExecutionLease`, `isBeingRun`, `isStillProcess`, `resolveDraftConfirmation`
 - `core/extensions/app-action-policy.ts`: `leavesThisMac`, `resolveActionLevel`
 - `core/extensions/app-outbound-writes.ts`: `issue`, `redeem`, `refusedByServer`
-- `core/extensions/app-process-host.ts`: `enqueueLifecycle`, `runScheduledSourcePoll`, `wakeAppProcessUnlocked`, `spawnWorker`, `handleProcessExit`, `invokeWorkerAction`, `actionsEnded`, `restartAppProcess`, `stopIdleAppProcess`, `stopIdleAppProcessUnlocked`, `resetIdleTimer`, and the timeouts at the top
+- `core/extensions/app-process-host.ts`: `enqueueLifecycle`, `runScheduledSourcePoll`, `wakeAppProcessUnlocked`, `spawnWorker`, `handleProcessExit`, `invokeWorkerAction`, `actionsEnded`, `restartAppProcess`, `notifyPermissionsUpdated`, `shutdownAppProcess`, `stopIdleAppProcess`, `stopIdleAppProcessUnlocked`, `resetIdleTimer`, and the timeouts at the top
 - `core/extensions/app-process-rpc.ts`: the `enabled` check and `net.write`
 - `core/extensions/app-process-spawn.ts`: `inspectDiskSnapshotIntegrity`, the copy of the files in `buildAppWorkerSpawnSpec`
 - `core/extensions/app-worker-bootstrap.mjs`: `lifecycle/init`, `lifecycle/shutdown`, `worker/action`
