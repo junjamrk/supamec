@@ -9,7 +9,7 @@ import { createSuperAgentDaemon } from '../main.ts'
 import type { BootCoreOptions } from '../bootstrap/main-config.ts'
 
 export type StubStep =
-  | { op: 'tools' } | { op: 'exit' }
+  | { op: 'tools' } | { op: 'exit' } | { op: 'token' } | { op: 'env' } | { op: 'read'; path: string }
   | { op: 'usage'; usage: { inputTokens: number; outputTokens: number; cachedReadTokens: number; cachedWriteTokens: number; totalTokens: number } }
   | { op: 'fail'; message?: string } | { op: 'reply'; text: string }
   | { op: 'say'; chunks: string[]; ms?: number } | { op: 'sleep'; ms: number }
@@ -18,7 +18,7 @@ export type StubStep =
   | { op: 'call'; name: string; args?: Record<string, unknown>; argsFile?: string; title?: string; ask?: boolean; as?: 'codex' | 'claude' }
 
 export interface StubLogEntry {
-  pid: number; method?: string; tools?: string[]; reach?: string[]; definitions?: { name: string; description: string; inputSchema: unknown; _meta?: Record<string, unknown> }[]; prompt?: string; on?: string; session?: string; mcp?: string[]; meta?: Record<string, any>; mode?: string
+  pid: number; token?: string; env?: Record<string, string>; read?: string; text?: string; method?: string; tools?: string[]; reach?: string[]; definitions?: { name: string; description: string; inputSchema: unknown; _meta?: Record<string, unknown> }[]; prompt?: string; on?: string; session?: string; mcp?: string[]; meta?: Record<string, any>; mode?: string
   call?: string; result?: Record<string, unknown>; isError?: boolean; asked?: string; answer?: string; write?: string; error?: string | null; failed?: string
 }
 
