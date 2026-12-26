@@ -60,6 +60,11 @@ export class SessionRunner {
       || this.core.loops.has(sessionId) || this.core.runtimeHandles.has(sessionId)
   }
 
+  /** What belongs to the turn this session is in now, such as a workflow, ends with this signal. */
+  turnSignal(sessionId: string): AbortSignal | undefined {
+    return this.turnAbortControllers.get(sessionId)?.signal
+  }
+
   private abortSessionTurnSignal(sessionId: string, reason: string): void {
     cancelMcpApprovals(this.core, sessionId)
     const ctrl = this.turnAbortControllers.get(sessionId)
@@ -272,6 +277,7 @@ export class SessionRunner {
     const { sessionId } = session
     const chief = !item
     this.interruptedExternalSessions.delete(sessionId)
+    let turn: AbortController | undefined
     try {
       const spec = this.core.store.executionSpec(session)
       if (chief && (!spec || !this.core.store.getAgentSpec(spec.specId)?.enabled || spec.runtimeId !== session.runtimeId
@@ -328,6 +334,8 @@ export class SessionRunner {
           if (budget.blocked) return this.bindExecutionTokenCleanup(sessionId, run.runId, budget.blocked)
           session = budget.activeSession
         }
+        turn = new AbortController()
+        this.turnAbortControllers.set(sessionId, turn)
         const started = await startExternalAdapterHandle(this.core, this.mailbox, {
           session, run, spec, adapter, prompt, systemPrompt,
           effectiveModel, timeoutMs: input.timeoutMs, skipCanaryProbe: input.skipCanaryProbe,
@@ -336,10 +344,10 @@ export class SessionRunner {
         const extLaunched = attachExternalRuntimeExecution(this.core, this.mailbox, {
           session, run, spec, adapter, handle: started.handle, postStartRun: started.postStartRun, revokeToken: started.revokeToken,
           prompt, effectiveModel, postToBoard, nowMs: now, checkpoint: started.checkpoint,
-          onEvent: chief ? input.onEvent : undefined,
+          onEvent: chief ? input.onEvent : undefined, turn,
           ...(started.turnBaseSha ? { turnBaseSha: started.turnBaseSha } : {}),
         })
-        const bound = this.bindExecutionTokenCleanup(sessionId, run.runId, extLaunched, undefined, true, input)
+        const bound = this.bindExecutionTokenCleanup(sessionId, run.runId, extLaunched, turn, true, input)
         if (item) this.handOver(item)
         return bound
       }
@@ -363,6 +371,8 @@ export class SessionRunner {
       return this.bindExecutionTokenCleanup(session.sessionId, run.runId, intLaunched, turnAbort)
     } catch (error) {
       this.core.launchingSessions.delete(sessionId)
+      if (turn && this.turnAbortControllers.get(sessionId) === turn) this.turnAbortControllers.delete(sessionId)
+      turn?.abort()
       if (error instanceof LaunchHeld) {
         if (this.core.closed) return session
         markQueued(this.core, sessionId, isHarnessRunPaused(this.core, run.runId) ? 'run_paused' : 'queued_for_concurrency')

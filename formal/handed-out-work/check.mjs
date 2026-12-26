@@ -25,6 +25,9 @@ const checks = {
   'code-control': { Tasks: [1, 2], Then: 2, Crashes: 0, Stops: 1, Kills: 1, Writes: 1, Messages: 1, Failures: 0 },
   'code-owner': { Tasks: [1, 2], Then: 2, Kills: 1, Writes: 2 },
   'code-quit': { Cap: 2, Crashes: 0, Quits: 1 },
+  // The chief's turn is stopped while its workflow runs, whatever the agent does with its tool call.
+  'code-workflow': { ...pair, Flow: true, TurnEnds: 1, Pauses: 1, Failures: 1, Crashes: 1, Kills: 1 },
+  'code-workflow-quit': { ...pair, Flow: true, TurnEnds: 1, Quits: 1, Stops: 1, Messages: 1 },
   ends: { ...calm, Failures: 2, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryTaskEnds' },
   'ends-crash': { ...calm, Failures: 1, Crashes: 1, Messages: 1, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryTaskEnds' },
 
@@ -58,6 +61,9 @@ const checks = {
   'broken-cut-settling': { ...one, Quits: 1, Break: ['settle'], fails: 'FinishedWorkIsSettled' },
   'broken-failure-hidden': { ...one, Crashes: 1, Failures: 1, Break: ['failed'], fails: 'FailureStaysVisible' },
   'broken-called-finished': { ...pair, Quits: 1, Break: ['stage'], fails: 'FinishedMeansDone' },
+  'broken-workflow-turn': { ...pair, Flow: true, TurnEnds: 1, Break: ['turn'], fails: 'NoStepAfterItsTurn' },
+  'broken-workflow-handing': { ...pair, Flow: true, TurnEnds: 1, Break: ['handing'], fails: 'NoStepAfterItsTurn' },
+  'broken-workflow-step': { ...pair, Flow: true, TurnEnds: 1, Break: ['steps'], fails: 'StepsStopWithTheirTurn' },
   'broken-unlock': { ...chain, Break: ['unlock'], SPECIFICATION: 'FairSpec', PROPERTY: 'EveryTaskEnds', fails: 'EveryTaskEnds' },
 }
 

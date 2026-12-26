@@ -106,7 +106,7 @@ async function runStep(step, sessionId) {
       log({ asked: step.name, answer: outcome.optionId ?? outcome.outcome })
       if (outcome.optionId !== 'yes') return ''
     }
-    // A stopped turn takes its tool call back, as the MCP client of a real agent does.
+    // An agent may take its tool call back when its turn is stopped, or leave it open.
     const result = await client.callTool({ name: step.name, arguments: args }, undefined, { signal: turn.signal, timeout: 600_000 })
     log({ call: step.name, result: result.structuredContent ?? result.content, isError: result.isError === true })
     update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.isError ? 'failed' : 'completed', rawOutput: result.structuredContent ?? result.content })
@@ -117,7 +117,7 @@ async function runStep(step, sessionId) {
 async function handle(msg) {
   if (!msg.method) { waiting.get(msg.id)?.(msg.result); waiting.delete(msg.id); return undefined }
   log({ method: msg.method })
-  if (msg.method === 'session/cancel') { cancelled = true; turn.abort() }
+  if (msg.method === 'session/cancel') { cancelled = true; if (!process.env.STUB_KEEPS_CALLS) turn.abort() }
   if (msg.id === undefined) return undefined
   if (msg.method === 'initialize') {
     return { protocolVersion: 1, agentInfo: { name: process.env.STUB_NAME ?? 'stub', version: '1.0.0' },

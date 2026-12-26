@@ -37,7 +37,10 @@ async function team(t: TestContext) {
   }
   /** The prompts the assistants got. The first program to be asked anything is the chief's. */
   const told = (words: string) => { const [chief, ...rest] = d.log().filter(e => e.prompt); return rest.filter(e => e.pid !== chief!.pid && e.prompt!.includes(words)) }
-  return { ...d, does, step, workflow, result, told }
+  /** How each step reads to the owner. */
+  const stepStates = async () => ((await d.api('GET', '/api/harness/runs')).body.sessions as { agentSpecId: string; state: string }[])
+    .filter(session => ['coder', 'checker'].includes(session.agentSpecId)).map(session => session.state)
+  return { ...d, does, step, workflow, result, told, stepStates }
 }
 
 describe('a workflow the chief started', () => {
@@ -58,8 +61,9 @@ describe('a workflow the chief started', () => {
     assert.equal((await conversation()).length, 2)
   })
 
-  it('stops with the chief, and the step that was running still reports once', async t => {
-    const { url, does, step, workflow, told, conversation } = await team(t)
+  it('stops with the chief and the step that was running, also if the agent leaves its tool call open', async t => {
+    const { url, patchChief, stepStates, does, step, workflow, told, conversation } = await team(t)
+    await patchChief({ runtime_id: 'acp:stub-keeps-calls', model: '' })
     const stop = new AbortController()
     const turn = fetch(url + '/api/chief/ask', {
       method: 'POST', signal: stop.signal, headers: { authorization: 'Bearer finish-token', 'content-type': 'application/json' },
@@ -69,10 +73,21 @@ describe('a workflow the chief started', () => {
     await until(() => told('write it').length, 'the first step')
     stop.abort()
     assert.equal(await turn, 'stopped')
-    const reports = async () => (await conversation()).filter(text => text.includes('LATE CODE')).length
-    await until(reports, 'the running step to report', 30_000)
-    await sleep(3_000)
-    assert.deepEqual([await reports(), told('check it').length], [1, 0])
+    // Longer than the step would have taken, and shorter than Core waits for the agent to end its turn.
+    await sleep(5_000)
+    assert.deepEqual(await stepStates(), ['stopped'])
+    assert.deepEqual([(await conversation()).filter(text => text.includes('LATE CODE') && !text.includes('@@')).length, told('check it').length], [0, 0])
+  })
+
+  it('stops when the program of the chief is gone', async t => {
+    const { ask, does, step, workflow, told, log, conversation, stepStates } = await team(t)
+    const turn = ask(workflow(step('a', 'coder', 'write it ' + does({ op: 'sleep', ms: 2_000 }, { op: 'reply', text: 'LATE CODE' })), step('b', 'checker', 'check it')))
+    await until(() => told('write it').length, 'the first step')
+    process.kill(log().find(e => e.prompt)!.pid, 'SIGKILL')
+    await turn
+    await sleep(4_000)
+    assert.deepEqual(await stepStates(), ['stopped'])
+    assert.deepEqual([(await conversation()).filter(text => text.includes('LATE CODE') && !text.includes('@@')).length, told('check it').length], [0, 0])
   })
 
   it('reports a step that takes too long as unfinished, and passes its result on when it comes', async t => {

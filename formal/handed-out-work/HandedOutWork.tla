@@ -13,12 +13,15 @@ CONSTANTS
   Cap,         \* maxConcurrentSessions
   Spare,       \* another idle helper, or a helper description, fits the role of task Then. Matters only without "batch"
   Crashes, Quits, Failures, Pauses, Stops, Kills, Messages, Writes,   \* how often each of these may happen
+  Flow,        \* the helpers are the steps of a workflow the chief runs in its turn, handed out one after the other
+  TurnEnds,    \* how often the chief's turn may be stopped, or end without finishing
   Break        \* checks and fixes taken out of the code, to see a rule fail
 
 VARIABLES
   \* One record per helper and its task.
   \*   survives a restart:
-  \*     task      shared_tasks.status: "open", "claimed", "done", "blocked"; "taken" by another helper; "gone" when deleted
+  \*     task      shared_tasks.status: "open", "claimed", "done", "blocked"; "taken" by another helper; "gone" when deleted;
+  \*               "step" for a step of a workflow, which has no such row
   \*     sess      sessions.state, "none" before the row exists
   \*     begun     a native session id or a transcript exists, so the session can be resumed
   \*     queue     harness_pending_launches, which LaunchQueue writes through. What its program has not been given yet starts with
@@ -31,7 +34,7 @@ VARIABLES
   \*     exec      "none", "starting" (launchingSessions), "refused" (its program came up too late and is being closed),
   \*               "running" (its program works), "closing" (turn recorded, execution not over)
   \*     with, took   the prompt of the current or last launch: how it starts, and how many messages it has
-  \*     via       who launched: "batch", "queue", "retry", "mail", "write"
+  \*     via       who launched: "batch", "queue", "retry", "mail", "write", "step"
   \*     intr      interruptedExternalSessions
   \*     review    settleClaimedSessionTasksOnSuccess waits for the host: "none", "valid", "stale" (the row changed since)
   \*     retries   sessionRetryCounts
@@ -46,10 +49,12 @@ VARIABLES
   paused,      \* harness_run_controls.paused
   toPause, pausing,   \* pauseHarnessRun: sessions still to interrupt, and the one it waits for (0 for none)
   frozen,      \* runs.outbox_frozen, the first thing Stop writes
+  flow,        \* the workflow, in memory: turn ("none", "on", "over"), the chief's turn it belongs to; call, the tool call that runs it is
+               \* still open; next, the step it hands out next; making, executeSpawn has not stored that step yet; busy, the step it waits for, 0 for none
   left,        \* how often each outside event may still happen
   offence      \* only for the rules
 
-vars == <<s, hand, paused, toPause, pausing, frozen, left, offence>>
+vars == <<s, hand, paused, toPause, pausing, frozen, flow, left, offence>>
 run  == <<paused, toPause, pausing, frozen>>
 
 New == [task |-> "open", sess |-> "none", begun |-> FALSE, queue |-> "none", said |-> 0, deferred |-> FALSE,
@@ -57,10 +62,11 @@ New == [task |-> "open", sess |-> "none", begun |-> FALSE, queue |-> "none", sai
         review |-> "none", retries |-> 0, owed |-> 0, knows |-> FALSE, ended |-> "none", told |-> FALSE, cut |-> "none"]
 
 Init ==
-  /\ s = [h \in Tasks |-> New]
-  /\ hand = -1 /\ paused = FALSE /\ toPause = {} /\ pausing = 0 /\ frozen = FALSE
+  /\ s = [h \in Tasks |-> IF Flow THEN [New EXCEPT !.task = "step"] ELSE New]
+  /\ hand = (IF Flow THEN 0 ELSE -1) /\ paused = FALSE /\ toPause = {} /\ pausing = 0 /\ frozen = FALSE
   /\ left = [crash |-> Crashes, quit |-> Quits, fail |-> Failures, pause |-> Pauses, stop |-> Stops,
-             kill |-> Kills, message |-> Messages, write |-> Writes]
+             kill |-> Kills, message |-> Messages, write |-> Writes, turn |-> TurnEnds]
+  /\ flow = [turn |-> IF Flow THEN "on" ELSE "none", call |-> Flow, next |-> 1, making |-> FALSE, busy |-> 0]
   /\ offence = {}
 
 -----------------------------------------------------------------------------
@@ -136,7 +142,7 @@ Made(t, h) ==
 HandOut ==
   /\ Quiet /\ hand = -1 /\ ~frozen /\ hand' = 1
   /\ s' = IF "batch" \in Break THEN s ELSE [h \in Tasks |-> Made(s, h)]
-  /\ UNCHANGED <<run, left, offence>>
+  /\ UNCHANGED <<run, left, offence, flow>>
 
 \* The loop that starts them. Without "batch" it also creates each helper when its turn comes.
 Launch(h) ==
@@ -148,7 +154,7 @@ Launch(h) ==
           /\ UNCHANGED offence
           /\ LET r == IF s[h].sess = "none" THEN Made(s, h) ELSE s[h]
              IN Give(h, IF r.queue = "none" \/ r.deferred \/ r.exec # "none" \/ r.sess # "waiting" THEN r ELSE LaunchOrQueue(s, h, r, "batch"))
-  /\ UNCHANGED <<run, left>>
+  /\ UNCHANGED <<run, left, flow>>
 
 \* drainConcurrencyQueue: when a slot is freed, after a message, on Resume, at boot and every 30 s.
 Drain(h) ==
@@ -157,7 +163,7 @@ Drain(h) ==
   /\ ~paused \/ "paused" \in Break
   /\ Give(h, IF r.queue = "resume" /\ ~r.begun THEN [r EXCEPT !.sess = "blocked", !.cut = "refused"] ELSE Begin(r, "queue"))
   /\ offence' = offence \cup (IF paused THEN {"launched while paused"} ELSE {})
-  /\ UNCHANGED <<hand, run, left>>
+  /\ UNCHANGED <<hand, run, left, flow>>
 
 -----------------------------------------------------------------------------
 (* One launch: SessionRunner.launchSession, external-runtime.ts *)
@@ -169,6 +175,7 @@ StartRefused(h) ==
   CASE r.sess = "stopped" /\ r.via # "batch" -> Give(h, r) /\ UNCHANGED hand
     [] r.via = "batch"                                                              \* launchSpawnedChildSession, then the rollback
          -> s' = RolledBack([s EXCEPT ![h] = r]) /\ hand' = 0
+    [] r.via = "step" -> Give(h, Killed(r)) /\ UNCHANGED hand                      \* the same for a batch of one
     [] r.via = "queue" -> Give(h, failed) /\ UNCHANGED hand                         \* handleQueuedLaunchFailure keeps the entry
     [] r.via = "retry" -> Give(h, IF r.said > 0 THEN failed ELSE Empty(failed)) /\ UNCHANGED hand   \* it had been given all that
     [] OTHER -> Give(h, Left(r, "notice")) /\ UNCHANGED hand                        \* withdraw: flushWakeups tries again; the owner gets the error
@@ -186,30 +193,31 @@ ProgramStarts(h) ==
                         !.knows = @ \/ r.with = "task", !.mail = IF r.via = "mail" THEN FALSE ELSE @,
                         !.ended = "none", !.told = FALSE, !.cut = "none"])
           /\ offence' = offence \cup (IF frozen \/ r.sess = "stopped" THEN {"started after stop"} ELSE {})
+                                \cup (IF flow.busy = h /\ flow.turn = "over" THEN {"step after its turn"} ELSE {})
                                 \cup (IF r.task = "done" /\ (r.with = "task" \/ (r.with = "resume" /\ r.took = 0 /\ r.ended = "finished")) THEN {"worked after done"} ELSE {})
                                 \cup (IF r.cut = "refused" /\ ~r.knows /\ r.with # "task" THEN {"restarted without assignment"} ELSE {})
           /\ UNCHANGED hand
-  /\ UNCHANGED <<run, left>>
+  /\ UNCHANGED <<run, left, flow>>
 
 \* LaunchHeld: the program that came up in a paused run is closed. What it was to do is still stored.
 TurnedBack(h) ==
   /\ Quiet /\ s[h].exec = "refused"
   /\ Give(h, IF s[h].sess = "stopped" THEN [s[h] EXCEPT !.exec = "none"]
              ELSE [Touched(s[h]) EXCEPT !.exec = "none", !.sess = "waiting", !.mail = IF s[h].via = "mail" THEN FALSE ELSE @])
-  /\ UNCHANGED <<hand, run, left, offence>>
+  /\ UNCHANGED <<hand, run, left, offence, flow>>
 
 \* SessionRunner.handOver: what was said while it was starting. If this fails, it is the next turn.
 PassOn(h) ==
   LET r == s[h] IN
   /\ Quiet /\ r.exec = "running" /\ r.said > 0 /\ ~r.abort /\ r.sess = "running"
   /\ Give(h, [Empty(r) EXCEPT !.owed = @ - r.said])
-  /\ UNCHANGED <<hand, run, left, offence>>
+  /\ UNCHANGED <<hand, run, left, offence, flow>>
 
 StartFails(h) ==
   /\ Quiet /\ s[h].exec = "starting" /\ left.fail > 0
   /\ left' = [left EXCEPT !.fail = @ - 1]
   /\ StartRefused(h)
-  /\ UNCHANGED <<run, offence>>
+  /\ UNCHANGED <<run, offence, flow>>
 
 \* The `completed` event. The transaction reads the row again: an abort in between turns it into an interruption.
 TurnFinishes(h) ==
@@ -218,7 +226,7 @@ TurnFinishes(h) ==
   /\ Give(h, IF r.abort \/ r.sess = "stopped"
              THEN [r EXCEPT !.abort = FALSE, !.ended = "cut", !.sess = IF @ = "stopped" THEN @ ELSE "waiting"]
              ELSE [r EXCEPT !.sess = "waiting", !.ended = "finished", !.told = "wake" \notin Break])
-  /\ UNCHANGED <<hand, run, left, offence>>
+  /\ UNCHANGED <<hand, run, left, offence, flow>>
 
 \* A fatal `error` event, or a stream that ends without a result.
 TurnFails(h) ==
@@ -226,7 +234,7 @@ TurnFails(h) ==
   /\ left' = [left EXCEPT !.fail = @ - 1]
   /\ Give(h, [s[h] EXCEPT !.exec = "closing", !.abort = FALSE, !.ended = "failed", !.told = TRUE,
                           !.sess = IF @ = "stopped" THEN @ ELSE "blocked"])
-  /\ UNCHANGED <<hand, run, offence>>
+  /\ UNCHANGED <<hand, run, offence, flow>>
 
 \* The execution is over: bindExecutionTokenCleanup settles the turn or tries once more.
 ExecutionEnds(h) ==
@@ -240,7 +248,7 @@ ExecutionEnds(h) ==
              /\ LET again == Add([r EXCEPT !.retries = 1, !.sess = "waiting"], r.with, 0)
                 IN Give(h, LaunchOrQueue(s, h, again, "retry"))
              /\ offence' = offence \cup (IF r.retries = 0 THEN {} ELSE {"tried again twice"})
-  /\ UNCHANGED <<hand, run, left>>
+  /\ UNCHANGED <<hand, run, left, flow>>
 
 \* reviewChildWork has answered. The session is read again, then one transaction settles the task and unlocks the next.
 ReviewEnds(h) ==
@@ -250,7 +258,7 @@ ReviewEnds(h) ==
      THEN \/ s' = Unlock([s EXCEPT ![h] = [r EXCEPT !.task = "done"]], h)
           \/ Give(h, [r EXCEPT !.sess = "blocked"])                \* the host saw a failing check or no change
      ELSE Give(h, r)
-  /\ UNCHANGED <<hand, run, left, offence>>
+  /\ UNCHANGED <<hand, run, left, offence, flow>>
 
 -----------------------------------------------------------------------------
 (* The owner: pause, resume, stop; the owner or the chief: stop one helper *)
@@ -261,7 +269,7 @@ Pause ==
   /\ left' = [left EXCEPT !.pause = @ - 1]
   /\ paused' = TRUE
   /\ toPause' = {h \in Tasks : s[h].sess = "running"}
-  /\ UNCHANGED <<s, hand, pausing, frozen, offence>>
+  /\ UNCHANGED <<s, hand, pausing, frozen, offence, flow>>
 
 \* interruptSession after its wait, then pauseHarnessRun. A helper that was stopped in that time stays stopped.
 Interrupted(r) ==
@@ -278,35 +286,82 @@ InterruptBegins(h) ==
      ELSE IF s[h].exec = "none" THEN Give(h, Interrupted(s[h])) /\ UNCHANGED pausing
      ELSE LET r == [Touched(s[h]) EXCEPT !.abort = TRUE, !.intr = TRUE]
           IN Give(h, IF {"requeue", "durable"} \cap Break = {} THEN Add(r, "resume", 0) ELSE r) /\ pausing' = h
-  /\ UNCHANGED <<hand, paused, frozen, left, offence>>
+  /\ UNCHANGED <<hand, paused, frozen, left, offence, flow>>
 
 \* The program's turn is over. The execution may still be closing when 1.5 s have passed.
 InterruptEnds ==
   /\ ~Handing /\ pausing # 0 /\ s[pausing].exec # "running"
   /\ Give(pausing, Interrupted(s[pausing])) /\ pausing' = 0
-  /\ UNCHANGED <<hand, paused, toPause, frozen, left, offence>>
+  /\ UNCHANGED <<hand, paused, toPause, frozen, left, offence, flow>>
 
 Resume ==
   /\ Quiet /\ paused /\ ~frozen
   /\ paused' = FALSE
-  /\ UNCHANGED <<s, hand, toPause, pausing, frozen, left, offence>>
+  /\ UNCHANGED <<s, hand, toPause, pausing, frozen, left, offence, flow>>
 
 \* stopRun: the run is frozen first, then each session in turn.
 Stop ==
   /\ Quiet /\ ~frozen /\ left.stop > 0
   /\ left' = [left EXCEPT !.stop = @ - 1] /\ frozen' = TRUE
-  /\ UNCHANGED <<s, hand, paused, toPause, pausing, offence>>
+  /\ UNCHANGED <<s, hand, paused, toPause, pausing, offence, flow>>
 
 StopReaches(h) ==
   /\ Quiet /\ frozen /\ s[h].sess \notin {"none", "stopped"}
   /\ Give(h, Killed(s[h]))
-  /\ UNCHANGED <<hand, run, left, offence>>
+  /\ UNCHANGED <<hand, run, left, offence, flow>>
 
 \* killSession
 Kill(h) ==
   /\ Quiet /\ left.kill > 0 /\ s[h].sess \notin {"none", "stopped"}
   /\ left' = [left EXCEPT !.kill = @ - 1]
   /\ Give(h, Killed(s[h]))
+  /\ UNCHANGED <<hand, run, offence, flow>>
+
+-----------------------------------------------------------------------------
+(* A workflow of the chief: WorkflowExecutor.runWorkflow in workflow.ts *)
+
+\* assertRequestAlive. Without "turn" the workflow only hears about its tool call, which the agent may leave open.
+Listens == flow.call /\ (flow.turn = "on" \/ "turn" \in Break)
+
+\* The step before it has finished, and executeSpawn begins. It waits for the policy and the probe of the program.
+StepBegins(h) ==
+  /\ Quiet /\ Flow /\ flow.next = h /\ ~flow.making /\ flow.turn # "none" /\ Listens
+  /\ flow.busy = 0
+  /\ flow' = [flow EXCEPT !.making = TRUE]
+  /\ UNCHANGED <<s, hand, run, left, offence>>
+
+\* beforeHandOut asks once more, right before the step is stored and started.
+StepMade(h) ==
+  /\ Quiet /\ flow.making /\ flow.next = h
+  /\ IF (Listens \/ "handing" \in Break) /\ ~frozen
+     THEN /\ Give(h, LaunchOrQueue(s, h, [Add(s[h], "task", 0) EXCEPT !.sess = "waiting"], "step"))
+          /\ flow' = [flow EXCEPT !.making = FALSE, !.next = h + 1, !.busy = h]
+          /\ offence' = offence \cup (IF flow.turn = "over" THEN {"step after its turn"} ELSE {})
+     ELSE flow' = [flow EXCEPT !.making = FALSE, !.call = FALSE] /\ UNCHANGED <<s, offence>>
+  /\ UNCHANGED <<hand, run, left>>
+
+\* The agent takes its tool call back, or stops waiting for it. The step that works goes on.
+CallEnds ==
+  /\ Quiet /\ flow.call /\ flow' = [flow EXCEPT !.call = FALSE]
+  /\ UNCHANGED <<s, hand, run, left, offence>>
+
+\* waitForSessionIdle has seen its execution end with an answer. A message may have started it again before that.
+StepSeen(h) ==
+  /\ Quiet /\ flow.busy = h /\ s[h].exec = "none" /\ s[h].ended = "finished" /\ s[h].queue = "none" /\ Listens
+  /\ flow' = [flow EXCEPT !.busy = 0]
+  /\ UNCHANGED <<s, hand, run, left, offence>>
+
+\* isWorking. A step whose answer is recorded has finished.
+Works(r) == \/ r.exec \in {"starting", "refused", "running"}
+            \/ r.queue # "none" /\ r.sess = "waiting"
+            \/ r.exec = "closing" /\ r.sess = "blocked"
+
+\* The turn's signal aborts: interruptSession, killSession, or a turn that ends without finishing. stopSteps hears it at once.
+TurnIsOver ==
+  LET works == flow.busy # 0 /\ Works(s[flow.busy]) IN
+  /\ Quiet /\ flow.turn = "on" /\ left.turn > 0
+  /\ left' = [left EXCEPT !.turn = @ - 1] /\ flow' = [flow EXCEPT !.turn = "over", !.busy = IF works THEN @ ELSE 0]
+  /\ s' = IF works /\ {"turn", "steps"} \cap Break = {} THEN [s EXCEPT ![flow.busy] = Killed(@)] ELSE s
   /\ UNCHANGED <<hand, run, offence>>
 
 -----------------------------------------------------------------------------
@@ -322,7 +377,7 @@ Message(h) ==
   /\ Quiet /\ left.message > 0 /\ ~s[h].mail /\ s[h].sess \notin {"none", "stopped"}
   /\ left' = [left EXCEPT !.message = @ - 1]
   /\ Give(h, [s[h] EXCEPT !.mail = TRUE])
-  /\ UNCHANGED <<hand, run, offence>>
+  /\ UNCHANGED <<hand, run, offence, flow>>
 
 \* MailboxRouter.deliver. While the session closes the delivery is put off, and a blocked helper is not started by it.
 Deliver(h) ==
@@ -339,7 +394,7 @@ Deliver(h) ==
                    ELSE /\ r.exec = "none"
                         /\ LET next == LaunchOrQueue(s, h, Told(r, "notice", 1), "mail")
                            IN Give(h, IF next.exec = "starting" THEN next ELSE [next EXCEPT !.mail = FALSE])
-  /\ UNCHANGED <<hand, run, left>>
+  /\ UNCHANGED <<hand, run, left, flow>>
 
 \* steerSession, from the owner's session page or the chief.
 OwnerWrites(h) ==
@@ -352,7 +407,7 @@ OwnerWrites(h) ==
        [] r.queue = "none" /\ r.exec = "closing" -> Give(h, [Touched(Told(r, "notice", 1)) EXCEPT !.sess = "waiting"])
        [] r.queue = "none" /\ r.exec \in {"none", "refused"} -> Give(h, LaunchOrQueue(s, h, Told(r, "notice", 1), "write"))
        [] OTHER -> UNCHANGED s
-  /\ UNCHANGED <<hand, run, offence>>
+  /\ UNCHANGED <<hand, run, offence, flow>>
 
 -----------------------------------------------------------------------------
 (* Core stops and starts again: recoverOnStartup looks at each helper and its task, the queue is read back, and
@@ -378,7 +433,8 @@ Restart(before) ==
   /\ s' = [h \in Tasks |-> Recovered(before[h])]
   /\ offence' = offence \cup (IF \E h \in Tasks : before[h].queue # "none" /\ s'[h].queue = "none" THEN {"queue lost"} ELSE {})
   /\ hand' = 0 /\ toPause' = {} /\ pausing' = 0
-  /\ UNCHANGED <<paused, frozen>>
+  /\ flow' = [turn |-> "none", call |-> FALSE, next |-> 1, making |-> FALSE, busy |-> 0]     \* nothing runs it any more
+  /\ UNCHANGED <<paused, frozen, flow>>
 
 Crash ==
   /\ hand # -1 /\ left.crash > 0 /\ left' = [left EXCEPT !.crash = @ - 1]
@@ -412,6 +468,8 @@ Next ==
   \/ \E h \in Tasks : Message(h)
   \/ \E h \in Tasks : Deliver(h)
   \/ \E h \in Tasks : OwnerWrites(h)
+  \/ \E h \in Tasks : StepBegins(h) \/ StepMade(h) \/ StepSeen(h)
+  \/ CallEnds \/ TurnIsOver
   \/ Crash \/ Quit
 
 Spec == Init /\ [][Next]_vars
@@ -457,6 +515,10 @@ FinishedWorkIsSettled == \A h \in Tasks : ~(Stranded(h) /\ s[h].cut = "settling"
 FailureStaysVisible == \A h \in Tasks : ~(Stranded(h) /\ s[h].cut = "failed")
 BatchSurvivesRestart == \A h \in Tasks : s[h].task = "open" /\ s[h].sess = "none" => hand # 0 \/ frozen
 StoppedStaysStopped == \A h \in Tasks : s[h].task = "blocked" /\ s[h].sess # "none" => s[h].sess = "stopped"
+
+\* The chief's turn was stopped or did not finish. A message to one of its helpers may still start that one.
+NoStepAfterItsTurn == "step after its turn" \notin offence
+StepsStopWithTheirTurn == flow.turn = "over" /\ flow.busy # 0 => s[flow.busy].sess = "stopped"
 
 \* buildRunCockpitView: the stage reads "completed". The run is `waiting` once nothing in it works.
 CalledFinished ==

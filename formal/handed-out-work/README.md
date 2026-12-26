@@ -42,6 +42,8 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `DependentStarts` | A task whose predecessor is done does not stay open. | a message starts its helper before that (`broken-dependent`) |
 | `BatchFailsForCause`, `BatchSurvivesRestart` | A batch is handed out as a whole, and undone only because a start failed. | helpers are created one after the other (`broken-batch`, `broken-half-batch`) |
 | `CutWorkGoesOn`, `FinishedWorkIsSettled`, `FailureStaysVisible` | After a restart, cut-off work goes on, an ended turn is reviewed, and a failure is still shown. | recovery skips one of them (`broken-cut-work`, `broken-cut-settling`, `broken-failure-hidden`) |
+| `NoStepAfterItsTurn` | No step of a workflow is handed out or starts once the chief's turn that owns it was stopped or ended without finishing. | the workflow only listens to its tool call (`broken-workflow-turn`), or is not asked again before the step is stored (`broken-workflow-handing`) |
+| `StepsStopWithTheirTurn` | The step that works at that moment is stopped with the turn. | the signal reaches the workflow and not its step (`broken-workflow-step`) |
 | `FinishedMeansDone` | A run with a stopped task does not read "completed". | the stage ignores it (`broken-called-finished`) |
 
 ## What the model found
@@ -58,6 +60,8 @@ It showed fifteen orderings in which the code broke these rules. Each was replay
 | `batch-undone`, `half-batch` | Another helper took a task of the batch, or a crash left one without a helper. | Tasks, helpers and entries are stored in one transaction. |
 | `cut-work`, `cut-settling`, `failure-hidden` | Recovery turned every helper into an idle one. | Recovery looks at the task and at how the last turn ended. |
 | `called-finished` | A run with a stopped task read "completed". | A stopped task makes the stage `blocked`. |
+
+One more defect was found by a test and not by the model, which had no workflows then. After Stop on the chief, the next step of its workflow started unless the agent took its tool call back. Fixed in `d0d77d9b`, and `broken-workflow-turn` shows it with the fix taken out. The real case is "stops with the chief and the step that was running" in `core/test/agent-sessions.test.ts`.
 
 ## How the model maps to the code
 
@@ -82,19 +86,23 @@ Files are in `core/harness/` unless a path is given. One step is one stretch of 
 | `OwnerWrites` | `steerSession` |
 | `Crash`, `Recovered` | `recoverOnStartup`, `wasCutOff`, `lastTurn` in `store/harness-store.ts`; `settleFinishedTurns`; `LaunchQueue.reload`; and the two calls after `api.listen` in `core/bootstrap/runtime.ts` |
 | `Quit` | `shutdownActiveExecutions` |
+| `StepBegins`, `StepMade`, `StepSeen` | `executeAgentStep` in `workflow.ts`, which waits in `evaluateStepGates` and in `executeSpawn` up to `beforeHandOut`, and then in `waitForSessionIdle` |
+| `TurnIsOver` | `abortSessionTurnSignal`, or the end of `attachExternalRuntimeExecution` for a turn that did not finish; `stopSteps` in `workflow.ts` hears it in the same stretch |
+| `CallEnds` | the signals of the request and its connection in `core/mcp/server/core-server.ts` |
 | `CalledFinished` | `buildRunCockpitView` |
 
 ## Bounds and assumptions
 
-Three tasks with a helper each, the third waiting for the first, and one or two slots. At most one crash or quit, one failure, one pause and one message. `code-control` has two tasks and adds Stop, one stopped helper and one text from the owner. `code-owner` has two tasks and combines a crash, a failure, a pause, a message, a stopped helper and two texts. `ends` has two failures, `ends-crash` one failure, one crash and one message.
+Three tasks with a helper each, the third waiting for the first, and one or two slots. At most one crash or quit, one failure, one pause and one message. `code-control` has two tasks and adds Stop, one stopped helper and one text from the owner. `code-owner` has two tasks and combines a crash, a failure, a pause, a message, a stopped helper and two texts. `code-workflow` has a workflow of two steps whose turn may be stopped, with a pause, a failure, a crash and one stopped helper. `code-workflow-quit` has a quit, Stop and a message instead. `ends` has two failures, `ends-crash` one failure, one crash and one message.
 
 - A program that was told to stop does stop, and `adapter.abort` returns only after that.
 - The queue may be read in any order. The code reads it oldest first. No rule depends on it.
 - `StopReaches`, `Kill` and `RolledBack` are one step per helper or batch, although the code waits for each program to end. No launch can happen in a stopped run in that time.
 - An owner who interrupts one helper knows that it waits. `LaunchQueue.hold` keeps what it was promised until the owner writes or resumes. That button has no step here.
+- After a restart nothing runs the workflow any more. A step that was queued still starts. When Core closes, `beginClosing` keeps the cut-off answer from counting as Stop.
 - A program gets its prompt right before Core stores that it has it. A crash between the two could give it the task twice.
 - The events that end a turn are stored in the same stretch as the turn itself.
 - When one start of a batch fails, or its helper is stopped while starting, the whole batch is taken back, as before.
 - The review only waits when the host has to run a check. That is when the check leaves files behind or the helper works in the owner's own folder.
 
-**Left out:** what the review says and why, tasks that need a separate verifier, limits on tokens, money and turns, approvals, forks and workflows, helpers that run inside Core (`runner/turn-executor.ts`), stall detection, the chief's own turn and how it reads its wake-ups, delegations by routines, which `recoverRetryableDelegationsFlow` starts again itself, and a request that is handed out twice.
+**Left out:** what the review says and why, tasks that need a separate verifier, limits on tokens, money and turns, approvals, forks, helpers that run inside Core (`runner/turn-executor.ts`), stall detection, the chief's own turn and how it reads its wake-ups, delegations by routines, which `recoverRetryableDelegationsFlow` starts again itself, a request that is handed out twice, and of workflows: parallel steps, steps that are tools, helpers reused from an earlier turn, and a step that outlasts its time limit.

@@ -203,6 +203,7 @@ export class SessionSpawner {
         perChildBudget,
         totalSliceBudget,
       } = policy
+      input.beforeHandOut?.(plannedSessionIds.slice(0, spawnCount))
 
       if (!parentHoldsSlice) {
         const cas = this.core.store.allocateBudgetSlice(run.runId, totalSliceBudget, {

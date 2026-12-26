@@ -179,6 +179,7 @@ export function createEngine(configured: EngineOptions) {
       await Promise.all([...refs.sources.map(source => source.stop()), refs.caps?.stop()])
     })
     lifecycle.defer('http_api', async () => {
+      refs.harness?.beginClosing()
       await refs.api?.close()
     })
     lifecycle.defer('timers_and_workspace_watchers', () => {

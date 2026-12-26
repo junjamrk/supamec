@@ -44,6 +44,7 @@ export async function bootAcpDaemon(t: TestContext, options: BootCoreOptions = {
           { name: 'stub', env: {} },
           { name: 'stub-forgets', env: { STUB_FORGETS: '1' } },
           { name: 'stub-silent', env: { STUB_NO_VERDICT: '1' } },
+          { name: 'stub-keeps-calls', env: { STUB_KEEPS_CALLS: '1' } },
           // Shares its id with a program in the product's table, so Core treats it as a subscription.
           { name: 'gemini', env: {} },
           { name: 'stub-claude', env: { STUB_NAME: '@agentclientprotocol/claude-agent-acp', STUB_MODES: 'auto,default,plan' } },
