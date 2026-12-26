@@ -16,11 +16,7 @@ import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { createApi } from '../api/router.ts'
-import type {
-  DreamConsolidator,
-  DreamEngine,
-  DreamEvalRunner,
-} from '../knowledge/dream.ts'
+import type { DreamConsolidator, DreamEngine, DreamEvalRunner } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { ProjectDocuments } from '../knowledge/project-document.ts'
