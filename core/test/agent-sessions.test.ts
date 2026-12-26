@@ -15,7 +15,7 @@ import { bootAcpDaemon, script, type StubStep } from './acp-daemon-fixture.ts'
 import { until } from './default-install.ts'
 import { ScriptedAgent } from './scripted-agent.ts'
 
-// The order of events around helpers is in handed-out-work-model.test.ts, and what survives a restart in finish-harness-runs.test.ts.
+// The order of events around helpers is in handed-out-work-model.test.ts, and what survives a restart in harness-runs.test.ts.
 
 /** The shipped Core with two assistants the chief can put into a workflow. */
 async function team(t: TestContext) {

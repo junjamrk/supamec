@@ -77,11 +77,8 @@ async function trader(t: TestContext, permissions: object = {}) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     writeFileSync(join(dir, path), text)
   }
-  const { manifest, snapshotSha256 } = validateAppDirectory(dir)
-  const install = { owner: 'alice', directoryPath: dir, manifest, approvedPermissions: manifest.permissions, nowMs: 0 }
-  // About one random installation id in 300 reads as a card number and makes every action ask, so this one is fixed.
-  runtime.storage.upsertInstall({ ...install, appId: 'trader', provenance: 'owner_authored', snapshotSha256, installationId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' })
-  await runtime.registerOrReloadDirectoryApp(install)
+  const { manifest } = validateAppDirectory(dir)
+  await runtime.registerOrReloadDirectoryApp({ owner: 'alice', directoryPath: dir, manifest, approvedPermissions: manifest.permissions, nowMs: 0 })
 
   const ask = (actionId: string, args: Record<string, unknown> = {}) =>
     runtime.invokeGatedAction({ owner: 'alice', appId: 'trader', actionId, caller: 'app_worker', args })

@@ -3,7 +3,7 @@ import { it } from 'node:test'
 import { HarnessEngine } from '../harness/engine.ts'
 import { Store } from '../storage/store.ts'
 
-// How the chief's answers show it is in chief-on-acp.test.ts, and checks Core runs itself in finish-harness-runs.test.ts.
+// How the chief's answers show it is in chief-on-acp.test.ts, and checks Core runs itself in harness-runs.test.ts.
 
 it('work counts as checked only when somebody who had no part in it says so with evidence', t => {
   const store = new Store(':memory:')

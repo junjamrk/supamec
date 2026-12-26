@@ -58,11 +58,8 @@ async function desk(t: TestContext) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     writeFileSync(join(dir, path), text)
   }
-  const { manifest, snapshotSha256 } = validateAppDirectory(dir)
-  const install = { owner: 'alice', directoryPath: dir, manifest, approvedPermissions: manifest.permissions, nowMs: 0 }
-  // About one random installation id in 300 reads as a card number and makes every action ask, so this one is fixed.
-  app.runtime.storage.upsertInstall({ ...install, appId: 'desk', provenance: 'owner_authored', snapshotSha256, installationId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' })
-  await app.runtime.registerOrReloadDirectoryApp(install)
+  const { manifest } = validateAppDirectory(dir)
+  await app.runtime.registerOrReloadDirectoryApp({ owner: 'alice', directoryPath: dir, manifest, approvedPermissions: manifest.permissions, nowMs: 0 })
 
   const ask = (actionId: string, args: Record<string, unknown>, more: object = {}) =>
     app.runtime.invokeGatedAction({ owner: 'alice', appId: 'desk', actionId, caller: 'chief', args, ...more })

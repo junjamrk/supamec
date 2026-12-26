@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { exportAppBundle } from '../extensions/app-distribution.ts'
-import { defaultInstall, installApp, newSigningKey, runAppAction, tryInstallApp, until } from './default-install.ts'
+import { defaultInstall, installApp, newSigningKey, tryInstallApp, until } from './default-install.ts'
 
 const probeWorker = `
 // The publish check refuses a literal import of the file system; hostile code would hide it like this.
@@ -51,7 +51,7 @@ test('a worker under ~/.mec reads its own folder and nothing else there', async 
   const [tenant] = readdirSync(join(core.state, 'apps')).filter(name => /^[a-f0-9]{32}$/.test(name))
   const args = { state: core.state, installed: join(core.state, 'apps', tenant!, 'installed') }
   readFileSync(join(args.installed, 'neighbour/app.json'))
-  const { status, body } = await runAppAction(core, 'probe', 'probe', args)
+  const { status, body } = await core.post('/api/apps/v2/probe/actions/invoke', { actionId: 'probe', args })
   assert.equal(status, 200, JSON.stringify(body))
   const { own, ownWrite, siblings, sibling, token } = body.data
   assert.equal(own, 'allowed')
@@ -166,16 +166,16 @@ export async function onAction(id, args, sdk) {
 test('an app that floods Core keeps few topics, may send few notices, and is switched off', async t => {
   const core = await defaultInstall(t)
   await installApp(t, core, 'noisy', { workerEntryPath: 'worker/index.mjs', actions: [probeAction], permissions: { notifications: true } }, { 'worker/index.mjs': loop })
-  await runAppAction(core, 'noisy', 'probe', { topics: true })
+  await core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args: { topics: true } })
   const { data } = (await core.get('/api/apps/v2/noisy/data')).body
   assert.equal(Object.keys(data).length, 64)
   assert.ok('t199' in data)
 
-  assert.equal((await runAppAction(core, 'noisy', 'probe', { say: true })).body.data.sent, 5, 'the rest are refused')
+  assert.equal((await core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args: { say: true } })).body.data.sent, 5, 'the rest are refused')
   const entry = async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.kind === 'app')
   assert.match((await entry()).subtitle, /NVDA/u)
 
-  for (let i = 0; i < 3; i++) await runAppAction(core, 'noisy', 'probe', { flood: true })
+  for (let i = 0; i < 3; i++) await core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args: { flood: true } })
   const stopped = await until(async () => { const row = await entry(); return row.stopped && row }, 'the app to be switched off')
   assert.match(stopped.subtitle, /3 times in a row.*flooded Core/)
 })

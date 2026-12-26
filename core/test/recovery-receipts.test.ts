@@ -25,7 +25,7 @@ function tempDir(t: TestContext) {
   return dir
 }
 
-test('P1 archived input and its cursor survive abrupt process exit and replay via the connector', async t => {
+test('archived input and its cursor survive abrupt process exit and replay via the connector', async t => {
   const dir = tempDir(t)
   const dbPath = join(dir, 'state.sqlite')
   const worker = `
@@ -75,7 +75,7 @@ test('P1 archived input and its cursor survive abrupt process exit and replay vi
   } finally { db.close() }
 })
 
-test('P1 parent acknowledgement is deferred on failure and preserves batch identities across restart', async t => {
+test('parent acknowledgement is deferred on failure and preserves batch identities across restart', async t => {
   const dbPath = join(tempDir(t), 'state.sqlite')
   let store = new Store(dbPath)
   let harness = new HarnessFacade({ store: store.harness, wakeupCoalesceMs: 0 })
@@ -101,7 +101,7 @@ test('P1 parent acknowledgement is deferred on failure and preserves batch ident
   } finally { await harness.shutdownActiveExecutions(); store.close() }
 })
 
-test('P1 research receipt reads back exact content from an immutable Git revision', async t => {
+test('research receipt reads back exact content from an immutable Git revision', async t => {
   const dir = tempDir(t)
   const kb = new DualBrainKB({ baseDir: join(dir, 'brains') })
   try {
@@ -123,7 +123,7 @@ test('P1 research receipt reads back exact content from an immutable Git revisio
   } finally { kb.close() }
 })
 
-test('P1 isolated calendar read-back and mail acceptance have different outcomes', async () => {
+test('isolated calendar read-back and mail acceptance have different outcomes', async () => {
   const startIso = '2030-01-01T01:00:00Z', endIso = '2030-01-01T02:00:00Z'
   const cal = actionIntentSchema.parse({ channel: 'calendar_invite', kind: 'create_event', target: 'fixture',
     payload: { startIso, endIso }, redLines: ['commitment'] })
@@ -169,7 +169,7 @@ test('calendar read-back keeps a conflicting title or recipient list open', asyn
   }
 })
 
-test('P1 migration quarantines unverified legacy receipts without resubmission and preserves known evidence', () => {
+test('migration quarantines unverified legacy receipts without resubmission and preserves known evidence', () => {
   const db = new DatabaseSync(':memory:')
   try {
     db.exec('CREATE TABLE personal_outbound_intents(id TEXT, state TEXT, resolved_at INTEGER, data TEXT)')
@@ -205,7 +205,7 @@ test('P1 migration quarantines unverified legacy receipts without resubmission a
 })
 
 
-test('P1 approving a channel-specific draft retains its outcome across reload and never reconciles via unrelated IM', async t => {
+test('approving a channel-specific draft retains its outcome across reload and never reconciles via unrelated IM', async t => {
   const dbPath = join(tempDir(t), 'outbound.sqlite')
   const clock = new VirtualClock('2030-01-01T00:00:00Z')
   const owner = 'fixture'
@@ -250,7 +250,7 @@ test('P1 approving a channel-specific draft retains its outcome across reload an
 })
 
 
-test('P1 a runtime stream ending without a result returns a blocked child to its parent', async () => {
+test('a runtime stream ending without a result returns a blocked child to its parent', async () => {
   const store = new Store(':memory:')
   const registry = new RuntimeRegistry()
   registry.register({
