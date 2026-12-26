@@ -1,16 +1,11 @@
 import { sessionMemory } from '../../sessions/memory.ts'
 import { z } from 'zod'
 import { messageRefSchema, participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../../domain.ts'
-import {
-  resolveDraftRuleProvenance,
-  type AppliedRuleSnapshot,
-} from '../../knowledge/evolution/causal-attribution.ts'
 import { resolveSessionBackedStreams } from '../../knowledge/fixed-context-data.ts'
-import { isPrivateMemoryScope, TRUST_TAGS } from '../../knowledge/trust.ts'
-import type { OutboundGate } from '../../outbound/gate.ts'
+import { TRUST_TAGS } from '../../knowledge/trust.ts'
 import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import type { Store } from '../../storage/store.ts'
-import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
+import type { ChiefToolContext, SensitivityLevel } from '../tools.ts'
 
 export function resolveChiefReadCaller(ctx: ChiefToolContext): 'owner' | 'external' {
   if (ctx.origin === 'owner_local') return 'owner'
@@ -188,66 +183,3 @@ export const createDraftSchema = z.object({
   claimRevisions: z.array(z.string().trim().min(1)).optional().describe('可选：显式引用的结构化 claim 修订列表'),
   kbPageShas: z.array(z.string().trim().min(1)).optional().describe('可选：显式引用的 KB 页面 SHA 列表'),
 }).strict()
-
-export function withExplicitDraftRuleSnapshots(ctx: ChiefToolContext, rawInput: unknown): ChiefToolContext {
-  const gate = ctx.outboundGate
-  if (!gate) return ctx
-  const inputObj = rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {}
-  const target = typeof inputObj.target === 'string' ? inputObj.target : undefined
-  const contextScopeKey = typeof inputObj.contextScopeKey === 'string' ? inputObj.contextScopeKey : undefined
-  const draftText = typeof inputObj.text === 'string' ? inputObj.text : undefined
-  const project = typeof inputObj.project === 'string' ? inputObj.project : ctx.defaultProject
-  const evo =
-    ctx.evolutionService
-    ?? ctx.store?.context?.services?.evolutionService
-    ?? gate.getEvolutionService()
-  const caller = resolveChiefReadCaller(ctx)
-  const allowPrivate = caller === 'owner' && ctx.maxSensitivity !== 'normal'
-  const allowDisclosure = caller !== 'external'
-  const appliedRules: AppliedRuleSnapshot[] = resolveDraftRuleProvenance({
-    injectedRules: ctx.injectedEvolutionRules,
-    initiatedBy: 'agent',
-    evolutionService: evo,
-    owner: ctx.owner,
-    defaultScopeKey: contextScopeKey ?? target,
-    draftText,
-    scopes: [
-      contextScopeKey,
-      target,
-      project ? `project:${project}` : undefined,
-      project,
-      ctx.workspaceRoot ? `repo:${ctx.workspaceRoot}` : undefined,
-      ...(ctx.appliesTo ?? []),
-    ],
-    filterRule: (rule) => {
-      if (isPrivateMemoryScope(rule.scopeKey)) return allowPrivate
-      return allowDisclosure || rule.sourceKind !== 'disclosure_rule'
-    },
-  })
-  const wrappedGate = new Proxy(gate, {
-    get(targetGate, prop) {
-      if (prop === 'createDraft') {
-        return (payload: Parameters<OutboundGate['createDraft']>[0]) =>
-          targetGate.createDraft(payload.appliedRules !== undefined ? payload : { ...payload, appliedRules })
-      }
-      if (prop === 'createDraftAsync') {
-        return (payload: Parameters<OutboundGate['createDraftAsync']>[0]) =>
-          targetGate.createDraftAsync(payload.appliedRules !== undefined ? payload : { ...payload, appliedRules })
-      }
-      const val = Reflect.get(targetGate, prop, targetGate)
-      return typeof val === 'function' ? val.bind(targetGate) : val
-    },
-  })
-  return { ...ctx, outboundGate: wrappedGate }
-}
-
-export function wrapDeskToolsWithExplicitRuleProvenance(tools: readonly McpShapeTool[]): readonly McpShapeTool[] {
-  return tools.map((tool) =>
-    tool.name === 'create_draft'
-      ? {
-          ...tool,
-          execute: (input, ctx) => tool.execute(input, withExplicitDraftRuleSnapshots(ctx, input)),
-        }
-      : tool,
-  )
-}

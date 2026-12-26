@@ -12,14 +12,3 @@ export function decisionForRule(rule: string, fields: ReadonlyMap<string, string
   }
   return matched
 }
-
-export function matchesDecision(rule: string, output: string): boolean {
-  if (/\b(?:if|when|not|never|unless|instead|except)\b|[否不未]|[?？]/iu.test(output)) return false
-  const fields = new Map<string, string>()
-  for (const [, name, value] of output.matchAll(/\b([\w-]+)(?:\s*=\s*|\s+is\s+)([\w-]+)(?=$|[\s).,;])/gu)) {
-    if (fields.has(name!)) return false
-    fields.set(name!, value!)
-  }
-  const result = decisionForRule(rule, fields)
-  return !!result && fields.get(result.field) === result.value
-}

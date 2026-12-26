@@ -266,17 +266,6 @@ export class TurnContextStage {
     if (safeEvoRules.some(rule => isPrivateMemoryScope(rule.scopeKey))) recordTurnTaint('l4', ['memory:private'])
     enforceCeiling()
     const appliedRuleIds = safeEvoRules.map(r => r.ruleId)
-    const injectedEvolutionRules = safeEvoRules
-      .filter(r => r.status === 'active' || r.status === 'probation')
-      .map(r => ({
-        ruleId: r.ruleId,
-        ruleText: r.ruleText,
-        scopeKey: r.scopeKey,
-        sourceKind: r.sourceKind,
-        statusAtGeneration: r.status,
-        ruleRevision: r.updatedAt,
-        provenance: 'explicit_generation' as const,
-      }))
 
     const rawTriage = baseCtx.triageModel ?? params.triageModel
     const intentClassification: ChiefIntentClassification = baseCtx.summarizingWakeup ? {
@@ -391,8 +380,7 @@ export class TurnContextStage {
     const lcm = new LcmContextManager({ store: durableStore, sessionId, modelPort: lcmModelPort ?? modelPort, threshold70: 0.70, now: params.now })
 
     const resolvedCtx = buildChiefTurnContext({
-      baseCtx: baseCtx.injectedEvolutionRules !== undefined ? baseCtx : { ...baseCtx, injectedEvolutionRules },
-      runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor,
+      baseCtx, runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor,
       citations, retrievedAttributionTargets, draftKeys, citedTrustTags, citedEntityKeys, citedEventRefs,
       citedDecisionRefs, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, turnTaintTags,
       getTurnSensitivity: () => turnSensitivity, recordTurnTaint,

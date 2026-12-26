@@ -74,7 +74,6 @@ export interface OutboundGateDeps {
   styleMemfs?: MemFS
   stylePlaybookPath?: string
   attributionLedger?: MemoryAttributionLedger
-  evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
   autoSendConnector?: OutboundConnector
   /** D4: Clean-context independent out-of-band reviewer invoked before any `auto_undo`/`silent_auto` dispatch. */
   independentReviewer?: IndependentReviewerPort

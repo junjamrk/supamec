@@ -42,9 +42,7 @@ export const verifiedOutcomeSchema = z.object({
   }).strict(),
 }).strict()
 export type VerifiedOutcome = z.infer<typeof verifiedOutcomeSchema>
-export type RuleEvidence = VerifiedOutcome['evidence'] | {
-  kind: 'approved_format'; taskId: string; reference: string; version: string
-}
+export type RuleEvidence = VerifiedOutcome['evidence']
 export interface RuleFeedbackResult {
   credited: boolean
   reason: string

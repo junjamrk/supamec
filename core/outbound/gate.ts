@@ -4,7 +4,6 @@ import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
 import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
 import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
-import { recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance, type AppliedRuleProvenance, type AppliedRuleSnapshot } from '../knowledge/evolution/causal-attribution.ts'
 import { MemoryAttributionLedger } from '../knowledge/memory/attribution.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -16,7 +15,6 @@ import { OutboundEchoRegistry } from './echo.ts'
 import { buildAndSaveDraftFlow, parseDraftOperation, prepareDraft } from './gate-drafts.ts'
 import type { Clock } from '../clock.ts'
 import { awaitsAutoSend, pendingSessionSend, undoStatusOf, type UndoStatus } from './undo.ts'
-import { persistIntentUpdateDb } from './intent-store-channels.ts'
 import {
   executeAutoSendFlow,
   recheckAutoUndoFlow,
@@ -64,8 +62,6 @@ import { applyAiCloneSuffix, DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPl
 export {
   type UndoStatus,
   RECOVERY_APPROVAL_TTL_MS,
-  type AppliedRuleProvenance,
-  type AppliedRuleSnapshot,
   type ApprovalInput,
   type ContextRevProvider,
   type CreateDraftInput,
@@ -85,8 +81,6 @@ export {
   type UnknownResolutionAction,
 }
 
-export type CreateDraftWithRulesInput = CreateDraftInput & { appliedRules?: readonly AppliedRuleSnapshot[] }
-
 export class OutboundGate {
   private readonly ctx: GateContext
   private armUndo?: (intent: OutboundIntentRecord) => void
@@ -97,7 +91,6 @@ export class OutboundGate {
   /** When to ask a source again about a send nobody confirmed. One that has answered is not asked again by the sweep. */
   private readonly sourceAsks = new Map<string, { at: number; wait: number }>()
   private readonly attributionLedger?: MemoryAttributionLedger
-  private depsEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
 
   constructor(deps: OutboundGateDeps) {
     const ttl = deps.approvalTtlMs ?? RECOVERY_APPROVAL_TTL_MS
@@ -107,7 +100,6 @@ export class OutboundGate {
     const nowMs = () => deps.clock.now().getTime()
     this.attributionLedger = deps.attributionLedger
       ?? (hasMemoryAttributionsTable(deps.store.rawDb) ? new MemoryAttributionLedger(deps.store.rawDb, nowMs) : undefined)
-    this.depsEvolutionService = deps.evolutionService
     const echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
     const policyGate = deps.policyGate ?? (deps.store.hasV3Schema() ? new UnifiedPolicyGate(deps.store.rawDb, { nowMs }) : undefined)
     this.ctx = {
@@ -159,14 +151,6 @@ export class OutboundGate {
     return this.ctx.channelRouter
   }
 
-  setEvolutionService(service: import('../knowledge/evolution/service.ts').EvolutionService | undefined): void {
-    this.depsEvolutionService = service
-  }
-
-  getEvolutionService(): import('../knowledge/evolution/service.ts').EvolutionService | undefined {
-    return this.depsEvolutionService
-  }
-
   getPolicyGate(): UnifiedPolicyGate | undefined {
     return this.ctx.policyGate
   }
@@ -204,35 +188,20 @@ export class OutboundGate {
   }
 
   private buildAndSaveDraft(
-    input: CreateDraftWithRulesInput,
+    input: CreateDraftInput,
     options: { allowNonOwnerWhenDowngraded?: boolean; extraRedLines?: readonly string[] } = {},
   ): { saved: OutboundIntentRecord, transportPlan: SendTransportPlan, driftWarning?: OutboundDriftWarning } {
     const res = buildAndSaveDraftFlow(this.ctx, input, options)
     this.armUndo?.(res.saved)
-    if (res.saved.appliedRules !== undefined || !isChatDelivery(this.ctx, res.saved)) return res
-    const defaultScopeKey = input.contextScopeKey ?? input.contactRef ?? input.target
-    const draftText = res.saved.effectiveText ?? (extractOpText(res.saved.op) || extractDomainIntentText(res.saved.domainIntent))
-    const appliedRules = resolveDraftRuleProvenance({
-      explicitRules: input.appliedRules,
-      initiatedBy: input.initiatedBy,
-      evolutionService: this.depsEvolutionService,
-      owner: input.owner,
-      defaultScopeKey,
-      draftText,
-      scopes: input.initiatedBy === 'agent'
-        ? [input.contextScopeKey, input.contactRef, input.target, input.project ? `project:${input.project}` : undefined, input.project, ...(input.scopeChain ?? [])]
-        : [defaultScopeKey, ...(input.scopeChain ?? [])],
-    })
-    const saved = persistIntentUpdateDb(this.ctx.store.rawDb, { ...res.saved, appliedRules })
-    return { ...res, saved }
+    return res
   }
 
-  createDraft(input: CreateDraftWithRulesInput): CreateDraftResult {
+  createDraft(input: CreateDraftInput): CreateDraftResult {
     const { saved, driftWarning } = this.buildAndSaveDraft(input)
     return driftWarning ? { ...saved, driftWarning } : saved
   }
 
-  private async checkDraft(input: CreateDraftWithRulesInput) {
+  private async checkDraft(input: CreateDraftInput) {
     const { domain: parsedDomainIntent, op: baseOp, targetKind, actionKind } = parseDraftOperation(input)
     let resolvedInput = input
     if (this.ctx.hookBus) {
@@ -300,7 +269,7 @@ export class OutboundGate {
     return { resolvedInput, extraRedLines, requestedChannel }
   }
 
-  async createDraftAsync(input: CreateDraftWithRulesInput): Promise<CreateDraftResult> {
+  async createDraftAsync(input: CreateDraftInput): Promise<CreateDraftResult> {
     const { resolvedInput, extraRedLines, requestedChannel } = await this.checkDraft(input)
     const { saved, driftWarning } = this.buildAndSaveDraft(resolvedInput, { extraRedLines })
     const previewDiff =
@@ -363,25 +332,7 @@ export class OutboundGate {
     }
   }
 
-  private recordApprovedFormat(outcome: OutboundIntentRecord, explicitEdited: boolean): OutboundIntentRecord {
-    if (!isChatDelivery(this.ctx, outcome) || !this.depsEvolutionService || outcome.state !== 'confirmed' || !outcome.appliedRules?.length || outcome.manualResolution) return outcome
-    const currentText = extractOpText(outcome.op)
-    const wasEdited = explicitEdited || outcome.draftRevision !== 1 || (outcome.originalBody !== undefined && currentText !== outcome.originalBody)
-    const fb = recordReceiptVerifiedRuleFeedback({
-      evolutionService: this.depsEvolutionService, owner: outcome.owner, appliedRules: outcome.appliedRules,
-      finalText: outcome.effectiveText ?? currentText,
-      externalReceipt: { state: outcome.state, receipt: outcome.receipt, evidence: outcome.evidence, degraded: outcome.degraded },
-      wasEdited, scopeKey: outcome.contextScopeKey ?? outcome.contactRef ?? outcome.target, taskId: outcome.sourceRef,
-    })
-    if (fb.creditedRuleIds.length > 0) {
-      const credited = new Set(fb.creditedRuleIds)
-      const nextRules = outcome.appliedRules.map(r => credited.has(r.ruleId) ? { ...r, verifiedEffective: true } : r)
-      return persistIntentUpdateDb(this.ctx.store.rawDb, { ...outcome, appliedRules: nextRules })
-    }
-    return outcome
-  }
-
-  async executeAutoSend(input: CreateDraftWithRulesInput): Promise<ExecuteAutoSendResult> {
+  async executeAutoSend(input: CreateDraftInput): Promise<ExecuteAutoSendResult> {
     if (this.ctx.store.isStopped(input.owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
     const { resolvedInput, extraRedLines } = await this.checkDraft(input)
     if (this.ctx.store.isStopped(input.owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
@@ -419,7 +370,7 @@ export class OutboundGate {
         if (alreadyConfirmed) return outcome
         // An edited draft was already logged as edited.
         if (outcome.state === 'confirmed' && outcome.draftRevision === 1 && !approval.edited) logOutcome(this.ctx.store.rawDb, 'adoption', outcome, this.ctx.nowMs())
-        return this.recordApprovedFormat(outcome, approval.edited === true)
+        return outcome
       })
       .finally(() => { this.inFlight.delete(flightKey) })
     this.inFlight.set(flightKey, task)

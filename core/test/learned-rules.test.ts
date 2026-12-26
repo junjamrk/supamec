@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { it, type TestContext } from 'node:test'
-import { recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance } from '../knowledge/evolution/causal-attribution.ts'
 import { EvolutionService } from '../knowledge/evolution/index.ts'
 import { Store } from '../storage/store.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
@@ -43,20 +42,6 @@ it('a rule that fails twice in a row is dropped and cannot come back for two wee
   assert.equal((await see()).outcome, 'blocked_tombstoned')
   wait(2)
   assert.equal((await see()).outcome, 'accumulating')
-})
-
-it('sending a message that follows a rule is not proof that the rule works', async (t) => {
-  const text = 'when level=high_risk, action is review; when level=low_risk, action is resume'
-  const { rules, rule } = await onTrial(t, 'chat:onboarding', text)
-  const finalText = 'level=high_risk, action is review.'
-  for (const n of [1, 2, 3]) {
-    recordReceiptVerifiedRuleFeedback({
-      evolutionService: rules, owner, scopeKey: 'chat:onboarding', taskId: `task-${n}`, finalText, wasEdited: false,
-      appliedRules: resolveDraftRuleProvenance({ owner, injectedRules: [rule], draftText: finalText }),
-      externalReceipt: { state: 'confirmed', receipt: `m-${n}`, evidence: { kind: 'read_back', reference: `m-${n}`, version: '1' } },
-    })
-  }
-  assert.equal(rules.listRules(owner)[0]!.status, 'probation')
 })
 
 it('undoing a style rule takes it out of the next draft', async (t) => {

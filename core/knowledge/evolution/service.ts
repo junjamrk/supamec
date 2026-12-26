@@ -305,12 +305,6 @@ export class EvolutionService {
     return this.recordEvidence(owner, scopeKey, ruleId, ruleText, evidence)
   }
 
-  recordApprovedFormat(owner: string, scopeKey: string, ruleId: string, ruleText: string, taskId: string, receipt: string): RuleFeedbackResult {
-    return this.recordEvidence(owner, scopeKey, ruleId, ruleText, {
-      kind: 'approved_format', taskId, reference: receipt, version: '1',
-    })
-  }
-
   private recordEvidence(owner: string, scopeKey: string, ruleId: string, ruleText: string, evidence: RuleEvidence): RuleFeedbackResult {
     const result = this.store.recordEvidence(owner, scopeKey, ruleId, ruleText, evidence)
     if (result.credited || result.reason === 'verified_failure') {

@@ -309,9 +309,6 @@ export class EvolutionStore {
       const rule = this.getRule(owner, ruleId)
       if (!rule || rule.status === 'tombstoned' || rule.ruleText !== ruleText) return skip('inactive_or_stale_rule')
       if (rule.scopeKey !== scopeKey && rule.scopeKey !== 'global') return skip('wrong_scope')
-      if (evidence.kind === 'approved_format' && rule.sourceKind !== 'style_rule' && rule.sourceKind !== 'preference') {
-        return skip('independent_result_required')
-      }
       // Replays of the same task or a renamed task with the same versioned artifact count once.
       const duplicate = this.db.prepare(`
         SELECT 1 FROM evolution_rule_events
@@ -321,7 +318,7 @@ export class EvolutionStore {
               AND json_extract(detail_json,'$.evidence.version') = ?)) LIMIT 1
       `).get(owner, ruleId, evidence.taskId, evidence.reference, evidence.version)
       if (duplicate) return skip('duplicate_evidence')
-      const positive = evidence.kind === 'approved_format' || evidence.passed
+      const positive = evidence.passed
       const { transitionedTo } = this.commitAdoption(rule, { positive, scopeKey, reason: evidence.kind }, evidence)
       return { credited: positive, reason: positive ? 'verified' : 'verified_failure', transitionedTo }
     })

@@ -427,9 +427,6 @@ export function createEngine(configured: EngineOptions) {
       active.activeEvolutionService = evolutionService
       active.activePerceptionBridge = proactivity.perceptionBridge
       lifecycle.defer('evolution_service_flush', () => evolutionService.flush())
-      if (outboundGate) {
-        outboundGate.setEvolutionService(evolutionService)
-      }
 
       workspaceSensor = new ActiveWorkspaceSensor({ sensitiveApps: () => store.context.packRegistry.allSensitiveAppNames(),
         hookBus,
