@@ -43,16 +43,16 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 
 The model found eight orders of events that broke a rule. Each was replayed against the real gate, worker process and proxy, and is fixed. The replay is the test of the same name in `core/test/app-actions-model.test.ts`, and a `broken-*` check takes the fix out again.
 
-| Finding | What went wrong | What holds now |
-|---|---|---|
-| idle-stop | A poll that ended during an order set the idle timer to 5 seconds, and the worker was stopped in the middle of the order. | There is no idle timer while an action runs, and new files restart the worker only after it. |
-| newer-code | A worker file saved after the approval was loaded and got the order with the right to send. | The worker runs from a copy of one version, and an action is handed only to the version it was approved for. |
-| older-code | A worker file saved while the folder was invalid was forgotten, and old code ran an order for the new version. | A worker that holds another version is replaced first. |
-| sent-over-unknown | A second approved order left after the first had become unknown. | The check is made again just before sending, across all orders of the app that move money. |
-| late-answer | The owner settled an order as not done while the server was still answering, and the answer was dropped. | An order can be settled by hand only once no answer can come. |
-| not-told | An order whose outcome was lost in a restart became unknown without a notice. | The notice is written together with the outcome, also at the start of Core. |
-| stuck | Another program had the old process number, so the order stayed `executing`. | A process counts only if it started before the order did. |
-| expired | The draft behind an order expired after 30 minutes, and approving the order that was still shown was refused. | The approval goes on with a new draft. |
+| Finding | Fixed in | What went wrong | What holds now |
+|---|---|---|---|
+| idle-stop | `f7bf9935` | A poll that ended during an order set the idle timer to 5 seconds, and the worker was stopped in the middle of the order. | There is no idle timer while an action runs, and new files restart the worker only after it. |
+| newer-code | `b5332ef2` | A worker file saved after the approval was loaded and got the order with the right to send. | The worker runs from a copy of one version, and an action is handed only to the version it was approved for. |
+| older-code | `b5332ef2` | A worker file saved while the folder was invalid was forgotten, and old code ran an order for the new version. | A worker that holds another version is replaced first. |
+| sent-over-unknown | `9fc4a3d4` | A second approved order left after the first had become unknown. | The check is made again just before sending, across all orders of the app that move money. |
+| late-answer | `ce49e1ba` | The owner settled an order as not done while the server was still answering, and the answer was dropped. | An order can be settled by hand only once no answer can come. |
+| not-told | `91fc8125` | An order whose outcome was lost in a restart became unknown without a notice. | The notice is written together with the outcome, also at the start of Core. |
+| stuck | `91fc8125` | Another program had the old process number, so the order stayed `executing`. | A process counts only if it started before the order did. |
+| expired | `760cb8dd` | The draft behind an order expired after 30 minutes, and approving the order that was still shown was refused. | The approval goes on with a new draft. |
 
 ## How the model maps to the code
 
@@ -82,7 +82,7 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 
 ## Bounds and assumptions
 
-One app, two actions that move money, of cost 1 each, and at most one of each: restart, worker crash, poll, new version of the code, switching off, expired draft. Limit 2 on one day, and limit 1 over two days. `ends` and most single findings use one action.
+One app, two actions that move money, of cost 1 each, and at most one of each: restart, worker crash, poll, new version of the code, switching off, expired draft. Limit 2 on one day, and limit 1 over two days. `ends` and most `broken-*` checks use one action.
 
 - The owner approves nothing they did not mean to, and says truthfully what the account shows at that moment.
 - An answer of 4xx (except 408, 409, 425, 429) means the server did nothing. `forwardApprovedAppWrite` reports "not sent" only if no connection was made.
