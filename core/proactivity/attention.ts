@@ -10,8 +10,6 @@ import {
   computeBayesianNetUtility,
   deadlineNear,
   DEFAULT_CALIBRATION_DAYS,
-  DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
-  DEFAULT_CALIBRATION_MIN_SAMPLES,
   DEFAULT_HEARTBEAT_STALE_SECONDS,
   DEFAULT_MAC_IDLE_SECONDS,
   DEFAULT_MEETING_MUTE_GRACE_MS,
@@ -39,8 +37,6 @@ import { hostTimeZone } from '../clock.ts'
 
 export {
   DEFAULT_CALIBRATION_DAYS,
-  DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
-  DEFAULT_CALIBRATION_MIN_SAMPLES,
   DEFAULT_HEARTBEAT_STALE_SECONDS,
   DEFAULT_MAC_IDLE_SECONDS,
   DEFAULT_MEETING_MUTE_GRACE_MS,
@@ -75,8 +71,6 @@ export interface AttentionEngineConfig {
   /** When the next briefing runs. Without it the shipped default (09:00) is assumed. */
   nextBriefingAt?: (owner: string, nowMs: number) => number | undefined
   calibrateDays?: number
-  calibrateMinSamples?: number
-  calibrateMinPositiveRate?: number
   macIdleSeconds?: number
   macHeartbeatStaleSeconds?: number
   meetingMuteGraceMs?: number
@@ -149,23 +143,11 @@ export interface AttentionDecision {
   rawChannel: AttentionChannel
   channel: AttentionChannel
   wouldInterrupt: boolean
-  calibrationPending: boolean
   quotaExceeded: boolean
   suppressedBy: string[]
   coalescedDigestId?: string
   delivery: 'mac' | 'remote'
   reasons: string[]
-}
-
-export interface CalibrationStatus {
-  unlocked: boolean
-  elapsedDays: number
-  calibrateDays: number
-  totalSamples: number
-  minSamples: number
-  positiveSamples: number
-  positiveRate: number
-  bayesianPositiveRate: number
 }
 
 export interface CoalescedDigestEntry {
@@ -201,8 +183,6 @@ export class AttentionEngine {
       | 'p0OnlyOutsideActiveHours'
       | 'interruptPerWorkday'
       | 'calibrateDays'
-      | 'calibrateMinSamples'
-      | 'calibrateMinPositiveRate'
       | 'macIdleSeconds'
       | 'macHeartbeatStaleSeconds'
       | 'meetingMuteGraceMs'
@@ -228,8 +208,6 @@ export class AttentionEngine {
       p0OnlyOutsideActiveHours: config.p0OnlyOutsideActiveHours ?? false,
       interruptPerWorkday: config.interruptPerWorkday ?? STARTING_ATTENTION_BUDGET,
       calibrateDays: config.calibrateDays ?? DEFAULT_CALIBRATION_DAYS,
-      calibrateMinSamples: config.calibrateMinSamples ?? DEFAULT_CALIBRATION_MIN_SAMPLES,
-      calibrateMinPositiveRate: config.calibrateMinPositiveRate ?? DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
       macIdleSeconds: config.macIdleSeconds ?? DEFAULT_MAC_IDLE_SECONDS,
       macHeartbeatStaleSeconds: config.macHeartbeatStaleSeconds ?? DEFAULT_HEARTBEAT_STALE_SECONDS,
       meetingMuteGraceMs: Math.max(0, config.meetingMuteGraceMs ?? DEFAULT_MEETING_MUTE_GRACE_MS),
@@ -284,27 +262,6 @@ export class AttentionEngine {
     if (!this.hasTable('attention_feedback')) ensureAttentionFeedbackSchema(this.db)
   }
 
-  recordCalibrationSample(
-    owner: string,
-    positive: boolean,
-    opts: { scopeKey?: string; ref?: string; note?: string; category?: string; senderId?: string; appContext?: string; action?: string; nowMs?: number } = {},
-  ): string {
-    ensureRoutinesAndAttentionSchema(this.db)
-    this.ensureAttentionFeedbackTable()
-    const now = opts.nowMs ?? this.nowMs()
-    const day = formatAttentionDay(now, this.config.timeZone)
-    const entryId = `cal_${randomUUID()}`
-    this.db.prepare(`
-      INSERT INTO attention_ledger (entry_id, owner, day, kind, scope_key, channel, delivery, score, payload_json, created_at)
-      VALUES (?, ?, ?, 'calibration_sample', ?, NULL, NULL, NULL, ?, ?)
-    `).run(entryId, owner, day, opts.scopeKey ?? null, JSON.stringify({ positive, ...(opts.ref ? { ref: opts.ref } : {}), ...(opts.note ? { note: opts.note } : {}) }), now)
-    this.db.prepare(`
-      INSERT OR REPLACE INTO attention_feedback (feedback_id, owner, category, sender_id, app_context, action, positive, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(entryId, owner, opts.category?.trim() || 'general', opts.senderId ?? null, opts.appContext ?? null, opts.action?.trim() || (positive ? 'useful' : 'dismiss'), positive ? 1 : 0, now)
-    return entryId
-  }
-
   getFeedbackPosterior(
     owner: string,
     opts: { category?: string; senderId?: string; appContext?: string; priorAlpha?: number; priorBeta?: number; cutoffMs?: number; nowMs?: number } = {},
@@ -325,29 +282,6 @@ export class AttentionEngine {
     const alpha = priorAlpha + positive
     const beta = priorBeta + Math.max(0, total - positive)
     return { total, positive, alpha, beta, posteriorMean: Number((alpha / (alpha + beta)).toFixed(4)) }
-  }
-
-  getCalibrationStatus(owner: string, nowMs: number = this.nowMs()): CalibrationStatus {
-    ensureRoutinesAndAttentionSchema(this.db)
-    this.ensureAttentionFeedbackTable()
-    const cutoff = this.config.calibrateDays > 0 ? nowMs - this.config.calibrateDays * 86_400_000 : 0
-    const fbRow = this.db.prepare(`
-      SELECT COUNT(*) AS total, SUM(CASE WHEN positive = 1 THEN 1 ELSE 0 END) AS positive, MIN(created_at) AS started_at
-      FROM attention_feedback WHERE owner = ? AND created_at >= ? AND created_at <= ?
-    `).get(owner, cutoff, nowMs) as { total?: number; positive?: number | null; started_at?: number | null } | undefined
-    const ledgerRow = this.db.prepare(`
-      SELECT COUNT(*) AS total, SUM(CASE WHEN json_extract(payload_json, '$.positive') = 1 THEN 1 ELSE 0 END) AS positive, MIN(created_at) AS started_at
-      FROM attention_ledger
-      WHERE owner = ? AND kind = 'calibration_sample' AND created_at >= ? AND created_at <= ?
-        AND entry_id NOT IN (SELECT feedback_id FROM attention_feedback WHERE owner = ?)
-    `).get(owner, cutoff, nowMs, owner) as { total?: number; positive?: number | null; started_at?: number | null } | undefined
-    const totalSamples = Number(fbRow?.total ?? 0) + Number(ledgerRow?.total ?? 0)
-    const positiveSamples = Number(fbRow?.positive ?? 0) + Number(ledgerRow?.positive ?? 0)
-    const positiveRate = totalSamples > 0 ? positiveSamples / totalSamples : 0
-    const bayesianPositiveRate = Number(((positiveSamples + 2) / (totalSamples + 4)).toFixed(4))
-    const startedCandidates = [fbRow?.started_at, ledgerRow?.started_at].filter((v): v is number => v != null).map(Number)
-    const elapsedDays = Math.max(0, (nowMs - (startedCandidates.length > 0 ? Math.min(...startedCandidates) : nowMs)) / 86_400_000)
-    return { unlocked: true, elapsedDays: Number(elapsedDays.toFixed(2)), calibrateDays: this.config.calibrateDays, totalSamples, minSamples: this.config.calibrateMinSamples, positiveSamples, positiveRate, bayesianPositiveRate }
   }
 
   recordPresenceSnapshot(owner: string, rawSnapshot: PresenceSnapshotInput, nowMs: number = this.nowMs()): PresenceSnapshot {
@@ -623,7 +557,6 @@ export class AttentionEngine {
     const rawChannel: AttentionChannel = isP0 || (input.weighWaiting && interrupts) ? 'interrupt' : scoreToChannel(score)
     let channel: AttentionChannel = rawChannel
     let wouldInterrupt = rawChannel === 'interrupt'
-    const calibrationPending = false
     let quotaExceeded = false
     const suppressedBy: string[] = []
     const reasons: string[] = [isBossUrgentDm ? 'Boss 紧急私聊白名单穿透' : isP0 ? 'P0 紧急告警穿透' : `注意力评分 ${score}（VIP ${vipWeight} × 意图 ${intentWeight} × 紧迫 ${urgency} × 置信度 ${confidence}）`]
@@ -698,7 +631,7 @@ export class AttentionEngine {
       interruptionCost: utility.interruptionCost, netUtility: utility.netUtility,
       wait,
       dynamicDailyBudget,
-      rawChannel, channel, wouldInterrupt, calibrationPending, quotaExceeded, suppressedBy,
+      rawChannel, channel, wouldInterrupt, quotaExceeded, suppressedBy,
       ...(coalescedDigestId !== undefined ? { coalescedDigestId } : {}), delivery, reasons,
     }
   }

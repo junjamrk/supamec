@@ -373,8 +373,6 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     timeZone: 'Asia/Shanghai',
     interruptPerWorkday: 8,
     calibrateDays: 7,
-    calibrateMinSamples: 10,
-    calibrateMinPositiveRate: 0.8,
     nowMs: () => nowMs,
   })
 
@@ -394,20 +392,9 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   assert.equal(preCal.vipWeight, 2.5)
   assert.equal(preCal.score, 15) // 2.5 * 3 * 2 * 1
   assert.equal(preCal.rawChannel, 'interrupt')
-  assert.equal(attention.getCalibrationStatus(owner, nowMs).totalSamples, 0)
-  assert.equal(preCal.calibrationPending, false)
   assert.equal(preCal.channel, 'interrupt')
   assert.equal(preCal.coalescedDigestId, undefined)
   assert.deepEqual(preCal.suppressedBy, [])
-
-  // Seed 9 positive + 1 negative = 90% (>=80%) across 10 calibration samples -> unlocks!
-  for (let i = 0; i < 9; i += 1) {
-    attention.recordCalibrationSample(owner, true, { nowMs: nowMs - (10 - i) * 3_600_000 })
-  }
-  attention.recordCalibrationSample(owner, false, { nowMs: nowMs - 1_000 })
-  const calStatus = attention.getCalibrationStatus(owner, nowMs)
-  assert.equal(calStatus.unlocked, true)
-  assert.equal(calStatus.positiveRate, 0.9)
 
   // StateProbe presence updates via proactivity/live.ts replace osascript polling
   const tracker = createFrontAppTracker({ enabled: false, owner, attentionEngine: attention, nowMs: () => nowMs })
