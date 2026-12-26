@@ -348,6 +348,15 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.mailbox.openWorkflow(callerId)
   }
 
+  turnSignal(sessionId: string): AbortSignal | undefined {
+    return this.runner.turnSignal(sessionId)
+  }
+
+  /** Core is about to close. A turn that is cut off from here on was not stopped by the owner. */
+  beginClosing(): void {
+    this.core.closing = true
+  }
+
   isSessionActivelyExecuting(sessionId: string): boolean {
     return this.runner.isSessionActivelyExecuting(sessionId)
   }

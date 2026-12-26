@@ -284,7 +284,11 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
   else if (taskCounts.total > 0 && taskCounts.done === taskCounts.total && activeHelpers.length === 0 && queuedHelpers.length === 0 && blockedHelpers.length === 0) stage = 'completed'
   else if (hasUnfinishedTasks || activeHelpers.length > 0 || queuedHelpers.length > 0) stage = 'executing'
   else if (taskCounts.done === 0 && run.state === 'running' && helpers.length === 0) stage = 'planning'
-  else if (run.state === 'waiting' && !hasUnfinishedTasks && blockedHelpers.length === 0) stage = 'completed'
+  else if (run.state === 'waiting' && !hasUnfinishedTasks && blockedHelpers.length === 0) {
+    // A run without tasks is what its helpers did last. One that was stopped has not completed anything.
+    const last = helpers.reduce<HarnessSession | undefined>((latest, s) => latest && latest.updatedAt > s.updatedAt ? latest : s, undefined)
+    stage = last?.state === 'stopped' ? 'stopped' : 'completed'
+  }
 
   return {
     runId: run.runId,

@@ -10,6 +10,9 @@ import {
   isSessionBlockedByUnmetFinishContract,
 } from './finish-contract.ts'
 import { WITHHELD_RESULT, type HarnessRun, type HarnessSession, type SpawnSource } from './schema.ts'
+import { isSessionQueued } from './launch-queue.ts'
+import { isHarnessRunPaused } from './run-controls.ts'
+import { isClosedSqliteError } from './runner/shared.ts'
 import {
   FORBIDDEN_SHELL_TOOLS,
   HarnessPolicyError,
@@ -151,6 +154,26 @@ export class WorkflowExecutor {
 
     const source: SpawnSource = input.source ?? 'agent'
     const isAgentTurn = input.isAgentTurn ?? (source !== 'owner_ui')
+    // A workflow belongs to the turn that started it. The tool call that runs it may end earlier, and it may also
+    // outlive the turn, because only the agent can take it back.
+    const turn = isAgentTurn && input.sessionId ? engine.turnSignal?.(input.sessionId) : undefined
+    const signal = turn && input.signal ? AbortSignal.any([turn, input.signal]) : turn ?? input.signal
+    this.assertRequestAlive(signal)
+    // Helpers that may still work on a step, and the ones among all helpers that were made for this workflow.
+    const working = new Set<string>()
+    const created = new Set<string>()
+    const own = (sessionId: string) => { created.add(sessionId); working.add(sessionId) }
+    // Runs inside the signal's event, where an error would end Core. A closed database has nothing left to stop.
+    const stopSteps = () => {
+      try {
+        // Pause cuts off a helper that runs a workflow, to go on later. Its steps are paused with it.
+        if (session?.kind !== 'chief' && isHarnessRunPaused(this.core, run.runId)) return
+        this.stopSteps(engine, working, created, turn?.reason)
+      } catch (err) {
+        if (!isClosedSqliteError(err)) process.stderr.write(`[supamec][workflow] Stopping a workflow failed: ${err instanceof Error ? err.message : String(err)}\n`)
+      }
+    }
+    turn?.addEventListener('abort', stopSteps, { once: true })
     const agentHandles = new Map<string, string>(Object.entries(input.handles ?? {}))
     const stepOutputsById = new Map<string, unknown>()
     const stepSessions = new Set<string>()
@@ -177,7 +200,7 @@ export class WorkflowExecutor {
       stepIndex: number,
       branchSessions?: Set<string>,
     ): Promise<unknown> => {
-      this.assertRequestAlive(input.signal)
+      this.assertRequestAlive(signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow branch aborted due to sibling failure')
       }
@@ -200,17 +223,21 @@ export class WorkflowExecutor {
           allowedTools: [...allowedSet],
           source,
           taintTags: latestSession?.taintTags ?? [],
+          ...(signal ? { signal } : {}),
         })
       } else {
         throw new HarnessPolicyError('tool_not_registered', 'I7', `Tool not registered: ${toolName}`, 'L4')
       }
 
-      if (branchSessions && output && typeof output === 'object') {
+      if (output && typeof output === 'object') {
         const maybeSessions = (output as { sessions?: Array<{ sessionId?: string }> }).sessions
         if (Array.isArray(maybeSessions)) {
           for (const s of maybeSessions) {
-            if (typeof s?.sessionId === 'string') branchSessions.add(s.sessionId)
+            if (typeof s?.sessionId !== 'string') continue
+            branchSessions?.add(s.sessionId)
+            own(s.sessionId)
           }
+          if (turn?.aborted) stopSteps()
         }
       }
 
@@ -238,7 +265,7 @@ export class WorkflowExecutor {
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
-      this.assertRequestAlive(input.signal)
+      this.assertRequestAlive(signal)
       const handle = agentSpec.handle.trim()
       const resolvedPrompt = String(this.resolveTemplateValue(agentSpec.prompt, prevOutput, stepOutputsById))
       const latestSession = input.sessionId ? this.core.store.getSession(input.sessionId) : session
@@ -272,6 +299,12 @@ export class WorkflowExecutor {
         }
         targetSessionId = existingSess.sessionId
         reusedSession = true
+        if (!this.isWorking(targetSessionId)) {
+          // resumeSession would wait for its last turn to unwind, and start it even if this one is stopped meanwhile.
+          await engine.waitForSessionIdle?.(targetSessionId, 5_000)
+          this.assertRequestAlive(signal)
+          working.add(targetSessionId)
+        }
         for (const item of pendingFrom(targetSessionId)) owedBefore.add(item.id)
         branchSessions?.add(targetSessionId)
         if (agentSpec.outputSchema) {
@@ -307,6 +340,10 @@ export class WorkflowExecutor {
           ...(agentSpec.outputSchema ? { outputSchema: agentSpec.outputSchema, strictOutputSchema: agentSpec.strictOutputSchema } : {}),
           ...(agentSpec.maxTurns ? { maxTurns: agentSpec.maxTurns } : {}),
           ...(agentSpec.timeoutMs ? { timeoutMs: agentSpec.timeoutMs } : {}),
+          beforeHandOut: ids => {
+            this.assertRequestAlive(signal)
+            ids.forEach(own)
+          },
         })
         targetSessionId = spawned.sessions[0]!.sessionId
         agentHandles.set(handle, targetSessionId)
@@ -316,10 +353,10 @@ export class WorkflowExecutor {
       stepSessions.add(targetSessionId)
       engine.markWorkflowStep?.(targetSessionId)
       if (engine.waitForSessionIdle) {
-        await this.raceRequestAbort(engine.waitForSessionIdle(targetSessionId, agentSpec.timeoutMs ?? 30_000), input.signal)
+        await this.raceRequestAbort(engine.waitForSessionIdle(targetSessionId, agentSpec.timeoutMs ?? 30_000), signal)
       }
       told.set(targetSessionId, [...told.get(targetSessionId) ?? [], ...saidBy(targetSessionId)])
-      this.assertRequestAlive(input.signal)
+      this.assertRequestAlive(signal)
       if (stepCtx.abortSignal?.aborted) {
         throw new Error('Workflow agent branch aborted due to sibling failure')
       }
@@ -335,6 +372,7 @@ export class WorkflowExecutor {
           `Workflow agent '${handle}' (${targetSessionId}) did not finish within its time limit${input.sessionId ? '; its result will follow when it does' : ''}`,
         )
       }
+      working.delete(targetSessionId)
       if (
         agentSpec.outputSchema &&
         agentSpec.strictOutputSchema !== false &&
@@ -428,7 +466,7 @@ export class WorkflowExecutor {
               return { id, tool: label, output }
             } catch (err) {
               if (failFast) {
-                await abortSiblings(idx)
+                if (!turn?.aborted) await abortSiblings(idx)
                 throw err
               }
               return { id, tool: label, output: null, error: err instanceof Error ? err.message : String(err) }
@@ -468,6 +506,7 @@ export class WorkflowExecutor {
         }
       }
 
+      this.assertRequestAlive(signal)
       const handlesOut = Object.fromEntries(agentHandles.entries())
       this.core.emitAndRecordEvent({
         runId: input.runId,
@@ -484,7 +523,7 @@ export class WorkflowExecutor {
       }
     } finally {
       // An aborted request told the caller nothing, so everything its steps said is still owed.
-      if (!input.signal?.aborted) {
+      if (!signal?.aborted) {
         const covered = [...stepSessions].flatMap(id => told.get(id) ?? saidBy(id))
         if (covered.length) this.core.store.markWakeupsDelivered(covered, this.core.nowMs())
       }
@@ -492,10 +531,35 @@ export class WorkflowExecutor {
     }
   }
 
+  private isWorking(sessionId: string): boolean {
+    const state = this.core.store.getSession(sessionId)?.state
+    return this.core.launchingSessions.has(sessionId) || isSessionQueued(this.core, sessionId)
+      || state === 'running' || (state === 'blocked' && this.core.executions.has(sessionId))
+  }
+
+  /**
+   * The turn was stopped. A helper made for the workflow is stopped like the helpers of a stopped run. One that was
+   * there before is only interrupted, and forgets what this workflow asked of it.
+   */
+  private stopSteps(engine: HarnessEngineLike, working: ReadonlySet<string>, created: ReadonlySet<string>, cause: unknown): void {
+    // Core stops what is running itself, and takes up what is queued when it is back.
+    if (this.core.closing || this.core.closed) return
+    const reason = `Stopped with the turn that started it (${cause instanceof Error ? cause.message : 'stopped'})`
+    for (const sessionId of working) {
+      if (!this.isWorking(sessionId)) continue
+      const ours = created.has(sessionId)
+      if (!ours) this.core.launchQueue.withdraw(sessionId)
+      const stopping: Promise<unknown> = ours ? engine.killSession(sessionId, { reason }) : engine.interruptSession(sessionId, reason)
+      stopping.catch(err => {
+        process.stderr.write(`[supamec][workflow] Stopping step ${sessionId} failed: ${err instanceof Error ? err.message : String(err)}\n`)
+      })
+    }
+  }
+
   /** Nobody is listening any more, so the workflow stops instead of running the rest of the steps. */
   private assertRequestAlive(signal: AbortSignal | undefined): void {
     if (signal?.aborted) {
-      throw new HarnessPolicyError('invalid_state', 'I7', 'Workflow stopped because the caller aborted the request')
+      throw new HarnessPolicyError('invalid_state', 'I7', 'Workflow stopped because its turn or its request ended')
     }
   }
 

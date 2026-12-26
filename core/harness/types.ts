@@ -216,6 +216,8 @@ export interface HarnessEngineLike {
   markWorkflowStep?(sessionId: string): void
   /** The same holds while this caller has a workflow open. Returns the call that closes it. */
   openWorkflow?(callerId: string): () => void
+  /** Aborts when the turn this session is in now is stopped, or ends without finishing. */
+  turnSignal?(sessionId: string): AbortSignal | undefined
   wait(input: WaitConditionInput): Promise<WaitResult>
   runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult>
   handoffToAgent(input: HandoffInput): Promise<HandoffResult>
@@ -374,6 +376,8 @@ export interface SpawnInput {
   timeoutMs?: number
   skipCanaryProbe?: boolean
   requestId?: string
+  /** Called with the ids right before the helpers are stored, with no wait in between. If it throws, nothing is handed out. */
+  beforeHandOut?: (sessionIds: readonly string[]) => void
 }
 
 export interface SpawnResult {
@@ -658,6 +662,8 @@ export interface HarnessCoreState {
   onSessionTurnSettled?: (sessionId: string, summaryText: string, stoppedReason?: string) => Promise<void> | void
   onSessionSlotFreed?: () => void
 
+  /** Core is about to close: what a cut-off turn started is left for the restart. */
+  closing?: boolean
   closed: boolean
 
   emitAndRecordEvent(input: {

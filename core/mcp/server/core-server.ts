@@ -345,8 +345,10 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     // Aborts once this call returns, so no authorization granted for it outlives it.
     const call = new AbortController()
     try {
-      const connection = options.connectionSignal?.()
-      const signal = AbortSignal.any(connection ? [extra.signal, connection, call.signal] : [extra.signal, call.signal])
+      // The call belongs to the turn it arrived in, so it ends with that turn whatever the agent does.
+      const signal = AbortSignal.any([
+        extra.signal, call.signal, options.connectionSignal?.(), binding && harness?.turnSignal(binding.sessionId),
+      ].filter(item => item !== undefined))
       checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
       const checked = await checkMcpPolicy(options, tool, parsed.data, signal, activeTools)
       if ('error' in checked) return checked.error

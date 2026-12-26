@@ -283,6 +283,8 @@ export function attachExternalRuntimeExecution(
     turnBaseSha?: string
     checkpoint?: TurnCheckpoint
     revokeToken: () => void
+    /** Aborted here when the turn ends in any way but finishing. */
+    turn: AbortController
   },
 ): HarnessSession {
   const { session, run, spec, handle, postStartRun, prompt, effectiveModel, postToBoard } = opts
@@ -347,6 +349,7 @@ export function attachExternalRuntimeExecution(
     const keepWarm = shouldKeepAcpSessionWarm(isAcp, adapter, session, spec)
     let outputText = ''
     let terminalHandled = false
+    let finished = false
     let fatalProcessFailure = false
     const extToolsUsed: string[] = []
     const extSteps: string[] = []
@@ -611,6 +614,7 @@ export function attachExternalRuntimeExecution(
             applyAbortedOutcome(txOutcome.sess, txOutcome.sess.abortIntent ?? 'aborted', evNow)
             break
           }
+          finished = true
           const completedSess = txOutcome.sess
           core.emitAndRecordEvent({
             runId: session.runId,
@@ -701,6 +705,7 @@ export function attachExternalRuntimeExecution(
         recordRunningSessionFailure(core, mailbox, session.sessionId, msg)
       }
     } finally {
+      if (!finished) opts.turn.abort(new Error('It ended without finishing'))
       clearInterval(heartbeatTimer)
       core.flushDeltaBuffer(session.sessionId)
       core.runtimeHandles.delete(session.sessionId)
