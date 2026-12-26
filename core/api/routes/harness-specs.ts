@@ -4,7 +4,6 @@ import { checkedAgentSpecElevation } from '../../harness/facade/lifecycle.ts'
 import { chiefProviderModel } from '../../chief/dispatch.ts'
 import {
   harnessDiffNoteCreateRequest,
-  harnessDiffNoteSendRequest,
   harnessKillSessionRequest,
   harnessPatchSpecRequest,
   harnessSteerRequest,
@@ -14,7 +13,7 @@ import { reply } from '../contract.ts'
 import {
   createHarnessDiffNote, createHarnessSpec, getHarnessSessionDiff,
   getHarnessSessionTranscript, getHarnessSpec, killHarnessSession, listHarnessSpecRevisions,
-  listHarnessSpecs, resumeHarnessSession, rollbackHarnessCheckpoint, rollbackHarnessSpec, sendHarnessDiffNotes, steerHarnessSession,
+  listHarnessSpecs, resumeHarnessSession, rollbackHarnessCheckpoint, rollbackHarnessSpec, steerHarnessSession,
   updateHarnessSpec,
 } from './harness-specs.contract.ts'
 import { normalizeEgressInput, type AgentEffort, type AgentSpecEgress } from '../../harness/agent-spec.ts'
@@ -544,36 +543,6 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })
-    return true
-  }
-
-  if (path.length === 7 && path[3] === 'sessions' && path[4] && path[5] === 'diff-notes' && path[6] === 'send') {
-    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    if (!auth.isOwnerToken) {
-      respond(res, 403, { error: 'Owner token required to send diff-notes', code: 'owner_token_required' })
-      return true
-    }
-    const existingSess = ownedSession(path[4])
-    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
-    if (!deps.diffService) {
-      respond(res, 503, { error: 'DiffService is not configured on this host' })
-      return true
-    }
-    const parsed = harnessDiffNoteSendRequest.safeParse(await readJsonOptional(req))
-    if (!parsed.success) throw new ApiError(400, 'Invalid send diff-notes payload')
-    const noteIds = parsed.data.note_ids ?? parsed.data.noteIds
-    const sent = await deps.diffService.sendDiffNotesToAgent(
-      existingSess.sessionId,
-      async (sid, prompt) => {
-        await deps.harness!.steerSession(sid, prompt, 'steer')
-      },
-      noteIds ? { noteIds } : undefined,
-    )
-    reply(res, sendHarnessDiffNotes, {
-      sent_count: sent.sentCount,
-      note_ids: sent.noteIds,
-      prompt: sent.prompt,
-    })
     return true
   }
 

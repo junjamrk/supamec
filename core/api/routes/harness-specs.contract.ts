@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { defineRoute } from '../contract.ts'
 import {
-  harnessDiffNoteCreateRequest, harnessDiffNoteSendRequest, harnessKillSessionRequest, harnessPatchSpecRequest, harnessSteerRequest,
+  harnessDiffNoteCreateRequest, harnessKillSessionRequest, harnessPatchSpecRequest, harnessSteerRequest,
   harnessUpsertSpecRequest,
 } from '../schemas.ts'
 import { sandboxTierSchema } from '../../harness/agent-spec.ts'
@@ -158,10 +158,4 @@ export const createHarnessDiffNote = defineRoute({
   method: 'POST', path: '/api/harness/sessions/{sessionId}/diff-notes', summary: 'Adds a review note on a diff line range. Owner token only.',
   body: harnessDiffNoteCreateRequest,
   response: z.object({ note: harnessDiffNoteSchema }),
-})
-
-export const sendHarnessDiffNotes = defineRoute({
-  method: 'POST', path: '/api/harness/sessions/{sessionId}/diff-notes/send', summary: 'Sends pending review notes to the session as a steer prompt. Owner token only.',
-  body: harnessDiffNoteSendRequest,
-  response: z.object({ sent_count: z.number().int(), note_ids: z.array(z.string()), prompt: z.string() }),
 })

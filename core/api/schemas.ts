@@ -351,11 +351,6 @@ export const harnessDiffNoteCreateRequest = z.object({
   diffIdentity: z.string().trim().min(1).max(200).optional(),
 }).strict()
 
-export const harnessDiffNoteSendRequest = z.object({
-  note_ids: z.array(z.string().trim().min(1)).max(100).optional(),
-  noteIds: z.array(z.string().trim().min(1)).max(100).optional(),
-}).strict()
-
 const routineMatch = z.object({
   ...eventTriggerFields,
   eventKind: z.string().min(1).optional(),
