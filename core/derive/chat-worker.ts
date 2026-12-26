@@ -1,6 +1,6 @@
 import { cancelBlocked, resumeTasks } from '../reading/task-gate.ts'
 import { wakeReason, type WakeReason } from '../reading/wake.ts'
-import type { SourceReceipt } from '../contracts/plan-to-nine.ts'
+import type { SourceReceipt } from '../connectors/inbox-types.ts'
 import { ChatViews } from './chat-views.ts'
 import { recordSentReply } from './chat-sent-reply.ts'
 import { isDeepStrictEqual } from 'node:util'

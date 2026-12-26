@@ -4,7 +4,7 @@ import type {
   AppPermissionManifest,
   AppTabManifest,
   DirectoryAppManifest,
-} from '../contracts/plan-to-nine.ts'
+} from './directory-app-manifest.ts'
 import {
   DEFAULT_DENY_PERMISSIONS,
   DIRECTORY_APP_MANIFEST_FILE,

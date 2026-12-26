@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
+import type { SourceDeclaration } from './declarative-source-schema.ts'
 import { registerChannelDb } from '../outbound/settings.ts'
 import type { Ref } from '../domain.ts'
 import { DeclarativeSourceRegistry } from './declarative-source.ts'

@@ -1,4 +1,4 @@
-import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
+import type { ScopedAutoAuthorityFact } from '../outbound/reviewer.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { verifyEvidenceQuotes } from './decision.ts'
 import { taskPermit, taskTrigger } from './task-gate.ts'

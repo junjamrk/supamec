@@ -2,10 +2,8 @@ import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type {
-  InboxPort,
-  TypedDecisionSpec,
-} from '../../contracts/plan-to-nine.ts'
+import type { InboxPort } from '../../connectors/inbox-types.ts'
+import type { TypedDecisionSpec } from '../../reading/decision.ts'
 import { CodingAgentUnavailable, type AppCodingAgentRunner } from '../../extensions/app-builds.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../../extensions/app-host-adapters.ts'
 import { AppSourceDenied, readApprovedSource } from '../../extensions/app-source-read.ts'
@@ -473,7 +471,7 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       if (!body.success) throw new ApiError(400, 'Invalid permission request')
       respond(res, 200, await runtime.requestPermissions({
         owner, appId,
-        requested: body.data.requested as Partial<import('../../contracts/plan-to-nine.ts').AppPermissionManifest>,
+        requested: body.data.requested as Partial<import('../../extensions/directory-app-manifest.ts').AppPermissionManifest>,
         reason: body.data.reason,
       }))
       return true
@@ -493,7 +491,7 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       if (!body.success) throw new ApiError(400, 'Invalid permission decision')
       respond(res, 200, await runtime.decidePermissionRequest({
         owner, appId, grantId: body.data.grantId, approve: body.data.approve,
-        permissions: body.data.permissions as Partial<import('../../contracts/plan-to-nine.ts').AppPermissionManifest> | undefined,
+        permissions: body.data.permissions as Partial<import('../../extensions/directory-app-manifest.ts').AppPermissionManifest> | undefined,
       }))
       return true
     }

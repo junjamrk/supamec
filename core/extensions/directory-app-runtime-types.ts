@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type {
-  AppDataSseFrame, AppPermissionManifest, AppProcessState, DirectoryAppManifest, InboxPort,
-} from '../contracts/plan-to-nine.ts'
+import type { AppDataSseFrame, AppProcessState } from '../proactivity/scheduler/decision-log.ts'
+import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
+import type { InboxPort } from '../connectors/inbox-types.ts'
 import type { UsageLedger } from '../model/usage.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'

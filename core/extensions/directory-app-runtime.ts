@@ -1,16 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import type {
-  AppPermissionManifest,
-  AppProcessState,
-  AppPublishAuditReport,
-  ChiefMcpToolSpec,
-  DirectoryAppManifest,
-  InboxPort,
-  TypedDecisionResult,
-  TypedDecisionSpec,
-} from '../contracts/plan-to-nine.ts'
+import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
+import type { AppProcessState, AppPublishAuditReport } from '../proactivity/scheduler/decision-log.ts'
+import type { ChiefMcpToolSpec } from '../mcp/server/core-server.ts'
+import type { InboxPort } from '../connectors/inbox-types.ts'
+import type { TypedDecisionResult } from '../outbound/reviewer.ts'
+import type { TypedDecisionSpec } from '../reading/decision.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'

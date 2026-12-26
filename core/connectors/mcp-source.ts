@@ -12,7 +12,7 @@ import type {
   McpSourceSampleVerification,
   NormalizedSourceItem,
   SourceDeclaration,
-} from '../contracts/plan-to-nine.ts'
+} from './declarative-source-schema.ts'
 import type { McpShapeTool } from '../chief/tools.ts'
 import { programLaunch } from '../runtime/programs/launch.ts'
 import type { SecretVault } from '../security/vault.ts'

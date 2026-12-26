@@ -1,4 +1,4 @@
-import type { InboxEntry } from '../contracts/plan-to-nine.ts'
+import type { InboxEntry } from './inbox-types.ts'
 import type { Ref } from '../domain.ts'
 import type { UnifiedMatterLedger } from '../personal/matters.ts'
 import { conversationDecision, readJudgment } from '../reading/rubric.ts'

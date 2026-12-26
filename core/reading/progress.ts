@@ -1,5 +1,5 @@
 import type { ChatItem, ChatLine, ChatVerdict } from '../derive/chat-intake.ts'
-import type { EvidenceQuoteCitation } from '../contracts/plan-to-nine.ts'
+import type { EvidenceQuoteCitation } from './decision.ts'
 import { validateProposedDeadlineIso, verifyEvidenceQuotes, type Answer, type Question } from './decision.ts'
 import type { Candidates } from './work.ts'
 

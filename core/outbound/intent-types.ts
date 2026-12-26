@@ -239,8 +239,8 @@ export interface OutboundIntentRecord {
   appliedRules?: AppliedRuleSnapshot[]
   matterId?: string
   drafterContextId?: string
-  scopedFacts?: readonly import('../contracts/plan-to-nine.ts').ScopedAutoAuthorityFact[]
-  reviewEvidence?: readonly import('../contracts/plan-to-nine.ts').DecisionEvidenceItem[]
+  scopedFacts?: readonly import('./reviewer.ts').ScopedAutoAuthorityFact[]
+  reviewEvidence?: readonly import('../reading/decision.ts').DecisionEvidenceItem[]
 }
 
 export interface SaveDraftIntentInput {
@@ -286,8 +286,8 @@ export interface SaveDraftIntentInput {
   appliedRules?: readonly AppliedRuleSnapshot[]
   matterId?: string
   drafterContextId?: string
-  scopedFacts?: readonly import('../contracts/plan-to-nine.ts').ScopedAutoAuthorityFact[]
-  reviewEvidence?: readonly import('../contracts/plan-to-nine.ts').DecisionEvidenceItem[]
+  scopedFacts?: readonly import('./reviewer.ts').ScopedAutoAuthorityFact[]
+  reviewEvidence?: readonly import('../reading/decision.ts').DecisionEvidenceItem[]
 }
 
 export interface IntentFilter {

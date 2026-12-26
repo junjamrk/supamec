@@ -3,14 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type {
-  AppPermissionManifest,
-  AppProcessState,
-  SourceItemLifecycleStatus,
-  SourceItemSchema,
-  TypedDecisionResult,
-  TypedDecisionSpec,
-} from '../contracts/plan-to-nine.ts'
+import type { AppPermissionManifest } from './directory-app-manifest.ts'
+import type { AppProcessState } from '../proactivity/scheduler/decision-log.ts'
+import type { SourceItemLifecycleStatus, SourceItemSchema } from '../connectors/declarative-source-schema.ts'
+import type { TypedDecisionResult } from '../outbound/reviewer.ts'
+import type { TypedDecisionSpec } from '../reading/decision.ts'
 import { diffGrant } from './app-grants.ts'
 import { validateAppDirectory, type DirectoryFileEntry } from './directory-app-manifest.ts'
 import { buildLinuxBwrapSandboxSpec } from '../runtime/sandbox/srt-and-bwrap.ts'

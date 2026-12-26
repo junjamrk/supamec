@@ -2,7 +2,8 @@ import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { assertPublicHttps } from '../security/public-https.ts'
 import { dirname, join, resolve } from 'node:path'
-import type { AppPermissionManifest, AppPublishAuditReport, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
+import type { AppPublishAuditReport } from '../proactivity/scheduler/decision-log.ts'
 import { withTransactionalDirectoryReplace } from './app-builder.ts'
 import {
   exportAppBundle,

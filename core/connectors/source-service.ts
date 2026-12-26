@@ -1,4 +1,4 @@
-import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
+import type { SourceDeclaration } from './declarative-source-schema.ts'
 import { parseRef, type Ref } from '../domain.ts'
 import type { Clock, Link as ConnectionLink, UserSessionConnector } from '../ports.ts'
 import type { SecretVault } from '../security/vault.ts'

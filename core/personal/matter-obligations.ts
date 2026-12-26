@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { MatterEvidence, MatterRecord, MatterStatus } from '../contracts/plan-to-nine.ts'
+import type { MatterEvidence, MatterRecord, MatterStatus } from './matters.ts'
 import { obligationSchema, type Obligation } from '../domain.ts'
 import type { PersonalAgent } from './agent.ts'
 import { isTerminalMatterStatus, type UpsertMatterInput } from './matters.ts'

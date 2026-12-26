@@ -1,17 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { immutableSet } from '../sdk/collections.ts'
-import type {
-  MatterEvidence,
-  MatterRecord,
-  MatterRelationEdge,
-  MatterRelationKind,
-  MatterStatus,
-  MatterReadinessView,
-  MatterLedgerPort,
-  MatterRescheduleMarker,
-  MatterResolutionReason,
-  MatterSourceTransitionInput,
-} from '../contracts/plan-to-nine.ts'
 import type { Ref } from '../domain.ts'
 import { extractSpecificTokens } from '../perception/indexing/cjk-fts.ts'
 import { extractAnchors } from '../perception/clues/anchors.ts'
@@ -21,6 +9,70 @@ import { ClueIndex } from '../perception/clues/clue-index.ts'
 import { randomUUID } from 'node:crypto'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
 import { ClueFrames } from '../perception/clues/clue-frames.ts'
+import type { NormalizedSourceItem } from '../connectors/declarative-source-schema.ts'
+
+export type MatterStatus = 'pending_owner' | 'waiting_other' | 'in_progress' | 'snoozed' | 'resolved' | 'cancelled' | 'ignored'
+export type MatterResolutionReason = 'completed' | 'answered' | 'source_resolved' | 'owner_dismissed' | 'merged' | 'superseded' | 'rule_ignored'
+export type MatterRelationKind = 'wait' | 'order' | 'conflict'
+
+export interface MatterEvidence {
+  readonly sourceId: string; readonly sessionId?: string; readonly ref: Ref | string
+  readonly inboxId?: string; readonly excerpt?: string; readonly observedAtMs: number
+}
+
+export interface MatterRescheduleMarker {
+  readonly detectedAtMs: number; readonly previousDueAtMs: number | null; readonly updatedDueAtMs: number | null
+  readonly evidenceRef: Ref | string; readonly confirmedByOwner: boolean
+}
+
+export interface MatterRelationEdge {
+  readonly fromMatterId: string; readonly toMatterId: string; readonly kind: MatterRelationKind
+  readonly origin: 'agent' | 'owner' | 'reply'; readonly reasonQuote?: string
+  readonly enforcedOnOutbound: boolean; readonly updatedAtMs: number
+}
+
+export interface MatterRecord {
+  readonly matterId: string; readonly owner: string; readonly title: string; readonly summary: string
+  readonly status: MatterStatus; readonly urgency: 'low' | 'normal' | 'high'; readonly category: 'work' | 'life'
+  readonly primarySessionId?: string; readonly sessionIds: readonly string[]; readonly sourceIds: readonly string[]
+  readonly counterpartRefs: readonly (Ref | string)[]; readonly entityRefs: readonly (Ref | string)[]
+  readonly clueFrameId: string | null
+  /** Drag-out records "not in this clue frame" (preserved across frame merges), never "never group" (C4, C7). */
+  readonly excludedClueFrameIds: readonly string[]
+  /** Delegating a card turns it into a Dynamic Harness task inheriting `wait`/`order` lines (G1). */
+  readonly linkedHarnessTaskId?: string
+  readonly dueAtMs: number | null; readonly snoozedUntilMs: number | null; readonly reschedule?: MatterRescheduleMarker
+  readonly activeTimerIds: readonly string[]; readonly evidence: readonly MatterEvidence[]; readonly touchedByUntrustedSource: boolean
+  readonly createdAtMs: number; readonly updatedAtMs: number; readonly resolvedAtMs: number | null
+  readonly resolutionReason?: MatterResolutionReason
+}
+
+export interface MatterReadinessView {
+  readonly matterId: string; readonly canStart: boolean; readonly waitingOnMatterIds: readonly string[]
+  readonly predecessorOrderMatterIds: readonly string[]; readonly conflictMatterIds: readonly string[]; readonly pausedBecause?: string
+}
+
+export interface MatterSourceTransitionInput {
+  readonly owner: string; readonly sourceId: string; readonly trustedSource: boolean; readonly sessionId?: string
+  readonly item: NormalizedSourceItem; readonly inboxId?: string; readonly matchedMatterId?: string
+  readonly clueFrameId?: string | null; readonly urgency?: 'low' | 'normal' | 'high'; readonly category?: 'work' | 'life'
+  readonly dueAtMs?: number | null; readonly nowMs: number
+}
+
+export interface MatterLedgerPort {
+  getMatter(owner: string, matterId: string): MatterRecord | null
+  listMatters(owner: string, filter?: { readonly statuses?: readonly MatterStatus[]; readonly sessionId?: string; readonly clueFrameId?: string; readonly includeResolvedSinceMs?: number }): readonly MatterRecord[]
+  applySourceItem(input: MatterSourceTransitionInput): { readonly matter: MatterRecord; readonly effect: 'opened' | 'updated' | 'resolved' | 'noop'; readonly cancelledTimerIds: readonly string[] }
+  /** Atomically closes a matter and cancels every bound timer, reminder, follow-up, and pending draft (C1, E7). */
+  resolveMatter(input: { readonly owner: string; readonly matterId: string; readonly status?: 'resolved' | 'cancelled' | 'ignored'; readonly reason: MatterResolutionReason; readonly evidence?: MatterEvidence; readonly nowMs: number }): { readonly matter: MatterRecord; readonly cancelledTimerIds: readonly string[] }
+  evaluateReadiness(owner: string, matterId: string): MatterReadinessView
+  upsertRelation(owner: string, edge: MatterRelationEdge): void
+  listRelations(owner: string, filter?: { readonly clueFrameId?: string; readonly matterId?: string }): readonly MatterRelationEdge[]
+  assignClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): MatterRecord
+  detachFromClueFrame(input: { readonly owner: string; readonly matterId: string; readonly clueFrameId: string; readonly nowMs: number }): MatterRecord
+  mergeClueFrames(input: { readonly owner: string; readonly fromFrameId: string; readonly intoFrameId: string; readonly actor: 'owner' | 'agent'; readonly nowMs: number }): { readonly movedMatterIds: readonly string[]; readonly preservedExclusions: number }
+  linkHarnessTask(input: { readonly owner: string; readonly matterId: string; readonly harnessTaskId: string; readonly nowMs: number }): MatterRecord
+}
 
 export class MatterCycleError extends Error {
   readonly code = 'matter_cycle'

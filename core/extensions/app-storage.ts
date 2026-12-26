@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import type { AppProcessNotification } from './app-process-spawn.ts'
 import { AppActionLedger } from './app-action-ledger.ts'
 import { ensureAppHostStorageSchema } from '../storage/migrations/101-app-host-storage.ts'

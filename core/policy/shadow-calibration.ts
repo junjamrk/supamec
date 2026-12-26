@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { immutableSet } from '../sdk/collections.ts'
-import type { SessionAutonomyCalibration } from '../contracts/plan-to-nine.ts'
+import type { SessionAutonomyCalibration } from '../proactivity/scheduler/decision-log.ts'
 import { autonomyLevels, type AutonomyLevel } from './autonomy.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
 

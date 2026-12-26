@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { MatterEvidence } from '../contracts/plan-to-nine.ts'
+import type { MatterEvidence } from '../personal/matters.ts'
 import type { PackKVStore } from '../pack-ports.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {

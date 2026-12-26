@@ -1,4 +1,4 @@
-import type { AppActionManifest } from '../contracts/plan-to-nine.ts'
+import type { AppActionManifest } from './directory-app-manifest.ts'
 import { classifyAction } from './app-action-policy.ts'
 import { settleExecution, unresolvedReason, type ExecutionResult, type PendingDispatchMeta, type WorkerReply } from './app-action-settlement.ts'
 import { AppOutboundWrites, refusedByServer, type AppWriteRequest, type ObservedWrite } from './app-outbound-writes.ts'

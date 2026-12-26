@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { READONLY_WORKER_TOOLS_DENY } from '../../chief/tools/harness-tools.ts'
-import type { MatterLedgerPort } from '../../contracts/plan-to-nine.ts'
+import type { MatterLedgerPort } from '../../personal/matters.ts'
 import type { HarnessFacade } from '../../harness/facade.ts'
 import { isWritableWorkspacePermission } from '../../harness/helper-spec.ts'
 import type { Store } from '../../storage/store.ts'

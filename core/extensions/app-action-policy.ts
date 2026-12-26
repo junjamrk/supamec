@@ -1,4 +1,4 @@
-import type { AppActionManifest, AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppActionManifest, AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import { stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { InstalledDirectoryAppRecord } from './app-storage.ts'
 import { isDomainAllowed } from './directory-app-manifest.ts'

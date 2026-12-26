@@ -1,12 +1,11 @@
+import type { ChiefSurfaceFocus, FixedTurnContextEnvelope } from '../harness/chief-spec.ts'
 import type {
-  ChiefSurfaceFocus,
-  FixedTurnContextEnvelope,
   MatterLedgerPort,
   MatterReadinessView,
   MatterRecord,
   MatterRelationKind,
   MatterStatus,
-} from '../contracts/plan-to-nine.ts'
+} from '../personal/matters.ts'
 import { isLocalOnlyStream } from '../connectors/local-only.ts'
 import type { Ref } from '../domain.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'

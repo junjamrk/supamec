@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { NormalizedSourceItem, SourceDeclaration, SourceItemLifecycleStatus } from '../contracts/plan-to-nine.ts'
+import type { NormalizedSourceItem, SourceDeclaration, SourceItemLifecycleStatus } from './declarative-source-schema.ts'
 import { parseRef, type Change, type Ref, changeSchema, type Conversation } from '../domain.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import {

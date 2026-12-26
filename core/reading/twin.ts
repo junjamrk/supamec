@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
+import type { ScopedAutoAuthorityFact } from '../outbound/reviewer.ts'
 import { hasSensitiveText } from '../outbound/intent-policy.ts'
 import { TaskLines } from '../storage/task-lines.ts'
 import { candidateAt } from './rubric.ts'

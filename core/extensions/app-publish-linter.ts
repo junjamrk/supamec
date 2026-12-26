@@ -1,4 +1,5 @@
-import type { AppPublishAuditReport, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppPublishAuditReport } from '../proactivity/scheduler/decision-log.ts'
+import type { DirectoryAppManifest } from './directory-app-manifest.ts'
 import { isLiveMonetaryAction } from './app-action-policy.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { isDomainAllowed, validateAppDirectory, type ValidatedAppDirectory } from './directory-app-manifest.ts'

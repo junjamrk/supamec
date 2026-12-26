@@ -1,4 +1,4 @@
-import type { AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import { describeActionGrowth } from './app-action-policy.ts'
 import type { AppHostStorage, AppPermissionRequestRecord, InstalledDirectoryAppRecord } from './app-storage.ts'
 import { diffPermissions, type PermissionGrowthDiff } from './directory-app-manifest.ts'

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { DecisionAuditKind } from '../contracts/plan-to-nine.ts'
+import type { DecisionAuditKind } from '../proactivity/scheduler/decision-log.ts'
 import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import type { OutboundIntentRecord } from './intent-types.ts'
 

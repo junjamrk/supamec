@@ -296,7 +296,7 @@ export class TurnContextStage {
       for (const { at, ...message } of carried?.messages ?? []) durableStore.appendTranscriptMessage(sessionId, message, at)
     }
 
-    const fixedFocus = (input as { chiefFocus?: import('../../contracts/plan-to-nine.ts').ChiefSurfaceFocus }).chiefFocus
+    const fixedFocus = (input as { chiefFocus?: import('../../harness/chief-spec.ts').ChiefSurfaceFocus }).chiefFocus
     const resolvedOriginStream = (baseCtx as { originStream?: import('../../domain.ts').Ref }).originStream
     const resolvedCounterpartRef =
       (input as { counterpartRef?: import('../../domain.ts').Ref | string }).counterpartRef

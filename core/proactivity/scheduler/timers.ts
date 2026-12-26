@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { InboxTimerKind, TrustDomain } from '../../contracts/plan-to-nine.ts'
+import type { InboxTimerKind, TrustDomain } from '../../connectors/inbox-types.ts'
 import type { UnifiedInbox } from '../../connectors/unified-inbox.ts'
 import { ensureUnifiedInboxTimersSourcesSchema } from '../../storage/migrations/098-unified-inbox-timers-sources.ts'
 import { withStoreSavepoint } from '../../storage/savepoint.ts'

@@ -1,12 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { McpShapeTool } from '../chief/tools.ts'
-import type {
-  AppActionManifest,
-  ChiefMcpToolSpec,
-  InboxEnqueueInput,
-  InboxPort,
-} from '../contracts/plan-to-nine.ts'
+import type { AppActionManifest } from './directory-app-manifest.ts'
+import type { ChiefMcpToolSpec } from '../mcp/server/core-server.ts'
+import type { InboxEnqueueInput, InboxPort } from '../connectors/inbox-types.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import type { AppActionGate } from './app-action-gate.ts'

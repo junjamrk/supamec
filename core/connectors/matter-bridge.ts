@@ -1,10 +1,7 @@
 import { createHash } from 'node:crypto'
-import type {
-  AutonomyLevel,
-  InitialHistoryScanBudget,
-  MatterRecord,
-  NormalizedSourceItem,
-} from '../contracts/plan-to-nine.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
+import type { InitialHistoryScanBudget, NormalizedSourceItem } from './declarative-source-schema.ts'
+import type { MatterRecord } from '../personal/matters.ts'
 import type { UnifiedMatterLedger } from '../personal/matters.ts'
 import { isTerminalMatterStatus } from '../personal/matters.ts'
 import type { TimerService } from '../proactivity/scheduler/timers.ts'

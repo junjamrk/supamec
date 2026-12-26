@@ -1,5 +1,5 @@
 import type { Ref, OutboundOp } from '../domain.ts'
-import type { ScopedAutoAuthorityFact, IndependentReviewRequest } from '../contracts/plan-to-nine.ts'
+import type { ScopedAutoAuthorityFact, IndependentReviewRequest } from './reviewer.ts'
 import {
   type ConversationTurnSample,
   evaluateAntiPingPong,

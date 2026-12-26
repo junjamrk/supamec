@@ -1,11 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
-import type {
-  AppDataSseFrame,
-  AppPermissionManifest,
-  AppProcessState,
-} from '../contracts/plan-to-nine.ts'
+import type { AppDataSseFrame, AppProcessState } from '../proactivity/scheduler/decision-log.ts'
+import type { AppPermissionManifest } from './directory-app-manifest.ts'
 import type { InstalledDirectoryAppRecord } from './app-storage.ts'
 import { AppDataTopics } from './app-data-topics.ts'
 import { APP_LIMITS, AppAllowance } from './app-process-limits.ts'

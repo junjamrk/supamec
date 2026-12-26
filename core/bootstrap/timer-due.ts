@@ -1,6 +1,6 @@
 import type { InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import type { ArrivalOutcome } from '../connectors/inbox-worker.ts'
-import type { InboxEntry } from '../contracts/plan-to-nine.ts'
+import type { InboxEntry } from '../connectors/inbox-types.ts'
 import { isTerminalMatterStatus } from '../personal/matters.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
 import { SessionPreferences } from '../sessions/state.ts'

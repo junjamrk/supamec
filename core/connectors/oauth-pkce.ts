@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import type { SourceOAuth2PkceMetadata } from '../contracts/plan-to-nine.ts'
+import type { SourceOAuth2PkceMetadata } from './declarative-source-schema.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { assertSafeRemoteUrl, assertScopedSourceVaultKey } from './network-safety.ts'
 

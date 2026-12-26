@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { Clock } from '../clock.ts'
-import type { InboxEntry, OutboxSchedulePolicy, SourceReceipt } from '../contracts/plan-to-nine.ts'
+import type { InboxEntry, OutboxSchedulePolicy, SourceReceipt } from './inbox-types.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import { OutboxScheduler } from '../proactivity/scheduler/outbox-scheduler.ts'

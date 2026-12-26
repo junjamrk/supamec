@@ -4,7 +4,11 @@ import { ownerActionSchema } from '../../connectors/declarative-source-schema.ts
 import { DeclarativeSourceRegistry } from '../../connectors/declarative-source.ts'
 import { proposalReply } from '../../connectors/mcp-source.ts'
 import { proposeSource } from '../../connectors/source-proposals.ts'
-import type { McpSourceMapping, SourceDeclaration, SourceItemLifecycleStatus } from '../../contracts/plan-to-nine.ts'
+import type {
+  McpSourceMapping,
+  SourceDeclaration,
+  SourceItemLifecycleStatus,
+} from '../../connectors/declarative-source-schema.ts'
 
 const sourceConfigFieldProposalSchema = z.object({
   key: z.string().trim().regex(/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/u),

@@ -3,7 +3,7 @@ import { ItemReader } from '../connectors/item-reader.ts'
 import { SourceStore } from '../connectors/source-store.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import type { UserSessionConnector } from '../ports.ts'
-import type { InboxEntry, SourceReceipt } from '../contracts/plan-to-nine.ts'
+import type { InboxEntry, SourceReceipt } from '../connectors/inbox-types.ts'
 import type { Store } from '../storage/store.ts'
 import type { EngineOptions, PersonalWorkerOptions } from './types.ts'
 

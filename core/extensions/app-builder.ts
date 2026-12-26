@@ -4,12 +4,8 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFi
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, resolve } from 'node:path'
 import { z } from 'zod'
-import type {
-  AppPermissionManifest,
-  AppPublishAuditReport,
-  AppTabManifest,
-  DirectoryAppManifest,
-} from '../contracts/plan-to-nine.ts'
+import type { AppPermissionManifest, AppTabManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
+import type { AppPublishAuditReport } from '../proactivity/scheduler/decision-log.ts'
 import type { McpShapeTool } from '../chief/tools.ts'
 import { AppBuilds, type AppBuild, type AppCodingAgentRunner } from './app-builds.ts'
 import { lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'

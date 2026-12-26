@@ -1,4 +1,4 @@
-import type { DeferredInboxEntry, InboxEntry } from '../contracts/plan-to-nine.ts'
+import type { DeferredInboxEntry, InboxEntry } from './inbox-types.ts'
 import type { Clock } from '../clock.ts'
 import type { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import type { UnifiedInbox } from './unified-inbox.ts'

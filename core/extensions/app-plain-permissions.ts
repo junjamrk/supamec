@@ -1,4 +1,4 @@
-import type { AppActionManifest, AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppActionManifest, AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import { isLiveMonetaryAction } from './app-action-policy.ts'
 

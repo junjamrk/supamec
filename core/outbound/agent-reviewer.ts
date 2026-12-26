@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { AutoReviewRedline } from '../contracts/plan-to-nine.ts'
+import type { AutoReviewRedline } from './reviewer.ts'
 import type { AgentJudge } from '../reading/agent-judge.ts'
 import { outboundReview, reviewQuestions } from '../reading/rubric.ts'
 import { OutOfBandActionReviewer } from './reviewer.ts'

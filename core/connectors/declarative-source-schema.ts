@@ -1,16 +1,120 @@
 import { z } from 'zod'
-import type {
-  NormalizedSourceItem,
-  SourceConfigField,
-  SourceDeclaration,
-  SourceItemLifecycleStatus,
-} from '../contracts/plan-to-nine.ts'
 import type { ConnectorSetupField } from './manifest.ts'
 import {
   assertSafeLocalSourcePath,
   assertSafeRemoteUrl,
   isSafeRegexPattern,
 } from './network-safety.ts'
+import type { Ref } from '../domain.ts'
+
+export type SourceItemLifecycleStatus = 'new' | 'progress' | 'progressed' | 'resolved'
+
+export interface SourceOAuth2PkceMetadata {
+  readonly authorizationEndpoint: string; readonly tokenEndpoint: string; readonly revocationEndpoint?: string
+  readonly scopes: readonly string[]; readonly clientId?: string; readonly codeChallengeMethod: 'S256'
+  readonly redirectMode: 'loopback' | 'custom_scheme'; readonly extraAuthParams?: Readonly<Record<string, string>>
+}
+
+export type SourceConfigFieldKind = 'text' | 'secret' | 'url' | 'number' | 'boolean' | 'select' | 'file_path' | 'oauth2_pkce'
+
+export interface SourceConfigField {
+  readonly key: string; readonly label: string; readonly description?: string; readonly kind: SourceConfigFieldKind
+  readonly required: boolean
+  /** Stored strictly in `SecretVault`; never exposed to Agent context (F1, F2). */
+  readonly secret: boolean
+  readonly placeholder?: string; readonly pattern?: string; readonly defaultValue?: string | number | boolean
+  readonly options?: readonly { readonly value: string; readonly label: string }[]
+  readonly oauth2?: SourceOAuth2PkceMetadata
+}
+
+export interface SourceItemAttributeSchema {
+  readonly type: 'string' | 'number' | 'boolean' | 'timestamp' | 'string_array' | 'json'
+  readonly description?: string; readonly optional?: boolean
+}
+
+export interface SourceItemSchema {
+  readonly idField: string; readonly statusField: string; readonly refField: string
+  readonly titleField?: string; readonly bodyField?: string; readonly occurredAtField?: string
+  readonly sessionKeyField?: string; readonly counterpartField?: string; readonly crossRefsField?: string
+  readonly attributes?: Readonly<Record<string, SourceItemAttributeSchema>>
+  /** Which item states mean the owner personally has to act. Without it, items are stored and shown but never become to-dos. */
+  readonly ownerAction?: SourceOwnerActionRule
+}
+
+export interface SourceOwnerActionRule {
+  /** Item field to read. An array field matches when any of its values does. */
+  readonly field: string
+  /** Values that put the item on the owner's to-do list, for example `review_requested`. */
+  readonly opens: readonly string[]
+  /** Values that mean the owner has already done it. */
+  readonly closes?: readonly string[]
+}
+
+export interface SourceRiskManifest {
+  readonly level: 'low' | 'medium' | 'high'; readonly readOnly: boolean; readonly allowedDomains: readonly string[]
+  readonly identityMode: 'owner' | 'bot' | 'api_key' | 'oauth_user' | 'anonymous'; readonly note: string
+}
+
+export type SourceTransportKind = 'builtin_connector' | 'mcp_readonly_tool' | 'http_poll' | 'webhook' | 'local_file' | 'cron_synthetic'
+
+export interface SourceSessionProjectionSpec {
+  readonly unit: 'per-counterpart-per-source' | 'per-stream' | 'per-connection' | 'singleton'
+  readonly surface: 'builtin:conversation' | 'builtin:feed' | 'builtin:review' | 'builtin:table' | 'builtin:board'
+  readonly supportsOutboundReply: boolean; readonly supportedActions: readonly string[]
+}
+
+export interface InitialHistoryScanBudget {
+  readonly maxLookbackDays: number; readonly maxItems: number
+  readonly estimatedEventQuotaCost: number; readonly requiresExplicitOwnerConsent: boolean
+}
+
+export interface SourceDeclaration {
+  readonly id: string; readonly platform: string; readonly name: string; readonly version: string
+  readonly origin: 'builtin' | 'mcp' | 'generic' | 'app'; readonly transport: SourceTransportKind
+  readonly configFields: readonly SourceConfigField[]; readonly itemSchema: SourceItemSchema; readonly risk: SourceRiskManifest
+  /** Defaults to `false` for 3rd-party/MCP sources, capping downstream automatic actions at `'ask'` (F6). */
+  readonly trusted: boolean
+  /** Per-source local-only privacy switch replacing blanket platform hardcoding (F7). */
+  readonly localOnly: boolean
+  readonly pollIntervalMs?: number; readonly sessionProjection?: SourceSessionProjectionSpec
+  readonly initialHistoryBudget?: InitialHistoryScanBudget
+}
+
+export interface McpFieldSelector { readonly path: string; readonly fallback?: string | number | boolean }
+export interface McpStatusSelector {
+  readonly path: string; readonly statusMap: Readonly<Record<string, SourceItemLifecycleStatus>>
+  readonly defaultStatus: SourceItemLifecycleStatus
+}
+
+export type McpServerEndpointSpec =
+  | { readonly kind: 'stdio'; readonly command: string; readonly args: readonly string[]; readonly secretEnvVaultKeys?: Readonly<Record<string, string>>; readonly sandbox?: 'seatbelt' | 'srt' }
+  | { readonly kind: 'streamable_http' | 'sse'; readonly url: string; readonly secretHeaderVaultKeys?: Readonly<Record<string, string>>; readonly oauthVaultKey?: string }
+
+export interface McpSourceSampleVerification {
+  readonly verifiedAtMs: number; readonly sampleItemCount: number; readonly sampleItemIds: readonly string[]
+  readonly schemaValid: boolean; readonly failureReason?: string
+}
+
+export interface McpSourceMapping {
+  readonly sourceId: string; readonly serverId: string; readonly endpoint: McpServerEndpointSpec; readonly toolName: string
+  /** Invariant (F2): only read-only MCP tools may be polled as sources. */
+  readonly readOnlyToolVerified: boolean
+  readonly staticArguments: Readonly<Record<string, unknown>>
+  readonly cursorBinding?: { readonly cursorArgumentName: string; readonly nextCursorResponsePath: string }
+  readonly itemsArrayPath: string
+  readonly itemMapping: {
+    readonly id: McpFieldSelector; readonly status: McpStatusSelector; readonly ref: McpFieldSelector
+    readonly title?: McpFieldSelector; readonly body?: McpFieldSelector; readonly occurredAt?: McpFieldSelector
+    readonly sessionKey?: McpFieldSelector; readonly counterpart?: McpFieldSelector; readonly crossRefs?: McpFieldSelector
+  }
+  readonly sampleVerification?: McpSourceSampleVerification
+}
+
+export interface NormalizedSourceItem {
+  readonly sourceId: string; readonly id: string; readonly status: SourceItemLifecycleStatus; readonly ref: Ref | string
+  readonly title: string; readonly body?: string; readonly occurredAtMs: number; readonly sessionKey?: string
+  readonly counterpartRef?: Ref | string; readonly crossRefs?: readonly string[]; readonly attributes: Readonly<Record<string, unknown>>
+}
 
 const keyId = z.string().regex(/^[a-z][a-z0-9._-]{1,63}$/u)
 const fieldKey = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/u)

@@ -23,7 +23,7 @@ Covered code, last confirmed against the model at **sync commit `2ade8e72`**:
 - `core/connectors/source-store.ts`: `get`
 - `core/connectors/inbox-worker.ts`: all of it
 - `core/connectors/unified-inbox.ts`: `enqueueBatch`, `releaseLeases`, `leaseNextDomainBatch`, `commitBatchFenced`, `nextWakeAtMs`
-- `core/contracts/plan-to-nine.ts`: `SourceReceipt`, `DeferredInboxEntry`, `InboxBatchCommitInput`
+- `core/connectors/inbox-types.ts`: `SourceReceipt`, `DeferredInboxEntry`, `InboxBatchCommitInput`
 - `core/storage/migrations/110-reading-poll-replay.ts`: the live poll interval and cursor
 - `core/storage/source-erasure.ts`: `eraseSourceEvents` for the poll cursor
 - `core/storage/store.ts`: `ingest`, `finishPage`, `recordPageGaps`, `gap`

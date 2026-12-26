@@ -7,7 +7,7 @@ import type {
   NormalizedSourceItem,
   SourceDeclaration,
   SourceItemLifecycleStatus,
-} from '../contracts/plan-to-nine.ts'
+} from './declarative-source-schema.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { ensureUnifiedInboxTimersSourcesSchema } from '../storage/migrations/098-unified-inbox-timers-sources.ts'
 import { withStoreSavepoint } from '../storage/savepoint.ts'

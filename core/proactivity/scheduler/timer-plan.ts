@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { InboxTimerKind } from '../../contracts/plan-to-nine.ts'
+import type { InboxTimerKind } from '../../connectors/inbox-types.ts'
 import { isTerminalMatterStatus } from '../../personal/matters.ts'
 import { isAutoLevel } from '../../policy/autonomy.ts'
 import { SessionPreferences } from '../../sessions/state.ts'

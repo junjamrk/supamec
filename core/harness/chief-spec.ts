@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto'
-import type { DecoupledAgentAuthority } from '../contracts/plan-to-nine.ts'
 import type { ProvidersStoreSnapshot } from '../model/router/types.ts'
 import { DEFAULT_AGENT } from './agent-binding.ts'
 import { normalizeWorkspacePermission } from '../runtime/types.ts'
@@ -8,6 +7,35 @@ import type { RegisteredTool } from '../tools/registry.ts'
 import type { AgentSpec } from './agent-spec.ts'
 import type { HarnessSession } from './schema.ts'
 import type { HarnessStore } from './store/harness-store.ts'
+import type { IndependentReviewRequest, IndependentReviewVerdict } from '../outbound/reviewer.ts'
+import type { WorkspacePermission, SandboxTier, RuntimeSensitivity } from '../runtime/types.ts'
+import type { MatterStatus, MatterReadinessView } from '../personal/matters.ts'
+import type { Ref } from '../domain.ts'
+
+export interface IndependentReviewerPort {
+  reviewBeforeAutoSend(request: IndependentReviewRequest): Promise<IndependentReviewVerdict>
+}
+
+export interface DecoupledAgentAuthority {
+  readonly workspacePermission: WorkspacePermission
+  readonly canDelegate: boolean
+  readonly maxDelegatedWorkspacePermission: WorkspacePermission
+  readonly sandboxTier: SandboxTier
+  readonly maxSensitivity: RuntimeSensitivity
+}
+
+export interface ChiefSurfaceFocus {
+  readonly kind: 'session' | 'app' | 'clue_frame'; readonly targetId: string; readonly title: string
+  readonly activeTabId?: string; readonly editAppRequested?: boolean; readonly stateSummary?: string
+}
+
+export interface FixedTurnContextEnvelope {
+  readonly aboutOwnerMarkdown: string
+  readonly counterpartMarkdown: string | null
+  readonly mattersAndClues: readonly { readonly matterId: string; readonly title: string; readonly status: MatterStatus; readonly clueFrameId: string | null; readonly readiness: MatterReadinessView }[]
+  readonly recentMessages: readonly { readonly ref: Ref | string; readonly authorLabel: string; readonly isOwner: boolean; readonly occurredAtIso: string; readonly text: string }[]
+  readonly chiefFocus?: ChiefSurfaceFocus
+}
 
 /**
  * The tool list earlier versions wrote into the chief's spec when they created it. A saved list also hides

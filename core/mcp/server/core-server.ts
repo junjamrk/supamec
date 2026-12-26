@@ -48,6 +48,16 @@ import {
   toMcpToolSchema,
 } from './extended-tools.ts'
 
+export type ChiefToolCategory =
+  | 'draft' | 'matter' | 'clue_canvas' | 'archive_search' | 'memory'
+  | 'delegate' | 'author_assistant' | 'author_app' | 'author_source' | 'app_action'
+
+export interface ChiefMcpToolSpec {
+  readonly name: string; readonly category: ChiefToolCategory; readonly description: string; readonly readOnly: boolean
+  readonly requiresCanDelegate?: boolean; readonly appBinding?: { readonly appId: string; readonly actionId: string }
+  readonly inputJsonSchema: Readonly<Record<string, unknown>>
+}
+
 export interface CoreMcpServerOptions {
   binding?: { sessionId: string; runId: string }
   owner: string

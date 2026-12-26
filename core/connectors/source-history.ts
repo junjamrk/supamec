@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { InitialHistoryScanBudget } from '../contracts/plan-to-nine.ts'
+import type { InitialHistoryScanBudget } from './declarative-source-schema.ts'
 
 export interface ResolvedHistoryBounds {
   readonly declaredRowExists: boolean

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { MatterRecord } from '../contracts/plan-to-nine.ts'
+import type { MatterRecord } from './matters.ts'
 import type { Obligation } from '../domain.ts'
 import { isSourceBackedMatterOrigin, UnifiedMatterLedger } from './matters.ts'
 

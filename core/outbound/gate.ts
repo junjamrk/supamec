@@ -15,7 +15,8 @@ import {
   parseRef,
   redLineCodeSchema,
 } from '../domain.ts'
-import type { IndependentReviewerPort, ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
+import type { IndependentReviewerPort } from '../harness/chief-spec.ts'
+import type { ScopedAutoAuthorityFact } from './reviewer.ts'
 import {
   type AutonomyLevel,
   isAutoLevel,
@@ -288,7 +289,7 @@ export interface GateContext {
   hookBus?: HookBus
   openLoops?: UnifiedLoopLedger
   approvalTtlMs: number
-  independentReviewer?: import('../contracts/plan-to-nine.ts').IndependentReviewerPort
+  independentReviewer?: import('../harness/chief-spec.ts').IndependentReviewerPort
   requireIndependentReview?: boolean
   observeOnly?: boolean
   observeByDefault?: boolean

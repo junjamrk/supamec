@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import type { AppActionManifest } from '../contracts/plan-to-nine.ts'
+import type { AppActionManifest } from './directory-app-manifest.ts'
 import { formatRef, type Ref, type ActionIntent } from '../domain.ts'
 import { stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { InstalledDirectoryAppRecord, AppHostStorage } from './app-storage.ts'

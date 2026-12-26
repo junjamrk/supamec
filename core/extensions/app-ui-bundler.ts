@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import { dirname, posix, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import { collectAppDirectoryFiles, resolveDefaultTab } from './directory-app-manifest.ts'
 
 const GUEST_SDK_TS_PATH = resolve(

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { OwnerPlaintextRule } from '../contracts/plan-to-nine.ts'
+import type { OwnerPlaintextRule } from '../reading/decision.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
 
 export interface AddOwnerRuleInput {

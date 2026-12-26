@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { availableMessageSQL } from './message-context.ts'
-import type { SourceReceipt } from '../contracts/plan-to-nine.ts'
+import type { SourceReceipt } from '../connectors/inbox-types.ts'
 import type { Ref } from '../domain.ts'
 import type { ChatSignal } from '../derive/chat-intake.ts'
 

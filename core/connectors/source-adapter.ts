@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
+import type { SourceDeclaration } from './declarative-source-schema.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
 import type { SecretVault } from '../security/vault.ts'
 import type { ConnectorSetup } from './manifest.ts'

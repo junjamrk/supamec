@@ -11,10 +11,10 @@ import type {
   InboxPayload,
   InboxPort,
   InboxWorkerPoolPolicy,
-  NormalizedSourceItem,
   SourceReceipt,
   TrustDomain,
-} from '../contracts/plan-to-nine.ts'
+} from './inbox-types.ts'
+import type { NormalizedSourceItem } from './declarative-source-schema.ts'
 import type { Change, Ref } from '../domain.ts'
 import { plainText } from '../domain.ts'
 import { ensureUnifiedInboxTimersSourcesSchema } from '../storage/migrations/098-unified-inbox-timers-sources.ts'

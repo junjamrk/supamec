@@ -1,4 +1,4 @@
-import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
+import type { ScopedAutoAuthorityFact } from '../outbound/reviewer.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { Change, Ref } from '../domain.ts'
 import { handleInbound } from '../sessions/inbound.ts'

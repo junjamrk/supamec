@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from
 import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { z } from 'zod'
-import type { IndependentReviewRequest } from '../../contracts/plan-to-nine.ts'
+import type { IndependentReviewRequest } from '../../outbound/reviewer.ts'
 import { parseGroundedDeadline } from '../../derive/chat-intake-deadline.ts'
 import type { ChatLine, ChatScope } from '../../derive/chat-intake-types.ts'
 import type { Ref } from '../../domain.ts'

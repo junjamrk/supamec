@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { OutboxSchedulePolicy } from '../../contracts/plan-to-nine.ts'
+import type { OutboxSchedulePolicy } from '../../connectors/inbox-types.ts'
 import { wallTimeFormatter } from '../../notifications/briefing-time.ts'
 import { ensureUnifiedInboxTimersSourcesSchema } from '../../storage/migrations/098-unified-inbox-timers-sources.ts'
 import { withStoreSavepoint } from '../../storage/savepoint.ts'
