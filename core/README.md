@@ -16,7 +16,7 @@ npm run core:start -- --profile minimal --observe-only --port 8766
 | [main.ts](main.ts) | 组装 Core、读取启动配置和处理退出信号 |
 | [bootstrap/](bootstrap/) | 连接运行时、各服务和 HTTP 接口 |
 | [storage/migrations/](storage/migrations/) | 按版本更新 SQLite 结构和数据 |
-| [test/](test/) | Core 回归测试、架构不变量及重放夹具 |
+| [test/](test/) | Core 回归测试及重放夹具 |
 | [外部来源插件示例](../packs/templates/artifact-source/index.mjs) | 从本机工单日志接入数据。[签名与授权](../docs/APP-DISTRIBUTION.md) |
 
 默认状态目录为 `~/.mec`，包括 `config.json`、`super-agent.sqlite` 和 `api-token`。有关服务职责和数据所有权，见[架构说明](../docs/ARCHITECTURE.md)。
@@ -25,7 +25,7 @@ npm run core:start -- --profile minimal --observe-only --port 8766
 
 ```sh
 npm run core:typecheck
-node --test core/test/arch-invariants.test.ts
+npm run check:boundaries
 npm run core:test
 ```
 

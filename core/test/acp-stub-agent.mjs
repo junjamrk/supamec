@@ -46,6 +46,8 @@ async function runStep(step, sessionId) {
     }
     return undefined
   }
+  // Hands the test the credential Core gave this agent.
+  if (step.op === 'token') { log({ token: servers[0]?.headers?.find(h => h.name === 'Authorization')?.value }); return '' }
   if (step.op === 'sleep') { await new Promise(resolve => setTimeout(resolve, step.ms)); return '' }
   // A built-in tool of the agent, such as its shell, that asks before it runs.
   if (step.op === 'native') {
@@ -64,6 +66,14 @@ async function runStep(step, sessionId) {
     log({ write: step.path, error: error ?? null })
     return ''
   }
+  // What the agent's process can see of the owner's files and of Core's environment.
+  if (step.op === 'read') {
+    let text
+    try { text = readFileSync(step.path, 'utf8') } catch (e) { text = e.code ?? String(e) }
+    log({ read: step.path, text })
+    return ''
+  }
+  if (step.op === 'env') { log({ env: { ...process.env } }); return '' }
   const args = step.argsFile ? JSON.parse(readFileSync(step.argsFile, 'utf8')) : step.args ?? {}
   const client = await connect()
   try {
