@@ -90,11 +90,12 @@ export class ChatWorker {
   private readonly refused=new Set<string>()
   private replies:ChatReplies
   private readonly slots:Record<WorkBatch['lane'],{cancel?:()=>void;running?:Promise<void>}>={live:{},history:{}}
+  private cancelRetry?:()=>void
   private stopped=true
   private available:(l:Lane,version:string,from:string)=>boolean
   constructor(store:Store,clock:Clock,config:ChatIntakeConfig,connectors:Record<string,UserSessionConnector>,
     available:(l:Lane,version:string,from:string)=>boolean) {
-    this.work=new ReadingWork(store.rawDb)
+    this.work=new ReadingWork(store.rawDb,()=>clock.now().getTime())
     this.depth=new ReadingDepth(store.rawDb)
     this.changed=config.changed
     this.digestMs=config.digestMs??15*60_000
@@ -761,6 +762,7 @@ export class ChatWorker {
   private wake(owner:string,trigger:'source'|'limits') {
     if(trigger==='source'){
       this.refused.clear()
+      this.work.forgetFailures()
       this.work.wake(owner,['no_reading_source','provider_error','invalid_response','deadline','permission','unsupported','privacy'])
     }
     this.work.wake(owner,['paused','limit'])
@@ -770,6 +772,7 @@ export class ChatWorker {
   async stop(){
     this.stopped=true
     this.signal.abort()
+    this.cancelRetry?.()
     for(const slot of Object.values(this.slots))slot.cancel?.()
     await Promise.all(Object.values(this.slots).map(slot=>slot.running))
   }
@@ -777,6 +780,9 @@ export class ChatWorker {
   private arm() {
     if(this.stopped)return
     const now=this.clock.now().getTime()
+    this.cancelRetry?.()
+    const retryAt=this.work.retryFailed(now)
+    this.cancelRetry=retryAt===undefined?undefined:this.clock.schedule(retryAt-now,()=>this.arm())
     if(this.refused.size)for(const l of this.lanes){
       const version=this.refused.has(l.key) && this.versions.get(l.key)
       if(version)this.work.withhold({scope:l.key,version},'privacy',this.batching,now,!!this.model)

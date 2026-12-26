@@ -294,7 +294,7 @@ test('not-counted: a live message of a conversation kept on this Mac is shown as
   assert.deepEqual(reading, [{ code: 'local_only', count: 1 }], 'The message is not mentioned')
 })
 
-test('parked: a message is read after one failed call to the source, without a reconnect', { expectFailure: /Nobody tried again/ }, async t => {
+test('parked: a message is read after one failed call to the source, without a reconnect', async t => {
   const core = await desk(t)
   await core.connect()
   const { decide } = core.reader

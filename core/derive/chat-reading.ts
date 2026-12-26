@@ -623,7 +623,7 @@ export function createBatchReader(input: {
           action.summary = detail.summary
           action.quote = detail.quote
           action.dueAt = detail.dueAt
-        } else work.wait({ ...job, stage: 'deep', ids: [id] }, 'invalid_response')
+        } else work.wait({ ...job, stage: 'deep', ids: [id] }, 'invalid_response', { settled: true })
       }
       if (action) choices.push(action)
     }
