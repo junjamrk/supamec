@@ -85,7 +85,7 @@ export type { ProjectDocument } from '../knowledge/project-document.ts'
 export type { TrustTag } from '../knowledge/trust.ts'
 export type { OutboundConnector, OutboundGate } from '../outbound/gate.ts'
 export {
-  detectCommitmentCues,
+  detectStructuredMoneyCues,
   extractOpText,
   hasMentionAllCue,
   OutboundError,
