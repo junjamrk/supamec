@@ -52,7 +52,6 @@ export interface VerifyWebhookRequestInput {
   rawBody: string | Buffer
   signatureHeader?: string | null
   timestampHeader?: string | null
-  eventId?: string | null
   nowMs?: number
   maxSkewMs?: number
   deduplicator?: WebhookDeduplicator
@@ -139,8 +138,8 @@ export function verifyWebhookRequest(input: VerifyWebhookRequestInput): VerifyWe
 
   const bodyHash = sha256Hex(input.rawBody)
   if (input.deduplicator) {
-    const dedupeKey = input.eventId ? `${input.eventId}:${bodyHash}` : bodyHash
-    const accepted = input.deduplicator.checkAndRecord(dedupeKey, nowMs)
+    // The signature stands for the time and the body, all that the sender vouched for. An id header is not part of it.
+    const accepted = input.deduplicator.checkAndRecord(expectedHex, nowMs)
     if (!accepted) {
       return {
         ok: false,

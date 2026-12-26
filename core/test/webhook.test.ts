@@ -13,8 +13,8 @@ it('a webhook is accepted only when signed with the shared secret in the last fe
   const now = Math.floor(Date.now() / 1000)
   const sign = (body: string, at = now, secret = 'the-shared-secret') =>
     `t=${at},v1=${createHmac('sha256', secret).update(`${at}.${body}`).digest('hex')}`
-  const deliver = async (body: string, signature?: string) => (await fetch(core.url + '/api/webhooks/shop', {
-    method: 'POST', body, headers: { 'content-type': 'application/json', ...(signature && { 'x-webhook-signature': signature }) },
+  const deliver = async (body: string, signature?: string, id?: string) => (await fetch(core.url + '/api/webhooks/shop', {
+    method: 'POST', body, headers: { 'content-type': 'application/json', ...(signature && { 'x-webhook-signature': signature }), ...(id && { 'x-webhook-id': id }) },
   })).status
   const order = JSON.stringify({ text: 'Order 1 paid' })
   assert.equal(await deliver(order), 401, 'unsigned')
@@ -23,4 +23,6 @@ it('a webhook is accepted only when signed with the shared secret in the last fe
   assert.equal(await deliver(order, sign(order, now - 3600)), 401, 'an hour old')
   assert.equal(await deliver(order, sign(order)), 200)
   assert.equal(await deliver(order, sign(order)), 409, 'sent again')
+  assert.equal(await deliver(order, sign(order), 'another-id'), 409, 'the id is not signed, so a new one proves nothing')
+  assert.equal(await deliver(order, sign(order, now + 1)), 200, 'the same order sent and signed anew')
 })
