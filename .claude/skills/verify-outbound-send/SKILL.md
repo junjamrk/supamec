@@ -24,7 +24,7 @@ Only these functions are covered. A change elsewhere in those files has no effec
 
 | File | Covered |
 |---|---|
-| `core/outbound/gate-auto-send.ts` | `tryExecuteAutoUndoFlow`, `submitAuto`, `atomicFinalGuard`, `autoPolicyBlock`, `autoRefusal`, `executeAutoSendFlow`, `recheckAutoUndoFlow` |
+| `core/outbound/gate-auto-send.ts` | `tryExecuteAutoUndoFlow`, `submitAuto`, `atomicFinalGuard`, `autoPolicyBlock`, `autoWriteBlock`, `autoRefusal`, `executeAutoSendFlow`, `recheckAutoUndoFlow` |
 | `core/outbound/gate-send.ts` | `runApproveAndSubmitFlow`, `manualGuard`, `recoverOnStartupFlow`, `sessionPermits`, `boundMatterBlockReason`, `dispatchSubmitted`, `dispatchClaimed`, `settleOpenSend`, `askOutcome`, `recordOutcome` |
 | `core/outbound/gate.ts` | `executeAutoSend`, `tryExecuteAutoUndo`, `approveAndSubmit`, `rejectDraft`, `startUndoTimers`, `sweepAutoUndo`, `askOpenSends`, `holdFailed`, `resendUnknown`, `setStop` |
 | `core/outbound/intents.ts` | `claimSubmission`, `markApproved`, `markSubmitted`, `markOutcome`, `downgradeToAsk`, `setStopped`, `markRejectedExplicit`, `discardDraft`, `resubmitUnknown`, `eraseBySourceRefs` |

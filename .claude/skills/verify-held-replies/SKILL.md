@@ -27,7 +27,7 @@ git diff 062999c8 -- \
 | Holds | `TaskLines.barriers`, `applySourceItem`, `resolveMatter` and dependent cleanup, `reopenByOwner`, `proof`, `taskPermit`, `taskCurrent`, `cancelBlocked`, `resumeTasks`, the chat worker and the 15-second tick |
 | Reader | `ReadingWork.next`, `wait`, `finishStage`, `readDetail`, `handleInbound`, follow-up eligibility and the two writes that save a draft and link its original message |
 | Claim | `SessionPreferences.apply`, `currentReply`, `competingReply`, `sessionAllowed`, `submitAuto`, `runApproveAndSubmitFlow`, `claimSubmission`, `downgradeToAsk` |
-| Provider | `dispatchSubmitted`, `dispatchClaimed`, router `dispatch`, `SourceDelivery`, host `write` wrappers and the last `canWrite` check in each connector |
+| Provider | `autoWriteBlock`, `dispatchSubmitted`, `dispatchClaimed`, router `dispatch`, `SourceDelivery`, host `write` wrappers and the last `canWrite` check in each connector |
 | Recovery | `recoverOnStartupFlow`, `askOpenSends`, `askOutcome`, `settleOpenSend`, `markOutcome`, each channel's `reconcile`, `readingNotices` and `unconfirmedSends` in the conversation and directory |
 
 Look for new writers and wake-ups outside the table with `rg 'canWrite|claimSubmission|cancelBlocked|resumeTasks|dispatchSubmitted|askOutcome' core packs`. Check the other side of a shared boundary with `verify-outbound-send` for pre-claim authority and `verify-message-reading` for reader work.

@@ -317,6 +317,31 @@ it('a draft built on a fact that has changed says so and leaves the words to the
   assert.equal(gate.createDraft(draft('周五 18:00 灰度发版。', { situationId: 'release' })).driftWarning, undefined)
 })
 
+it('a non-source writer rechecks the owner’s contact level and action policy before posting', async t => {
+  for (const setting of ['contact', 'action']) {
+    let checked = false
+    let posted = false
+    const { gate, policy, automatic } = desk(t, {
+      autoSendConnector: {
+        async write(_target, _op, _key, _grant, _audience, canWrite) {
+          checked = true
+          if (setting === 'contact') policy.setDial(owner, contact, 'autonomyLevel', 'ask')
+          else policy.setAutonomy(owner, 'reply_1to1', 'known_1to1', 'ask')
+          if (canWrite?.() === false) return { state: 'denied' }
+          posted = true
+          return { state: 'confirmed', receipt: ref('message', 'posted') }
+        },
+        reconcile: async () => ({ state: 'unknown' }),
+      },
+    })
+    policy.setDial(owner, contact, 'autonomyLevel', 'silent_auto')
+    const { intent } = await gate.executeAutoSend(automatic('The blue one.'))
+    assert.equal(checked, true, setting)
+    assert.equal(posted, false, setting)
+    assert.equal(intent.autonomy, 'ask')
+  }
+})
+
 it('a second approval cannot settle a send while its channel is still answering', async t => {
   const accepted = Promise.withResolvers<void>()
   const answer = Promise.withResolvers<void>()

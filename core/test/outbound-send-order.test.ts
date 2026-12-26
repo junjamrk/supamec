@@ -304,8 +304,8 @@ describe('the send flow keeps the order the model checks', () => {
     assert.equal(core.draft().state, 'denied')
   })
 
-  it('the writer observes a lower level or a new message that lands during channel checks', async t => {
-    for (const change of ['level', 'message']) {
+  for (const change of ['level', 'initiative', 'message']) {
+    it(`the writer observes a change to the ${change} during channel checks`, async t => {
       const room = lab(t)
       const core = room.boot()
       await core.read(await room.asked(core, 'auto_undo'))
@@ -313,13 +313,14 @@ describe('the send flow keeps the order the model checks', () => {
       room.step.beforePost = async () => {
         assert.equal(core.draft().state, 'submitted')
         if (change === 'level') await core.setLevel('ask')
+        else if (change === 'initiative') core.gate.getPolicyGate()!.setDial(owner, 'global', 'initiative', 0)
         else core.archive(room.says(peer, 'Found it.'))
       }
       await core.gate.sweepAutoUndo(owner)
       assert.deepEqual(room.source.arrived, [])
       assert.equal(core.draft().autonomy, 'ask')
-    }
-  })
+    })
+  }
 
   const acts: Record<string, (core: Core, room: ReturnType<typeof lab>) => unknown> = {
     'cancels it': core => core.gate.rejectDraft(owner, core.draft().idempotencyKey),
