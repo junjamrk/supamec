@@ -410,7 +410,12 @@ it('only the displayed version of an owner proposal can be confirmed, once', asy
     .run(owner, JSON.stringify({ proposedChange: 'Move launch to May' }), Date.now())
   const proposal = async () => (await api('/api/learning/feed')).items.find((row: { sourceId: string }) => row.sourceId === 'sample')
   const confirm = (id: string) => api('/api/learning/feed/' + id + '/confirm', { body: {} })
+  const inBriefing = async () => {
+    const { unified_briefing } = await api('/api/digest/latest?slot=morning')
+    return unified_briefing.sections.learning_proposals.some((row: { proposalId: string }) => row.proposalId === 'sample')
+  }
   const first = await proposal()
+  assert.equal(await inBriefing(), true)
   db.prepare("UPDATE learning_proposals SET payload_json=? WHERE proposal_id='sample'").run(JSON.stringify({ proposedChange: 'Move launch to June' }))
   await assert.rejects(confirm(first.id), /409/u)
   const next = await proposal()
@@ -420,5 +425,6 @@ it('only the displayed version of an owner proposal can be confirmed, once', asy
   const done = await proposal()
   assert.equal(done.status, 'accepted')
   assert.equal(done.canUndo, false)
-  assert.notEqual(done.state, 'proposed')
+  assert.equal(done.state, 'confirmed')
+  assert.equal(await inBriefing(), false)
 })

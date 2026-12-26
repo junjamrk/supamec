@@ -141,7 +141,8 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
         kind: String(r.kind),
         scopeKey: String(r.scope_key),
         status: String(r.status),
-        summary: scrubBriefingText(`${String(r.kind)} (${String(r.scope_key)})`),
+        summary: r.kind === 'dream_owner_locked' ? '锁定页面的修改建议'
+          : r.kind === 'initiative_demotion' ? '调低主动程度的建议' : '学习建议',
         payload,
         createdAt: Number(r.created_at),
       })
@@ -219,6 +220,9 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
   const sequence = input.sequence ?? 1
   const briefingId = `ubr_${createHash('sha256').update(`${input.owner}|${trigger}|${sequence}|${contentHash}`).digest('hex').slice(0, 16)}`
 
+  const review = learning_proposals.length
+    ? `${learning_proposals.length} 条学习建议待确认，请前往「大脑」→「学习动态」`
+    : ''
   const latestDream = kb_dream_runs[0] ?? null
   const morningNote: UnifiedBriefingMorningNote | null =
     latestDream || learning_proposals.length > 0
@@ -227,9 +231,7 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
           triggerKind: latestDream?.triggerKind ?? null,
           status: latestDream?.status ?? null,
           pagesUpdated: latestDream?.pagesUpdated ?? 0,
-          diffSummary:
-            latestDream?.diffSummary
-            ?? `${learning_proposals.length} 条待确认学习/权限提议`,
+          diffSummary: [latestDream?.diffSummary, review].filter(Boolean).join('。'),
           pendingProposals: learning_proposals.length,
         }
       : null
@@ -251,7 +253,7 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
   }
 
   const defaultSummaryLine = scrubBriefingText(
-    `[${slot}] 待你处理 ${pending_me.length} · 等他人 ${waiting_other.length} · 简报 ${funnel_brief.length} · 梦境演进 ${kb_dream_runs.length} · 待确认提议 ${learning_proposals.length}`,
+    `[${slot}] 待你处理 ${pending_me.length} · 等他人 ${waiting_other.length} · 简报 ${funnel_brief.length} · 梦境演进 ${kb_dream_runs.length}${review ? ' · ' + review : ''}`,
   )
 
   const textLines: string[] = [
@@ -263,9 +265,7 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
     ...(kb_dream_runs.length > 0
       ? [`知识梦境演进 ${kb_dream_runs.length} 次（最新：${kb_dream_runs[0]!.status}）`]
       : []),
-    ...(learning_proposals.length > 0
-      ? [`学习/权限提议 ${learning_proposals.length} 条待确认`]
-      : []),
+    ...(review ? [review] : []),
     ...(harness_runs.length > 0
       ? [`Harness 运行 ${harness_runs.length} 个（最新：${harness_runs[0]!.title} [${harness_runs[0]!.state}]）`]
       : []),

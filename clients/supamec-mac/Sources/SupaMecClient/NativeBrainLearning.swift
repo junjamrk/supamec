@@ -108,6 +108,9 @@ private struct NativeBrainLearningRow: View {
       return Self.upkeep.contains(row.title)
         ? sessionText("learning_dream_" + row.title) : sessionText("learning_dream", ["n": String(row.pagesUpdated ?? 0)])
     case .task: return sessionText("learning_task")
+    case .proposal where row.title == "dream_owner_locked": return sessionText("learning_locked_change")
+    case .proposal where row.title == "initiative_demotion":
+      return sessionText(row.state == .applied ? "learning_reduced_initiative" : "learning_reduce_initiative")
     default: return skill ? row.skillSlug ?? row.title : row.title
     }
   }

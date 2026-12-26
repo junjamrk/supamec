@@ -71,7 +71,9 @@ export function learning(ctx, { learning: feed }, { action }) {
     const published = row.state === 'applied'
     const kind = row.skillSlug || row.kind === 'skill' ? 'skill' : row.kind
     const label = t(LABEL[row.state]?.[kind] ?? 'learning_kind_' + kind)
-    const title = row.kind === 'dream' ? (DREAMS.has(row.title) ? t('learning_dream_' + row.title) : t('learning_dream', { n: row.pagesUpdated ?? 0 }))
+    const title = row.kind === 'proposal' && row.title === 'dream_owner_locked' ? t('learning_locked_change')
+      : row.kind === 'proposal' && row.title === 'initiative_demotion' ? t(published ? 'learning_reduced_initiative' : 'learning_reduce_initiative')
+      : row.kind === 'dream' ? (DREAMS.has(row.title) ? t('learning_dream_' + row.title) : t('learning_dream', { n: row.pagesUpdated ?? 0 }))
       : row.kind === 'task' ? t('learning_task') : row.title
     const when = text(timeOf(row.at)) + ' · ' + t('learning_state_' + row.state)
     const details = {
