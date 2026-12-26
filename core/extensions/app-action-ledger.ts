@@ -154,25 +154,16 @@ export class AppActionLedger {
   }
 
   /**
-   * Settles `executing` rows left behind by a dead process. One that had already sent its request, or that may
-   * have changed the paper book, ends as `unknown`; the others never got that far.
+   * Settles an `executing` row nobody works on any more. One that had already sent its request, or that may have
+   * changed the paper book, ends as `unknown`; any other never got that far.
    */
-  failInterruptedExecutingActions(
-    owner?: string,
-    shouldFailRow?: (entry: AppActionLedgerEntry) => boolean,
-  ): number {
-    const rows = this.listExecutingActions(owner)
-    let count = 0
-    for (const entry of rows) {
-      if (shouldFailRow && !shouldFailRow(entry)) continue
-      const sent = readSentWrite(entry.result)
-      const outcome = sent || (entry.simulatedPaper && entry.amount !== null) ? 'unknown' : 'denied'
-      const res = this.db
-        .prepare("UPDATE app_action_ledger SET outcome = ?, result_json = ? WHERE owner = ? AND action_log_id = ? AND outcome = 'executing'")
-        .run(outcome, JSON.stringify({ error: 'interrupted_during_execution', ...(sent && { _sentWrite: sent }) }), entry.owner, entry.actionLogId)
-      count += Number(res.changes)
-    }
-    return count
+  settleInterruptedAction(entry: AppActionLedgerEntry): AppActionLedgerEntry | null {
+    const sent = readSentWrite(entry.result)
+    const outcome = sent || (entry.simulatedPaper && entry.amount !== null) ? 'unknown' : 'denied'
+    return this.updateActionOutcome(
+      entry.owner, entry.actionLogId, outcome, { error: 'interrupted_during_execution', ...(sent && { _sentWrite: sent }) },
+      { expectedOutcome: 'executing' },
+    )
   }
 
   listScheduledAutoUndoActions(owner?: string): AppActionLedgerEntry[] {

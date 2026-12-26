@@ -5,8 +5,9 @@ import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import { registerChannelDb } from '../outbound/intent-store-channels.ts'
 import { formatAttentionDay } from '../proactivity/attention-math.ts'
+import { withStoreSavepoint } from '../storage/savepoint.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
-import { readSentWrite } from './app-action-ledger.ts'
+import { readSentWrite, type AppActionLedgerEntry } from './app-action-ledger.ts'
 import { checkAmount, classifyAction, leavesThisMac, resolveActionLevel } from './app-action-policy.ts'
 import { AppActionExecutor, type SendWrite } from './app-action-executor.ts'
 import { unresolvedReason, type ExecutionResult, type PendingDispatchMeta } from './app-action-settlement.ts'
@@ -19,9 +20,8 @@ import {
   appChannelId,
   extractReportedNotional,
   hasActionSnapshotDrifted,
-  isPidAlive,
+  isBeingRun,
   makeExecutionLease,
-  readExecutionLease,
   resolveDraftConfirmation,
 } from './app-action-helpers.ts'
 
@@ -57,7 +57,8 @@ export interface AppActionGateDeps {
   readonly outboundGate?: OutboundGate
   /** Performs an approved write over the network. Absent when this host has no egress proxy. */
   readonly sendWrite?: SendWrite
-  readonly onUnknownOutcome?: (install: InstalledDirectoryAppRecord, action: AppActionManifest) => void
+  /** Called for every action that ends as `unknown`, in the transaction that says so. */
+  readonly onUnknownOutcome?: (entry: AppActionLedgerEntry) => void
   readonly autoUndoWindowMs?: number
   readonly onError?: (context: string, error: unknown) => void
   readonly nowMs?: () => number
@@ -78,13 +79,20 @@ export class AppActionGate {
   constructor(deps: AppActionGateDeps) {
     this.deps = deps
     this.executor = new AppActionExecutor(deps)
-    // #2: Only recover `'executing'` rows whose owning OS process is dead (or legacy rows lacking a lease),
-    // never clobbering active in-flight reservations of another live gate instance in this process!
-    this.deps.storage.failInterruptedExecutingActions(this.deps.owner, (entry) => {
-      const lease = readExecutionLease(entry.result)
-      return !lease || !isPidAlive(lease.pid)
-    })
+    // An action another live gate is running keeps its row.
+    for (const entry of this.deps.storage.listExecutingActions(this.deps.owner)) {
+      if (!isBeingRun(entry.result)) this.settle(() => this.deps.storage.settleInterruptedAction(entry))
+    }
     this.recoverScheduledAutoUndo()
+  }
+
+  /** Ends an execution. An unknown outcome and the notice about it are written together, so neither is lost alone. */
+  private settle(write: () => AppActionLedgerEntry | null): AppActionLedgerEntry | null {
+    return withStoreSavepoint(this.deps.storage.rawDb, () => {
+      const entry = write()
+      if (entry?.outcome === 'unknown') this.deps.onUnknownOutcome?.(entry)
+      return entry
+    })
   }
 
   private rejectDraftIfPending(owner: string, outboundIntentId: string | null | undefined): void {
@@ -139,10 +147,10 @@ export class AppActionGate {
         const recordedAmount = opts.reservedAmount !== null
           ? Math.max(opts.reservedAmount, settledNotional ?? 0)
           : settledNotional
-        const updated = this.deps.storage.updateActionOutcome(
+        const updated = this.settle(() => this.deps.storage.updateActionOutcome(
           opts.owner, opts.actionLogId, desiredOutcome, resultPayload,
           { day: opts.day, amount: recordedAmount, expectedOutcome: 'executing' },
-        )
+        ))
         settled = true
         const actualOutcome = updated && updated.outcome !== desiredOutcome
           ? (updated.outcome === 'executing' ? 'denied' : updated.outcome)
@@ -159,15 +167,14 @@ export class AppActionGate {
       } finally {
         if (!settled) {
           try {
-            this.deps.storage.updateActionOutcome(
+            this.settle(() => this.deps.storage.updateActionOutcome(
               opts.owner, opts.actionLogId, 'unknown', undefined, { day: opts.day, expectedOutcome: 'executing' },
-            )
+            ))
           } catch (err) {
             this.deps.onError?.(`settleFallback:${opts.actionLogId}`, err)
           }
         }
         this.inFlightExecutions.delete(opts.actionLogId)
-        if (this.deps.storage.getAction(opts.owner, opts.actionLogId)?.outcome === 'unknown') this.deps.onUnknownOutcome?.(opts.install, opts.action)
       }
     })()
     this.inFlightExecutions.set(opts.actionLogId, work)
@@ -626,14 +633,13 @@ export class AppActionGate {
     if (entry.outcome === 'executing') {
       const inFlight = this.inFlightExecutions.get(input.actionLogId)
       if (inFlight) return inFlight
-      const lease = readExecutionLease(entry.result)
-      if (lease && isPidAlive(lease.pid)) {
+      if (isBeingRun(entry.result)) {
         throw new OutboundError(409, 'invalid_state', 'Action is currently executing in another active host instance')
       }
-      this.deps.storage.failInterruptedExecutingActions(input.owner, row => row.actionLogId === entry.actionLogId)
+      const settled = this.settle(() => this.deps.storage.settleInterruptedAction(entry))
       return {
         actionLogId: entry.actionLogId,
-        outcome: this.deps.storage.getAction(input.owner, entry.actionLogId)?.outcome === 'unknown' ? 'unknown' : 'denied',
+        outcome: settled?.outcome === 'unknown' ? 'unknown' : 'denied',
         simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.outboundIntentId ? { outboundIntentId: entry.outboundIntentId } : {}),
         reason: 'Action execution was interrupted',

@@ -37,21 +37,12 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `NoApprovalOverUnknown` | While one outcome is unknown, no further order can be approved. | that check is gone (`broken-unresolved`) |
 | `NothingSentOverUnknown` | An order that was already approved does not leave either. | the check before sending is gone (`broken-held`) |
 | `OnlySwitchingOffStopsAnOrder` | A running action is not cut off by the idle timer or by new files. Only switching the app off stops it. | the idle timer runs during an action (`broken-idle`), a restart does not wait for it (`broken-hold`) |
-| `ExecutingWillEnd`, `EveryExecutionEnds` | A row that says `executing` has somebody working on it, and ends. | a start does not settle old rows (`broken-recovery`) |
+| `OwnerIsTold` | The owner gets a notice for every outcome that becomes unknown. | a start settles old rows in silence (`broken-told`) |
+| `ExecutingWillEnd`, `EveryExecutionEnds` | A row that says `executing` has somebody working on it, and ends. | a start does not settle old rows (`broken-recovery`), or takes any program with the old process number for the one that ran the action (`broken-pid`) |
 
 ## Findings
 
 Each one was replayed against the real gate, worker process and proxy by the test of the same name in `core/test/app-actions-model.test.ts`. Those tests are marked as expected failures.
-
-**not-told** (`OwnerIsTold`). Nobody tells the owner about an order lost in a restart.
-1. The request has left, and Core stops.
-2. Core starts, and `failInterruptedExecutingActions` sets the row to `unknown`.
-3. `onUnknownOutcome` is called only by a live execution, so there is no notice. The row shows only on the app's own page, and it blocks the same action.
-
-**stuck** (`ExecutingWillEnd` with `PidReuse`). An order stays `executing` for good.
-1. Core stops while an order runs. The row holds the old process number.
-2. After a reboot another program has that number.
-3. Core starts, `isPidAlive` says yes, and the row is skipped. Approving it again gives 409, settling it gives 409, and nobody is told. Its amount counts as spent.
 
 **expired** (`PendingCanBeApproved`). An order is shown as waiting but can no longer be approved.
 1. An app asks for an order, which also creates an outbound draft.
@@ -79,7 +70,7 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `WorkerSends`, `WorkerIsHeldBack`, `AnswerComes`, `AnswerLost` | `AppOutboundWrites.redeem`, `AppActionExecutor.settleLateAnswer`, `net.write` in `app-process-rpc.ts`, `forwardApprovedAppWrite` in `core/security/egress-broker/app-egress.ts` |
 | `WorkerReplies`, `ActionTimesOut` | `settleExecution` in `app-action-settlement.ts`, then `AppActionGate.runExecutingDispatch` |
 | `WorkerFileSaved`, `OtherFileSaved`, `Reload` | `AppHotReloader.watchApp`, `reconcile`, and `onWorkerChanged` in `directory-app-runtime.ts` |
-| `Restart` | the constructor of `AppActionGate`, `AppActionLedger.failInterruptedExecutingActions` |
+| `Restart` | the constructor of `AppActionGate`, `isBeingRun` in `app-action-helpers.ts`, `AppActionGate.settle`, `AppActionLedger.settleInterruptedAction` |
 | `Counted`, `Spent`, `UnknownOther`, `Drifted` | `getDailyMonetarySpend`, `findUnresolvedAction` in `app-action-ledger.ts`; `hasActionSnapshotDrifted` in `app-action-helpers.ts` |
 | `queue`, `Quiet` | `AppProcessHost.enqueueLifecycle`. A job that need not wait ends in the same turn of the event loop |
 

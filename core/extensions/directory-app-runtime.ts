@@ -13,6 +13,7 @@ import type {
 } from '../contracts/plan-to-nine.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
+import { readSentWrite } from './app-action-ledger.ts'
 import { AppActionGate, type InvokeDirectoryAppActionResult } from './app-action-gate.ts'
 import { AppAgentBridge, type AppScopedAgentRunner } from './app-agent-bridge.ts'
 import {
@@ -149,11 +150,16 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     this.actionGate = new AppActionGate({
       owner: opts.owner, storage: this.storage, processHost: this.processHost, outboundGate: opts.outboundGate,
       sendWrite: opts.egressBroker ? (write) => opts.egressBroker!.sendApprovedAppWrite(write) : undefined,
-      onUnknownOutcome: (install, action) => this.notify({
-        owner: this.owner, appId: install.appId, kind: 'action_unknown', timestampMs: this.nowMs(),
-        title: `${install.manifest.name}: ${action.title}`,
-        body: 'The request was sent, but nobody knows whether it took effect. Check the account, then say so in the app.',
-      }),
+      onUnknownOutcome: ({ appId, actionId, result }) => {
+        const manifest = this.storage.getInstall(this.owner, appId)?.manifest
+        this.notify({
+          owner: this.owner, appId, kind: 'action_unknown', timestampMs: this.nowMs(),
+          title: `${manifest?.name ?? appId}: ${manifest?.actions.find(action => action.id === actionId)?.title ?? actionId}`,
+          body: readSentWrite(result)
+            ? 'The request was sent, but nobody knows whether it took effect. Check the account, then say so in the app.'
+            : 'It was cut off while it ran, and nobody knows whether it took effect. Look in the app, then say so there.',
+        })
+      },
       autoUndoWindowMs: opts.autoUndoWindowMs, onError: reportError,
       nowMs: this.nowMs, timeZone: opts.timeZone,
     })
@@ -251,7 +257,11 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   now(): number { return this.nowMs() }
 
   private notify(notice: AppProcessNotification): void {
-    this.onNotificationHook?.(this.storage.recordNotice(notice))
+    const recorded = this.storage.recordNotice(notice)
+    // Afterwards, because Core finds out about interrupted orders while this runtime is still being built.
+    queueMicrotask(() => {
+      try { this.onNotificationHook?.(recorded) } catch (err) { this.onErrorHook?.(`notice:${notice.appId}`, err) }
+    })
   }
 
   private assertOwner(owner: string): void {

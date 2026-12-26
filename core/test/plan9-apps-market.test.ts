@@ -30,6 +30,7 @@ import { exportAppBundle, loadAndVerifyAppBundle, verifyAppBundleBuffer } from '
 import { signRegistryIndex, verifySignedRegistryIndex } from '../extensions/app-registry.ts'
 import { attachDirectoryAppRuntime, DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
 import { AppActionGate } from '../extensions/app-action-gate.ts'
+import { makeExecutionLease } from '../extensions/app-action-helpers.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../extensions/app-host-adapters.ts'
 import { handleApps } from '../api/routes/apps.ts'
 import type { ApiRouteContext, SuperAgentApiDeps } from '../api/context.ts'
@@ -513,7 +514,7 @@ describe('Plan-to-Nine Track H: Directory Apps, Isolated Process Host, SDK & Sig
       const liveExec = runtime.storage.recordAction({
         owner: 'alice', appId: 'spend-race', actionId: 'normal_capped', caller: 'app_ui', outcome: 'executing',
         simulatedPaper: false, involvesMoney: false, amount: 10, day: '2026-12-24', args: {},
-        result: { _execLease: { pid: process.pid, gateId: 'live-g', startedAt: clock.now().getTime() } }, nowMs: clock.now().getTime(),
+        result: makeExecutionLease('another-gate', clock.now().getTime()), nowMs: clock.now().getTime(),
       })
       const secondGate = new AppActionGate({ owner: 'alice', storage: runtime.storage, processHost: runtime.processHost })
       assert.equal(runtime.storage.getAction('alice', liveExec.actionLogId)?.outcome, 'executing')

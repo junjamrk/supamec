@@ -11,8 +11,8 @@ import { fileURLToPath } from 'node:url'
 const here = dirname(fileURLToPath(import.meta.url))
 const base = readFileSync(join(here, 'AppActions.cfg'), 'utf8')
 const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['OwnerIsTold', 'PendingCanBeApproved']
-const Repair = ['told', 'pid', 'expiry']
+const found = ['PendingCanBeApproved']
+const Repair = ['expiry']
 
 // Nothing goes wrong outside unless a check says so. This keeps each path to the steps that matter.
 const calm = { Crashes: 0, Deaths: 0, Edits: 0, Polls: 0, Disables: 0, Expiries: 0 }
@@ -25,14 +25,12 @@ const checks = {
   limit: { Limit: 1, Days: 2, Edits: 0, Polls: 0 },
   paper: { Kind: 'paper', Limit: 1, Days: 2, Polls: 0 },
   ends: { ...one, Crashes: 1, Deaths: 1, Edits: 1, Polls: 1, Disables: 1, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryExecutionEnds' },
-  repaired: { Repair, PidReuse: true, Expiries: 1, rules: [...kept, ...found] },
-  'repaired-limit': { Repair, PidReuse: true, Limit: 1, Days: 2, Edits: 0, Polls: 0, rules: [...kept, ...found] },
+  repaired: { Repair, Expiries: 1, rules: [...kept, ...found] },
+  'repaired-limit': { Repair, Limit: 1, Days: 2, Edits: 0, Polls: 0, rules: [...kept, ...found] },
 
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Crashes: 1 },
 
-  'finding-not-told': { ...one, Crashes: 1, fails: 'OwnerIsTold' },
-  'finding-stuck': { ...one, Crashes: 1, PidReuse: true, fails: 'ExecutingWillEnd' },
   'finding-expired': { ...one, Expiries: 1, fails: 'PendingCanBeApproved' },
 
   'broken-grant': { ...one, Break: ['grant'], fails: 'RunsAtMostOnce' },
@@ -55,7 +53,9 @@ const checks = {
   'broken-held': { ...two, Break: ['held'], fails: 'NothingSentOverUnknown' },
   'broken-idle': { ...one, Polls: 1, Break: ['idle'], fails: 'OnlySwitchingOffStopsAnOrder' },
   'broken-hold': { ...one, Edits: 1, Break: ['hold'], fails: 'OnlySwitchingOffStopsAnOrder' },
+  'broken-told': { ...one, Crashes: 1, Break: ['told'], fails: 'OwnerIsTold' },
   'broken-recovery': { ...one, Crashes: 1, Break: ['recovery'], fails: 'ExecutingWillEnd' },
+  'broken-pid': { ...one, Crashes: 1, Break: ['pid'], fails: 'ExecutingWillEnd' },
 }
 
 const text = value => Array.isArray(value) ? `{${value.map(item => JSON.stringify(item)).join(', ')}}`

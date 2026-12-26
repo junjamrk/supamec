@@ -12,7 +12,6 @@ CONSTANTS
   Kind,        \* "order": leaves this Mac and always asks. "paper": changes the app's own book, may run by itself
   Limit,       \* maxDailyAmount. Every row costs 1
   Days, Crashes, Deaths, Edits, Polls, Disables, Expiries,   \* how often each of these may happen
-  PidReuse,    \* after a restart the old process number may belong to another live program
   Break,       \* checks taken out of the code, to see a rule fail
   Repair       \* changes to the code that would close a finding
 
@@ -385,14 +384,15 @@ Midnight ==
   /\ UNCHANGED <<ledger, exec, process, folder, server, left, past>>
 
 (* Core stops at any point and starts again. The constructor of AppActionGate settles rows left `executing`
-   whose recorded process is gone: failInterruptedExecutingActions. *)
+   that no live gate works on, and tells the owner about each one that becomes unknown: settleInterruptedAction.
+   A process that started later than the row was written is another one, whatever its number. *)
 Restart ==
   /\ left.crash > 0
   /\ left' = [left EXCEPT !.crash = @ - 1]
-  /\ \E alive \in IF PidReuse /\ "pid" \notin Repair THEN BOOLEAN ELSE {FALSE} :
+  /\ \E alive \in IF "pid" \in Break THEN BOOLEAN ELSE {FALSE} :
        row' = [r \in Rows |-> IF row[r] # "executing" \/ alive \/ "recovery" \in Break THEN row[r]
                               ELSE IF sentNote[r] \/ Kind = "paper" THEN "unknown" ELSE "denied"]
-  /\ told' = [r \in Rows |-> told[r] \/ ("told" \in Repair /\ row'[r] = "unknown")]
+  /\ told' = [r \in Rows |-> told[r] \/ ("told" \notin Break /\ row'[r] = "unknown")]
   /\ work' = All("idle") /\ grant' = All("none")
   /\ seen' = [r \in Rows |-> IF seen[r] = "waiting" THEN "lost" ELSE seen[r]]
   /\ server' \in {s \in [Rows -> {"none", "took", "refused"}] :
@@ -451,11 +451,11 @@ OutsideWithinLimit == \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\
 NoApprovalOverUnknown == "approved over unknown" \notin offence
 OnlySwitchingOffStopsAnOrder == proc = "stopping" /\ Running # {} => SwitchingOff
 NothingSentOverUnknown == "sent over unknown" \notin offence
+OwnerIsTold == \A r \in Rows : row[r] = "unknown" => told[r]
 ExecutingWillEnd == \A r \in Rows : row[r] = "executing" => work[r] # "idle"
 
 EveryExecutionEnds == \A r \in Rows : row[r] = "executing" ~> row[r] # "executing"
 
 (* Rules the code breaks today. Each is a finding in README.md. *)
 PendingCanBeApproved == \A r \in Rows : row[r] = "pending" => draft[r]
-OwnerIsTold == \A r \in Rows : row[r] = "unknown" => told[r]
 =============================================================================
