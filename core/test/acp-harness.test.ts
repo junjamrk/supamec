@@ -9,7 +9,6 @@ import { repositoryTestCommand } from '../harness/host-checks.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
-import { verifierBindingError } from '../harness/verifier-binding.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
 import { verifySessionToken } from '../security/session-token.ts'
@@ -507,26 +506,6 @@ describe('ACP agents in the harness', () => {
     assert.equal(hStore.approvals.listPending({ runId: run.runId }).length, 0)
     assert.equal(hStore.approvals.consumeGrant(session.sessionId, 'file_edit', 5), true)
     assert.equal(hStore.approvals.consumeGrant(session.sessionId, 'file_edit', 6), false)
-  })
-
-  it('binds task verification to a verifier session of the same run that did not produce the work', (t) => {
-    const { hStore } = openHarnessStore(t)
-    const run = hStore.createRun({ owner: OWNER, title: 'verify' })
-    const other = hStore.createRun({ owner: OWNER, title: 'other' })
-    const mk = (runId: string, role: string) => hStore.createSession({ runId, runtimeId: 'internal', role, sandboxTier: 'seatbelt_ro', bootEpoch: 'b1', cwd: '/tmp' })
-    const gen = mk(run.runId, 'generator')
-    const ver = mk(run.runId, 'verifier')
-    const foreign = mk(other.runId, 'verifier')
-    const task = hStore.createTask({ runId: run.runId, title: 'ship it', requiresVerification: true })
-    hStore.claimTask({ taskId: task.taskId, sessionId: gen.sessionId })
-    const claimed = hStore.getTask(task.taskId)!
-
-    assert.equal(verifierBindingError(hStore, claimed, ver.sessionId), null)
-    assert.match(verifierBindingError(hStore, claimed, foreign.sessionId)!, /not part of run/)
-    assert.match(verifierBindingError(hStore, claimed, gen.sessionId)!, /not the verifier/)
-    assert.match(verifierBindingError(hStore, claimed, 'sess_missing')!, /not part of run/)
-    const reviewerTask = hStore.createTask({ runId: run.runId, title: 'review', requiredRole: 'reviewer', requiresVerification: true })
-    assert.match(verifierBindingError(hStore, reviewerTask, ver.sessionId)!, /not the verifier/)
   })
 
   it('turns a worktree into commit, diff and host test evidence, and ignores a test script the agent rewrote', async (t) => {

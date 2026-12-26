@@ -1,7 +1,14 @@
 import { immutableSet } from '../sdk/collections.ts'
 import type { HarnessStore } from '../harness/store.ts'
-import { isVerifierLikeRole } from '../harness/verifier-binding.ts'
 import type { ChiefExecutionMode, ChiefIntentClassification } from './intent-router.ts'
+
+const VERIFIER_ROLE_TOKENS = ['verif', 'review', 'auditor'] as const
+
+function isVerifierLikeRole(role: string | null | undefined): boolean {
+  const lower = (role ?? '').trim().toLowerCase()
+  if (!lower) return false
+  return VERIFIER_ROLE_TOKENS.some((tok) => lower.includes(tok))
+}
 
 export const MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS: ReadonlySet<string> = immutableSet([
   'file_edit',
