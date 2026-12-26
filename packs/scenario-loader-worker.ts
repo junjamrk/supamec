@@ -41,7 +41,6 @@ function checkHook(manifest: WorkerScenario, event: BusHook['event'] | WorkerHoo
     case 'afterToolCall':
       requirePermission(manifest, 'tools')
       break
-    case 'beforeMemoryWrite':
     case 'onMemoryRead':
       requirePermission(manifest, 'memory')
       break

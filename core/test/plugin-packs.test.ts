@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign } from 'node:crypto'
+import { request } from 'node:http'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -50,19 +51,19 @@ function pack(plugins: string, id: string, manifest: object, files: Record<strin
 
 it('a plug-in runs inside Core only with a signature the owner trusts, over exactly the files that were signed', async t => {
   const plugins = folder(t), hookBus = new HookBus()
-  const worker = { trust: 'trusted-worker', publicKeyId: 'developer', worker: { kind: 'memory', permissions: ['memory', 'hooks:write'], entrypoint: 'index.mjs' } }
-  const code = 'export function register(api) { api.registerHook({ id: "guard", event: "beforeMemoryWrite", kind: "in_process", handler() { return { block: true, reason: "guard" } } }) }\n'
+  const worker = { trust: 'trusted-worker', publicKeyId: 'developer', worker: { kind: 'tool', permissions: ['tools', 'hooks:write'], entrypoint: 'index.mjs' } }
+  const code = 'export function register(api) { api.registerHook({ id: "guard", event: "beforeToolCall", kind: "in_process", handler() { return { block: true, reason: "guard" } } }) }\n'
   const signed = pack(plugins, 'signed', worker, { 'index.mjs': code, 'rules.json': '{}' })
   seal(signed, privateKey)
   seal(pack(plugins, 'unsigned', { ...worker, publicKeyId: undefined }, { 'index.mjs': code }))
   seal(pack(plugins, 'other-key', worker, { 'index.mjs': code }), generateKeyPairSync('ed25519').privateKey)
-  const grant = { permissions: ['memory', 'hooks:write'] as const }
+  const grant = { permissions: ['tools', 'hooks:write'] as const }
   const loader = new ScenarioLoader({ pluginsDir: plugins, hookBus, trustedPublicKeys, pluginGrants: { signed: grant, unsigned: grant, 'other-key': grant } })
   t.after(() => loader.closeAll())
   const { loaded, failed } = await loader.loadAll()
   assert.deepEqual(loaded, ['signed'])
   assert.deepEqual(failed.map(each => each.id).sort(), ['other-key', 'unsigned'])
-  assert.equal((await hookBus.emitBeforeMemoryWrite({ owner: 'me', brain: 'work', content: 'x' })).blocked, true)
+  assert.equal((await hookBus.emitBeforeToolCall({ toolName: 'any', args: {} })).blocked, true)
 
   writeFileSync(join(signed, 'rules.json'), '{"changed":true}')
   await assert.rejects(loader.loadPack(signed), /integrity/iu)
@@ -77,7 +78,10 @@ it('an unsigned plug-in runs in the sandbox, reaches only the hosts it was grant
   const broker = new EgressBroker({
     socketPath: join(dir, 'broker.sock'), allowedDomains: ['granted.example.test', 'other.example.test'],
     sessionTokenSecret: 'plugin-secret', dnsResolver: async () => ['93.184.216.34'],
+    upstreamHandler: async () => ({ statusCode: 200, body: '' }),
   })
+  await broker.listen()
+  t.after(() => broker.close())
   const reached: Record<string, boolean[]> = {}
   const hub = new McpClientHub({
     config: parseMcpHubConfig({ mcpServers: {} }),
@@ -87,7 +91,11 @@ it('an unsigned plug-in runs in the sandbox, reaches only the hosts it was grant
       const spec = buildMcpStdioSpawnSpec(server, { egressBroker: broker, baseEnv: {}, platform: 'darwin', binaryResolver: () => '/usr/bin/sandbox-exec' })
       t.after(() => { for (const path of spec.cleanupDirs) rmSync(path, { recursive: true, force: true }) })
       assert.equal(spec.command, '/usr/bin/sandbox-exec')
-      const allowed = async (host: string) => (await broker.prepareHookRequest({ url: 'https://' + host, headers: {}, sessionToken: spec.egressSessionToken })).ok
+      const allowed = (host: string) => new Promise<boolean>((resolve, reject) => {
+        const token = spec.egressSessionToken && { 'x-mec-session-token': spec.egressSessionToken }
+        request({ socketPath: broker.socketPath, path: `http://${host}/`, headers: { host, ...token } },
+          answer => { answer.resume(); resolve(answer.statusCode === 200) }).on('error', reject).end()
+      })
       reached[server.id] = [await allowed('granted.example.test'), await allowed('other.example.test')]
       const [client, far] = InMemoryTransport.createLinkedPair()
       const program = new McpServer({ name: server.id, version: '1.0.0' }, { capabilities: { tools: {} } })
