@@ -198,8 +198,7 @@ public struct NativeSessionDesk: View {
     case (.connection, "builtin:feed"), (.connection, "builtin:conversation"):
       NativeConnectionFeedConversationView(context: context, session: row)
     case (.person, "builtin:conversation"), (.group, "builtin:conversation"),
-         (.connection, "builtin:review"), (.worktree, "builtin:worktree"),
-         (.app, "builtin:feed"), (.app, "builtin:review"), (.app, "builtin:conversation"):
+         (.connection, "builtin:review"), (.worktree, "builtin:worktree"):
       NativeRoomView(context: context, session: row)
     case (.app, _) where row.surface.hasPrefix("ui://"),
          (.connection, _) where row.surface.hasPrefix("ui://"):

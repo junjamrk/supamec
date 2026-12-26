@@ -116,7 +116,6 @@ final class NativeMarketResource<Value>: ObservableObject {
 private struct NativeMarketStage: View {
   let scope: NativeMarketScope
   @ObservedObject private var navigation: SessionNavigation
-  @StateObject private var market: AppMarketModel
   @StateObject private var packs = NativeMarketResource<[ScenarioPackSummary]>()
   @StateObject private var sources = NativeMarketResource<[SourceListing]>()
   @StateObject private var specs = NativeMarketResource<[AgentSpec]>()
@@ -131,16 +130,10 @@ private struct NativeMarketStage: View {
   init(scope: NativeMarketScope) {
     self.scope = scope
     navigation = scope.navigation
-    _market = StateObject(wrappedValue: AppMarketModel(policy: scope.context.store.policy, scope: scope))
   }
 
   private var selling: Bool { scope.destination == .market }
-  private var loading: Bool { packs.loading || sources.loading || specs.loading || market.busy || enabling != nil }
-
-  private var builtIns: [ScenarioPackSummary] {
-    let applicationIDs = Set(market.items.map(\.id))
-    return (packs.value ?? []).filter { !applicationIDs.contains($0.id) }
-  }
+  private var loading: Bool { packs.loading || sources.loading || specs.loading || enabling != nil }
 
   /// The chief, then the assistants the owner added. The others are offered below them.
   private var roster: [SessionRecord] {
@@ -170,11 +163,10 @@ private struct NativeMarketStage: View {
     .buttonStyle(.bordered)
     .textFieldStyle(.roundedBorder)
     .task {
-      async let loadApps: Void = market.refresh()
       async let loadPacks: Void = reloadPacks()
       async let loadSources: Void = reloadSources()
       async let loadSpecs: Void = reloadSpecs()
-      _ = await (loadApps, loadPacks, loadSources, loadSpecs)
+      _ = await (loadPacks, loadSources, loadSpecs)
     }
     .onChange(of: navigation.sheet) { sheet in
       if sheet == nil { Task { await reloadSpecs() } }
@@ -233,7 +225,7 @@ private struct NativeMarketStage: View {
   private var shownPacks: [ScenarioPackSummary] {
     guard storeFilterTab == .all || storeFilterTab == .installed else { return [] }
     let q = storeSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return builtIns.filter { pack in
+    return (packs.value ?? []).filter { pack in
       if storeFilterTab == .installed && !pack.enabled { return false }
       return q.isEmpty || pack.displayName.lowercased().contains(q)
         || sessionCatalogLabel(pack.displayName).lowercased().contains(q)
@@ -253,7 +245,6 @@ private struct NativeMarketStage: View {
       searchQuery: $storeSearch,
       filterTab: $storeFilterTab
     ) {
-      await market.refresh()
       await reloadPacks()
       await reloadSources()
       await scope.context.refresh()
@@ -282,8 +273,6 @@ private struct NativeMarketStage: View {
           }
         }
       }
-      MarketAppCards(market: market, scope: scope, sessions: navigation.rows, hasOtherRows: !builtIns.isEmpty,
-                     changed: reloadPacks)
     }
     if storeFilterTab != .apps, !searchFindsNoSource {
       sourceDirectory(managing: false)
@@ -315,7 +304,7 @@ private struct NativeMarketStage: View {
       if let error = specs.error { NativeMarketFailure(message: error, retry: reloadSpecs) }
       NativeMarketModels(scope: scope, agents: navigation.agents, changed: refreshRoster)
     case .eager:
-      NativeMarketAutonomy(scope: scope, packs: packs.value ?? [], apps: market.items, sessions: navigation.rows)
+      NativeMarketAutonomy(scope: scope, packs: packs.value ?? [], sessions: navigation.rows)
     case .more:
       NativeMarketMore(scope: scope)
     }

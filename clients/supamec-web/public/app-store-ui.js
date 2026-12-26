@@ -7,10 +7,10 @@ import { openMcpSourceWizard } from './mcp-source-wizard.js'
 
 /**
  * Unified App & Source Store UI (`H10`, `H12`):
- * - Browse & search Signed Registry Index (`/api/apps/registry` + `/api/apps/v2` + `/api/apps` + declarative sources).
+ * - Browse & search Signed Registry Index (`/api/apps/registry` + `/api/apps/v2` + declarative sources).
  * - Unified Inspect -> Full Permission/Action/Agent-Quota/Digest Review -> Explicit Owner Approval for Registry, HTTPS URL, and `.supamecpkg` installs.
  * - 1-click "Share / Export Signed Package" running pre-publish security check (`lintAppForPublish`) with safe Blob download & path copy.
- * - Process health badge (`running`, `idle_stopped`, `disabled_repeated_crash`) + V2 Lifecycle (`enable`, `disable`, `uninstall`).
+ * - Process health badge (`running`, `idle_stopped`, `disabled_repeated_crash`) + lifecycle (`enable`, `disable`, `uninstall`).
  */
 
 function normalizeDigest(...candidates) {
@@ -22,7 +22,6 @@ function normalizeDigest(...candidates) {
 
 export async function readStoreRegistry(apiGet) {
   const settled = await Promise.allSettled([
-    apiGet('/core/apps'),
     apiGet('/core/apps/v2'),
     apiGet('/core/apps/registry'),
   ])
@@ -34,40 +33,32 @@ export async function readStoreRegistry(apiGet) {
   if (settled.every(s => s.status === 'rejected')) {
     throw settled[0].reason
   }
-  const appsRes = settled[0].status === 'fulfilled' ? settled[0].value : { items: [] }
-  const v2Res = settled[1].status === 'fulfilled' ? settled[1].value : { items: [] }
-  const regRes = settled[2].status === 'fulfilled' ? settled[2].value : { items: [] }
+  const installedRes = settled[0].status === 'fulfilled' ? settled[0].value : { items: [] }
+  const regRes = settled[1].status === 'fulfilled' ? settled[1].value : { items: [] }
 
   const byId = new Map()
-  for (const app of appsRes?.items ?? []) {
-    if (app?.id) byId.set(app.id, { ...app, isV2: false })
-  }
-  for (const v2 of v2Res?.items ?? []) {
-    const id = v2?.id ?? v2?.appId
+  for (const app of installedRes?.items ?? []) {
+    const id = app?.id ?? app?.appId
     if (!id) continue
-    const prev = byId.get(id)
-    const rawPerm = v2.approvedPermissions ?? v2.manifest?.permissions ?? v2.permissions ?? prev?.permissions
+    const rawPerm = app.approvedPermissions ?? app.manifest?.permissions ?? app.permissions
     byId.set(id, {
-      ...prev,
-      ...v2,
+      ...app,
       id,
-      isV2: true,
       installed: true,
-      enabled: v2.enabled !== false,
-      name: v2.manifest?.name ?? v2.name ?? prev?.name ?? id,
-      description: v2.manifest?.description ?? v2.description ?? prev?.description ?? '',
-      version: v2.version ?? v2.manifest?.version ?? prev?.version ?? '1.0.0',
-      author: v2.manifest?.author ?? v2.author ?? prev?.author ?? '',
-      publisher: v2.publisherKeyId ?? v2.publisher ?? prev?.publisher ?? '',
+      enabled: app.enabled !== false,
+      name: app.manifest?.name ?? app.name ?? id,
+      description: app.manifest?.description ?? app.description ?? '',
+      version: app.version ?? app.manifest?.version ?? '1.0.0',
+      author: app.manifest?.author ?? app.author ?? '',
+      publisher: app.publisherKeyId ?? app.publisher ?? '',
       rawPermissions: rawPerm,
-      permissions: Array.isArray(v2.permissions) ? v2.permissions : flattenPermissions(rawPerm),
-      actions: Array.isArray(v2.manifest?.actions) ? v2.manifest.actions : (Array.isArray(v2.actions) ? v2.actions : (prev?.actions ?? [])),
-      tabs: Array.isArray(v2.manifest?.tabs) ? v2.manifest.tabs : (Array.isArray(v2.tabs) ? v2.tabs : []),
-      digest: normalizeDigest(v2.snapshotSha256, v2.digest, prev?.digest),
-      snapshotSha256: typeof v2.snapshotSha256 === 'string' ? v2.snapshotSha256 : undefined,
-      pendingPermissionRequests: Number(v2.pendingPermissionRequests ?? 0),
-      disabledReason: v2.disabledReason ?? null,
-      trust: prev?.trust ?? 'sandboxed-ui',
+      permissions: Array.isArray(app.permissions) ? app.permissions : flattenPermissions(rawPerm),
+      actions: Array.isArray(app.manifest?.actions) ? app.manifest.actions : (Array.isArray(app.actions) ? app.actions : []),
+      tabs: Array.isArray(app.manifest?.tabs) ? app.manifest.tabs : (Array.isArray(app.tabs) ? app.tabs : []),
+      digest: normalizeDigest(app.snapshotSha256, app.digest),
+      snapshotSha256: typeof app.snapshotSha256 === 'string' ? app.snapshotSha256 : undefined,
+      pendingPermissionRequests: Number(app.pendingPermissionRequests ?? 0),
+      disabledReason: app.disabledReason ?? null,
     })
   }
   const merged = [...byId.values()]
@@ -78,8 +69,8 @@ export async function readStoreRegistry(apiGet) {
     const entryDigest = normalizeDigest(entry.snapshotSha256, entry.digest)
     const existing = byId.get(id)
     if (existing) {
-      if (existing.isV2 && ((entry.version && entry.version !== existing.version) ||
-          (entry.snapshotSha256 && existing.snapshotSha256 && entry.snapshotSha256 !== existing.snapshotSha256))) {
+      if ((entry.version && entry.version !== existing.version) ||
+          (entry.snapshotSha256 && existing.snapshotSha256 && entry.snapshotSha256 !== existing.snapshotSha256)) {
         existing.updateAvailable = true
         existing.availableVersion = entry.version
         existing.registryUpdateEntry = {
@@ -106,7 +97,6 @@ export async function readStoreRegistry(apiGet) {
       publisherKeyId: raw?.publisherKeyId ?? entry.publisherKeyId ?? '',
       packageUrl: entry.packageUrl ?? entry.downloadUrl ?? entry.sourceUrl,
       kind: entry.kind ?? 'app',
-      isV2: (entry.kind ?? 'app') !== 'legacy',
       installed: false,
       enabled: false,
       active: false,
@@ -118,7 +108,6 @@ export async function readStoreRegistry(apiGet) {
       tabs: Array.isArray(entry.tabs) ? entry.tabs : (Array.isArray(entry.manifest?.tabs) ? entry.manifest.tabs : []),
       digest: entryDigest,
       snapshotSha256: typeof entry.snapshotSha256 === 'string' ? entry.snapshotSha256 : undefined,
-      trust: entry.trust ?? 'sandboxed-ui',
     })
   }
   return merged
@@ -243,7 +232,7 @@ export function renderUnifiedStoreHtml(ctx, { apps = [], builtInPacks = [], sour
     if (app.installed && app.enabled) {
       if (session) {
         actions.push(`<button type="button" class="btn-link" data-sx-session="${esc(session.id)}">${esc(t('settings_open_session'))}</button>`)
-      } else if (app.isV2) {
+      } else {
         actions.push(`<button type="button" class="btn-link" data-open-v2-app="${esc(app.id)}">${esc(t('settings_open_session'))}</button>`)
       }
     }
@@ -254,18 +243,16 @@ export function renderUnifiedStoreHtml(ctx, { apps = [], builtInPacks = [], sour
     } else if (!app.installed) {
       actions.push(`<button type="button" class="btn-pill" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'install'))}>${esc(t('settings_install'))}</button>`)
     } else {
-      if (app.pendingPermissionRequests > 0 && app.isV2) {
+      if (app.pendingPermissionRequests > 0) {
         actions.push(`<button type="button" class="btn-pill" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'approve_permissions'))}>${esc(t('package_perm_review_btn'))}</button>`)
       }
       if (app.updateAvailable) {
-        actions.push(`<button type="button" class="btn-pill" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'update'))}>${esc(t(app.isV2 ? 'store_update_v2' : 'package_update'))}</button>`)
+        actions.push(`<button type="button" class="btn-pill" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'update'))}>${esc(t('store_update_v2'))}</button>`)
       }
-      if (app.isV2 && app.disabledReason !== 'awaiting_owner_approval' && requestedDomains(app.rawPermissions).length) {
+      if (app.disabledReason !== 'awaiting_owner_approval' && requestedDomains(app.rawPermissions).length) {
         actions.push(`<button type="button" class="btn-link" ${action(() => openMoneyDomainsDialog(ctx, openModal, app))}>${esc(t('app_money_btn'))}</button>`)
       }
-      if (app.isV2) {
-        actions.push(`<button type="button" class="btn-pill" ${action(() => openExportSignedPackageModal(ctx, openModal, app))}>${esc(t('store_export_btn'))}</button>`)
-      }
+      actions.push(`<button type="button" class="btn-pill" ${action(() => openExportSignedPackageModal(ctx, openModal, app))}>${esc(t('store_export_btn'))}</button>`)
       actions.push(`<button type="button" class="btn-link" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, app.enabled ? 'disable' : 'enable'))}>${esc(t(app.enabled ? 'package_disable' : 'package_enable'))}</button>`)
       actions.push(`<button type="button" class="btn-link" ${action(() => prepareAndOpenStoreReview(ctx, openModal, app, 'uninstall'))}>${esc(t('package_uninstall'))}</button>`)
     }
@@ -353,61 +340,58 @@ export async function openInspectedPackageReviewModal(ctx, openModal, inspected,
 
 async function prepareAndOpenStoreReview(ctx, openModal, app, command) {
   let enriched = app
-  if (app.isV2) {
-    const regTarget = command === 'update' ? app.registryUpdateEntry : (!app.installed ? app : null)
-    if (regTarget && typeof regTarget.packageUrl === 'string' && regTarget.packageUrl.startsWith('https://')) {
-      const inspected = await ctx.apiPost('/core/apps/registry/inspect', {
+  const regTarget = command === 'update' ? app.registryUpdateEntry : (!app.installed ? app : null)
+  if (regTarget && typeof regTarget.packageUrl === 'string' && regTarget.packageUrl.startsWith('https://')) {
+    const inspected = await ctx.apiPost('/core/apps/registry/inspect', {
+      sourceUrl: regTarget.packageUrl,
+      ...(regTarget.trustedPublicKeyPem ? { trustedPublicKeyPem: regTarget.trustedPublicKeyPem } : {}),
+    }).catch(() => null)
+    if (inspected) {
+      return openInspectedPackageReviewModal(ctx, openModal, inspected, {
+        entryId: regTarget.entryId ?? app.id,
+        ...(regTarget.registryId ? { registryId: regTarget.registryId } : {}),
         sourceUrl: regTarget.packageUrl,
-        ...(regTarget.trustedPublicKeyPem ? { trustedPublicKeyPem: regTarget.trustedPublicKeyPem } : {}),
-      }).catch(() => null)
-      if (inspected) {
-        return openInspectedPackageReviewModal(ctx, openModal, inspected, {
-          entryId: regTarget.entryId ?? app.id,
-          ...(regTarget.registryId ? { registryId: regTarget.registryId } : {}),
-          sourceUrl: regTarget.packageUrl,
-        })
-      }
+      })
     }
-    if (command === 'update' && regTarget) {
+  }
+  if (command === 'update' && regTarget) {
+    enriched = {
+      ...app,
+      ...regTarget,
+      installed: true,
+      rawPermissions: regTarget.permissions ?? regTarget.manifest?.permissions ?? null,
+      permissionsSummary: Array.isArray(regTarget.permissionsSummary) ? regTarget.permissionsSummary : [],
+      permissions: [],
+      monetaryRisk: regTarget.monetaryRisk ?? null,
+      actions: Array.isArray(regTarget.actions)
+        ? regTarget.actions
+        : (Array.isArray(regTarget.manifest?.actions) ? regTarget.manifest.actions : []),
+    }
+  } else if (app.installed && (command === 'enable' || command === 'approve_permissions')) {
+    try {
+      const [detail, permRes] = await Promise.all([
+        ctx.apiGet(`/core/apps/v2/${encodeURIComponent(app.id)}`),
+        ctx.apiGet(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions`),
+      ])
+      const pendingReq = (permRes?.requests ?? detail?.pendingPermissions ?? []).find(r => r?.status === 'pending')
+      if (command === 'approve_permissions' && !pendingReq?.grantId) throw new Error(t('package_catalog_changed'))
+      const requestedPerm = pendingReq?.requested ?? detail?.manifest?.permissions ?? permRes?.approved ?? app.rawPermissions
+      if (!requestedPerm && (command === 'approve_permissions' || app.disabledReason === 'awaiting_owner_approval')) {
+        throw new Error(t('package_catalog_failed'))
+      }
       enriched = {
         ...app,
-        ...regTarget,
-        installed: true,
-        isV2: true,
-        rawPermissions: regTarget.permissions ?? regTarget.manifest?.permissions ?? null,
-        permissionsSummary: Array.isArray(regTarget.permissionsSummary) ? regTarget.permissionsSummary : [],
-        permissions: [],
-        monetaryRisk: regTarget.monetaryRisk ?? null,
-        actions: Array.isArray(regTarget.actions)
-          ? regTarget.actions
-          : (Array.isArray(regTarget.manifest?.actions) ? regTarget.manifest.actions : []),
+        rawPermissions: requestedPerm,
+        permissionsPlain: pendingReq ? permRes?.requests?.find(r => r.grantId === pendingReq.grantId)?.plain : detail?.permissionsPlain,
+        actions: detail?.manifest?.actions ?? app.actions,
+        pendingGrantId: pendingReq?.grantId,
+        pendingReason: pendingReq?.reason,
+        approvedPermissions: permRes?.approved,
       }
-    } else if (app.installed && (command === 'enable' || command === 'approve_permissions')) {
-      try {
-        const [detail, permRes] = await Promise.all([
-          ctx.apiGet(`/core/apps/v2/${encodeURIComponent(app.id)}`),
-          ctx.apiGet(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions`),
-        ])
-        const pendingReq = (permRes?.requests ?? detail?.pendingPermissions ?? []).find(r => r?.status === 'pending')
-        if (command === 'approve_permissions' && !pendingReq?.grantId) throw new Error(t('package_catalog_changed'))
-        const requestedPerm = pendingReq?.requested ?? detail?.manifest?.permissions ?? permRes?.approved ?? app.rawPermissions
-        if (!requestedPerm && (command === 'approve_permissions' || app.disabledReason === 'awaiting_owner_approval')) {
-          throw new Error(t('package_catalog_failed'))
-        }
-        enriched = {
-          ...app,
-          rawPermissions: requestedPerm,
-          permissionsPlain: pendingReq ? permRes?.requests?.find(r => r.grantId === pendingReq.grantId)?.plain : detail?.permissionsPlain,
-          actions: detail?.manifest?.actions ?? app.actions,
-          pendingGrantId: pendingReq?.grantId,
-          pendingReason: pendingReq?.reason,
-          approvedPermissions: permRes?.approved,
-        }
-      } catch (err) {
-        enriched = {
-          ...app,
-          permissionFetchError: err?.message || t('package_catalog_failed'),
-        }
+    } catch (err) {
+      enriched = {
+        ...app,
+        permissionFetchError: err?.message || t('package_catalog_failed'),
       }
     }
   }
@@ -418,7 +402,7 @@ function openStorePermissionReview(ctx, openModal, app, command) {
   const { esc, text } = ctx
   const labelMap = {
     install: 'store_approve_install_btn',
-    update: app.isV2 ? 'store_update_v2' : 'package_update',
+    update: 'store_update_v2',
     enable: 'package_enable',
     approve_permissions: 'package_perm_review_btn',
     disable: 'package_disable',
@@ -428,14 +412,14 @@ function openStorePermissionReview(ctx, openModal, app, command) {
   const granting = command !== 'uninstall' && command !== 'disable'
   const blockedByFetchError = Boolean(granting && app.permissionFetchError)
   const noteKey = command === 'approve_permissions' ? 'package_perm_growth_banner'
-    : command === 'uninstall' && app.isV2 ? 'app_uninstall_note' : ('package_' + command + '_note')
-  const money = granting && app.isV2 ? moneyChoice(app.rawPermissions ?? app.permissionsSummary, app.approvedPermissions) : null
+    : command === 'uninstall' ? 'app_uninstall_note' : ('package_' + command + '_note')
+  const money = granting ? moneyChoice(app.rawPermissions ?? app.permissionsSummary, app.approvedPermissions) : null
   const modal = openModal(`${label} · ${text(catalogCopy(app.name))}`, `
     <div><strong>${esc(app.id)} · v${esc(app.version)}${app.author ? ' · ' + text(app.author) : ''}</strong></div>
     <div class="text-xs muted">${esc(app.pendingReason || t(noteKey))}</div>
     ${granting && !blockedByFetchError ? renderInspectDetailsHtml(esc, app, money) : ''}
     <div class="text-xs stack-sm" data-publisher-change></div>
-    ${command === 'uninstall' && app.isV2 ? `<label class="row text-xs" style="gap:6px"><input type="checkbox" name="keepData"> <span>${esc(t('app_keep_data'))}</span></label>` : ''}
+    ${command === 'uninstall' ? `<label class="row text-xs" style="gap:6px"><input type="checkbox" name="keepData"> <span>${esc(t('app_keep_data'))}</span></label>` : ''}
     <div role="alert" class="text-xs" style="color:#E04F33">${blockedByFetchError ? esc(app.permissionFetchError) : ''}</div>
     <div class="modal-foot">
       <button type="submit" class="${command === 'uninstall' ? 'btn-danger' : 'btn-ink'}" ${blockedByFetchError ? 'disabled' : ''}>${esc(label)}</button>
@@ -448,7 +432,7 @@ function openStorePermissionReview(ctx, openModal, app, command) {
     const btn = form.querySelector('button[type="submit"]')
     btn.disabled = true
     try {
-      if ((command === 'install' || command === 'update') && app.isV2) {
+      if (command === 'install' || command === 'update') {
         const approvedDigest = normalizeDigest(app.snapshotSha256, app.digest)
         const installed = await install({
           entryId: app.entryId ?? app.id,
@@ -457,7 +441,7 @@ function openStorePermissionReview(ctx, openModal, app, command) {
           approvedDigest,
         })
         if (!installed) return
-      } else if (command === 'approve_permissions' && app.isV2) {
+      } else if (command === 'approve_permissions') {
         readMoneyDomains(form, money)
         const { approvedPermissions } = await ctx.apiPost(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions/decide`, {
           grantId: app.pendingGrantId,
@@ -465,7 +449,7 @@ function openStorePermissionReview(ctx, openModal, app, command) {
           ...(app.rawPermissions ? { permissions: app.rawPermissions } : {}),
         })
         await saveMoneyDomains(ctx.apiPost, app.id, money, approvedPermissions)
-      } else if (app.isV2 && ['enable', 'disable', 'uninstall'].includes(command)) {
+      } else {
         if (command === 'enable' && app.pendingGrantId) {
           await ctx.apiPost(`/core/apps/v2/${encodeURIComponent(app.id)}/permissions/decide`, {
             grantId: app.pendingGrantId,
@@ -479,8 +463,6 @@ function openStorePermissionReview(ctx, openModal, app, command) {
           ...(command === 'enable' ? { approvedDigest, moneyDomains: [...money.kept, ...tickedDomains(readMoneyDomains(form, money))] } : {}),
           ...(command === 'uninstall' && form.elements.keepData.checked ? { keepData: true } : {}),
         })
-      } else {
-        await ctx.apiPost(`/core/apps/${encodeURIComponent(app.id)}/${command}`, { digest: app.digest })
       }
       modal.close()
       ctx.reloadCatalog()

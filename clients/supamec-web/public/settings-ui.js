@@ -1,5 +1,5 @@
 import { connectionSections } from './connection-ui.js'
-import { catalogCopy, t } from './i18n.js'
+import { t } from './i18n.js'
 import { chiefSetupId, whenRevealed } from './session-view.js'
 import { computerRow, loadComputerSummary } from './computer-ui.js'
 import { sourceSections } from './source-ui.js'
@@ -93,44 +93,6 @@ const TRUST = {
   declarative: ['badge-neutral', 'package_trust_declarative'],
   data: ['badge-neutral', 'settings_trust_data'],
 }
-const GRANTS = { install: 'settings_install', update: 'package_update', enable: 'package_enable', disable: 'package_disable', uninstall: 'package_uninstall' }
-
-function grantChoices(app) {
-  if (!app.installed) return ['install']
-  const actions = app.updateAvailable ? ['update'] : []
-  if (app.enabled) actions.push('disable')
-  else if (!app.updateAvailable) actions.push('enable')
-  return [...actions, 'uninstall']
-}
-
-function reviewGrant(ctx, app, command) {
-  const { esc, text } = ctx
-  const label = t(GRANTS[command])
-  const permissions = app.permissions.map(permission => `<li><code>${esc(permission)}</code></li>`).join('')
-  const tasks = (app.agents ?? []).map(agent => ctx.item({ title: text(agent.name), desc: text(agent.task) })).join('')
-  const granting = command !== 'uninstall' && command !== 'disable'
-  dialog(ctx, `${label} · ${text(catalogCopy(app.name))}`, `
-    <strong>${esc(app.id)} · v${esc(granting ? app.version : app.installedVersion ?? app.version)} · ${text(app.author)}</strong>
-    <div>${t('package_' + command + '_note')}</div>
-    ${granting ? `
-      ${ctx.group(t('package_permissions'))}
-      ${permissions ? `<ul class="sx-grant-list">${permissions}</ul>` : t('package_no_permissions')}
-      ${tasks}
-      ${app.publisher ? `<div class="text-xs muted">${t('package_publisher')} · ${esc(app.publisher)}</div>` : ''}
-      <div class="text-xs muted">${t('package_digest')} · <code>${esc(app.digest)}</code></div>` : ''}
-    <div class="modal-foot"><button class="${command === 'uninstall' ? 'btn-danger' : 'btn-ink'}" value="${command}">${label}</button></div>`,
-  async selected => {
-    if (selected !== command || ctx.ui.data.connection.mode !== 'local') return false
-    try {
-      await ctx.apiPost('/core/apps/' + encodeURIComponent(app.id) + '/' + command, { digest: app.digest })
-    } catch (error) {
-      throw Error(t(error.status === 409 ? 'package_catalog_changed' : 'package_grant_failed'))
-    } finally {
-      ctx.reloadCatalog()
-    }
-  })
-}
-
 export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) {
   const { ws = {}, esc, text, icon, pill, item, group, badge, frame, assistantName } = ctx
   const { packs = [], sources = [], models = [], setups = {}, settings = {} } = ws
@@ -146,23 +108,7 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
   const connections = resource && !remote && connectionSections(ctx, resource, action, settingsModal)
   const accounts = directory?.accounts ?? settings.accounts ?? []
   const empty = key => `<div class="text-xs muted">${t(key)}</div>`
-  const apps = catalog?.value ?? []
   const trust = key => Object.hasOwn(TRUST, key) ? badge(TRUST[key][0], t(TRUST[key][1])) : ''
-
-  function appRow(app) {
-    const session = ws.sessions?.find(s => s.kind === 'app' && s.packId === app.id)
-    const version = app.updateAvailable && app.installedVersion ? `v${esc(app.installedVersion)} → v${esc(app.version)}` : 'v' + esc(app.version)
-    const status = !app.installed ? '' : app.restartRequired ? badge('badge-warn', t('package_restart')) :
-      app.enabled ? badge('badge-green', t('settings_installed')) : badge('badge-neutral', t('settings_disabled'))
-    const open = app.enabled && session ? `<button class="btn-link" data-sx-session="${esc(session.id)}">${t('settings_open_session')}</button>` : ''
-    const controls = remote ? '' : grantChoices(app).map(command =>
-      `<button class="${command === 'install' || command === 'update' ? 'btn-pill' : 'btn-link'}" ${action(() => reviewGrant(ctx, app, command))}>${t(GRANTS[command])}</button>`).join('')
-    return item({
-      title: text(catalogCopy(app.name)), badge: trust(app.trust), desc: text(catalogCopy(app.description)),
-      meta: [text(app.author), version, status].filter(Boolean).join(' · '),
-      actions: open + controls,
-    })
-  }
 
   function market() {
     const sourceDirectoryHtml = directory?.market() ?? (group(t('settings_sources'), t('package_sources_note')) +
@@ -173,8 +119,8 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
       })).join('') || empty(remote ? 'settings_owner_only' : 'settings_empty_sources')))
     if (!remote && catalog?.value) {
       return renderUnifiedStoreHtml(ctx, {
-        apps,
-        builtInPacks: packs.filter(pack => !apps.some(app => app.id === pack.id)),
+        apps: catalog.value,
+        builtInPacks: packs,
         sourceDirectoryHtml,
         action,
         openModal: settingsModal,
@@ -182,7 +128,7 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
     }
     const notice = !catalog ? empty('settings_owner_only') : catalog.loading ? empty('package_catalog_loading') :
       catalog.error ? `<div role="alert">${t('package_catalog_failed')} ${button(t('tree_retry'), ctx.reloadCatalog)}</div>` : ''
-    const builtIn = packs.filter(pack => !apps.some(app => app.id === pack.id)).map(pack => item({
+    const builtIn = packs.map(pack => item({
       title: text(pack.name), badge: trust(pack.trust),
       desc: text(pack.desc), meta: text(pack.by),
       actions: pack.on ? badge('badge-green', t('settings_installed'))
@@ -190,7 +136,7 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
         : `<button class="btn-pill" ${action(() => enablePack(ctx, pack))}>${t('settings_install')}</button>`,
     })).join('')
     return group(t('settings_packs'), t('settings_packs_note')) +
-      (builtIn + apps.map(appRow).join('') + notice || empty('settings_empty_packs')) +
+      (builtIn + notice || empty('settings_empty_packs')) +
       sourceDirectoryHtml
   }
 
@@ -271,8 +217,7 @@ export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) 
 
   // "「下模拟单」 · 模拟交易": the action's label from its pack, and the pack's session where its own bar lives.
   function packAction({ action, level }) {
-    const owners = [...packs, ...apps.map(app => ({ id: app.id, name: catalogCopy(app.name), labels: {} }))]
-    const owner = owners.filter(pack => action.startsWith(`scenario.${pack.id}.`)).sort((a, b) => b.id.length - a.id.length)[0]
+    const owner = packs.filter(pack => action.startsWith(`scenario.${pack.id}.`)).sort((a, b) => b.id.length - a.id.length)[0]
     const id = action.slice(`scenario.${owner ? owner.id + '.' : ''}`.length)
     const label = owner?.labels?.['action.' + id] ?? (VERBS.has(id) ? t('settings_pack_action_' + id) : id)
     const session = owner && ws.sessions?.find(s => s.packId === owner.id)

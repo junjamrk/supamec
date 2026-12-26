@@ -90,7 +90,7 @@ public struct NativePackageSurface: View {
               dataPushEvent: dataPushEvent,
               ready: {
                 ready = true
-                if content.isV2 { ensureLiveEventStream(appId: resolvedAppId, topic: "*") }
+                ensureLiveEventStream(appId: resolvedAppId, topic: "*")
               },
               failed: { failure = true },
               onSelectTab: { tabId in
@@ -383,7 +383,7 @@ public struct NativePackageSurface: View {
         }
         .controlSize(.small)
         .disabled(deciding != nil)
-      } else if row.state == .scheduledAutoUndo, row.isV2 {
+      } else if row.state == .scheduledAutoUndo {
         HStack {
           Spacer()
           Button(sessionText("brain_undo"), role: .destructive) {
@@ -413,7 +413,7 @@ public struct NativePackageSurface: View {
         CoreRequest<JSONValue>(method: .get, path: ["api", "sessions", session.id, "surface"], query: query)
       )
       let parsed = try NativeSurfacePayload.parse(
-        from: data, expectedSurface: session.surface, expectedAppId: candidateAppId, forceV2: false
+        from: data, expectedSurface: session.surface, expectedAppId: candidateAppId
       )
       guard active, revision == token, !Task.isCancelled else { return }
       content = parsed
@@ -423,11 +423,7 @@ public struct NativePackageSurface: View {
         activeTabId = parsed.tabs.first(where: \.isDefault)?.id ?? parsed.tabs.first?.id
       }
       await history()
-      if parsed.isV2 {
-        await refreshPendingPermissionGrowth(appId: parsed.appId ?? candidateAppId, expectedRevision: token)
-      } else {
-        pendingPermissionRequests = []
-      }
+      await refreshPendingPermissionGrowth(appId: parsed.appId ?? candidateAppId, expectedRevision: token)
     } catch {
       guard revision == token, !Task.isCancelled else { return }
       failure = true
@@ -453,95 +449,78 @@ public struct NativePackageSurface: View {
     }
     let inputObj = proposal["input"] ?? .object([:])
 
-    if surface.isV2 {
-      var v2Invoke: [String: JSONValue] = ["actionId": .string(actionId), "args": inputObj]
-      if let amt = proposal["structuredAmount"] { v2Invoke["structuredAmount"] = amt }
-      let v2Res = try await context.client.send(CoreRequest<JSONValue>(
-        method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", "invoke"], body: JSONValue.object(v2Invoke)
-      ), serverMessages: true)
+    var v2Invoke: [String: JSONValue] = ["actionId": .string(actionId), "args": inputObj]
+    if let amt = proposal["structuredAmount"] { v2Invoke["structuredAmount"] = amt }
+    let v2Res = try await context.client.send(CoreRequest<JSONValue>(
+      method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", "invoke"], body: JSONValue.object(v2Invoke)
+    ), serverMessages: true)
 
-      guard let outcome = v2Res["outcome"]?.stringValue else { throw CoreError.badResponse }
-      if outcome == "pending_owner_approval", let logId = v2Res["actionLogId"]?.stringValue {
-        let redLines: [String] = {
-          if case .array(let arr) = v2Res["redLines"] ?? v2Res["result"]?["redLines"] { return arr.compactMap(\.stringValue) }
-          return decl.involvesMoney ? ["money_or_financial_order"] : []
-        }()
-        let isMoney = decl.involvesMoney || redLines.contains("money_or_financial_order")
-        let simulatedPaper: Bool = {
-          if case .bool(true) = v2Res["simulatedPaperExecution"] { return true }
-          return !isMoney && decl.tradingMode == "paper_simulation"
-        }()
-        let curSuffix = decl.currency.map { " \($0)" } ?? ""
-        let maxAct = decl.maxAmountPerAction.map { String(format: "%.2f", $0) + curSuffix } ?? "—"
-        let maxDay = decl.maxDailyAmount.map { String(format: "%.2f", $0) + curSuffix } ?? "—"
-        var summaryParts: [String] = []
-        if isMoney || decl.maxAmountPerAction != nil || decl.maxDailyAmount != nil {
-          summaryParts.append(sessionText("appsurf_money_limit_note", ["maxAction": maxAct, "maxDaily": maxDay]))
-        }
-        if redLines.contains("money_or_financial_order") { summaryParts.append(sessionText("appsurf_red_money")) }
-        if redLines.contains("business_write"), !isMoney { summaryParts.append(sessionText("appsurf_red_write")) }
-        let asks: [String] = {
-          if case .array(let lines) = v2Res["asks"] { return lines.compactMap(\.stringValue) }
-          return []
-        }()
-        var previewPayload: [String: JSONValue] = ["actionId": .string(actionId), "args": inputObj]
-        if let amt = proposal["structuredAmount"] { previewPayload["structuredAmount"] = amt }
-
-        let ok = await requestHostConfirmation(
-          expectedRevision: callerRevision,
-          title: isMoney ? sessionText("appsurf_money_confirm_title") : decl.title,
-          badge: isMoney ? sessionText("appsurf_money_live_badge") : (simulatedPaper ? sessionText("appsurf_money_paper_badge") : nil),
-          summary: summaryParts.joined(separator: "\n"),
-          jsonPreview: asks.isEmpty ? NativeSurfacePayload.prettyJSON(.object(previewPayload)) : asks.joined(separator: "\n"),
-          confirmLabel: sessionText((isMoney || !redLines.isEmpty) ? "package_approve_red_lines" : "package_approve"),
-          requiresAck: isMoney || !redLines.isEmpty
-        )
-        let shouldApprove = ok && active && revision == callerRevision
-        let decided = try await context.client.send(CoreRequest<JSONValue>(
-          method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", logId, "decision"],
-          body: JSONValue.object([
-            "decision": .string(shouldApprove ? "approve" : "reject"),
-            "acknowledgedRedLines": .bool(shouldApprove && (isMoney || !redLines.isEmpty)),
-          ])
-        ), serverMessages: true)
-        await history()
-        return NativeSurfaceActionRow.mapV2ActionResponse(decided, fallbackId: logId)
+    guard let outcome = v2Res["outcome"]?.stringValue else { throw CoreError.badResponse }
+    if outcome == "pending_owner_approval", let logId = v2Res["actionLogId"]?.stringValue {
+      let redLines: [String] = {
+        if case .array(let arr) = v2Res["redLines"] ?? v2Res["result"]?["redLines"] { return arr.compactMap(\.stringValue) }
+        return decl.involvesMoney ? ["money_or_financial_order"] : []
+      }()
+      let isMoney = decl.involvesMoney || redLines.contains("money_or_financial_order")
+      let simulatedPaper: Bool = {
+        if case .bool(true) = v2Res["simulatedPaperExecution"] { return true }
+        return !isMoney && decl.tradingMode == "paper_simulation"
+      }()
+      let curSuffix = decl.currency.map { " \($0)" } ?? ""
+      let maxAct = decl.maxAmountPerAction.map { String(format: "%.2f", $0) + curSuffix } ?? "—"
+      let maxDay = decl.maxDailyAmount.map { String(format: "%.2f", $0) + curSuffix } ?? "—"
+      var summaryParts: [String] = []
+      if isMoney || decl.maxAmountPerAction != nil || decl.maxDailyAmount != nil {
+        summaryParts.append(sessionText("appsurf_money_limit_note", ["maxAction": maxAct, "maxDaily": maxDay]))
       }
+      if redLines.contains("money_or_financial_order") { summaryParts.append(sessionText("appsurf_red_money")) }
+      if redLines.contains("business_write"), !isMoney { summaryParts.append(sessionText("appsurf_red_write")) }
+      let asks: [String] = {
+        if case .array(let lines) = v2Res["asks"] { return lines.compactMap(\.stringValue) }
+        return []
+      }()
+      var previewPayload: [String: JSONValue] = ["actionId": .string(actionId), "args": inputObj]
+      if let amt = proposal["structuredAmount"] { previewPayload["structuredAmount"] = amt }
 
+      let ok = await requestHostConfirmation(
+        expectedRevision: callerRevision,
+        title: isMoney ? sessionText("appsurf_money_confirm_title") : decl.title,
+        badge: isMoney ? sessionText("appsurf_money_live_badge") : (simulatedPaper ? sessionText("appsurf_money_paper_badge") : nil),
+        summary: summaryParts.joined(separator: "\n"),
+        jsonPreview: asks.isEmpty ? NativeSurfacePayload.prettyJSON(.object(previewPayload)) : asks.joined(separator: "\n"),
+        confirmLabel: sessionText((isMoney || !redLines.isEmpty) ? "package_approve_red_lines" : "package_approve"),
+        requiresAck: isMoney || !redLines.isEmpty
+      )
+      let shouldApprove = ok && active && revision == callerRevision
+      let decided = try await context.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", logId, "decision"],
+        body: JSONValue.object([
+          "decision": .string(shouldApprove ? "approve" : "reject"),
+          "acknowledgedRedLines": .bool(shouldApprove && (isMoney || !redLines.isEmpty)),
+        ])
+      ), serverMessages: true)
       await history()
-      if outcome == "scheduled_auto_undo" { showActionsDrawer = true }
-      return NativeSurfaceActionRow.mapV2ActionResponse(v2Res, fallbackId: proposal["requestId"]?.stringValue ?? UUID().uuidString)
+      return NativeSurfaceActionRow.mapV2ActionResponse(decided, fallbackId: logId)
     }
 
-    let reqId = proposal["requestId"] ?? .string(UUID().uuidString.lowercased())
-    let result = try await context.client.send(CoreRequest<JSONValue>(
-      method: .post, path: ["api", "sessions", session.id, "actions"],
-      body: JSONValue.object(["action": .string(actionId), "input": inputObj, "digest": .string(digest), "requestId": reqId])
-    ), serverMessages: true)
     await history()
-    if rows.contains(where: { $0.state == .pendingApproval }) { showActionsDrawer = true }
-    return ["id": result["id"] ?? reqId, "status": result["status"] ?? .string("pending")]
+    if outcome == "scheduled_auto_undo" { showActionsDrawer = true }
+    return NativeSurfaceActionRow.mapV2ActionResponse(v2Res, fallbackId: proposal["requestId"]?.stringValue ?? UUID().uuidString)
   }
 
   func history(message: String? = nil) async {
-    guard active, let surface = content else { return }
+    guard active, content != nil else { return }
     updating = true
     defer { updating = false }
     do {
-      if surface.isV2 {
-        let res = try await context.client.send(CoreRequest<JSONValue>(
-          method: .get, path: ["api", "apps", "v2", resolvedAppId, "actions"]
-        ))
-        guard active else { return }
-        if case .array(let items) = res["items"] {
-          rows = items.compactMap(NativeSurfaceActionRow.parseV2).sorted(by: NativeSurfaceActionRow.sort)
-        } else {
-          rows = []
-        }
+      let res = try await context.client.send(CoreRequest<JSONValue>(
+        method: .get, path: ["api", "apps", "v2", resolvedAppId, "actions"]
+      ))
+      guard active else { return }
+      if case .array(let items) = res["items"] {
+        rows = items.compactMap(NativeSurfaceActionRow.parseV2).sorted(by: NativeSurfaceActionRow.sort)
       } else {
-        let result = try await context.client.send(CoreAPI.getSessionActions(sessionId: session.id))
-        guard active else { return }
-        rows = result.items.map(NativeSurfaceActionRow.fromV1).sorted(by: NativeSurfaceActionRow.sort)
+        rows = []
       }
       if rows.contains(where: \.waitsForOwner) { showActionsDrawer = true }
       notice = message
@@ -558,18 +537,13 @@ public struct NativePackageSurface: View {
     deciding = row.id
     defer { deciding = nil }
     do {
-      if row.isV2 {
-        _ = try await context.client.send(CoreRequest<JSONValue>(
-          method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", row.id, "decision"],
-          body: JSONValue.object([
-            "decision": .string(approve ? "approve" : "reject"),
-            "acknowledgedRedLines": .bool(approve && (!row.redLines.isEmpty || checked)),
-          ])
-        ), serverMessages: true)
-      } else {
-        let body = DecideSessionActionBody(decision: approve ? .approve : .reject, acknowledgedRedLines: approve && checked)
-        _ = try await context.client.send(CoreAPI.decideSessionAction(sessionId: session.id, actionId: row.id, body))
-      }
+      _ = try await context.client.send(CoreRequest<JSONValue>(
+        method: .post, path: ["api", "apps", "v2", resolvedAppId, "actions", row.id, "decision"],
+        body: JSONValue.object([
+          "decision": .string(approve ? "approve" : "reject"),
+          "acknowledgedRedLines": .bool(approve && (!row.redLines.isEmpty || checked)),
+        ])
+      ), serverMessages: true)
       await history()
     } catch {
       await history(message: error.localizedDescription)
@@ -592,7 +566,7 @@ public struct NativePackageSurface: View {
   }
 
   private func cancelScheduledUndo(_ row: NativeSurfaceActionRow) async {
-    guard active, row.isV2, row.state == .scheduledAutoUndo, deciding == nil else { return }
+    guard active, row.state == .scheduledAutoUndo, deciding == nil else { return }
     deciding = row.id
     defer { deciding = nil }
     do {

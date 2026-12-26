@@ -11,7 +11,6 @@ struct NativeMarketAutonomy: View {
   private static let levels = Level.wireValues.map(\.1)
   let scope: NativeMarketScope
   let packs: [ScenarioPackSummary]
-  let apps: [MarketApp]
   let sessions: [SessionRecord]
   @StateObject private var policy = NativeMarketResource<GetAutonomyResponse>()
   @State private var saving = false
@@ -147,13 +146,11 @@ struct NativeMarketAutonomy: View {
 
   /// "「下模拟单」 · 模拟交易": the action's label from its pack, and the pack's session where its own bar lives.
   private func packAction(_ action: String, level: String?) -> some View {
-    let owners = packs.map { (id: $0.id, name: sessionCatalogLabel($0.displayName), labels: $0.uiLabels) } +
-      apps.map { (id: $0.id, name: sessionCatalogLabel($0.name), labels: [String: String]()) }
-    let owner = owners.filter { action.hasPrefix("scenario." + $0.id + ".") }.max { $0.id.count < $1.id.count }
+    let owner = packs.filter { action.hasPrefix("scenario." + $0.id + ".") }.max { $0.id.count < $1.id.count }
     let id = String(action.dropFirst(("scenario." + (owner.map { $0.id + "." } ?? "")).count))
-    let label = owner?.labels["action." + id] ?? (["reply", "review"].contains(id) ? sessionText("settings_pack_action_" + id) : id)
+    let label = owner?.uiLabels["action." + id] ?? (["reply", "review"].contains(id) ? sessionText("settings_pack_action_" + id) : id)
     let session = owner.flatMap { owner in sessions.first { $0.packId == owner.id } }
-    let detail = owner.map { sessionText("settings_pack_action", ["action": label, "pack": $0.name]) }
+    let detail = owner.map { sessionText("settings_pack_action", ["action": label, "pack": sessionCatalogLabel($0.displayName)]) }
       ?? id.split(separator: ".").joined(separator: " · ")
     let meta = level.map { sessionText("settings_pack_action_note", ["level": nativeMarketLevel($0)]) }
       ?? sessionText("settings_pack_action_each")

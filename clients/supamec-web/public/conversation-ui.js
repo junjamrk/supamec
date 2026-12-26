@@ -429,7 +429,7 @@ function pullRequest(ep) {
   return { id: ep.id, number: label, title, meta: [repo, ep.person, wait].filter(Boolean) }
 }
 
-function reviewFeed(ctx, s) {
+export function reviewFeed(ctx, s) {
   const { text, pill, badge } = ctx
   const reviews = (ctx.ui.data.episodes ?? []).filter(ep => ep.roomId === s.id && ep.status === 'pending').map(pullRequest)
   const [first, ...rest] = reviews
@@ -454,22 +454,4 @@ function reviewFeed(ctx, s) {
       review: el => act('source', { episodeId: rest[el.dataset.index].id }),
     }),
   })
-}
-
-// A pack on a built-in surface: what the pack posted into its session. A pending proposal can be questioned privately.
-function packFeed(ctx, s) {
-  const activity = (s.messages ?? []).map(m => ctx.item({ title: ctx.text(m.text), meta: [m.sender, m.time].map(ctx.text).join(' · ') })).join('')
-  const proposal = (ctx.ui.data.episodes ?? []).some(ep => ep.status === 'pending' && ep.memberIds.some(id => s.episodeIds?.includes(id)))
-  return page(ctx, s, {
-    header: ctx.header(s, t('conv_pack_header'), ctx.eagerBar(s.id, { label: t('conv_pack'), inherit: true })),
-    hud: `<div class="row-wrap">${ctx.pill(ctx.text(s.sub || s.source))}</div>`,
-    stream: detailStatus(s) || activity || note(t('conv_pack_empty')),
-    inspector: sessionLinks(ctx, t('conv_related'), s.related),
-    chips: proposal ? [[t('conv_why'), 'why']] : [], placeholder: t('conv_prompt'),
-    actions: ({ act }) => ({ why: () => act('ask', { kind: 'whisper', text: t('conv_why') }) }),
-  })
-}
-
-export function feedPage(ctx, s) {
-  return s.kind === 'connection' ? reviewFeed(ctx, s) : packFeed(ctx, s)
 }
