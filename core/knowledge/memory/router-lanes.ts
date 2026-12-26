@@ -1,4 +1,4 @@
-import { isScopedPage } from '../scope.ts'
+import { isScopedPage, scopeKey } from '../scope.ts'
 import { countBacklinks, pageBoost } from './fusion.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { AnchorIndex } from '../anchors.ts'
@@ -19,7 +19,7 @@ export interface BrainRetrievalLaneState {
   adapterDb: DatabaseSync | undefined
   pageAccMap: Map<string, PageCandidateAcc>
   pprExpandedSeeds: Set<string>
-  ensurePageAcc: (rawSlug: string, opts?: { bypassAppliesTo?: boolean }) => PageCandidateAcc | null
+  ensurePageAcc: (rawSlug: string, opts?: { bypassAppliesTo?: boolean; viaPpr?: boolean }) => PageCandidateAcc | null
   pprMs: number
 }
 
@@ -47,6 +47,7 @@ export interface BrainFastRetrievalLaneParams {
   matchedPeople: readonly IndexedPersonEntry[]
   claimHits: readonly RetrievedClaimHit[]
   anchorHits: readonly RetrievedAnchorHit[]
+  focus?: import('../scope.ts').BrainFocus
   verifiedFtsDbs?: WeakSet<DatabaseSync>
 }
 
@@ -55,8 +56,10 @@ function createFastLaneContext(params: BrainFastRetrievalLaneParams) {
   const pageAccMap = new Map<string, PageCandidateAcc>()
   const repoDir = dualBrain.repoDirFor(brain)
   const adapterDb = (dualBrain.adapterFor(brain) as unknown as { getDatabase?: () => DatabaseSync }).getDatabase?.()
+  const ownerDocPrefix = `documents/${scopeKey(owner)}-b-`
+  const excludeBrainDocs = params.focus?.includeBrain === false
 
-  const ensurePageAcc = (rawSlug: string, opts?: { bypassAppliesTo?: boolean }): PageCandidateAcc | null => {
+  const ensurePageAcc = (rawSlug: string, opts?: { bypassAppliesTo?: boolean; viaPpr?: boolean }): PageCandidateAcc | null => {
     let slug: string
     try {
       slug = normalizePageSlug(rawSlug)
@@ -64,7 +67,8 @@ function createFastLaneContext(params: BrainFastRetrievalLaneParams) {
       return null
     }
     if (isScopedPage(slug)) return null
-    if (slug.startsWith('people/') && (isExternal || !matchedPeople.some(person => person.pageSlug === slug))) return null
+    if (slug.startsWith('documents/') && (excludeBrainDocs || !slug.startsWith(ownerDocPrefix))) return null
+    if (slug.startsWith('people/') && (isExternal || (!opts?.viaPpr && !matchedPeople.some(person => person.pageSlug === slug)))) return null
     const existing = pageAccMap.get(slug)
     if (existing) return existing
     const cachedEntry = pageCache.getOrLoad({ brain, rawSlug: slug, repoDir, adapterDb })

@@ -1,3 +1,4 @@
+import { readingAgentPort } from './reading/agent-structured.ts'
 import { desktopJournal } from './computer/access.ts'
 import { createMacProvider } from './computer/mac.ts'
 import { readMecEnv } from './bootstrap/legacy-compat.ts'
@@ -16,8 +17,6 @@ import {
 } from '../packs/catalog.ts'
 import { createSourceAdapters } from '../packs/sources.ts'
 import { ScenarioLoader } from '../packs/scenario-loader.ts'
-import { prepareLocalWorkflow } from '../packs/local-workflows/index.ts'
-import { AppMarket } from './extensions/app-market.ts'
 import { CoreContext } from './context.ts'
 import { ReadSlots } from './adapters/read-slot.ts'
 import { ScenarioPackRegistry, type PackCatalog, type ScenarioPack } from './pack-ports.ts'
@@ -37,7 +36,6 @@ import {
   parseCoreCliArgs,
   readOrCreateToken,
   wrapGracefulChiefModel,
-  wrapGracefulTriageModel,
   type AssembledPersonalHost,
   type BootCoreOptions,
   type CoreCliOverrides,
@@ -309,7 +307,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   const hasToken = options.hasModelCredentials
     ?? (() => !roleRouters.chief.needsCredentials() || hasConfiguredProviderToken({ stateDir, hasSecret: providerAccess.has }))
 
-  const triageModel = options.triageModel ?? wrapGracefulTriageModel(roleRouters.triage.structured, hasToken)
+  const triageModel = options.triageModel ?? readingAgentPort(() => context.services.readingModels)
   const chiefModel = options.chiefModel ?? {
     ...wrapGracefulChiefModel(roleRouters.chief, hasToken, cfg.gateway.firstParty),
     isFirstPartyForModel(model: string) {
@@ -337,9 +335,12 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     clock,
   })
 
-  const writeEnabled = cfg.profile === 'minimal'
-    ? Boolean(options.outboundConnector) && !cfg.observeOnly && cfg.capabilities.write
-    : !cfg.observeOnly && cfg.capabilities.write
+  const initialWriteEnabled = cfg.profile === 'minimal'
+    ? Boolean(options.outboundConnector) && !cfg.observeOnly && !cfg.observeByDefault && cfg.capabilities.write
+    : !cfg.observeOnly && !cfg.observeByDefault && cfg.capabilities.write
+  const writeCapable = cfg.profile === 'minimal'
+    ? Boolean(options.outboundConnector) && cfg.capabilities.write
+    : cfg.capabilities.write
   const grantVersion = 'local-v1'
   const packRuntimeConnectors: Record<string, UserSessionConnector> = {}
   let packOutboundConnector: OutboundConnector | undefined
@@ -351,7 +352,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         owner: cfg.owner,
         grantVersion,
         liveCliMode: Boolean(options.liveCliMode),
-        writeEnabled,
+        writeEnabled: writeCapable,
         enabledInConfig: cfg.packs.enabled.includes(pack.id),
         connectorConfig: hostConnectorConfigs?.[pack.id],
         clock,
@@ -437,7 +438,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     connectors,
     sourceCatalog: {
       adapters: options.sourceAdapters ?? createSourceAdapters,
-      live: Boolean(options.liveCliMode), writeEnabled, configs: cfg.connectors,
+      live: Boolean(options.liveCliMode), writeEnabled: initialWriteEnabled, writeCapable, configs: cfg.connectors,
     },
     capabilities: [],
     clock,
@@ -446,12 +447,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     apiPort: cfg.apiPort,
     remote: cfg.remote,
     packs: syncPacks,
-    authorizeSharedMatter: options.authorizeSharedMatter,
-    localWorkflow: !cfg.observeOnly && cfg.capabilities.write ? prepareLocalWorkflow : undefined,
-    appMarket: new AppMarket({
-      owner: resolvedPersonalWorker?.owner ?? assembled?.personalAccess?.owner ?? cfg.owner,
-      stateDir, bundled: resolve(import.meta.dirname, '../apps/catalog'),
-    }),
     packIds: asyncPackIds,
     hostManagedConnectorKinds: ['im'],
     packConfigs: cfg.packs.config,
@@ -498,7 +493,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       egressBrokerSocketPath,
       ...(initialCaCertPath ? { caCertPath: initialCaCertPath } : {}),
       isolatedDomainExclusions: syncPolicyDefaults.isolatedDomainExclusions,
-      enableStdioMcpMount: true,
       ...(Object.keys(webhookSecrets).length > 0 ? { webhookSecrets } : {}),
     },
     personalAccess: assembled?.personalAccess ?? defaultPersonalAccess,
@@ -542,7 +536,11 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       return roleRouters.chief.getProviderStatuses()
     },
     hasModelCredentials: hasToken(),
-    writeEnabled,
+    get writeEnabled() {
+      if (!writeCapable) return false
+      const gate = engine.outboundGate()
+      return gate ? gate.getRuntimeMode(resolvedPersonalWorker.owner).liveWrites : initialWriteEnabled
+    },
     packsEnabled: [...cfg.packs.enabled],
     connectors: Object.keys(connectors),
     policy: sensitivityPolicy,
@@ -653,7 +651,8 @@ async function runCli() {
       '  --port <port>        HTTP API loopback port (default 8766)',
       '  --state-dir <dir>    State directory (default ~/.mec)',
       '  --db <path>          SQLite path (default <state-dir>/super-agent.sqlite)',
-      '  --observe-only       Disable all live outbound writes (fail-closed)',
+      '  --observe-only       Never send from this process, even if sending was turned on before',
+      '  --observe-default    Observe until sending is turned on in the app (the choice is kept)',
       '  --live               Enable live outbound connector gated by OutboundGate',
       '  -h, --help           Show this help message',
     ].join('\n'))
@@ -662,6 +661,7 @@ async function runCli() {
   const configOverride: Partial<CoreMainConfig> = {
     ...(cli.profile !== undefined ? { profile: cli.profile } : {}),
     ...(cli.observeOnly !== undefined ? { observeOnly: cli.observeOnly } : {}),
+    ...(cli.observeByDefault !== undefined ? { observeByDefault: cli.observeByDefault } : {}),
     ...(cli.apiPort !== undefined ? { apiPort: cli.apiPort } : {}),
     ...(cli.dbPath !== undefined ? { dbPath: cli.dbPath } : {}),
     ...(cli.stateDir !== undefined ? { stateDir: cli.stateDir } : {}),

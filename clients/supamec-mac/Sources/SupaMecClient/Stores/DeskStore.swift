@@ -11,7 +11,7 @@ enum OutboundPause: Equatable {
 
 @MainActor
 public final class DeskStore: ObservableObject {
-  let api: CoreClient
+  private(set) var api: CoreClient
   weak var inbox: CoreInbox?
 
   @Published public var subView: DeskSubView = .canvas
@@ -28,17 +28,17 @@ public final class DeskStore: ObservableObject {
   @Published public var chiefUnread = true
   @Published public var paletteOpen = false
   @Published public var walSheetOpen = false
-  @Published public var paperWindowId: Int64?
   @Published public var pulseNodeId: String?
 
   @Published private(set) var episodes: [DeskEpisode] = []
-  @Published private(set) var edges: [DeskEdge] = []
   @Published private(set) var rules: [RuleSummary] = []
   @Published var knowledge: [String: DeskKnowledgeSummary] = [:]
   @Published private(set) var rawPendingCount = 0
   @Published private(set) var mergedSaved = 0
   @Published private(set) var verificationIncomplete = false
   @Published private(set) var loading = false
+  /// Counts the times Core reported a change or the owner asked for a refresh. Views with data of their own reload on it.
+  @Published private(set) var coreChanges = 0
   @Published var errorMessage: String?
   @Published var overlay = DeskOverlay()
   @Published var pendingUndo: DeskPendingUndo?
@@ -83,21 +83,7 @@ public final class DeskStore: ObservableObject {
     return l4 ? "l4" : "normal"
   }
 
-  public var activeDreamBrief: DreamBriefSummary? {
-    if let latestDreamBrief { return latestDreamBrief }
-    guard let item = deskBriefItems.first(where: { $0.kind == "dream" }) else { return nil }
-    return DreamBriefSummary(
-      dreamId: item.id,
-      pagesUpdated: Self.extractPageCount(from: item.title),
-      summaryText: item.title,
-      status: "committed",
-      diffSummary: item.reason,
-      createdAt: nil
-    )
-  }
-
   private var lastPage: LedgerPage?
-  private var clues: [ClueSummary] = []
   private var noticeKnowledgeByObl: [String: String] = [:]
   private var projectedEnglish = L10n.isEnglish
   private var projectionInputs: AnyCancellable?
@@ -110,7 +96,6 @@ public final class DeskStore: ObservableObject {
   private var cancelledEpisodeIds: Set<String> = []
 
   public var pendingCount: Int { episodes.filter { $0.status == .pending }.count }
-  public var runningCount: Int { episodes.filter { $0.job?.status == .running }.count }
   public var walCount: Int { overlay.walReceipts.count }
   @Published private(set) var pause: OutboundPause = .initial
   private var pauseRequest = UUID()
@@ -145,7 +130,11 @@ public final class DeskStore: ObservableObject {
     do {
       let next: LedgerPage = try await api.request(["api", "ledger"])
       guard generation == refreshGeneration, !Task.isCancelled, !privacyMasked else { return }
-      if let previous = lastPage, previous.sameTasks(as: next), errorMessage == nil { return }
+      if let previous = lastPage, previous.sameTasks(as: next), errorMessage == nil {
+        // The same tasks can still have new lines and frames between them.
+        coreChanges += 1
+        return
+      }
       await loadLedger(next)
     } catch {
       guard generation == refreshGeneration, !Task.isCancelled, !privacyMasked else { return }
@@ -167,7 +156,6 @@ public final class DeskStore: ObservableObject {
       else { page = try await api.request(["api", "ledger"]) }
       guard refreshGeneration == gen, !Task.isCancelled else { return }
 
-      async let clueList = try? api.send(CoreAPI.listClues(limit: 100))
       let ruleList: RuleList? = try? await api.request(["api", "rules"])
       let noticePage: DeskNoticePage? = try? await api.request(["api", "notifications"])
 
@@ -187,10 +175,9 @@ public final class DeskStore: ObservableObject {
           kMap[kid] = DeskKnowledgeSummary(id: kw.version.id, version: kw.version, revision: kw.version.revision, project: kw.version.project, hours: hrs, canEdit: kw.canEdit, excerpt: kw.excerpt)
         }
       }
-      let snapshot = await clueList
       guard refreshGeneration == gen, !Task.isCancelled else { return }
-      clues = snapshot?.clues ?? []
       lastPage = page
+      coreChanges += 1
       for id in conflicts { overlay.staleReasons[id] = nil }
       cancelledEpisodeIds.removeAll()
       noticeKnowledgeByObl = oblMap
@@ -214,17 +201,12 @@ public final class DeskStore: ObservableObject {
     }
   }
 
-  public func ensureCoreApiReady() async -> Bool {
-    if coreApiReady {
-      syncCoreToSuperAgent()
-      return true
-    }
-    guard let health: DeskHealthResponse = try? await api.request(["api", "health"]), health.ok else {
-      return false
-    }
-    coreApiReady = true
-    syncCoreToSuperAgent()
-    return true
+  func updateClient(_ next: CoreClient) {
+    guard next.baseURL != api.baseURL || next.token != api.token else { return }
+    cancelActiveChiefTurn()
+    inbox?.loadedSuperAgent?.navigation.chiefFocus = nil
+    api = next
+    coreApiReady = false
   }
 
   public func syncCoreToSuperAgent() {
@@ -340,77 +322,6 @@ public final class DeskStore: ObservableObject {
     latestDreamBrief = nil
   }
 
-  @discardableResult
-  public func fetchDreamDiff(dreamId: String) async -> String? {
-    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty else { return nil }
-    do {
-      let res: DeskDreamDiffResponse
-      do {
-        res = try await api.request(["api", "kb", "dream", cleanId, "diff"])
-      } catch CoreError.missing {
-        res = try await api.request(["api", "memory", "dream", cleanId, "diff"])
-      }
-      let diff = res.resolvedDiff
-      dreamDiffs[cleanId] = diff
-      syncCoreToSuperAgent()
-      return diff
-    } catch {
-      errorMessage = sessionText("macDeskDiffError", ["error": error.localizedDescription])
-      return nil
-    }
-  }
-
-  @discardableResult
-  public func revertDreamRun(dreamId: String) async -> Bool {
-    let cleanId = dreamId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty else { return false }
-    do {
-      let res: DeskDreamRevertResponse
-      do {
-        res = try await api.request(
-          ["api", "kb", "dream", cleanId, "revert"],
-          body: Data("{}".utf8)
-        )
-      } catch CoreError.missing {
-        res = try await api.request(
-          ["api", "memory", "dream", cleanId, "revert"],
-          body: Data("{}".utf8)
-        )
-      }
-      if let updated = res.resolvedDreamRun {
-        if let idx = dreamRuns.firstIndex(where: { $0.dreamId == updated.dreamId }) {
-          dreamRuns[idx] = updated
-        } else {
-          dreamRuns.insert(updated, at: 0)
-        }
-      } else if let idx = dreamRuns.firstIndex(where: { $0.dreamId == cleanId }) {
-        dreamRuns[idx].status = "manual_reverted"
-        dreamRuns[idx].revertedAt = Int64(Date().timeIntervalSince1970 * 1000)
-      } else {
-        dreamRuns.insert(
-          DreamRun(
-            dreamId: cleanId,
-            status: "manual_reverted",
-            pagesUpdated: activeDreamBrief?.pagesUpdated ?? 1,
-            diffSummary: activeDreamBrief?.diffSummary ?? "",
-            revertedAt: Int64(Date().timeIntervalSince1970 * 1000)
-          ),
-          at: 0
-        )
-      }
-      deskBriefItems.removeAll { $0.kind == "dream" && $0.id == cleanId }
-      rebuildLatestDreamBrief()
-      syncCoreToSuperAgent()
-      superAgentToast = sessionText("macDeskChangesUndone")
-      await refreshSuperAgent()
-      return true
-    } catch {
-      errorMessage = sessionText("macDeskRevertError", ["error": error.localizedDescription])
-      return false
-    }
-  }
-
   func setCustomDraft(_ text: String?, for episodeId: String, feedback: String? = nil) {
     guard let index = episodes.firstIndex(where: { $0.id == episodeId }) else { return }
     if selectedId == episodeId { dismissPendingRedLineApproval() }
@@ -431,8 +342,7 @@ public final class DeskStore: ObservableObject {
       overlay: overlay,
       runs: store?.harness.harnessRuns ?? [],
       harnessSessions: store?.harness.harnessSessions ?? [],
-      rooms: store?.navigation.rows ?? [],
-      clues: clues
+      rooms: store?.navigation.rows ?? []
     )
     var next = built.episodes.filter { !cancelledEpisodeIds.contains($0.id) }
     let edited = Set(overlay.customDrafts.keys).union(overlay.feedback.keys).union(overlay.driftWarnings.keys)
@@ -451,44 +361,12 @@ public final class DeskStore: ObservableObject {
       }
     }
     episodes = next
-    edges = built.edges.filter { !cancelledEpisodeIds.contains($0.from) && !cancelledEpisodeIds.contains($0.to) }
     mergedSaved = built.mergedSaved
     if selectedId == nil || !episodes.contains(where: { $0.id == selectedId }) {
       selectedId = rankedPending.first?.id ?? episodes.first?.id
     }
     if pendingRedLineApproval != nil && currentRedLineApproval == nil {
       dismissPendingRedLineApproval()
-    }
-  }
-
-  @discardableResult
-  public func actOnEvolutionRule(id ruleId: String, action: String) async -> Bool {
-    let cleanId = ruleId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !cleanId.isEmpty, ["lock", "blacklist", "undo"].contains(cleanAction) else { return false }
-    do {
-      let body = try JSONSerialization.data(withJSONObject: [:])
-      let (data, _) = try await api.requestData(["api", "proposals", "evolution", cleanId, cleanAction], method: "POST", body: body)
-      if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-         let raw = obj["rule"],
-         let rData = try? JSONSerialization.data(withJSONObject: raw),
-         let updated = try? JSONDecoder().decode(EvolutionRule.self, from: rData),
-         let idx = evolutionRules.firstIndex(where: { $0.id == cleanId }) {
-        evolutionRules[idx] = updated
-      } else if let idx = evolutionRules.firstIndex(where: { $0.id == cleanId }) {
-        switch cleanAction {
-        case "lock": evolutionRules[idx].status = "owner_locked"
-        case "blacklist": evolutionRules[idx].status = "tombstoned"
-        default: evolutionRules[idx].status = "active"; evolutionRules[idx].tombstonedUntil = nil
-        }
-      }
-      syncCoreToSuperAgent()
-      superAgentToast = cleanAction == "lock" ? sessionText("macDeskRuleLocked") : (cleanAction == "blacklist" ? sessionText("macDeskRuleBlocked") : sessionText("macDeskRuleReverted"))
-      return true
-    } catch {
-      errorMessage = sessionText("macDeskRuleError", ["error": error.localizedDescription])
-      superAgentToast = errorMessage
-      return false
     }
   }
 
@@ -544,7 +422,6 @@ public final class DeskStore: ObservableObject {
       deskWaitingOther.removeAll { toFade.contains($0.id) }
       cancelledEpisodeIds.formUnion(matchedEpIds)
       episodes.removeAll { toFade.contains($0.id) }
-      edges.removeAll { toFade.contains($0.from) || toFade.contains($0.to) }
       fadingOutIds.subtract(toFade)
       if let sel = selectedId, toFade.contains(sel) {
         selectedId = rankedPending.first?.id ?? episodes.first?.id

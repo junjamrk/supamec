@@ -32,7 +32,7 @@ export const thresholds: { readonly [K in JudgmentKind]: Threshold<K> } = {
   worth_knowing: { targets: [true],     minPositive: 100, minNegative:  50, recall: 0.95, precision: 0.85 },
   commitment:    { targets: [true],     minPositive:  20, minNegative: 100, recall: 0.95, precision: 0.95 },
   urgency:       { targets: ['high'],   minPositive:  20, minNegative: 100, recall: 0.95, precision: 0.90, accuracy: 0.95 },
-  same_matter:   { targets: ['A', 'B'], minPositive:  50, minNegative:  50, recall: 0.90, precision: 0.95 },
+  same_matter:   { targets: ['A', 'B', 'C', 'D'], minPositive:  50, minNegative:  50, recall: 0.90, precision: 0.95 },
   answered:      { targets: [true],     minPositive:  40, minNegative: 100, recall: 0.90, precision: 0.95 },
   should_speak:  { targets: [true],     minPositive:  20, minNegative: 100, recall: 0.95, precision: 0.95 },
 }

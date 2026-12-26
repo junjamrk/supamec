@@ -84,14 +84,24 @@ final class NativeLibraryModel: ObservableObject {
         selected = NativeLibraryReference(page)
         try await reload()
       case .remove(let id):
-        guard case .assistant(let specID) = target.scope,
-              let note = documents?.first(where: { $0.id == id }) else { throw CoreError.badResponse }
-        let result = try await context.client.send(CoreAPI.removeAssistantNote(specId: specID, id: id))
-        try target.check(context)
-        guard result.deleted, result.id == id else { throw CoreError.badResponse }
+        guard let doc = documents?.first(where: { $0.id == id }) else { throw CoreError.badResponse }
+        switch target.scope {
+        case .assistant(let specID):
+          let result = try await context.client.send(CoreAPI.removeAssistantNote(specId: specID, id: id))
+          try target.check(context)
+          guard result.deleted, result.id == id else { throw CoreError.badResponse }
+        case .session(let sid):
+          let isGlobalBrain = target.session(in: context)?.kind == .brain
+          let query = isGlobalBrain ? [] : [URLQueryItem(name: "sessionId", value: sid)]
+          _ = try await context.client.send(CoreRequest<JSONValue>(
+            method: .delete, path: ["api", "brain", "documents", id], query: query
+          ), serverMessages: true)
+          try target.check(context)
+        }
         documents?.removeAll { $0.id == id }
-        status = sessionText("docs_removed", ["title": note.title])
+        status = sessionText("docs_removed", ["title": doc.title])
         try await reload()
+        await context.refresh()
       case .ask(let text):
         let result = try await context.client.send(target.scope.question(text), timeout: 60)
         try target.check(context)

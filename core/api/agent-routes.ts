@@ -8,7 +8,7 @@ import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
 import { StaleDiffError } from '../harness/diff-service.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { unifiedPolicyDialSetRequest } from './schemas.ts'
-import { cancelIntent, getAutonomy, patchPolicyDial, putAutonomy, rejectIntent } from './agent-routes.contract.ts'
+import { getAutonomy, patchPolicyDial, putAutonomy } from './agent-routes.contract.ts'
 import { autonomyActions, autonomyAudiences, autonomyActionSchema, suggestRaise, type AutonomyAction, type AutonomyLevel } from '../policy/autonomy.ts'
 import { autonomyCellKey, autonomyHistory } from '../policy/autonomy-history.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -27,19 +27,17 @@ import {
   extractRequestToken,
   harnessErrorStatus,
   readJson,
-  readJsonOptional,
   respond,
   type ApiRouteContext,
   type SuperAgentApiDeps,
 } from './context.ts'
 import { handleChiefAndOpsRoutes } from './routes/chief-and-ops.ts'
-import { handleAppEvents, handleApps } from './routes/apps.ts'
+import { handleApps } from './routes/apps.ts'
 import { handleSources } from './routes/sources.ts'
 import { handleSessions } from './routes/sessions.ts'
 import { handleCanvas } from './routes/canvas.ts'
 import { handleClues } from './routes/clues.ts'
 import { handleLearningFeed } from './routes/learning-feed.ts'
-import { handleLearning } from './routes/learning.ts'
 import { handlePreferences } from './routes/preferences.ts'
 import { handleRemote } from './routes/remote.ts'
 import { handleSetup } from './routes/setup.ts'
@@ -59,49 +57,6 @@ export async function handleSuperAgentRoute(
 ): Promise<boolean> {
   normalizeMecHeaders(req.headers)
   if (path[1] !== 'api') return false
-  if (path[2] === 'app-events') return handleAppEvents(req, res, path, access?.owner ?? deps.owner, deps)
-  if (
-    deps.outboundGate
-    && path[2] === 'intents'
-    && path.length === 5
-    && (path[4] === 'reject' || path[4] === 'cancel')
-  ) {
-    const auth = authenticateRequest(req, res, access, deps)
-    if (!auth) return true
-    if (!auth.isOwnerToken) {
-      respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
-      return true
-    }
-    if (req.method !== 'POST') {
-      respond(res, 405, { error: 'Method not allowed' })
-      return true
-    }
-    const intentKey = path[3]
-    if (!intentKey || intentKey.length > 256) {
-      respond(res, 404, { error: 'Not found' })
-      return true
-    }
-    try {
-      const route = path[4] === 'cancel' ? cancelIntent : rejectIntent
-      const body = route.spec.body.safeParse(await readJsonOptional(req))
-      const defaultReason = path[4] === 'cancel' ? 'cancelled_by_owner' : 'rejected_explicit'
-      const reason = (body.success ? body.data.reason?.trim() : undefined) || defaultReason
-      const intent = deps.outboundGate.rejectDraft(auth.owner, intentKey, reason)
-      reply(res, route, { intent, state: intent.state })
-    } catch (error) {
-      if (error instanceof OutboundError) {
-        respond(res, error.status, { error: error.message, code: error.code })
-        return true
-      }
-      if (error instanceof StaleDiffError) { respond(res, 409, {error:error.message}); return true }
-    if (error instanceof ApiError) {
-        respond(res, error.status, { error: error.message })
-        return true
-      }
-      throw error
-    }
-    return true
-  }
   if (path[2] === 'policy' && path[3] === 'autonomy' && path.length === 4 && (req.method === 'GET' || req.method === 'PUT')) {
     const auth = authenticateRequest(req, res, access, deps)
     if (!auth) return true
@@ -203,8 +158,7 @@ export async function handleSuperAgentRoute(
   if (
     deps.outboundGate
     && (
-      path[2] === 'drafts'
-      || path[2] === 'intents'
+      path[2] === 'intents'
       || path[2] === 'stop'
       || path[2] === 'outbound'
       || (path[2] === 'policy' && path[3] === 'dials')
@@ -222,6 +176,11 @@ export async function handleSuperAgentRoute(
       path,
       deps.outboundGate,
       outboundOwner && outboundToken ? { owner: outboundOwner, token: outboundToken } : undefined,
+      {
+        onModeChanged: async (saved) => {
+          await deps.sourceService?.setWriteEnabled(saved.liveWrites)
+        },
+      },
     )
   }
 
@@ -259,7 +218,6 @@ export async function handleSuperAgentRoute(
     if (resource === 'canvas') return await handleCanvas(ctx)
     if (resource === 'clues') return await handleClues(ctx)
     if (resource === 'learning' && path[3] === 'feed') return await handleLearningFeed(ctx)
-    if (resource === 'learning') return await handleLearning(ctx)
     if (resource === 'preferences') return await handlePreferences(ctx)
     if (resource === 'remote') return await handleRemote(ctx)
     if (resource === 'setup') return await handleSetup(ctx)

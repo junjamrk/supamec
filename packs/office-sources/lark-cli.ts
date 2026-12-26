@@ -32,12 +32,48 @@ async function verifyUser(profile: string, cli: OfficeCli) {
   return { id: status.openId, realm: status.appId }
 }
 
+export const FEISHU_CLI_SOURCE_DECLARATION: NonNullable<SourceAdapter['declaration']> = {
+  id: 'feishu.cli',
+  platform: 'feishu',
+  name: 'Feishu / Lark CLI',
+  version: '1.0.0',
+  origin: 'builtin',
+  transport: 'builtin_connector',
+  configFields: [
+    { key: 'profile', label: 'Lark CLI profile', kind: 'text', required: true, secret: false, defaultValue: 'default', placeholder: 'default' },
+    { key: 'tenant', label: 'Tenant label', kind: 'text', required: false, secret: false, defaultValue: 'local' },
+  ],
+  itemSchema: {
+    idField: 'id',
+    statusField: 'status',
+    refField: 'ref',
+    titleField: 'title',
+    bodyField: 'text',
+    occurredAtField: 'occurredAt',
+  },
+  risk: {
+    level: 'low',
+    readOnly: false,
+    allowedDomains: [],
+    identityMode: 'owner',
+    note: 'Official CLI using your personal permissions. Cross-tenant messages can fail. Events require app access.',
+  },
+  trusted: true,
+  localOnly: false,
+  sessionProjection: {
+    unit: 'per-stream',
+    surface: 'builtin:conversation',
+    supportsOutboundReply: true,
+    supportedActions: ['send', 'reply'],
+  },
+}
+
 export function createLarkCliSource(factory?: CliFactory): SourceAdapter {
   const connectorId = 'feishu-cli'
   const cliFor = factory ?? localCli
   const login = localLogin({
-    connectorId, field: 'profile', label: 'Lark CLI profile', placeholder: 'default', selector: profileName,
-    hint: 'Install the official lark-cli and sign in with lark-cli auth login for this profile.',
+    connectorId, field: 'profile', label: 'lark-cli 的登录配置名', placeholder: 'default', selector: profileName,
+    hint: '先在终端装好飞书官方的 lark-cli，用 lark-cli auth login 登录，再填登录时用的配置名。没改过就是 default。',
     identify: profile => verifyUser(profile, cliFor(profile)),
   })
 
@@ -45,6 +81,9 @@ export function createLarkCliSource(factory?: CliFactory): SourceAdapter {
     id: 'feishu.cli', connectorId, platform: 'feishu', name: 'Feishu / Lark CLI', identity: 'owner',
     capabilities: { history: true, realtime: true, send: true, media: false },
     risk: { level: 'low', note: 'Official CLI using your personal permissions. Cross-tenant messages can fail. Events require app access.' },
+    trusted: true,
+    localOnly: false,
+    declaration: FEISHU_CLI_SOURCE_DECLARATION,
     setup: login.setup,
     connect(ctx) {
       if (!ctx.live && !factory) throw new Error('Live Lark CLI access disabled')
@@ -77,12 +116,23 @@ export function createLarkCliSource(factory?: CliFactory): SourceAdapter {
       const writer = createLarkCliWriteTransport({ profile, runner: cli.run, readRunner: cli.run })
       return officeSession({ reader, active, events, deliver: !ctx.writeEnabled ? undefined : async (target, text, key) => {
         const chat = parseRef(target).nativeId
+        const sentAt = ctx.clock.now().getTime()
         const { messageId } = await writer.send(chat, { markdown: text }, { idempotencyKey: deriveFeishuIdempotencyKey(key) })
         officialMessageSchema.shape.message_id.parse(messageId)
         return async (): Promise<Change | undefined> => {
-          const page = await transport.exactHistory(chat, 0, Number.MAX_SAFE_INTEGER)
-          const matching = page.items.filter(item => item.message_id === messageId && item.chat_id === chat)
-          if (matching.length === 1) return normalizeOfficialMessage(matching[0], { tenant, stream: target, ownerOpenId: openId })
+          // F7 fix: bound exactHistory read-back to a tight window around sentAt AND follow bounded pagination in busy rooms.
+          const fromMs = Math.max(0, sentAt - 60_000)
+          const toMs = Math.max(sentAt + 60_000, ctx.clock.now().getTime() + 60_000)
+          let nextToken: string | undefined
+          const seenTokens = new Set<string>()
+          for (let pageNum = 0; pageNum < 10; pageNum++) {
+            const page = await transport.exactHistory(chat, fromMs, toMs, nextToken)
+            const matching = page.items.filter(item => item.message_id === messageId && item.chat_id === chat)
+            if (matching.length === 1) return normalizeOfficialMessage(matching[0], { tenant, stream: target, ownerOpenId: openId })
+            if (!page.next || seenTokens.has(page.next)) break
+            seenTokens.add(page.next)
+            nextToken = page.next
+          }
         }
       } })
     },

@@ -1,20 +1,15 @@
 export * from './pack.ts'
-export type { PrepareLocalWorkflow, LocalWorkflowResult } from '../extensions/host-workflow.ts'
-export { observationSource, type ObservationEntry, signalV1, type SignalV1, type ObservationSourceV1 } from '../connectors/observation-source.ts'
 export {
   type Command,
   createCommandGrammarHelpers,
   isoPattern,
   type Operands,
-  positiveIdPattern,
-  repoPattern,
   type Result,
   type Runner,
   validCursor,
 } from '../adapters/command-grammar.ts'
 export { ExecCommands } from '../adapters/exec.ts'
 export { ReadSlots } from '../adapters/read-slot.ts'
-export { replayCommands } from '../adapters/replay-commands.ts'
 export {
   createWorkspaceSourceReader,
   isPathWithinRoots,
@@ -31,17 +26,11 @@ export type { ChatLine, ChatVerdict } from '../derive/chat-intake.ts'
 export {
   applyQueryOrPathId,
   type CardView,
-  cleanRepo,
   createIdCollector,
   extractEntrySender,
-  hasPathTraversal,
-  isValidHttpsOrigin,
-  isValidRepo,
   makeSubAnchor,
   parseCounterparty,
-  parseDueAt,
   parseSafeUrl,
-  parseSeverity,
   parseTableFromLines,
   readQueryId,
   safeKey,
@@ -94,7 +83,7 @@ export type { ProjectDocument } from '../knowledge/project-document.ts'
 export type { TrustTag } from '../knowledge/trust.ts'
 export type { OutboundConnector, OutboundGate } from '../outbound/gate.ts'
 export {
-  detectCommitmentCues,
+  detectStructuredMoneyCues,
   extractOpText,
   hasMentionAllCue,
   OutboundError,
@@ -134,6 +123,7 @@ export {
   type Probe,
   type ProjectedObligation,
   type ResponsibilityFact,
+  type SentRecord,
   unverifiedLocalGap,
   type UserSessionConnector,
   WatchCursorExpired,
@@ -162,9 +152,7 @@ export {
   ToolPolicyBlockedError,
   type UnifiedToolPlane,
 } from '../tools/registry.ts'
-export { argusCardTitle } from '../watch/card-input.ts'
 export { managedWorktreeDirs, migratedWorktreePath } from '../workspace/worktree-migration.ts'
-export type { CardWatchBinding, DiscoveryWatchBinding } from '../watch/card-source.ts'
 
 export type { ResearchRetrievalPort } from '../pack-ports.ts'
 
@@ -173,9 +161,7 @@ export { readJournalSnapshot } from '../connectors/journal.ts'
 export { createEventQueue, type EventQueue } from '../connectors/event-queue.ts'
 export { ConnectorSetupError } from '../connectors/manifest.ts'
 export { createManualDelivery, type ManualTarget, type ManualTransport } from '../outbound/manual-delivery.ts'
-export { appPermissions, type AppGrant } from '../extensions/scenario-compiler.ts'
 export {
-  scenarioManifestSchema, catalogScenarioSchema, scenarioActionSchema,
-  type ScenarioManifest, type ScenarioAction, type CatalogScenario,
+  scenarioManifestSchema, scenarioActionSchema, type ScenarioManifest,
 } from '../extensions/scenario-manifest.ts'
 export { defineSource, type SourceAdapter, type SourceContext, type SourceDescription } from '../connectors/source-adapter.ts'

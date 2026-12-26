@@ -1,5 +1,5 @@
 export { HarnessStore } from './store/harness-store.ts'
-export type { DecisionGate, TaskDispatch } from './store/orchestration.ts'
+export type { TaskDispatch } from './store/orchestration.ts'
 export {
   sha256Hex,
   type AppendEventInput,
@@ -12,7 +12,6 @@ export {
   type StartupRecoveryOptions,
   type StartupRecoveryReport,
   type SummaryNodeRecord,
-  type UpdateTaskResult,
   type UpsertAgentSpecInput,
   type WakeupQueueItem,
 } from './store/types.ts'

@@ -1,11 +1,13 @@
 import {
   matchesSourceMessage, plainText, sha256Hex, WatchCursorExpired,
-  type Change, type Probe, type Ref, type UserSessionConnector, type WriteResult,
+  type Change, type Probe, type Ref, type SentRecord, type UserSessionConnector, type WriteResult,
 } from '../../core/sdk/index.ts'
 
 type Reader = Omit<UserSessionConnector, 'write' | 'reconcile'>
 type ReadBack = () => Promise<Change | undefined>
 type Delivery = (target: Ref, text: string, key: string, signal: AbortSignal) => Promise<ReadBack | null>
+/** A claimed message is posted within seconds, unless the Mac slept in between. */
+const sendWindowMs = 3_600_000
 type Attempt = {
   target: Ref
   hash: string
@@ -71,12 +73,37 @@ export function officeSession({ reader, active, deliver, events }: {
     try {
       if (!entry.readBack || !await current(entry)) return { state: 'unknown' }
       const row = await entry.readBack()
-      if (row?.kind === 'message.created' && row.stream === entry.target && row.isSelf && row.author === entry.owner &&
-          row.authorKind === 'human' && row.content && sha256Hex(plainText(row.content)) === entry.hash && await current(entry)) {
+      if (delivered(row, entry.target, entry.owner, entry.hash) && await current(entry)) {
         return { state: 'confirmed', receipt: row.id, evidence: { kind: 'read_back', reference: row.id, version: entry.hash } }
       }
     } catch { return { state: 'unknown' } }
     return { state: 'unknown', evidence: { kind: 'provider_accepted' } }
+  }
+
+  function delivered(row: Change | undefined, target: Ref, owner: Ref, hash: string): row is Change {
+    return row?.kind === 'message.created' && row.stream === target && !!row.isSelf && row.author === owner &&
+      row.authorKind === 'human' && !!row.content && sha256Hex(plainText(row.content)) === hash
+  }
+
+  /** After a restart the receipt is gone. The owner's own message with the exact words since the claim answers instead. */
+  async function lookUp({ target, op, grant, at }: SentRecord): Promise<WriteResult> {
+    const account = await me()
+    if (op.kind !== 'send' || account.grantVersion !== grant || await reader.resolve(target) !== target) throw new Error('Source cannot answer')
+    const hash = sha256Hex(op.text)
+    const from = new Date(at - 5000).toISOString(), to = new Date(at + sendWindowMs).toISOString()
+    let page: string | undefined
+    for (let i = 0; i < 10; i++) {
+      const batch = await reader.backfill(target, from, to, page)
+      const row = batch.items.find(item => delivered(item, target, account.owner, hash))
+      if (row) {
+        if ((await me()).grantVersion !== grant) throw new Error('Source account changed')
+        return { state: 'confirmed', receipt: row.id, evidence: { kind: 'read_back', reference: row.id, version: hash } }
+      }
+      if (batch.gaps.length) throw new Error('Conversation history incomplete')
+      if (!batch.next || batch.next === page) break
+      page = batch.next
+    }
+    return { state: 'unknown' }
   }
 
   async function submit(entry: Attempt, text: string, key: string, post: Delivery): Promise<WriteResult> {
@@ -140,9 +167,9 @@ export function officeSession({ reader, active, deliver, events }: {
         return result
       } catch { throw new Error('Conversation directory unavailable') }
     },
-    async probe(target): Promise<Probe> {
+    async probe(target, options): Promise<Probe> {
       if (stop.signal.aborted || !active() || !await reader.resolve(target)) return { live: 'none', history: 'none', actions: {} }
-      const probe = await reader.probe(target)
+      const probe = await reader.probe(target, options)
       if (!deliver || stop.signal.aborted || probe.history === 'none' || !(await reader.conversation?.(target))) return probe
       return { ...probe, actions: { send: 'user' } }
     },
@@ -196,8 +223,12 @@ export function officeSession({ reader, active, deliver, events }: {
         return entry.result
       } catch { return { state: 'denied' } }
     },
-    async reconcile(key) {
+    async reconcile(key, sent) {
       const entry = attempts.get(key)
+      if (sent) {
+        const result = entry && (await entry.result).state === 'unknown' ? await inspect(entry) : await entry?.result
+        return result && result.state !== 'unknown' ? result : lookUp(sent)
+      }
       if (!entry || stop.signal.aborted) return { state: 'unknown' }
       const result = await entry.result
       if (result.state !== 'unknown') return await current(entry).catch(() => false) ? result : { state: 'unknown' }

@@ -187,12 +187,15 @@ export class PageSearchStore {
     if (!slug) throw new Error('KB document slug must be non-empty')
     const docId = `${this.brain}:${slug}`
     const trustTag = normalizeTrustTag(doc.trustTag)
+    const sqlTrustTag = trustTag === 'agent_consolidated' ? 'agent_dreamed' : trustTag
     const sensitivity = normalizeSensitivity(
       doc.sensitivity,
       this.brain === 'private' ? 'l4' : 'normal',
     )
     const wikilinks = [...new Set(doc.wikilinks.map(w => w.trim()).filter(Boolean))]
-    const frontmatter = doc.frontmatter ?? {}
+    const frontmatter = trustTag === 'agent_consolidated'
+      ? { ...(doc.frontmatter ?? {}), consolidation_scope: 'agent_consolidated' }
+      : (doc.frontmatter ?? {})
     const contentHash = computeDocHash(doc, trustTag, sensitivity, wikilinks)
     const aliasesQueries = extractAliasesQueriesText(frontmatter)
 
@@ -226,7 +229,7 @@ export class PageSearchStore {
         doc.compiledTruth,
         doc.timeline,
         doc.body,
-        trustTag,
+        sqlTrustTag,
         sensitivity,
         doc.sourceRef,
         JSON.stringify(wikilinks),
@@ -535,6 +538,11 @@ export class PageSearchStore {
   ): KBSearchHit {
     const compiledTruth = String(row.compiled_truth ?? '')
     const body = String(row.body ?? '')
+    const frontmatter = JSON.parse(String(row.frontmatter_json ?? '{}')) as Record<string, unknown>
+    const rawTrust = normalizeTrustTag(row.trust_tag)
+    const trustTag: TrustTag = rawTrust === 'agent_dreamed' && frontmatter.consolidation_scope === 'agent_consolidated'
+      ? 'agent_consolidated'
+      : rawTrust
     return {
       brain: this.brain,
       slug: String(row.slug),
@@ -544,11 +552,11 @@ export class PageSearchStore {
       score: scores.score,
       lexicalScore: scores.lexicalScore,
       graphBoost: scores.graphBoost,
-      trustTag: normalizeTrustTag(row.trust_tag),
+      trustTag,
       sensitivity: normalizeSensitivity(row.sensitivity),
       sourceRef: String(row.source_ref ?? ''),
       wikilinks: JSON.parse(String(row.wikilinks_json ?? '[]')) as string[],
-      frontmatter: JSON.parse(String(row.frontmatter_json ?? '{}')) as Record<string, unknown>,
+      frontmatter,
       updatedAt: Number(row.updated_at ?? 0),
     }
   }

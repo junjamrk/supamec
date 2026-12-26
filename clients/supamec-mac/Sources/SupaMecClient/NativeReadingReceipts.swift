@@ -8,6 +8,7 @@ private protocol ReadingVolume {
   var calls: Int { get }
   var input: Int { get }
   var output: Int { get }
+  var cached: Int { get }
   var estimated: Int { get }
   var unreported: Int { get }
   var costUsd: Double? { get }
@@ -18,10 +19,11 @@ extension Report.Totals: ReadingVolume {}
 extension Report.Totals.Reading: ReadingVolume {}
 
 private extension ReadingVolume {
-  // Input already includes cached tokens. A call without a report must never look free.
+  // A call without a report must never look free.
   var volume: String {
     if unreported == calls { return R.count("unreported", calls) }
-    return R.count(unreported > 0 ? "known_tokens" : "tokens", input + output)
+    let usage = nativeUsageText(input: Double(input), output: Double(output), cached: Double(cached), format: R.number)
+    return unreported > 0 ? sessionText("usage_known", ["usage": usage]) : usage
   }
 
   var price: String {
@@ -69,11 +71,6 @@ private extension Report.Item {
     guard source != nil else { return origin == .reading ? R.label("other_hint") : "" }
     let detail = findings.isEmpty && messages > 0 ? R.label("no_findings") : findings
     return R.join(R.count("messages", messages), detail)
-  }
-
-  var tokens: String {
-    guard calls > unreported else { return "" }
-    return R.join(R.count("input", input), R.count("output", output), parts([("cached", cached)]))
   }
 
   var measurements: String {
@@ -220,7 +217,7 @@ struct NativeReadingReceipts: View {
   }
 
   private func item(_ row: Report.Item, _ history: GetReadingHistoryResponse?) -> some View {
-    let meta = [row.tokens, row.measurements, row.progress(history)].filter { !$0.isEmpty }.joined(separator: "\n")
+    let meta = [row.measurements, row.progress(history)].filter { !$0.isEmpty }.joined(separator: "\n")
     return VStack(alignment: .leading, spacing: 5) {
       Text(verbatim: row.sourceName).font(.headline)
       if !row.result.isEmpty { Text(verbatim: row.result).font(.callout) }

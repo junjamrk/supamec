@@ -9,8 +9,7 @@ import type { builtinInstructions } from '../proactivity/automation-catalog.ts'
 import type { Publication } from '../proactivity/automation-results.ts'
 import type { AutomationOutcome, ScheduledAutomation } from '../proactivity/routines.ts'
 import { routineUsageKey } from '../proactivity/routine-usage.ts'
-import { automationAuthority, packRunsSince } from '../proactivity/scheduler/storage.ts'
-import { sessionId } from '../sessions/model.ts'
+import { automationAuthority } from '../proactivity/scheduler/storage.ts'
 import { suggestionsPaused } from '../sessions/cards.ts'
 import { canDeliver, deliveryDraft, prepareDelivery, type Conversation } from '../sessions/delivery.ts'
 import type { SessionDirectory } from '../sessions/directory.ts'
@@ -27,19 +26,8 @@ function authority(deps: BuiltinDependencies, routine: ScheduledAutomation) {
 
   const { current, binding } = automationAuthority(deps.store.rawDb, owner, routineId, agentSpecId, routine.plan.origin === 'pack')
   const claim = current()?.claim
-  const app = agentSpecId.startsWith('app.') && binding ? deps.options.appMarket?.activeGrants().find(grant =>
-    binding()?.pack === 'app.' + grant.manifest.id + '.' + grant.digest.slice(0, 16)) : undefined
-  if (agentSpecId.startsWith('app.') && !app) throw Error('Approved application unavailable')
-  if (app) {
-    const used = packRunsSince(deps.store.rawDb, owner,
-      'app.' + app.manifest.id + '.' + app.digest.slice(0, 16), (routine.lastRunAt ?? 0) - 3_600_000)
-    if (used > (app.manifest.maxRunsPerHour ?? 10)) throw Error('Application scheduling budget reached')
-  }
   function check() {
     const row = current()
-    if (app && !deps.options.appMarket?.activeGrants().some(current => current.installation === app.installation && current.digest === app.digest)) {
-      throw Error('Approved application unavailable')
-    }
     if (binding) {
       const revision = binding()?.revision
       if (!revision || agentSpecId === chiefSpecId(owner) ||
@@ -55,8 +43,7 @@ function authority(deps: BuiltinDependencies, routine: ScheduledAutomation) {
     }
   }
   check()
-  const appSession = app && sessionId({ scenario: app.manifest.id, kind: 'app', key: [app.installation] })
-  return { harness, spec, check, appSession }
+  return { harness, spec, check }
 }
 
 function chatTarget(deps: BuiltinDependencies, directory: SessionDirectory, id: string): Conversation {
@@ -185,17 +172,17 @@ export async function executeAutomation(
   const { options, refs, store } = deps
   const { owner, agentSpecId, plan, title } = routine
   const { session, briefing, chat } = plan.resultsTo
-  const { harness, spec, check, appSession } = authority(deps, routine)
+  const { harness, spec, check } = authority(deps, routine)
   const chief = agentSpecId === chiefSpecId(owner)
   const builtin = builtinOf(routine, chief)
   if (chat && (builtin === 'look_around' || plan.origin === 'pack' || spec.autonomy === 'observe')) {
     throw Error('Automation cannot request a chat draft')
   }
-  const local = { store, clock: options.clock, sourceService: refs.sourceService, harness, appMarket: options.appMarket }
+  const local = { store, clock: options.clock, sourceService: refs.sourceService, harness }
   const directory = await sessionDirectory({ ...local, ledger: builtin === 'briefing' ? refs.api?.ledger : undefined }, owner)
   check()
   const target = chat ? chatTarget(deps, directory, chat) : undefined
-  const assistant = appSession ? directory.get(appSession)?.record : directory.list().find(row => row.specId === agentSpecId)
+  const assistant = directory.list().find(row => row.specId === agentSpecId)
   if (!assistant) throw Error('Assistant no longer available')
   const input = directory.get(plan.runsIn.kind === 'new' ? assistant.id : plan.runsIn.sessionId)
   if (!input || (input.record.id !== assistant.id && (chief || input.seed.kind !== 'worktree' || input.seed.key[0] !== 'local'))) {
@@ -227,7 +214,8 @@ export async function executeAutomation(
       if (!brain) throw Error('Brain is unavailable')
       publication.sessionId = brain.id
     }
-    const text = builtin === 'dream' ? await consolidate(deps, owner, options.clock.now().getTime(), routineRun)
+    const text = builtin === 'dream' ? await consolidate(deps, owner, options.clock.now().getTime(), routineRun,
+      routine.lastOccurrenceKey?.startsWith('manual:') === true)
       : publication.lines.map(line => line.title + ' · ' + line.text).join('\n')
     check()
     output = await customize(deps, routine, builtin, publication, text, directory, routineRun, check)

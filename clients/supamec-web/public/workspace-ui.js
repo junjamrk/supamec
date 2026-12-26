@@ -9,21 +9,54 @@ import { badge, chiefSetupId, cliIconHtml, frame, group, icon, item, levelContro
 import { assistantControls } from './assistant-ui.js'
 import { briefingPage, chiefBriefing, sessionResults } from './automation-results.js'
 import { brainPage } from './brain-ui.js'
-import { conversationPage, feedPage } from './conversation-ui.js'
-import { reviewDelivery, reviseDelivery, decideCard } from './session-delivery.js'
+import { conversationPage, reviewFeed } from './conversation-ui.js'
+import { reviewDelivery, reviseDelivery, decideCard, settleSend } from './session-delivery.js'
 import { firstConnection, openDepth } from './reading-session.js'
 import { settingsPage, settingsModal } from './settings-ui.js'
 import { readSources } from './source-ui.js'
 import { hasAppSurface, mountSessionSurface } from './session-surface.js'
+import { readStoreRegistry } from './app-store-ui.js'
+import { createChiefAppCards } from './chief-app-cards.js'
+import { builtinStructuredPage, isBuiltinStructuredSurface } from './builtin-surfaces.js'
+import { createProductionClueCanvas } from './clue-canvas.js'
+import { gatedHoldBannerHtml } from './clue-canvas-panels.js'
+import {
+  cancelChiefStream,
+  createChiefStreamState,
+  renderChiefFocusBarHtml,
+  renderChiefLiveStreamHtml,
+  renderHostFactsBadgesHtml,
+  resetChiefStreamOnScopeChange,
+  streamChiefAsk,
+} from './chief-stream.js'
+import { outboundModePillHtml, readOutboundControlState, setLiveOutboundMode } from './outbound-mode-ui.js'
+import { readWeeklyDecisionReport, resolveSessionCalibration } from './decision-log-ui.js'
 
 const enc = encodeURIComponent
 const agentLevels = levels.filter(level => level !== 'draft')
 
+export function resolveLiveOutboundFlag(outboundMode) {
+  if (typeof outboundMode?.liveWrites === 'boolean') return outboundMode.liveWrites
+  if (typeof outboundMode?.live === 'boolean') return outboundMode.live
+  if (outboundMode?.mode === 'live') return true
+  return false
+}
+
 export function createWorkspace(host) {
   const { $, ui, esc, apiGet, apiPost, apiWrite, refresh, renderAll, rtCtrl } = host
-  const state = { brainTab: 'you', skillSrc: 'all', settingsTab: 'market', collapsed: new Set(), setup: null, treeDrafts: new Map(), savingTrees: new Set() }
+  const state = {
+    brainTab: 'you',
+    skillSrc: 'all',
+    settingsTab: 'market',
+    collapsed: new Set(),
+    setup: null,
+    treeDrafts: new Map(),
+    savingTrees: new Set(),
+  }
   const text = value => esc(localized(value) ?? '')
+  const appCards = createChiefAppCards({ esc, apiGet, apiPost, changed: () => { if (ui.route === 'chief') renderAll() } })
   let app
+  let lastChiefScope = null
   const detail = activeDetail(async row => {
     const hasDepth = ui.data.connection?.mode === 'local' && ['group','person','connection'].includes(row.kind)
     const [response, depth] = await Promise.all([
@@ -36,7 +69,9 @@ export function createWorkspace(host) {
     if (ui.route === 'view:' + id) renderPage()
     else if (ui.route.startsWith('runtime:')) assistantResults()
   })
-  const updateSettings = () => { if (ui.route === 'settings') renderPage() }
+  const updateSettings = () => {
+    if (ui.route === 'settings' || ui.route.startsWith('view:')) renderPage()
+  }
   const connections = activeDetail(async ({ id }) => {
     const result = await readConnections(ctx, id)
     if (id === 'assistants' && ui.route === 'settings' && state.settingsTab === id) await refresh()
@@ -47,20 +82,42 @@ export function createWorkspace(host) {
   })
   const sourceRequest = () => sources.open({ id: 'sources' }, ctx.ws)
   const catalog = activeDetail(async () => {
-    const { items } = await apiGet('/core/apps')
+    const items = await readStoreRegistry(apiGet)
     if (!Array.isArray(items) || items.some(app => typeof app?.id !== 'string' || !app.id || app.id === '.' || app.id === '..' ||
       typeof app.digest !== 'string' || !app.digest || !Array.isArray(app.permissions))) throw Error(t('package_catalog_failed'))
     return items
   }, updateSettings)
+  const outboundDetails = activeDetail(() => readOutboundControlState(apiGet), updateSettings)
+  const weeklyDecisions = activeDetail(() => readWeeklyDecisionReport(apiGet), updateSettings)
+  const chiefStream = createChiefStreamState()
+  const clueCanvas = createProductionClueCanvas({
+    apiGet,
+    apiPost,
+    apiWrite,
+    esc,
+    getAssistants: async () => (ui.data?.runtime?.runtimes ?? [])
+      .filter(r => r.auth === 'ok' && !r.hidden)
+      .map(r => ({ id: r.specId || r.id, title: assistantName(r.specId || r.id) })),
+    onOpenRun: (runId, sessId) => {
+      if (sessId) rtCtrl.openSessionStage(sessId)
+      else void apiGet('/desk/runs/' + enc(runId)).then(refresh, () => {})
+    },
+  })
   const ctx = {
     ...host, text, state, icon, pill, item, group, badge, side, frame, levelLabel,
     avatar, omnibar, header: (...args) => sessionHeader(ctx, ...args),
     get ws() { return ui.data.workspace },
-    go, brain, settings, assistantName, eagerBar, openSession, run,
+    go, brain, settings, assistantName, eagerBar, openSession, openV2App, run,
     sessionAction, sessionTools, muteToggle, patchSession, reloadSession,
+    modifyWithChief(focus) {
+      chiefStream.focus = focus
+      go('chief')
+      setTimeout(() => $('pa-input')?.focus(), 30)
+    },
     reloadCatalog() { catalog.clear(); updateSettings() },
     reloadConnections() { connections.clear(); updateSettings() },
     reloadSources() { sources.clear(); updateSettings() },
+    reloadOutboundControls() { outboundDetails.clear(); updateSettings() },
     sourceRequest, updateSettings,
   }
   ctx.documents = installDocuments(ctx)
@@ -75,8 +132,6 @@ export function createWorkspace(host) {
     }
   }
 
-  // Core derives each person's and group's avatar (s.avatar, from sessions[].avatar). Until it sends one, a group
-  // shows the group picture and anyone else the first character of the title.
   function avatar(s, size = 40) {
     if (s.glyph) return `<span class="sx-glyph" style="width:${size}px;height:${size}px">${icon(s.glyph, Math.round(size * 0.48))}</span>`
     const name = localized(s.name) || ''
@@ -99,10 +154,24 @@ export function createWorkspace(host) {
   function go(route) {
     controls.closeSetup()
     if (route === 'chief') ui.chiefUnread = false
+    else if (!chiefStream.focus?.editAppRequested) {
+      // The chief hears about the chat the owner comes from.
+      const room = route.startsWith('view:') && ctx.ws.sessions.find(s => s.id === route.slice(5))
+      chiefStream.focus = room && ['person', 'group'].includes(room.kind)
+        ? { kind: 'session', targetId: room.id, title: String(localized(room.name) || '').slice(0, 240) } : null
+    }
     if (route.startsWith('runtime:')) return rtCtrl.openRuntimePanel(route.slice(8))
     if (route.startsWith('session:')) return rtCtrl.openSessionStage(route.slice(8))
     ui.route = route
     renderAll()
+  }
+
+  async function openV2App(appId) {
+    const entry = () => ctx.ws.sessions.find(s => s.kind === 'app' && s.packId === appId && hasAppSurface(s))
+    if (!entry()) await refresh()
+    const row = entry()
+    if (!row) throw Error(t('session_missing'))
+    go('view:' + row.id)
   }
 
   function openSession(id) {
@@ -110,7 +179,6 @@ export function createWorkspace(host) {
     if (id === 'brain' || session?.kind === 'brain') return go('brain')
     if (session?.kind === 'superagent') return go('chief')
     if (session?.kind === 'assistant') return go('runtime:' + session.specId)
-    // A worktree opens on its foreground assistant's conversation (07 §3): the newest top-level execution.
     const foreground = session?.kind === 'worktree' && session.executions?.filter(s => !s.parentSessionId)
       .reduce((a, b) => (!a || b.updatedAt > a.updatedAt ? b : a), null)
     if (foreground) return go('session:' + foreground.id)
@@ -149,15 +217,21 @@ export function createWorkspace(host) {
   }
 
   function sidebar() {
+    const currentScope = `${ui.data?.meta?.owner ?? ''}:${ctx.ws?.chief?.scope ?? ''}`
+    if (lastChiefScope !== null && currentScope !== lastChiefScope) {
+      resetChiefStreamOnScopeChange(chiefStream)
+    }
+    lastChiefScope = currentScope
     if (state.room && ui.route !== 'view:' + state.room.id) closeRoom()
     if (app && (ui.route !== state.rendered || !app.current())) { app.close(); app = null }
     if (!ui.route.startsWith('view:') && !ui.route.startsWith('runtime:')) detail.clear()
-    if (ui.route !== 'settings') { catalog.clear(); sources.clear(); connections.clear() }
+    if (ui.route !== 'settings') { catalog.clear(); sources.clear(); connections.clear(); outboundDetails.clear() }
+    if (ui.route !== 'settings' && !ui.route.startsWith('view:')) weeklyDecisions.clear()
     const trees = ctx.ws.sessions.filter(s => s.kind === 'worktree')
     const failed = !ctx.ws.sessionsAvailable
     const assistantIcon = specId => {
       const runtime = ui.data.runtime.runtimes.find(r => r.id === specId)
-      return cliIconHtml(runtime?.preset || 'custom', runtime?.name, 12, 'inline-cli-ico')
+      return cliIconHtml(runtime?.preset || 'custom', runtime?.name, 15, 'inline-cli-ico')
     }
     return (failed ? `<div class="text-xs muted" role="alert">${t('tree_unavailable')}</div>` : '') +
       scenarioList(ctx, trees, assistantIcon)
@@ -176,15 +250,23 @@ export function createWorkspace(host) {
         const local = ui.data.connection?.mode === 'local'
         const entry = local && ['assistants', 'models'].includes(state.settingsTab)
           ? connections.open({ id: state.settingsTab }, ctx.ws.chief.scope) : null
+        const outboundReq = local && state.settingsTab === 'eager'
+          ? outboundDetails.open({ id: 'outbound' }, ctx.ws) : null
+        const weeklyReq = local && state.settingsTab === 'eager'
+          ? weeklyDecisions.open({ id: 'weekly' }, ctx.ws) : null
         return settingsPage(ctx, local ? catalog.open({ id: 'apps' }) : null,
-          local && !ctx.ws.sources ? sourceRequest() : null, entry)
+          local && !ctx.ws.sources ? sourceRequest() : null, entry, {
+            outboundState: outboundReq?.value ?? null,
+            outboundError: outboundReq?.error ?? null,
+            weeklyReport: weeklyReq?.value ?? null,
+            weeklyError: weeklyReq?.error ?? null,
+          })
       }
       case 'briefings': return briefingPage(ctx)
     }
     const row = ctx.ws.sessions.find(s => 'view:' + s.id === ui.route)
     const conversation = row?.kind === 'person' || row?.kind === 'group'
-    const liveRoom = ctx.ws.sessionsAvailable && (conversation || row?.kind === 'connection' ||
-      (row?.kind === 'app' && !hasAppSurface(row)))
+    const liveRoom = ctx.ws.sessionsAvailable && (conversation || row?.kind === 'connection')
     if (state.room && (!liveRoom || state.room.id !== row.id || state.room.owner !== row.owner)) closeRoom()
     if (!row) {
       detail.clear()
@@ -194,28 +276,33 @@ export function createWorkspace(host) {
       detail.clear()
       return {
         surface: row,
-        header: ctx.header(row, t('conv_pack_header'), ctx.eagerBar(row.id, { label: t('conv_pack'), inherit: true })),
-        body: frame(`<div class="row-wrap">${pill(t('conv_surface'), 'amber')}${pill(t('conv_sandbox'))}</div>`,
-          sessionResults(ctx, row.id) + '<div class="sx-surface" data-session-surface></div>', ''),
+        header: ctx.header(row, t('conv_pack_header'), ctx.eagerBar(row.id, { label: t('conv_pack'), inherit: true }) + ctx.sessionTools(row)),
+        body: '<div class="sx-surface" style="width:100%;height:100%;flex:1;display:flex;flex-direction:column" data-session-surface></div>',
       }
     }
     let s = row
     if (ctx.ws.sessionsAvailable) {
       if (liveRoom) state.room ??= { id: row.id, owner: row.owner }
       const request = detail.open(row, row.kind === 'worktree' ? ctx.ws : row.updatedAt)
+      const weeklyReq = conversation && ui.data.connection?.mode === 'local'
+        ? weeklyDecisions.open({ id: 'weekly' }, ctx.ws) : null
       const content = request.value ? detailView(request.value) : conversation ? { draft: undefined, episodeId: undefined } : {}
-      s = { ...row, ...content, results: request.value?.results, readingDepth: request.value?.readingDepth, loading: request.loading, failed: Boolean(request.error) }
+      const mergedSession = { ...row, ...content, results: request.value?.results, readingDepth: request.value?.readingDepth, loading: request.loading, failed: Boolean(request.error) }
+      mergedSession.calibration = resolveSessionCalibration(mergedSession, weeklyReq?.value ?? null)
+      s = mergedSession
       if (liveRoom) {
         if (conversation && s.episodeId) s.replySession = request.value?.session
         state.room.session = s
       }
     }
-    if (s.kind === 'worktree' || s.kind === 'app') {
-      const results = sessionResults(ctx, s.id, s.results)
-      const page = s.kind === 'worktree' ? worktreePage : feedPage
-      return page({ ...ctx, frame: (hud, stream, ...rest) => frame(hud, results + stream, ...rest) }, s)
+    if (isBuiltinStructuredSurface(s)) {
+      return builtinStructuredPage(ctx, s)
     }
-    return conversation ? conversationPage(ctx, s) : feedPage(ctx, s)
+    if (s.kind === 'worktree') {
+      const results = sessionResults(ctx, s.id, s.results)
+      return worktreePage({ ...ctx, frame: (hud, stream, ...rest) => frame(hud, results + stream, ...rest) }, s)
+    }
+    return conversation ? conversationPage(ctx, s) : reviewFeed(ctx, s)
   }
 
   function renderPage() {
@@ -237,8 +324,6 @@ export function createWorkspace(host) {
     state.rendered = ui.route
     $('stage-body').innerHTML = view.body
     if (room === state.room && waiting?.size) {
-      // The ledger can arrive before the transcript or an event-stream resync.
-      // Keep unchanged waiting cards stable while rebinding actions to the fresh session.
       for (const menu of $('stage-body').querySelectorAll('[data-waiting-key]')) {
         const key = menu.dataset.waitingKey
         const old = key && waiting.get(key)
@@ -290,7 +375,6 @@ export function createWorkspace(host) {
       choices: spec ? agentLevels : levels })
   }
 
-  // Core saves a setting even when a pending automatic send could not be moved to ask; that card still cannot send.
   function noticeRecheck(answer) {
     const n = answer?.recheck?.failed?.length ?? 0
     if (n) host.error(t(n === 1 ? 'recheck_failed_one' : 'recheck_failed_many', { n }))
@@ -356,6 +440,18 @@ export function createWorkspace(host) {
     const room = state.room
     if (ctx.ws.sessionsAvailable && (s.kind === 'person' || s.kind === 'group') && room?.session !== s) {
       throw Error(t('session_missing'))
+    }
+    if (room) room.settled = undefined
+    if (action === 'settle') {
+      const { key, refused, putBack } = await settleSend(ctx, s, payload.send, payload.choice)
+      if (putBack) {
+        room.reply = [putBack, room.reply?.trim()].filter(Boolean).join('\n')
+        room.privateMode = false
+      }
+      if (!refused) room.settled = key
+      await reloadSession()
+      if (refused) host.error(t(key))
+      return
     }
     if (s.delivery) {
       if (action === 'revise') {
@@ -433,16 +529,34 @@ export function createWorkspace(host) {
     buttons[Math.max(0, Math.min(last, next[event.key]))]?.click()
   })
 
+  document.addEventListener('change', event => {
+    const card = event.target.dataset?.moneyDomain && event.target.closest('[data-app-approval]')
+    if (card) appCards.markMoney(card.dataset.appApproval, event.target.dataset.moneyDomain, event.target.checked)
+  })
+
   document.addEventListener('click', event => {
     const b = event.target.closest('button')
     if (!b || b.disabled) return
     const d = b.dataset
     if (d.readingSession) openDepth(ctx, d.readingSession, settingsModal)
+    else if (d.openV2App) void run(() => openV2App(d.openV2App))
+    else if (d.appDecision) {
+      b.disabled = true
+      void run(async () => {
+        try { await appCards.decide(d.previewUrl, d.appDecision === 'approve') } finally { await refresh() }
+      })
+    }
     else if (d.sxSession) openSession(d.sxSession)
     else if ('sxRetry' in d) { detail.clear(); renderPage() }
     else if (d.sxPatch === 'muted' || d.sxPatch === 'pinned') {
       const s = ctx.ws.sessions.find(row => row.id === d.id)
       if (s) void run(() => patchSession(s.id, { [d.sxPatch]: !s[d.sxPatch] }))
+    }
+    else if (d.sxList) {
+      void run(async () => {
+        await patchSession(d.sxList, { listed: true })
+        $('modal-info')?.classList.add('hidden')
+      })
     }
     else if ('sxCanvas' in d) { ui.deskSub = 'canvas'; go('desk') }
     else if (d.sxBrainTab || d.sxBrainOpen) brain(d.sxBrainTab || d.sxBrainOpen)
@@ -468,9 +582,35 @@ export function createWorkspace(host) {
     else if (d.briefTask) showTask(d.briefTask)
     else if ('home' in d) go('chief')
   })
+  const isLiveOutbound = () => resolveLiveOutboundFlag(ui.data?.outboundMode)
   return {
     documents: ctx.documents, go, sidebar, brain, settings, renderPage, eagerBar, ...controls, assistantResults,
     chiefBriefing: () => firstConnection(ctx) + chiefBriefing(ctx),
     chiefResults: () => sessionResults(ctx, ctx.ws.chief.sessionId),
+    mountClueCanvas: () => clueCanvas.mount($('stage-body'), $('stage-header'), ui.data?.meta?.owner || 'local'),
+    unmountClueCanvas: () => clueCanvas.unmount(),
+    focusClueCard: id => clueCanvas.focusCard(id),
+    unlinkHoldLine: (from, to, ver, kind = 'wait') => clueCanvas.unlinkHoldLine(from, to, ver, kind),
+    episodeHoldBannerHtml: (targetIds) => gatedHoldBannerHtml(ui.data?.taskCanvas, targetIds, esc),
+    outboundModePillHtml: () => ui.data?.connection?.mode === 'local' && ui.data?.outboundMode
+      ? outboundModePillHtml(isLiveOutbound(), esc) : '',
+    toggleOutboundMode: () => run(async () => {
+      await setLiveOutboundMode(ctx, !isLiveOutbound())
+      outboundDetails.clear()
+      await refresh()
+    }),
+    chiefFocusBarHtml: () => renderChiefFocusBarHtml(chiefStream, esc),
+    clearChiefFocus: () => { chiefStream.focus = null; renderAll() },
+    chiefLiveStreamHtml: (opts) => renderChiefLiveStreamHtml(chiefStream, esc, opts),
+    hostFactsBadgesHtml: (msg) => renderHostFactsBadgesHtml(msg, esc),
+    chiefAppCards: appCards,
+    askChiefStreaming: (question) => host.core?.stream
+      ? streamChiefAsk(host.core, chiefStream, {
+          question,
+          chiefFocus: chiefStream.focus,
+          scope: ctx.ws?.chief?.scope ?? null,
+          onUpdate: () => { if (ui.route === 'chief') renderAll() },
+        })
+      : apiPost('/desk/chief/message', { text: question }),
   }
 }

@@ -6,6 +6,7 @@ import type { MailboxRouter } from '../mailbox.ts'
 import type { HarnessRun, HarnessSession } from '../schema.ts'
 import { isMcpApproval } from '../store/approvals.ts'
 import type { ApprovalWaiterOutcome, HarnessCoreState } from '../types.ts'
+import { staysInOwnWorktree } from './own-worktree.ts'
 
 const READ_ONLY_KINDS = immutableSet(['read', 'search', 'think'])
 
@@ -67,6 +68,9 @@ export function createAcpPermissionBridge(
 
     if (verdict.decision === 'always_allow') return settle('allow', verdict.reason)
     if (verdict.decision === 'deny') return settle('reject', verdict.reason)
+    // Only the default question is answered here. Owner rules, red lines and untrusted content still ask.
+    if (verdict.reason === 'default_require_approval' && session.workspaceMode === 'worktree' && session.worktreePath
+      && staysInOwnWorktree(request, session.worktreePath)) return settle('allow', 'own_worktree')
     // A stored session/tool grant cannot establish which file or turn the owner approved.
     if (!mutation && core.store.approvals.consumeGrant(session.sessionId, toolName, core.nowMs())) return settle('allow', 'owner_grant')
     if (signal.aborted) return settle('reject', 'turn_cancelled')

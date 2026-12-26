@@ -83,8 +83,7 @@ struct NativeRoomPullRequest {
     let prefix = number.map { "PR #" + $0 } ?? ""
     let title = !prefix.isEmpty && conclusion.hasPrefix(prefix)
       ? String(conclusion.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces) : conclusion
-    let wait = ep.ageHours < 24 ? sessionText("conv_wait_hours", ["n": String(ep.ageHours)])
-      : sessionText("conv_wait_days", ["n": String(Int((Double(ep.ageHours) / 24).rounded()))])
+    let wait = sessionText("desk_intel_waiting", ["waited": ep.waited])
     id = ep.id
     self.number = number.map { "#" + $0 }
     self.title = title
@@ -97,6 +96,7 @@ struct NativeRoomConversation: View {
   @ObservedObject var room: NativeRoomModel
   let detail: SessionDetail
   @ObservedObject var desk: DeskStore
+  @ObservedObject private var outboundMode = NativeOutboundModeController.shared
   @FocusState private var composing: Bool
   @State private var autoInfo = false
   @State private var nudgeID: String?
@@ -114,7 +114,6 @@ struct NativeRoomConversation: View {
           VStack(alignment: .leading, spacing: 16) {
             switch kind {
             case .connection: reviews
-            case .app: packFeed
             default: conversation
             }
             if let answer = room.answer {
@@ -161,7 +160,25 @@ struct NativeRoomConversation: View {
   // MARK: Streams
 
   @ViewBuilder private var conversation: some View {
+    NativeGatedHoldBannerView(
+      targetObligationIds: detail.session.episodeIds ?? [],
+      client: room.context.client,
+      changes: desk.coreChanges
+    ) {
+      await desk.refresh()
+      room.load()
+    }
+    NativeShadowCalibrationBannerView(
+      session: detail.session,
+      sessionResults: detail.results,
+      client: room.context.client
+    ) {
+      await room.context.refresh()
+      room.load()
+    }
     ForEach(detail.messages, id: \.id) { bubble($0) }
+    ForEach(detail.results.compactMap(\.unconfirmedSend), id: \.id) { NativeUnconfirmedSendCard(room: room, send: $0) }
+    ForEach(readingNotices, id: \.self) { note($0) }
     let card = detail.delivery
     if let card, card.state == .draft, let undo = card.undo {
       NativeRoomUndoCard(room: room, card: card, undo: undo)
@@ -175,6 +192,17 @@ struct NativeRoomConversation: View {
     ForEach(waitingItems) { waitingRow($0) }
     if let card, card.state == .draft, card.channel == .suggest, card.undo == nil, room.draft == nil {
       suggestion(card)
+    }
+  }
+
+  /// Why the newest messages have no draft, or a matter stayed open. Core's own sentence names the message.
+  private var readingNotices: [String] {
+    (detail.reading ?? []).compactMap { notice in
+      if let text = notice.text { return text }
+      guard notice.code.undocumentedValue == nil else { return nil }
+      return sessionText("conv_reading_" + notice.code.rawValue, [
+        "n": String(notice.count), "time": notice.until.map { NativeReadingText.time(Double($0)) } ?? "",
+      ])
     }
   }
 
@@ -218,19 +246,6 @@ struct NativeRoomConversation: View {
     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("room.waiting." + item.id)
-  }
-
-  @ViewBuilder private var packFeed: some View {
-    NativeRoomResults(detail: detail, navigation: room.context.navigation)
-    if detail.messages.isEmpty {
-      note(sessionText("conv_pack_empty"))
-    }
-    ForEach(detail.messages, id: \.id) { message in
-      NativeRoomPanel {
-        content(message)
-        meta(message)
-      }
-    }
   }
 
   @ViewBuilder private var reviews: some View {
@@ -346,10 +361,21 @@ struct NativeRoomConversation: View {
         Badge(text: sessionText("conv_needs"), foreground: Theme.agent, background: Theme.purple)
         Text(verbatim: draft.title).font(.headline).lineLimit(2)
         Spacer(minLength: 4)
-        if draft.sources > 0 {
+        if draft.sources > 0, !draft.text.isEmpty {
           Badge(text: sessionText("conv_sources", ["n": String(draft.sources)]),
                 foreground: Theme.green, background: Theme.green.opacity(0.12))
         }
+      }
+      // Without a sender Core reports the conversation as read-only, which is what watch-only mode does.
+      if !outboundMode.live {
+        Text(sessionText("conv_observing")).font(.callout).foregroundStyle(DeskColors.warning)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("delivery.observing")
+      }
+      if case .card = draft.origin, let why = detail.delivery.flatMap(askExplanation) {
+        Text(verbatim: why).font(.callout).foregroundStyle(DeskColors.warning)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("delivery.why." + draft.id)
       }
       VStack(alignment: .leading, spacing: 6) {
         HStack(alignment: .firstTextBaseline) {
@@ -361,6 +387,12 @@ struct NativeRoomConversation: View {
           .scrollContentBackground(.hidden)
           .font(.body)
           .frame(minHeight: 60, idealHeight: 76, maxHeight: 150)
+          .overlay(alignment: .topLeading) {
+            if room.draftText(draft).isEmpty {
+              Text(sessionText("desk_no_draft")).foregroundStyle(.secondary)
+                .padding(.leading, 5).allowsHitTesting(false)
+            }
+          }
           .accessibilityLabel(sessionText("conv_draft"))
           .accessibilityIdentifier("delivery.edit." + draft.id)
       }
@@ -374,7 +406,12 @@ struct NativeRoomConversation: View {
           }
           if task {
             Button(sessionText("conv_softer")) { room.askChief(revise: draft, softer: true) }
+              .disabled(room.draftText(draft).isEmpty)
               .accessibilityIdentifier("delivery.softer." + draft.id)
+          }
+          if let ep = room.answering {
+            Button(sessionText("desk_mark_done")) { Task { await desk.markDone(ep); room.load() } }
+              .accessibilityIdentifier("delivery.done." + draft.id)
           }
           switch draft.origin {
           case .episode(let id, _, _, _):
@@ -410,6 +447,7 @@ struct NativeRoomConversation: View {
         Badge(text: sessionText("conv_suggest"), foreground: Theme.green, background: Theme.green.opacity(0.12))
         Text(sessionText("conv_draft")).font(.headline)
       }
+      if let why = askExplanation(card) { Text(verbatim: why).font(.callout).foregroundStyle(DeskColors.warning) }
       Text(verbatim: card.text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
       NativeRoomActions {
         Button(sessionText("delivery_submit")) { room.prepare(card.text, suggestion: card) }
@@ -431,14 +469,13 @@ struct NativeRoomConversation: View {
   // MARK: Composer
 
   private enum Chip: String {
-    case help, whisper, auto, summary, why
+    case help, whisper, auto, summary
   }
 
-  /// The web's chips for this page (conversation-ui.js conversationPage, packFeed); GitHub has none.
+  /// The web's chips for this page (conversation-ui.js conversationPage); GitHub has none.
   private var chips: [Chip] {
     switch kind {
     case .connection: return []
-    case .app: return room.episodes.isEmpty ? [] : [.why]
     default:
       var chips: [Chip] = canCompose ? [.whisper] : []
       if !group && room.assistant != nil { chips.insert(.help, at: 0) }
@@ -475,16 +512,12 @@ struct NativeRoomConversation: View {
     case .summary:
       Button(sessionText("conv_summary")) { room.askChief(asking: sessionText("conv_summary")) }
         .accessibilityIdentifier("conv.chip.summary")
-    case .why:
-      Button(sessionText("conv_why")) { room.askChief(asking: sessionText("conv_why")) }
-        .accessibilityIdentifier("conv.chip.why")
     }
   }
 
   private var placeholder: String {
     switch kind {
     case .connection: return sessionText("conv_handoff")
-    case .app: return sessionText("conv_prompt")
     default:
       if !canCompose { return sessionText("tree_ask") }
       if room.privateMode { return sessionText("conv_whisper") }

@@ -17,6 +17,9 @@ export class ResponsibilityLoops {
   private readonly db: DatabaseSync
   private readonly nowMs: () => number
 
+  /** Rewrites the matter of a responsibility that was just stored, in the same transaction. */
+  written?: (id: string) => void
+
   constructor(db: DatabaseSync, nowMs: () => number) {
     this.db = db
     this.nowMs = nowMs
@@ -42,6 +45,7 @@ export class ResponsibilityLoops {
     `).run(responsibilityLoopId(f.id), f.owner, 'responsibility:' + f.id, c.state, c.state, c.direction, c.title,
       c.dueAt, c.dueAt, f.entity, f.project, at, at, c.closedAt, f.id, responsibilityMetadata(f),
       f.phase, f.revision, f.ticket, f.changed, f.readId, f.data)
+    this.written?.(f.id)
   }
 
   /** Updates phase, revision, ticket, read id and obligation; the observation time deliberately stays. */
@@ -58,5 +62,6 @@ export class ResponsibilityLoops {
       WHERE loop_id = ? AND origin_source = 'responsibility'
     `).run(c.state, c.state, c.direction, c.title, c.dueAt, c.dueAt, now, c.closedAt, c.closedAt,
       f.phase, f.revision, f.ticket, f.readId, f.data, responsibilityLoopId(id))
+    this.written?.(id)
   }
 }

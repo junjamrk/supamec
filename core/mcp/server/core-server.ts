@@ -1,5 +1,4 @@
-import { canDelegate } from '../../sessions/dispatch.ts'
-import { checkDelegate, rosterTool } from './delegation.ts'
+import { canSessionDelegate, checkDelegate, rosterTool } from './delegation.ts'
 import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
 import { checkMcpPolicy } from './policy.ts'
 import { sessionMemory } from '../../sessions/memory.ts'
@@ -23,6 +22,7 @@ import {
 import { SystemClock, type Clock } from '../../clock.ts'
 import type { Ref } from '../../domain.ts'
 import type { HarnessEngine } from '../../harness/engine.ts'
+import { shelveChiefTools } from '../../harness/chief-spec.ts'
 import { delegationActor, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
@@ -39,6 +39,7 @@ import type {
   SkillLoaderPort,
   UnifiedToolPlane,
 } from '../../tools/registry.ts'
+import { FIND_TOOL, findTools, shelfCall, shelfTools, toolDefinition } from '../../tools/tool-shelf.ts'
 import { MCP_SERVER_NAME, MCP_SERVER_VERSION } from './env.ts'
 import {
   createCoreExtendedMcpTools,
@@ -89,6 +90,8 @@ export interface CoreMcpServerOptions {
     snapshotActiveTools?(): readonly McpShapeTool[]
     onCapabilitiesChanged?(listener: (ev: { tools?: boolean; resources?: boolean }) => void | Promise<void>): () => void
   }
+  /** Optional provider of dynamic `app.<id>.<action>` Chief tools from installed directory apps (H6, A1). */
+  appActionTools?: () => readonly McpShapeTool[]
   onNotification?: (notification: McpListChangedJsonRpcNotification) => void | Promise<void>
   serverName?: string
   serverVersion?: string
@@ -115,37 +118,63 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   const maxSensCeiling = options.maxSensitivity ?? 'normal'
   const getPackRuntime = (): CoreMcpServerOptions['packRuntime'] =>
     options.packRuntime ?? (options.store?.context?.packRegistry?.runtime as CoreMcpServerOptions['packRuntime'])
-  const isDynamicToolSource = (): boolean => !options.tools && Boolean(options.toolPlane || getPackRuntime()?.snapshotActiveTools)
+  const isDynamicToolSource = (): boolean => !options.tools && Boolean(options.toolPlane || getPackRuntime()?.snapshotActiveTools || options.appActionTools)
 
   const sourceTools = (): readonly McpShapeTool[] => {
     if (options.tools) {
       return filterStandaloneMcpTools(options.tools, options.allowedTools, options.toolsDeny, maxSensCeiling)
     }
+    let collected: readonly McpShapeTool[]
     if (options.toolPlane) {
-      return options.toolPlane.toMcpTools({
+      const planeTools = options.toolPlane.toMcpTools({
         ...(options.allowedTools !== undefined ? { allowedTools: options.allowedTools } : {}),
         ...(options.toolsDeny !== undefined ? { toolsDeny: options.toolsDeny } : {}),
         maxSensitivity: maxSensCeiling,
       })
-    }
-    let standalone: readonly McpShapeTool[]
-    if (useExtended) {
-      standalone = createCoreExtendedMcpTools()
-    } else if (options.skillLoader) {
-      const ext = createCoreExtendedMcpTools()
-      const skillTools = ext.filter(
-        t => t.name === 'read_skill' || t.name === 'read_skill_reference' || t.name === 'run_skill_script',
-      )
-      standalone = [...createChiefTools(), ...skillTools]
+      // Supplement with built-in Chief extended tools (matters, clues, declarative builders)
+      // when allowed and not already registered on toolPlane.
+      const seenPlane = new Set(planeTools.map(t => t.name))
+      const extra = useExtended
+        ? filterStandaloneMcpTools(
+            createCoreExtendedMcpTools().filter(t => !seenPlane.has(t.name)),
+            options.allowedTools,
+            options.toolsDeny,
+            maxSensCeiling,
+          )
+        : []
+      collected = [...planeTools, ...extra]
     } else {
-      standalone = createChiefTools()
+      let standalone: readonly McpShapeTool[]
+      if (useExtended) {
+        standalone = createCoreExtendedMcpTools()
+      } else if (options.skillLoader) {
+        const ext = createCoreExtendedMcpTools()
+        const skillTools = ext.filter(
+          t => t.name === 'read_skill' || t.name === 'read_skill_reference' || t.name === 'run_skill_script',
+        )
+        standalone = [...createChiefTools(), ...skillTools]
+      } else {
+        standalone = createChiefTools()
+      }
+      const packSnap = getPackRuntime()?.snapshotActiveTools?.()
+      if (packSnap && packSnap.length > 0) {
+        const seen = new Set(standalone.map(t => t.name))
+        standalone = [...standalone, ...packSnap.filter(t => !seen.has(t.name))]
+      }
+      collected = filterStandaloneMcpTools(standalone, options.allowedTools, options.toolsDeny, maxSensCeiling)
     }
-    const packSnap = getPackRuntime()?.snapshotActiveTools?.()
-    if (packSnap && packSnap.length > 0) {
-      const seen = new Set(standalone.map(t => t.name))
-      standalone = [...standalone, ...packSnap.filter(t => !seen.has(t.name))]
+    const appTools = options.appActionTools?.()
+    if (appTools && appTools.length > 0) {
+      const seen = new Set(collected.map(t => t.name))
+      const extraApps = filterStandaloneMcpTools(
+        appTools.filter(t => !seen.has(t.name)),
+        options.allowedTools,
+        options.toolsDeny,
+        maxSensCeiling,
+      )
+      return [...collected, ...extraApps]
     }
-    return filterStandaloneMcpTools(standalone, options.allowedTools, options.toolsDeny, maxSensCeiling)
+    return collected
   }
   const { binding, harness } = options
   const resolveTools = () => binding && harness ? sourceTools().map(rosterTool) : sourceTools()
@@ -220,6 +249,12 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     },
   )
 
+  /** A session that must hand in a structured result does so here, whichever program runs it. */
+  function finishTool() {
+    const session = binding && harness?.store.getSession(binding.sessionId)
+    return session && session.state !== 'stopped' ? harness?.sessionFinishTool(session) : undefined
+  }
+
   function activeTools(requested?: string): readonly McpShapeTool[] {
     const all = isDynamicToolSource() ? resolveTools() : initialTools
     const tools = requested === undefined ? all : all.filter(t => t.name === requested)
@@ -229,35 +264,72 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
     if (!session || session.runId !== binding.runId || session.state === 'stopped') return []
     if (!run || run.owner !== options.owner || run.state === 'stopped' || run.outboxFrozen) return []
     const allowed = harness.resolveSessionAllowedTools(session, tools.map(tool => tool.name))
-    if ([...HELPER_STRIPPED_TOOLS].some(name => allowed.has(name)) && !canDelegate(options, options.owner, session)) {
+    if ([...HELPER_STRIPPED_TOOLS].some(name => allowed.has(name)) && !canSessionDelegate(options, options.owner, session)) {
       for (const name of HELPER_STRIPPED_TOOLS) allowed.delete(name)
     }
     return tools.filter(tool => allowed.has(tool.name))
   }
 
+  /** What the chief carries and what it looks up. Every other session carries all it may use. */
+  function shelved() {
+    const tools = activeTools()
+    const session = binding && harness?.store.getSession(binding.sessionId)
+    return shelveChiefTools(session?.kind === 'chief' ? harness?.store.executionSpec(session) : null, tools)
+  }
+
   server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const finish = finishTool()
+    const { carried, shelf } = shelved()
+    // Claude Code keeps the tools of a server back until it searches for them. These few are wanted at once.
+    const atOnce = shelf.length ? { _meta: { 'anthropic/alwaysLoad': true } } : {}
     return {
-      tools: activeTools().map(tool => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: toMcpToolSchema(tool),
-        annotations: {
-          readOnlyHint: tool.readOnly,
-          destructiveHint: !tool.readOnly,
-        },
-      })),
+      tools: [
+        ...carried.map(tool => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: toMcpToolSchema(tool),
+          annotations: {
+            readOnlyHint: tool.readOnly,
+            destructiveHint: !tool.readOnly,
+          },
+          ...atOnce,
+        })),
+        ...shelfTools(shelf).map(tool => ({
+          name: tool.name, description: tool.description,
+          inputSchema: { ...tool.parameters, type: 'object' as const },
+          annotations: { readOnlyHint: tool.name === FIND_TOOL, destructiveHint: tool.name !== FIND_TOOL },
+          ...atOnce,
+        })),
+        ...(finish ? [{
+          name: finish.name, description: finish.description,
+          inputSchema: { ...finish.parameters, type: 'object' as const },
+          annotations: { readOnlyHint: true, destructiveHint: false },
+        }] : []),
+      ],
     }
   })
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    const tool = activeTools(request.params.name)[0]
-    if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${request.params.name}`)
+    const finish = request.params.name === 'finish' ? finishTool() : undefined
+    if (finish) {
+      const result = await finish.execute(request.params.arguments ?? {}, { toolCallId: String(extra.requestId), signal: extra.signal })
+      return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: (result as { ok?: boolean })?.ok === false }
+    }
+    if (request.params.name === FIND_TOOL) {
+      const { shelf } = shelved()
+      if (shelf.length) return { content: [{ type: 'text', text: JSON.stringify(findTools(shelf, request.params.arguments)) }] }
+    }
+    // From here on a looked-up tool is an ordinary call of that tool, with every check below.
+    const looked = shelfCall(request.params.name, request.params.arguments)
+    const { name, arguments: given } = looked ?? request.params
+    const tool = activeTools(name)[0]
+    if (!tool) throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`)
     const toolCeiling = (tool as { sensitivityCeiling?: SensitivityLevel }).sensitivityCeiling
     if (toolCeiling && !isSensitivityPermitted(toolCeiling, maxSensCeiling)) {
       throw new McpError(ErrorCode.InvalidParams, `Tool sensitivity exceeds ceiling: ${tool.name}`)
     }
 
-    const rawArgs: unknown = request.params.arguments ?? {}
+    const rawArgs: unknown = given ?? {}
     const parsed = tool.inputSchema.safeParse(rawArgs)
     if (!parsed.success) {
       const detail = parsed.error.issues
@@ -266,15 +338,17 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
         .join('; ')
       throw new McpError(
         ErrorCode.InvalidParams,
-        `Invalid arguments for tool ${tool.name}: ${detail}`,
+        `Invalid arguments for tool ${tool.name}: ${detail}${looked ? `. Definition: ${JSON.stringify(toolDefinition(tool))}` : ''}`,
       )
     }
 
     // Aborts once this call returns, so no authorization granted for it outlives it.
     const call = new AbortController()
     try {
-      const connection = options.connectionSignal?.()
-      const signal = AbortSignal.any(connection ? [extra.signal, connection, call.signal] : [extra.signal, call.signal])
+      // The call belongs to the turn it arrived in, so it ends with that turn whatever the agent does.
+      const signal = AbortSignal.any([
+        extra.signal, call.signal, options.connectionSignal?.(), binding && harness?.turnSignal(binding.sessionId),
+      ].filter(item => item !== undefined))
       checkDelegate(options, tool.name, parsed.data as Record<string, unknown>)
       const checked = await checkMcpPolicy(options, tool, parsed.data, signal, activeTools)
       if ('error' in checked) return checked.error
@@ -465,11 +539,15 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
       sendViaServer: () => Promise<void>,
     ): Promise<void> => {
       if (server.transport) {
-        await sendViaServer().catch(() => undefined)
+        await sendViaServer().catch(err => {
+          process.stderr.write(`[supamec][mcp-server] Notification send via primary transport failed (${msg.method}): ${err instanceof Error ? err.message : String(err)}\n`)
+        })
       }
       for (const tr of [...connectedTransports]) {
         if (tr !== server.transport) {
-          await tr.send(msg).catch(() => undefined)
+          await tr.send(msg).catch(err => {
+            process.stderr.write(`[supamec][mcp-server] Notification send via secondary transport failed (${msg.method}): ${err instanceof Error ? err.message : String(err)}\n`)
+          })
         }
       }
       if (options.onNotification) await options.onNotification(msg)

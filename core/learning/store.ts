@@ -146,26 +146,6 @@ export class LearningLedger {
     }))
   }
 
-  /**
-   * Distinct machine-evidence sources across the given tasks. Two test runs of the same
-   * command at the same commit are one source, not two.
-   */
-  independentMachineSources(owner: string, taskIds: readonly string[]): string[] {
-    const sources = new Set<string>()
-    for (const taskId of new Set(taskIds)) {
-      for (const row of this.evidenceForTask(owner, taskId)) {
-        if (row.tier === 'machine') sources.add(row.source)
-      }
-    }
-    return [...sources].sort()
-  }
-
-  exposedArtifacts(owner: string, taskId: string): string[] {
-    const rows = this.db.prepare('SELECT artifact_id FROM learning_exposures WHERE owner = ? AND task_id = ?')
-      .all(owner, taskId) as Array<{ artifact_id: string }>
-    return rows.map(r => r.artifact_id).sort()
-  }
-
   upsertArtifact(input: {
     owner: string, kind: LearningArtifactKind, topic: string, audience: string, body: LearningArtifactBody,
     sourceTasks: readonly string[], status?: LearningArtifactStatus, gate?: Record<string, unknown>, nowMs?: number,
@@ -226,18 +206,6 @@ export class LearningLedger {
   bindDecisionRule(owner: string, artifactId: string, ruleId: string): void {
     this.db.prepare(`UPDATE learning_artifacts SET body_json=json_set(body_json, '$.ruleId', ?)
       WHERE owner=? AND artifact_id=? AND kind='rule' AND status='active'`).run(ruleId, owner, artifactId)
-  }
-
-  /** Counters stay on the bullet so a harmful item can be demoted without re-deriving the page. */
-  bumpBulletCounter(owner: string, artifactId: string, field: 'helpful' | 'harmful', nowMs?: number): LearningArtifactRecord | null {
-    return withStoreSavepoint(this.db, () => {
-      const existing = this.getArtifact(owner, artifactId)
-      if (!existing || existing.body.kind !== 'playbook_bullet') return null
-      const body = { ...existing.body, [field]: existing.body[field] + 1 }
-      this.db.prepare('UPDATE learning_artifacts SET body_json = ?, updated_at = ? WHERE owner = ? AND artifact_id = ?')
-        .run(JSON.stringify(body), nowMs ?? this.nowMs(), owner, artifactId)
-      return this.getArtifact(owner, artifactId)
-    })
   }
 
   /** Verified/failed counts per arm, recomputed from the ledger so corrections apply immediately. */

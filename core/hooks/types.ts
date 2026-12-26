@@ -12,7 +12,6 @@ export const HOOK_EVENT_NAMES = [
   'onTurnEnd',
   'beforeToolCall',
   'afterToolCall',
-  'beforeMemoryWrite',
   'onMemoryRead',
   'beforeDraftCreate',
   'beforeOutboundSubmit',
@@ -89,23 +88,6 @@ export interface AfterToolCallPayload {
   runId?: string
 }
 
-export interface BeforeMemoryWritePayload {
-  owner: string
-  brain: 'work' | 'private' | string
-  slug?: string
-  key?: string
-  content?: string
-  sensitivity?: string
-  trustTag?: string
-  origin?: string
-}
-
-export interface BeforeMemoryWriteDecision {
-  block?: boolean
-  reason?: string
-  content?: string
-}
-
 export interface MemoryReadPayload {
   owner: string
   query: string
@@ -179,7 +161,6 @@ export interface HookPayloadMap {
   onTurnEnd: TurnLifecycleHookPayload
   beforeToolCall: BeforeToolCallPayload
   afterToolCall: AfterToolCallPayload
-  beforeMemoryWrite: BeforeMemoryWritePayload
   onMemoryRead: MemoryReadPayload
   beforeDraftCreate: BeforeDraftCreatePayload
   beforeOutboundSubmit: BeforeOutboundSubmitPayload
@@ -199,7 +180,6 @@ export interface HookResultMap {
   onTurnEnd: void
   beforeToolCall: BeforeToolCallDecision | void
   afterToolCall: void
-  beforeMemoryWrite: BeforeMemoryWriteDecision | void
   onMemoryRead: void
   beforeDraftCreate: BeforeDraftCreateDecision | void
   beforeOutboundSubmit: BeforeOutboundSubmitDecision | void

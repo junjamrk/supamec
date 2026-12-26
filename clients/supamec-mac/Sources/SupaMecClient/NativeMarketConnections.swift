@@ -3,9 +3,11 @@ import SupaMecAPI
 
 extension NativeMarketScope {
   /// Revalidate both sides of every await, including between provider save and assignment.
-  func connection<Response: Decodable & Sendable>(_ request: CoreRequest<Response>) async throws -> Response {
+  func connection<Response: Decodable & Sendable>(
+    _ request: CoreRequest<Response>, timeout: TimeInterval = 45
+  ) async throws -> Response {
     try check(writing: true)
-    let result = try await client.send(request, timeout: 45, serverMessages: true)
+    let result = try await client.send(request, timeout: timeout, serverMessages: true)
     try check(writing: true)
     return result
   }
@@ -64,83 +66,64 @@ final class NativeConnectionAction: ObservableObject {
       "credential_unavailable": "connect_keychain_error", "key_rejected": "connect_key_invalid",
       "model_in_use": "connect_model_in_use", "sensitive_local_only": "connect_sensitivity",
       "subscription_notice": "connect_subscription", "same_source": "connect_same",
-      "program_unavailable": "connect_program_missing",
+      "program_unavailable": "connect_program_missing", "program_cannot_chief": "connect_cannot_chief",
     ]
+    if code.hasPrefix("install_") { return sessionText(code) }
     return sessionText(keys[code] ?? failure)
   }
 }
 
 extension ListProgramsResponse.Program {
   var canLaunch: Bool { state == .ready || state == .unknown }
+  var canBeChief: Bool { canLaunch && canChief != false }
 }
 
+/// Agents from the public list that this Mac does not have yet. Core installs them into its own folder.
 @MainActor
-struct NativeMarketPrograms: View {
+struct NativeMarketMoreAgents: View {
+  private struct Catalog: Decodable, Sendable {
+    struct Agent: Decodable, Sendable, Identifiable { let id: String, name: String, description: String?, installed: Bool? }
+    let agents: [Agent]
+  }
+
   let scope: NativeMarketScope
-  @Binding var programs: [ListProgramsResponse.Program]
+  @ObservedObject var agents: NativeAgentConnection
   let changed: () async -> Void
   @StateObject private var action = NativeConnectionAction()
-  @State private var loaded = false
+  @State private var catalog: [Catalog.Agent] = []
 
-  private var installed: [ListProgramsResponse.Program] {
-    programs.filter { $0.state != .notInstalled || ($0.edited && $0.specId != nil) }
+  private var offered: [Catalog.Agent] {
+    let known = Set(agents.programs.map(\.id))
+    return catalog.filter { !known.contains($0.id) && $0.installed != true }
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
-      NativeMarketHeading(title: "connect_programs")
+      if !offered.isEmpty { NativeMarketHeading(title: "agent_more_heading") }
       if let error = action.error { NativeMarketFailure(message: error) }
-      if loaded {
-        ForEach(installed, id: \.id) { program in row(program) }
-        if installed.isEmpty { Text(sessionText("connect_none")).foregroundStyle(.secondary) }
+      ForEach(offered) { agent in
+        NativeMarketRow(symbol: "puzzlepiece.extension", title: agent.name, detail: agent.description ?? "") {
+          Button(sessionText("settings_install")) { install(agent) }
+            .accessibilityLabel(sessionText("settings_install") + " · " + agent.name)
+            .accessibilityIdentifier("settings.program.installRegistry." + agent.id)
+        }
       }
-      if action.busy {
-        ProgressView(sessionText("connect_scanning")).controlSize(.small)
-      } else {
-        Button(sessionText("connect_rescan")) { update() }
-          .accessibilityIdentifier("settings.program.scan")
-      }
+      if action.busy { ProgressView(sessionText("agent_installing")).controlSize(.small) }
     }
     .disabled(action.busy)
-    .onAppear { if !loaded { update() } }
+    .task {
+      let request = CoreRequest<Catalog>(method: .get, path: ["api", "models", "connections", "registry"])
+      if let reply = try? await scope.client.send(request) { catalog = reply.agents }
+    }
     .onDisappear { action.cancel() }
   }
 
-  private func row(_ program: ListProgramsResponse.Program) -> some View {
-    let detail = [program.version, program.canRead ? sessionText("connect_can_read") : nil,
-                  !program.canLaunch && program.edited ? sessionText("connect_unavailable") : nil]
-      .compactMap { $0 }.joined(separator: " · ")
-    let status = program.state.undocumentedValue == nil ? "connect_" + program.state.rawValue : "connect_unavailable"
-    return NativeMarketRow(symbol: "terminal", title: program.label,
-                           badge: NativeMarketPill(text: sessionText(status), color: program.state == .ready ? .green : .orange),
-                           detail: detail, meta: program.action?.command ?? "") {
-      if let command = program.action?.command {
-        Button(sessionText("connect_copy")) {
-          guard (try? scope.check()) != nil else { return }
-          let pasteboard = NSPasteboard.general
-          pasteboard.clearContents()
-          if pasteboard.setString(command, forType: .string) {
-            scope.context.store.showToast(sessionText("connect_copied"))
-          }
-        }
-        .accessibilityIdentifier("settings.program.copy." + program.id)
-      }
-      if program.specId != nil && (program.edited || program.canLaunch) {
-        Button(sessionText(program.hidden ? "settings_show_in_dock" : "connect_hide")) {
-          update(.init(id: program.id, hidden: !program.hidden))
-        }
-        .accessibilityIdentifier("settings.program.visibility." + program.id)
-      }
-    }
-  }
-
-  private func update(_ visibility: SetProgramVisibilityBody? = nil) {
-    action.run(scope, failure: "connect_refresh_failed") {
-      let request = visibility.map(CoreAPI.setProgramVisibility) ?? CoreAPI.refreshPrograms()
-      let items = try await scope.connection(request).programs
-      guard Set(items.map(\.id)).count == items.count else { throw CoreError.badResponse }
-      programs = items
-      loaded = true
+  private func install(_ agent: Catalog.Agent) {
+    action.run(scope) {
+      let body = JSONValue.object(["id": .string(agent.id)])
+      _ = try await scope.connection(
+        CoreRequest<JSONValue>(method: .post, path: ["api", "models", "connections", "registry"], body: body), timeout: 320)
+      await agents.refresh(scope.client)
       await changed()
     }
   }

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import {
-  ensureClaimsSchema as ensureClaimsSchemaMigration,
   ensureMemoryV3Schema as ensureMemoryV3SchemaMigration,
   MEMORY_V3_MIGRATION_SQL,
   memoryV3Migration,
@@ -97,10 +96,6 @@ export const DECAY_TIER_TTL_MS: Record<ClaimDecayTier, number> = {
   evergreen: Number.POSITIVE_INFINITY,
 }
 
-export function isCustomClaimPredicate(raw: string): raw is CustomClaimPredicate {
-  return CUSTOM_PREDICATE_RE.test(raw.trim().toLowerCase())
-}
-
 export function isValidClaimPredicate(raw: string): boolean {
   const norm = raw.trim().toLowerCase()
   return Object.hasOwn(CLAIM_PREDICATE_SPECS, norm) || CUSTOM_PREDICATE_RE.test(norm)
@@ -140,21 +135,8 @@ export function resolveClaimPredicateSpec(
 
 export { MEMORY_V3_MIGRATION_SQL, memoryV3Migration }
 
-export function ensureClaimsSchema(db: DatabaseSync): void {
-  ensureClaimsSchemaMigration(db)
-}
-
 export function ensureMemoryV3Schema(db: DatabaseSync): void {
   ensureMemoryV3SchemaMigration(db)
-}
-
-export interface KbClaimSourceRecord {
-  id: string
-  claimId: string
-  sourceRef: string
-  quote: string | null
-  trustTag: TrustTag
-  observedAt: string
 }
 
 export interface KbClaimProvenance {
@@ -193,6 +175,7 @@ export interface KbClaimRecord {
   holderId: string | null
   lastUpvotedAt: string | null
   readdBlockedUntil: string | null
+  consolidationScope?: 'agent_consolidated' | null
   provenance?: KbClaimProvenance
 }
 
@@ -213,7 +196,8 @@ export interface ReconcileClaimInput {
   effect?: ClaimReconcileEffect
   cardinality?: ClaimCardinality
   decayTier?: ClaimDecayTier
-  trustTag?: TrustTag
+  trustTag?: TrustTag | 'agent_consolidated'
+  consolidationScope?: 'agent_consolidated' | null
   sensitivity?: SensitivityLevel
   occurredAt?: string
   recordedAt?: string
@@ -270,30 +254,13 @@ export interface ClaimsStoreOptions {
 export const TRUST_RANK: Record<TrustTag, number> = {
   third_party_untrusted: 1,
   agent_dreamed: 2,
+  agent_consolidated: 2.5,
   repo_declared: 3,
   owner_verified: 4,
 }
 
 export function stableId(prefix: string, parts: unknown): string {
   return `${prefix}_${createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 20)}`
-}
-
-export function epochMsToIso(value: number | string | null | undefined, fallbackIso?: string): string | null {
-  if (value === null || value === undefined) return fallbackIso ?? null
-  if (typeof value === 'string') {
-    const trimmed = value.trim()
-    if (!trimmed) return fallbackIso ?? null
-    const parsed = Date.parse(trimmed)
-    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : trimmed
-  }
-  return Number.isFinite(value) ? new Date(value).toISOString() : (fallbackIso ?? null)
-}
-
-export function isoToEpochMs(value: string | number | null | undefined): number | null {
-  if (value === null || value === undefined) return null
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  const parsed = Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : null
 }
 
 export function formatClaimProvenanceFootnote(p: {
@@ -396,7 +363,12 @@ export function mapClaimRow(r: Record<string, unknown>): KbClaimRecord {
     valueJson,
     cardinality: String(r.cardinality) as ClaimCardinality,
     decayTier: String(r.decay_tier) as ClaimDecayTier,
-    trustTag: normalizeTrustTag(r.trust_tag),
+    trustTag: (() => {
+      const raw = normalizeTrustTag(r.trust_tag)
+      return raw === 'agent_dreamed' && r.consolidation_scope === 'agent_consolidated'
+        ? 'agent_consolidated'
+        : raw
+    })(),
     sensitivity: normalizeSensitivity(r.sensitivity),
     status: String(r.status) as ClaimStatus,
     supersedesId,
@@ -412,6 +384,7 @@ export function mapClaimRow(r: Record<string, unknown>): KbClaimRecord {
     holderId: r.holder_id == null ? null : String(r.holder_id),
     lastUpvotedAt: r.last_upvoted_at == null ? null : String(r.last_upvoted_at),
     readdBlockedUntil: r.readd_blocked_until == null ? null : String(r.readd_blocked_until),
+    ...(r.consolidation_scope === 'agent_consolidated' ? { consolidationScope: 'agent_consolidated' as const } : {}),
     ...(provenance ? { provenance } : {}),
   }
 }

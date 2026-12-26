@@ -694,7 +694,7 @@ function renderChiefTab() {
           <div class="m-bubble ${own ? 'own' : 'agent'}">
             <div class="m-pre">${esc(s.r.text)}</div>
             ${s.r.reference ? `<div class="mono" style="font-size:10.5px;color:var(--pc-agent);margin-top:3px">${esc(t('ref_short', { ref: s.r.reference }))}</div>` : ''}
-            ${[s.r.verificationBadge, s.r.slowSourceLabel].filter(Boolean).map(label => `<small class="muted">${esc(label)}</small>`).join('')}
+            ${[s.r.verificationBadge].filter(Boolean).map(label => `<small class="muted">${esc(label)}</small>`).join('')}
           </div>
         </div>
       `
@@ -1200,13 +1200,25 @@ function sessionMessages(s, messages) {
   }).join('')
 }
 
+/** The phone's chief composer sends text only, so the app is named in the question the owner completes. */
+function modifyWithChief(focus) {
+  closeSheet()
+  showTab('chief')
+  const input = $('m-omni-input')
+  if (!input) return
+  input.value = t('appsurf_modify_question', { title: focus.title, id: focus.targetId }) + (focus.stateSummary ?? '')
+  input.focus()
+}
+
 function openWorkspaceSession(id) {
   const s = workspaceSessions().find(row => row.id === id)
   if (!s) return showToast(t('session_missing'))
   if (s.kind === 'superagent') { closeSheet(); return showTab('chief') }
   if (hasAppSurface(s)) {
     return openSheetHtml(esc(sessionName(s)), '', sh => {
-      sessionApp = mountSessionSurface(sh.querySelector('.m-sheet-body'), s, { ui: mui, apiGet, apiPost, esc, mobile: true })
+      sessionApp = mountSessionSurface(sh.querySelector('.m-sheet-body'), s, {
+        ui: mui, core: deskApi.core, apiGet, apiPost, esc, refresh, modifyWithChief, mobile: true,
+      })
     })
   }
   const task = s.episodeId ? episode(s.episodeId) : mui.data.episodes.find(e => e.roomId === id && e.status === 'pending')

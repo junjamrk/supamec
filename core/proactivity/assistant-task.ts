@@ -22,10 +22,6 @@ function checkTarget(
   if (target.owner !== routine.owner || (runsIn.kind === 'session' && runsIn.sessionId !== target.id)) {
     throw Error('Invalid automation target')
   }
-  if (target.kind === 'app' && origin === 'pack' && runsIn.kind === 'new' && !cwd &&
-      target.packId === target.scenario && spec.specId.startsWith('app.' + target.scenario + '.') &&
-      spec.runtimeId === 'internal' && spec.memoryScope === 'none' && spec.autonomy === 'observe' &&
-      spec.toolsDeny?.includes('*') && spec.tools?.length === 0 && !routine.plan.resultsTo.chat) return
   if (target.kind === 'assistant' && target.specId === spec.specId && cwd === undefined &&
       target.id === sessionId({ scenario: 'core', kind: 'assistant', key: [spec.specId] })) return
 
@@ -77,7 +73,7 @@ export async function runAssistantTask(
 ) {
   const { owner, plan, agentSpecId, title, routineId, createdAt, lastOccurrenceKey } = routine
   const spec = harness.store.getAgentSpec(agentSpecId)
-  if (!spec?.enabled || spec.deletedAt != null || spec.owner !== owner || (target.kind !== 'app' && !isHelperSpec(spec)) || !lastOccurrenceKey) {
+  if (!spec?.enabled || spec.deletedAt != null || spec.owner !== owner || !isHelperSpec(spec) || !lastOccurrenceKey) {
     throw Error('Assistant unavailable')
   }
   checkTarget(harness, routine, target, spec, cwd)

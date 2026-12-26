@@ -13,6 +13,7 @@ struct DeskPinnedRows: View {
   @ObservedObject private var navigation: SessionNavigation
   @ObservedObject private var memory: DualBrainMemoryStore
   @ObservedObject private var harness: HarnessCockpitStore
+  @ObservedObject private var agents: NativeAgentConnection
 
   init(context: SessionContext, reduced: Bool) {
     self.context = context
@@ -21,6 +22,7 @@ struct DeskPinnedRows: View {
     navigation = context.navigation
     memory = context.store.memory
     harness = context.store.harness
+    agents = context.navigation.agents
   }
 
   var body: some View {
@@ -48,10 +50,12 @@ struct DeskPinnedRows: View {
             HStack(spacing: 4) {
               NativeMecName(memory: memory, size: 15)
               Spacer(minLength: 4)
-              Text(sessionText(desk.chiefUnread ? "live_new_report" : "live_badge"))
-                .font(Theme.font(10, .bold)).foregroundStyle(Theme.green)
-                .padding(.horizontal, 6).frame(height: 17)
-                .background(Theme.green.opacity(0.12), in: Capsule())
+              if let badge {
+                Text(sessionText(badge.key))
+                  .font(Theme.font(10, .bold)).foregroundStyle(badge.color)
+                  .padding(.horizontal, 6).frame(height: 17)
+                  .background(badge.color.opacity(0.12), in: Capsule())
+              }
             }
             Text(navigation.briefingAt == nil ? sessionText("mec_sub_default")
                  : sessionText("mec_sub_ready", ["tab": sessionText("brief_name")]))
@@ -100,13 +104,30 @@ struct DeskPinnedRows: View {
       .overlay(Capsule().stroke(Theme.line, lineWidth: 1))
   }
 
-  /// The rotating status line under Mec's name (web app.js buildMecPulseLines).
+  private var badge: (key: String, color: Color)? {
+    if desk.chiefUnread { return ("live_new_report", Theme.green) }
+    switch agents.status {
+    case .unknown: return nil
+    case .missing: return ("agent_badge_missing", DeskColors.warning)
+    case .broken: return ("agent_badge_broken", DeskColors.warning)
+    case .connected: return ("live_badge", Theme.green)
+    }
+  }
+
+  /// The rotating status line under Mec's name (web app.js buildMecPulseLines). While nothing can answer, it says only that.
   private var pulseLines: [String] {
+    let thinking: String
+    switch agents.status {
+    case .missing: return [sessionText("agent_line_missing")]
+    case let .broken(name, state): return [sessionText(state == .signedOut ? "agent_line_signed_out" : "agent_line_broken", ["name": name])]
+    case let .connected(name): thinking = sessionText("agent_line_connected", ["name": name])
+    case .unknown: thinking = sessionText("agent_line_checking")
+    }
     let working = harness.activeExecutions.first
     let title = working.map { run in harness.harnessRuns.first { $0.runId == run.session.runId }?.title ?? run.session.role }
     return [
       sessionText("pulse_filter", ["n": String(desk.mergedSaved)]),
-      title.map { sessionText("pulse_subagent", ["title": $0]) } ?? sessionText("pulse_sandbox_ready"),
+      title.map { sessionText("pulse_subagent", ["title": $0]) } ?? thinking,
       sessionText("pulse_memory", ["n": String(memory.memorySentences.count)]),
     ]
   }

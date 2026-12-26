@@ -39,12 +39,6 @@ export interface AddDiffNoteInput {
   nowMs?: number
 }
 
-export interface SendDiffNotesResult {
-  sentCount: number
-  noteIds: string[]
-  prompt: string
-}
-
 export interface PushSnapshotVerification {
   ok: boolean
   worktreePath: string
@@ -57,8 +51,6 @@ export interface PushSnapshotVerification {
   reason?: 'head_sha_drifted' | 'branch_drifted' | 'dirty_worktree' | 'git_error'
   detail?: string
 }
-
-export type SteerSessionFn = (sessionId: string, prompt: string) => Promise<unknown> | unknown
 
 function isolatedGitEnv(): NodeJS.ProcessEnv {
   return {
@@ -108,25 +100,6 @@ function mapGitStatusCode(code: string): DiffFileStat['status'] {
   if (lead === 'D') return 'deleted'
   if (lead === 'R') return 'renamed'
   return 'modified'
-}
-
-export function formatDiffNotesPrompt(notes: readonly DiffNote[]): string {
-  if (notes.length === 0) return ''
-  const lines: string[] = [
-    'Please address the following diff review notes (each references exact file:start-end lines):',
-    '',
-  ]
-  for (let i = 0; i < notes.length; i += 1) {
-    const note = notes[i]!
-    const range = note.startLine === note.endLine
-      ? `${note.filePath}:${note.startLine}`
-      : `${note.filePath}:${note.startLine}-${note.endLine}`
-    lines.push(`${i + 1}. ${range} [diff:${note.diffIdentity.slice(0, 12)}]`)
-    for (const bodyLine of note.body.replace(/\r\n?/gu, '\n').split('\n')) {
-      lines.push(`   ${bodyLine}`)
-    }
-  }
-  return lines.join('\n')
 }
 
 export interface WorktreeSummary {
@@ -319,40 +292,6 @@ export class DiffService {
 
   listDiffNotes(sessionId: string, opts?: { status?: DiffNoteStatus }): DiffNote[] {
     return this.store.listDiffNotes(sessionId, opts)
-  }
-
-  resolveDiffNote(noteId: string): DiffNote | null {
-    return this.store.resolveDiffNote(noteId)
-  }
-
-  async sendDiffNotesToAgent(
-    sessionId: string,
-    steerFn: SteerSessionFn,
-    opts: { noteIds?: readonly string[]; nowMs?: number } = {},
-  ): Promise<SendDiffNotesResult> {
-    const allPending = this.store.listDiffNotes(sessionId, { status: 'pending' })
-    const filterSet = opts.noteIds ? new Set(opts.noteIds) : null
-    const snapshotNotes = filterSet ? allPending.filter(n => filterSet.has(n.noteId)) : allPending
-    if (snapshotNotes.length === 0) {
-      return { sentCount: 0, noteIds: [], prompt: '' }
-    }
-
-    const current = this.getSessionDiff(sessionId)
-    if (snapshotNotes.some(note => note.diffIdentity !== current.diffIdentity)) {
-      throw new StaleDiffError('Review the changed diff and re-anchor the earlier notes')
-    }
-    const snapshotIds = snapshotNotes.map(n => n.noteId)
-    const prompt = formatDiffNotesPrompt(snapshotNotes)
-
-    await steerFn(sessionId, prompt)
-
-    const sentAt = opts.nowMs ?? this.nowMs()
-    const sentCount = this.store.markDiffNotesSent(snapshotIds, sentAt)
-    return {
-      sentCount,
-      noteIds: snapshotIds,
-      prompt,
-    }
   }
 
   verifyPushSnapshot(

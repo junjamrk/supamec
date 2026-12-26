@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util'
 import { TaskLines } from '../storage/task-lines.ts'
-import { chatEpisodeId } from '../perception/ingest/disentangler.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
+import { recordObligation, releaseObligation } from '../personal/matter-obligations.ts'
+import { chatEpisodeId } from '../perception/episode-ids.ts'
 import type { Ref } from '../domain.ts'
 import type { Clock } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
@@ -90,6 +92,44 @@ export class ChatViews {
     }
     return items
   }
+  /** 本人的忽略规则变动后，按新的规则重写这件事。 */
+  rewriteMatter(owner:string,id:string) {
+    for(const l of this.source.lanes().filter(l=>l.scope.owner===owner && this.source.store.chats.hasItem(l.key,id))){
+      const version=this.source.versions.get(l.key)
+      if(version)this.recordMatter(l,version,id)
+    }
+  }
+  /**
+   * 事项账本里的这一行始终等于这件事的当前投影。记录、撤回、推迟、在别处会话里办结，都在写下原始信号的
+   * 同一个事务里重写它，读的人就不必再从信号里推状态。
+   */
+  recordMatter(l:Lane,version:string,id:string,reopen=false) {
+    const {store,clock}=this.source
+    const ledger=new UnifiedMatterLedger(store.rawDb,{nowMs:()=>clock.now().getTime()})
+    const base=this.cachedItems(l,version,id).get(id)
+    if(!base)return
+    let item:ChatItem=base
+    const {owner,connector,session,stream}=l.scope,nowMs=clock.now().getTime()
+    // 这条原件其实是另一间会话那件事的延续，已并入那件，不算办结。
+    if(this.isLinked(l,version,item.anchor))return releaseObligation(ledger,owner,id,nowMs,'merged')
+    const signals=store.chats.signals(l.key,version,id).map(saved=>saved.signal)
+    for(const link of store.links.forRoot(l.key,version,item.anchor)){
+      const other=this.source.lanes().find(o=>o.key===link.otherScope)
+      const row=other && readingEvidence(store,other,link.signal.anchor),line=row && other && readingLine(other,row)
+      const next:ChatItem|undefined|null=line && other && transition(other.scope,link.signal,line,item)
+      if(next){item=next;signals.push(link.signal)}
+    }
+    const data=this.present(l,{version,kind:'group'},item)
+    recordObligation(ledger,{
+      owner,origin:'chat',data,reopen,nowMs,ruled:!!store.personal.rules.effect(owner,id),
+      primarySessionId:session ?? stream,sessionIds:session?[session,stream]:[stream],sourceIds:[connector],
+      counterpartRefs:[item.peer],entityRefs:[data.entityKey,...signals.map(s=>s.anchor)],
+      urgency:item.urgency==='immediate'?'high':item.urgency==='fyi'?'low':'normal',
+      summary:signals.findLast(s=>s.kind!=='resolution')?.quote,
+      evidence:signals.map(s=>({sourceId:connector,...(session && {sessionId:session}),ref:s.anchor,
+        excerpt:s.quote.slice(0,240),observedAtMs:Date.parse(s.at)})),
+    })
+  }
   async projected(l:Lane,access:Access,item?:string,asOf?:string) {
     const saved=this.source.store.chats.signals(l.key,access.version,item,asOf)
     const visible=await this.source.lines(l,saved.flatMap(s=>[s.root,s.signal.anchor,...s.proofs]),access)
@@ -170,6 +210,24 @@ export class ChatViews {
       return {scope,anchor:item.anchor,current,value:()=>this.present(lane,access,item)}
     }
     return undefined
+  }
+  async original(owner:string,id:string,event:Ref) {
+    const {store,clock}=this.source
+    for(const l of this.source.lanes().filter(l=>l.scope.owner===owner)){
+      try {
+        if(!store.chats.hasItem(l.key,id))continue
+        const access=await this.source.access(l)
+        if(!access)continue
+        const item=(await this.projected(l,access,id)).get(id)
+        if(!item?.data.evidence.some(e=>e.ref===event))continue
+        const cited=store.archive.forAccount(event,l.scope)
+        if(!cited || !item.data.streams.includes(cited.stream))continue
+        const w=store.archive.window(cited.stream,event,l.scope,()=>true,0)
+        if(w)return {...w,focus:event,before:null,after:null,gaps:[],owner,checkedAt:clock.now().getTime(),
+          related:{decisions:[],watches:[],knowledge:[],obligations:[id]}}
+      } catch { /* Source access can change between opening the ledger and clicking. */ }
+    }
+    return null
   }
   present(l:Lane,access:Access,item:ChatItem) {
     const source = calendarSourceRef(item.data,l.key,access.version)

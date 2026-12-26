@@ -1,17 +1,15 @@
 import type { ActionIntent, DomainActionIntent, DomainActionIntentInput, ExtensibleSendChannel, Op, Ref } from '../domain.ts'
+import type { IndependentReviewerPort, ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
-import type { ContrastiveStyleLearningResult, DraftEditDiffAnalysis } from '../knowledge/curator/style-learner.ts'
 import type { MemFS } from '../knowledge/memfs.ts'
-import type { MemoryAttributionLedger, MemoryAttributionSourceKind } from '../knowledge/memory/attribution.ts'
-import type { BrainKind } from '../knowledge/trust.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import type { ScopeKey, UnifiedPolicyGate } from '../policy/gate.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
 import type { ConversationTurnSample } from '../proactivity/anti-pingpong.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
-import { P1_GATE, P1_INITIATIVE, type AutoSendBreaker } from './breaker.ts'
+import { type AutoSendBreaker } from './breaker.ts'
 import type { OutboundEchoRegistry } from './echo.ts'
 import type {
   ApprovalBinding,
@@ -24,7 +22,6 @@ import type {
 import type { OutboundChannelRouter } from './router.ts'
 import type { SendTransportPlan } from './send-plan.ts'
 
-export { P1_GATE, P1_INITIATIVE }
 export const RECOVERY_APPROVAL_TTL_MS = 300_000
 
 export type OutboundConnector = Pick<UserSessionConnector, 'write' | 'reconcile'>
@@ -75,35 +72,21 @@ export interface OutboundGateDeps {
   openLoops?: UnifiedLoopLedger
   styleMemfs?: MemFS
   stylePlaybookPath?: string
-  attributionLedger?: MemoryAttributionLedger
-  evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
-  onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
   autoSendConnector?: OutboundConnector
+  /** D4: Clean-context independent out-of-band reviewer invoked before any `auto_undo`/`silent_auto` dispatch. */
+  independentReviewer?: IndependentReviewerPort
+  /** When true, automatic sends fail closed if no `independentReviewer` is attached. */
+  requireIndependentReview?: boolean
+  /** Explicit observe-only start: nothing is sent, whatever the saved mode says. */
+  observeOnly?: boolean
+  /** Observe until the owner turns sending on via `/api/outbound/mode`; that choice is saved. */
+  observeByDefault?: boolean
   sleep?: (ms: number) => Promise<void>
-}
-
-export interface DraftEditIntakeSignal {
-  readonly owner: string
-  readonly idempotencyKey: string
-  readonly scopeKey: string
-  readonly originalText: string
-  readonly editedText: string
-  readonly diff: DraftEditDiffAnalysis
-  readonly publicSafeRules: string[]
-  readonly styleResult?: ContrastiveStyleLearningResult
-  readonly citedSources: Array<{ brain?: BrainKind; sourceKind: MemoryAttributionSourceKind; sourceId: string }>
-  readonly at: number
 }
 
 export type CreateDraftResult = OutboundIntentRecord & {
   driftWarning?: OutboundDriftWarning
   previewDiff?: ChannelWriterPreview
-}
-
-export interface PreviewIntentResult {
-  readonly intent: OutboundIntentRecord
-  readonly preview: ChannelWriterPreview | null
-  readonly driftWarning?: OutboundDriftWarning
 }
 
 export interface CreateDraftInput {
@@ -159,16 +142,26 @@ export interface CreateDraftInput {
   runId?: string
   kbPageShas?: Readonly<Record<string, string>> | readonly string[]
   claimRevisions?: Readonly<Record<string, string>> | readonly string[]
+  /** What an action sends out. Its own description holds ids Core made, which are not content. */
+  outwardText?: string
   actionIntent?: ActionIntent
   sendChannel?: ExtensibleSendChannel
   scopeChain?: readonly ScopeKey[]
   situationId?: string
+  /** D4: Drafter context/thread ID (reviewer MUST NOT share this context). */
+  drafterContextId?: string
+  /** D4/E2: Strictly scoped facts authorized for `auto_undo`/`silent_auto` citation. */
+  scopedFacts?: readonly ScopedAutoAuthorityFact[]
+  /** C1/E7: Bound unified matter ID so matter resolution cancels this draft atomically. */
+  matterId?: string
 }
 
 export interface ExecuteAutoSendResult {
   executed: boolean
   intent: OutboundIntentRecord
   transportPlan: SendTransportPlan
+  /** Why a check could not finish; the draft was handed to the owner. */
+  error?: unknown
 }
 
 export interface ExecuteAutoUndoResult {

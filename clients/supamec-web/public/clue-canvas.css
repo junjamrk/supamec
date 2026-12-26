@@ -1,0 +1,373 @@
+/* Franco-Dakar Ligne Claire Production Causal Clue Canvas (C5, C7, C8, G1) */
+.tc {
+  --tc-wait: #264673;
+  --tc-order: #B45309;
+  --tc-conflict: #E04F33;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 520px;
+  background: var(--pc-paper, #FFF8F0);
+  color: var(--pc-ink, #18181B);
+  position: relative;
+  overflow: hidden;
+}
+.tc-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 16px;
+  background: var(--sm-surface-1, #FFFDF9);
+  border-bottom: 1px solid var(--pc-line, #E9E2D8);
+  z-index: 5;
+}
+.tc-filters, .tc-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tc-filters select {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1.5px solid var(--pc-line, #E9E2D8);
+  background: #FFFFFF;
+  color: var(--pc-ink, #18181B);
+  font-size: 12px;
+  font-weight: 600;
+}
+.tc-filters select.tc-active {
+  border-color: #18181B;
+  background: #FDECE8;
+}
+.tc-area {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  cursor: grab;
+  background-color: var(--pc-paper, #FFF8F0);
+  background-image: radial-gradient(rgba(24, 24, 27, 0.12) 1px, transparent 1px);
+  background-size: 22px 22px;
+  outline: none;
+  touch-action: none;
+}
+.tc-area.tc-dragging { cursor: grabbing; }
+.tc-area.tc-linking { cursor: crosshair; }
+.tc-world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+.tc-frame {
+  position: absolute;
+  border: 2px dashed #18181B;
+  border-radius: 20px;
+  background: rgba(246, 237, 226, 0.52);
+  pointer-events: auto;
+}
+.tc-frame.tc-f1 { background: rgba(253, 236, 232, 0.45); border-color: #E04F33; }
+.tc-frame.tc-f2 { background: rgba(38, 70, 115, 0.06); border-color: #264673; }
+.tc-frame.tc-drop-hover { box-shadow: 0 0 0 3px #14B8A6; }
+.tc-frame-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  cursor: grab;
+}
+.tc-frame-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.tc-svg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.tc-wire {
+  stroke-width: 2.2;
+  fill: none;
+}
+.tc-hit {
+  stroke: transparent;
+  stroke-width: 16;
+  fill: none;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.tc-drag-line {
+  stroke: #E04F33;
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+  fill: none;
+}
+.tc-tag {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1.5px solid currentColor;
+  background: #FFFFFF;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  z-index: 3;
+  white-space: nowrap;
+}
+.tc-card {
+  position: absolute;
+  background: #FFFFFF;
+  border: 1.75px solid #18181B;
+  border-radius: 16px;
+  box-shadow: 3px 3px 0 #18181B;
+  display: flex;
+  flex-direction: column;
+  z-index: 4;
+  transition: box-shadow 120ms ease;
+}
+.tc-card.tc-selected, .tc-card.tc-target {
+  border-color: #E04F33;
+  box-shadow: 4px 4px 0 #E04F33;
+}
+.tc-card.tc-error { border-color: #E04F33; background: #FFFDFB; }
+.tc-card.tc-done { opacity: 0.72; box-shadow: 2px 2px 0 rgba(24,24,27,0.35); }
+.tc-card.tc-moving { z-index: 18; box-shadow: 6px 6px 0 #18181B; }
+.tc-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 11px 12px;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+  min-width: 0;
+}
+.tc-body strong {
+  font-size: 13px;
+  line-height: 1.32;
+  color: #18181B;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: calc(100% - 22px);
+}
+.tc-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #F6EDE2;
+}
+.tc-ready .tc-label { background: rgba(20, 184, 166, 0.16); color: #0F766E; }
+.tc-waiting .tc-label { background: rgba(38, 70, 115, 0.13); color: #264673; }
+.tc-error .tc-label { background: #FDECE8; color: #E04F33; }
+.tc-note {
+  font-size: 11.5px;
+  color: #52525B;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tc-note.tc-changed {
+  color: #B45309;
+  font-weight: 700;
+}
+.tc-hold-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 8px;
+  background: #FEF3C7;
+  border: 1px solid #EAA825;
+  color: #92400E;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.tc-hold-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tc-meta {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #71717A;
+}
+.tc-select {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1.5px solid #18181B;
+  background: #FFFFFF;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  font-size: 11px;
+}
+.tc-card.tc-selected .tc-select {
+  background: #E04F33;
+  color: #FFFFFF;
+  border-color: #E04F33;
+}
+.tc-link {
+  position: absolute;
+  right: -11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1.5px solid #18181B;
+  background: #FFF8F0;
+  display: grid;
+  place-items: center;
+  cursor: crosshair;
+  padding: 0;
+  font-weight: 800;
+}
+.tc-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 16px;
+  background: var(--sm-surface-1, #FFFDF9);
+  border-top: 1px solid var(--pc-line, #E9E2D8);
+  font-size: 12px;
+  z-index: 5;
+}
+.tc-guide, .tc-zoom {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.tc-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1.5px solid #18181B;
+  background: #FFFFFF;
+  color: #18181B;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.tc-btn.tc-main { background: #18181B; color: #FFFFFF; }
+.tc-btn.tc-remove { border-color: #E04F33; color: #E04F33; }
+.tc-btn-xs {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid #18181B;
+  background: #FFFFFF;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.tc-icon {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: 1px solid var(--pc-line, #E9E2D8);
+  background: #FFFFFF;
+  cursor: pointer;
+  font-weight: 700;
+}
+.tc-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font-size: 13.5px;
+  color: #71717A;
+}
+.tc-empty[hidden], .tc-notice[hidden] { display: none !important; }
+.tc-notice {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: #18181B;
+  color: #FFF8F0;
+  font-size: 12px;
+  font-weight: 600;
+  z-index: 20;
+}
+.tc-dialog {
+  border: 2px solid #18181B;
+  border-radius: 18px;
+  box-shadow: 5px 5px 0 #18181B;
+  padding: 18px;
+  max-width: 440px;
+  width: calc(100% - 32px);
+  background: #FFFDF9;
+  color: #18181B;
+}
+.tc-dialog-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.tc-dialog-top h2 { margin: 0; font-size: 16px; }
+.tc-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+.tc-hold-banner, .tc-resched-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  margin: 6px 0;
+  border-radius: 11px;
+  background: #FEF3C7;
+  border: 1.5px solid #EAA825;
+  color: #78350F;
+  font-size: 12px;
+}
+.tc-warning { color: #E04F33; font-size: 12px; font-weight: 600; }
+@media (prefers-reduced-motion: reduce) {
+  .tc-card { transition: none; }
+}

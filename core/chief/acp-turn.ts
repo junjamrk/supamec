@@ -1,5 +1,6 @@
+import { spentTokens } from '../harness/run-controls.ts'
 import { wrapUntrustedData } from './context-assembler.ts'
-import type { ActiveSessionEntry, LoopExecutionOutput, SlowTailConvergenceResult } from './stage-types.ts'
+import type { ActiveSessionEntry, LoopExecutionOutput } from './stage-types.ts'
 import type { LoopExecutionStageInput } from './stages/loop-execution.ts'
 
 async function acpInstructions(turn: LoopExecutionStageInput['turn']): Promise<string> {
@@ -25,7 +26,6 @@ async function acpInstructions(turn: LoopExecutionStageInput['turn']): Promise<s
 export async function executeChiefAcpTurn(
   { input, turn, now, activeSessions }: LoopExecutionStageInput,
   prompt: string,
-  slowTailMeta?: SlowTailConvergenceResult,
 ): Promise<LoopExecutionOutput> {
   const { harness, sessionId, runId, durableStore } = turn
   const previous = durableStore.getSession(sessionId)
@@ -34,13 +34,20 @@ export async function executeChiefAcpTurn(
   activeSessions.set(sessionId, active)
   const abort = () => {
     active.aborted = true
-    void harness.interruptSession(sessionId).catch(() => {})
+    void harness.interruptSession(sessionId).catch(err => {
+      process.stderr.write(`[supamec][acp-turn] interruptSession failed (${sessionId}): ${err instanceof Error ? err.message : String(err)}\n`)
+    })
   }
   const remaining = () => Math.max(1, turn.timeoutMs - (now() - turn.startedAt))
   const result: LoopExecutionOutput['loopRes'] = {
     text: '', turns: 1, stoppedReason: 'error', resumed: turn.shouldResume,
     replayedTools: [], interruptedTools: [],
   }
+  const activeToolCalls = new Map<string, { name: string; args: unknown; startedAt: number; index: number }>()
+  const recentToolFailures = new Map<string, { tool: string; error: string }>()
+  const failedCallsAndFixes: Array<{ tool: string; error: string; fix?: string }> = []
+  const recordedToolCalls = Array.isArray(turn.toolCalls) ? turn.toolCalls : null
+
   try {
     input.abortSignal?.throwIfAborted()
     // 不保存原生会话的代理只接续当前执行线程，不能拼入其他代理或旧配置的记录。
@@ -57,19 +64,95 @@ export async function executeChiefAcpTurn(
       systemPrompt, timeoutMs: remaining(), postResultToBoard: false,
       async onEvent(event) {
         if (!event || typeof event !== 'object' || !('type' in event)) return
-        const text = 'text' in event && typeof event.text === 'string' ? event.text : ''
-        if (event.type === 'delta') {
-          const reasoning = 'channel' in event && event.channel === 'reasoning'
+        const ev = event as Record<string, unknown>
+        const text = typeof ev.text === 'string' ? ev.text : ''
+        if (ev.type === 'delta') {
+          const reasoning = ev.channel === 'reasoning'
           if (!reasoning) result.text += text
           await input.onChunk?.({ type: reasoning ? 'reasoning_delta' : 'text_delta', delta: text })
-        } else if (event.type === 'completed') {
+        } else if (ev.type === 'tool_call') {
+          const toolName = typeof ev.toolName === 'string' ? ev.toolName : 'tool'
+          const callId = typeof ev.callId === 'string' && ev.callId ? ev.callId : `acp_tc_${activeToolCalls.size + 1}`
+          const args = ev.input ?? {}
+          const argsJson = typeof args === 'string' ? args : JSON.stringify(args)
+          const idx = recordedToolCalls ? recordedToolCalls.length : -1
+          if (recordedToolCalls) {
+            recordedToolCalls.push({ turn: 1, name: toolName, args, ok: true, elapsedMs: 0, summary: 'running' })
+          }
+          activeToolCalls.set(callId, { name: toolName, args, startedAt: now(), index: idx })
+          await input.onChunk?.({
+            type: 'tool_call',
+            call: { callId, name: toolName, argumentsJson: argsJson },
+          })
+        } else if (ev.type === 'tool_result') {
+          const toolName = typeof ev.toolName === 'string' ? ev.toolName : 'tool'
+          const callId = typeof ev.callId === 'string' ? ev.callId : ''
+          const isError = ev.isError === true
+          const output = typeof ev.output === 'string' ? ev.output : JSON.stringify(ev.output ?? {})
+          const tracked = activeToolCalls.get(callId)
+          const elapsedMs = tracked ? Math.max(0, now() - tracked.startedAt) : 0
+          activeToolCalls.delete(callId)
+          if (tracked && recordedToolCalls && recordedToolCalls[tracked.index]) {
+            recordedToolCalls[tracked.index] = {
+              turn: 1,
+              name: tracked.name,
+              args: tracked.args,
+              ok: !isError,
+              elapsedMs,
+              summary: isError ? output.slice(0, 120) || 'tool_error' : 'ok',
+            }
+          }
+          if (isError) {
+            recentToolFailures.set(toolName, { tool: toolName, error: output.slice(0, 300) || `Tool '${toolName}' failed` })
+          } else if (recentToolFailures.has(toolName)) {
+            const priorErr = recentToolFailures.get(toolName)!
+            failedCallsAndFixes.push({ tool: toolName, error: priorErr.error, fix: `Retried ${toolName} successfully` })
+            recentToolFailures.delete(toolName)
+          }
+          await input.onChunk?.({
+            type: 'tool_result',
+            callId,
+            name: toolName,
+            output,
+            isError,
+          })
+        } else if (ev.type === 'heartbeat') {
+          const elapsedMs = typeof ev.elapsedMs === 'number' ? ev.elapsedMs : Math.max(0, now() - turn.startedAt)
+          await (input.onChunk as ((chunk: unknown) => void | Promise<void>) | undefined)?.({
+            type: 'heartbeat',
+            elapsedMs,
+          })
+        } else if (ev.type === 'completed') {
+          if (active.aborted || input.abortSignal?.aborted) {
+            result.stoppedReason = 'aborted'
+            return
+          }
           result.text = text || result.text
-          const reason = 'stopReason' in event ? event.stopReason : undefined
+          const reason = ev.stopReason
           result.stoppedReason = reason === 'max_tokens' ? 'budget_exceeded'
             : reason === 'max_turn_requests' ? 'max_turns' : 'completed'
-        } else if (event.type === 'error' && 'code' in event && event.code === 'timeout') {
+          const completedUsage = ev.usage as {
+            inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; totalTokens?: number; costUsd?: number
+          } | undefined
+          if (completedUsage && typeof completedUsage.inputTokens === 'number' && typeof completedUsage.outputTokens === 'number') {
+            await input.onChunk?.({
+              type: 'usage',
+              usage: {
+                inputTokens: completedUsage.inputTokens,
+                cachedInputTokens: completedUsage.cachedInputTokens ?? 0,
+                outputTokens: completedUsage.outputTokens,
+                totalTokens: completedUsage.totalTokens ?? (completedUsage.inputTokens + completedUsage.outputTokens),
+                ...(typeof completedUsage.costUsd === 'number' ? { costUsd: completedUsage.costUsd } : {}),
+              },
+            })
+          }
+        } else if (ev.type === 'error' && ev.code === 'timeout') {
           result.stoppedReason = 'timeout'
-        } else if (event.type === 'aborted') {
+          result.errorMessage = typeof ev.message === 'string' ? ev.message : 'ACP turn timed out'
+        } else if (ev.type === 'error' && ev.fatal !== false) {
+          result.stoppedReason = 'error'
+          result.errorMessage = typeof ev.message === 'string' ? ev.message : 'ACP turn failed'
+        } else if (ev.type === 'aborted') {
           result.stoppedReason = 'aborted'
         }
       },
@@ -86,14 +169,40 @@ export async function executeChiefAcpTurn(
   } finally {
     input.abortSignal?.removeEventListener('abort', abort)
     activeSessions.delete(sessionId)
+    // Mark any tool calls still open when the turn ended abnormally as failed (never ok: true).
+    if (recordedToolCalls && activeToolCalls.size > 0) {
+      for (const [callId, tracked] of activeToolCalls.entries()) {
+        if (recordedToolCalls[tracked.index]) {
+          recordedToolCalls[tracked.index] = {
+            turn: 1,
+            name: tracked.name,
+            args: tracked.args,
+            ok: false,
+            elapsedMs: Math.max(0, now() - tracked.startedAt),
+            summary: result.stoppedReason || 'interrupted',
+          }
+        }
+        result.interruptedTools.push(tracked.name || callId)
+      }
+      activeToolCalls.clear()
+    }
   }
   const current = durableStore.getSession(sessionId) ?? previous
   if (current.appliedModel) turn.effectiveModel = current.appliedModel
-  if (result.stoppedReason === 'error' || (current.state === 'blocked' && result.stoppedReason !== 'timeout')) {
+  const wasAborted = current.state === 'stopped' || active.aborted || Boolean(input.abortSignal?.aborted)
+  if (wasAborted) {
+    result.stoppedReason = 'aborted'
+  } else if (result.stoppedReason === 'error' || (current.state === 'blocked' && result.stoppedReason !== 'timeout')) {
     result.stoppedReason = 'error'
     result.errorMessage ??= current.blockedReason ?? 'ACP agent did not return an answer'
-    if (current.state === 'running') {
-      durableStore.updateSession(sessionId, { state: 'blocked', hasLiveExec: false, blockedReason: result.errorMessage }, now())
+    // A2: Preserve the Chief conversation thread after a turn error instead of leaving it stuck
+    // in `blocked` (which would force `mainThread` to reject or rotate away from the thread).
+    if (current.state !== 'stopped') {
+      durableStore.updateSession(sessionId, { state: 'waiting', hasLiveExec: false, blockedReason: null }, now())
+    }
+  } else if (result.stoppedReason === 'timeout') {
+    if (current.state !== 'stopped') {
+      durableStore.updateSession(sessionId, { state: 'waiting', hasLiveExec: false, blockedReason: null }, now())
     }
   } else if (result.stoppedReason !== 'aborted') {
     durableStore.runInTransaction(() => {
@@ -107,11 +216,10 @@ export async function executeChiefAcpTurn(
     outputTokens: (current.outputTokens ?? 0) - (previous.outputTokens ?? 0),
     totalTokens: current.usedTokens - previous.usedTokens,
   }
-  if (result.stoppedReason === 'completed' && usage.totalTokens >= turn.maxTotalTokens) {
+  if (result.stoppedReason === 'completed' && spentTokens({ usedTokens: usage.totalTokens, cachedInputTokens: usage.cachedInputTokens }) >= turn.maxTotalTokens) {
     result.stoppedReason = 'budget_exceeded'
   }
   return {
-    loopRes: result, usage, aborted: active.aborted, failedCallsAndFixes: [], recentToolFailures: new Map(),
-    escalationsUsed: 0, slowTailMeta,
+    loopRes: result, usage, aborted: wasAborted, failedCallsAndFixes, recentToolFailures,
   }
 }

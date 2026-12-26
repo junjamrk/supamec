@@ -1,10 +1,9 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { createHash } from 'node:crypto'
-import type { ArtifactPerceptionEvent, ChatPerceptionEvent, EpisodeRecord, RelationKind } from '../types.ts'
+import type { ArtifactPerceptionEvent, ChatPerceptionEvent, EpisodeRecord } from '../types.ts'
 import { type Anchor, anchorsFromRefs, extractAnchors } from './anchors.ts'
 import { ClueIndex } from './clue-index.ts'
 
-export interface RelatedAnchors { identity: Anchor[], blocks: Anchor[], follows: Anchor[] }
+export interface RelatedAnchors { identity: Anchor[]; blocks: Anchor[]; follows: Anchor[] }
 
 export interface ClueResolution {
   situationId: string
@@ -27,9 +26,14 @@ function thread(ref: string, source: Pick<AnchorSource, 'accountId' | 'streamId'
     : `thread:${ref}`
 }
 
-/** Multiple ids in prose may name different things. Only source metadata can declare their relationship. */
+/**
+ * Several identifiers in one message may name different things ("OPS-1 blocked by OPS-2", a weekly
+ * report), so prose links by identifier only when it names exactly one. A message naming several links
+ * through its thread, reply or source card; otherwise `references()` offers each to the agent.
+ */
 export function episodeAnchors(messages: readonly AnchorSource[]): EpisodeAnchors {
-  const identity = new Set<Anchor>(), threads = new Set<Anchor>()
+  const identity = new Set<Anchor>()
+  const threads = new Set<Anchor>()
   for (const message of messages) {
     const card = message.cardMeta?.entityKey
     if (card) identity.add(`thread:entity:${card}`)
@@ -51,15 +55,14 @@ export function artifactAnchors(event: Pick<ArtifactPerceptionEvent, 'artifactKe
 }
 
 /**
- * Link only source references and hard identifiers.
- * Writes happen only in `commitEpisode`/`recordArtifact`, inside the caller's sync transaction.
+ * Link source references and hard identifiers into unified Clues.
+ * Retired clue-level `situation_edges` BLOCKS/FOLLOWS per Plan-to-Nine §7 (task-level
+ * causal lines live exclusively in `task_lines`).
  */
 export class ClueLinker {
   readonly index: ClueIndex
-  private readonly db: DatabaseSync
 
   constructor(db: DatabaseSync) {
-    this.db = db
     this.index = new ClueIndex(db)
   }
 
@@ -76,25 +79,11 @@ export class ClueLinker {
   commitEpisode(episode: EpisodeRecord, situationId: string, merge: readonly string[]): void {
     const anchors = episode.anchors
     if (!anchors) return
-    for (const other of merge) this.index.union(episode.owner, situationId, other, `shared anchor via ${episode.episodeId}`, episode.endTs)
+    for (const other of merge) {
+      this.index.union(episode.owner, situationId, other, `shared anchor via ${episode.episodeId}`, episode.endTs)
+    }
     const canonical = this.index.find(episode.owner, situationId)
     const own = [...anchors.identity, ...anchors.threads, ...episode.eventRefs.map(ref => thread(ref, episode))]
     this.index.record(episode.owner, `sit:${canonical}`, own, episode.streamId, episode.endTs)
-    this.relate(episode, canonical, anchors.blocks, 'BLOCKS')
-    this.relate(episode, canonical, anchors.follows, 'FOLLOWS')
-  }
-
-  private relate(episode: EpisodeRecord, situationId: string, anchors: readonly Anchor[], kind: Extract<RelationKind, 'BLOCKS' | 'FOLLOWS'>) {
-    if (!anchors.length) return
-    const target = this.index.match(episode.owner, anchors)
-    for (const other of target.situations) {
-      if (other === situationId) continue
-      const edgeId = `edge_${createHash('sha256').update(`${episode.owner}|${situationId}|${other}|${kind}`).digest('hex').slice(0, 24)}`
-      this.db.prepare(`INSERT OR IGNORE INTO situation_edges(edge_id, owner, src_node, dst_node, relation_kind, trust_tier,
-          confidence, rationale, source_episode_id, source_audience_scope, sensitivity, t_valid_from, t_created_at)
-        VALUES (?,?,?,?,?,'hard_structural',1,?,?,?,?,?,?)`).run(edgeId, episode.owner, `sit:${situationId}`, `sit:${other}`, kind,
-        `explicit ${kind.toLowerCase()} anchor ${target.anchor ?? ''}`, episode.episodeId, episode.audienceScope,
-        episode.sensitivity, episode.endTs, episode.endTs)
-    }
   }
 }

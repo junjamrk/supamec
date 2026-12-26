@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>股票观察台（演示数据） · 止损预警与AI简析</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>止损预警 & AI 盘面简析</h1>
+      <div class="muted">跌破止损线时会提醒你和幕僚，不会替你卖出；AI 简析会用到你的智能体额度</div>
+    </div>
+    <button class="btn primary" id="ask-brief" type="button">生成 AI 盘面简析</button>
+  </header>
+
+  <section class="grid">
+    <form class="card" id="alert-form">
+      <strong>新增止损预警</strong>
+      <div class="grid" style="grid-template-columns:1fr 1fr;gap:10px;margin-top:10px">
+        <label>标的
+          <select id="alert-symbol">
+            <option value="AAPL">AAPL</option>
+            <option value="NVDA">NVDA</option>
+            <option value="MSFT">MSFT</option>
+            <option value="TSLA">TSLA</option>
+          </select>
+        </label>
+        <label>止损价 (USD)
+          <input id="stop-price" type="number" step="0.01" min="0.01" value="182.00" required>
+        </label>
+      </div>
+      <div style="margin-top:12px">
+        <button class="btn primary" type="submit">保存预警线</button>
+      </div>
+      <div class="status-box" id="alert-status">已配置预警列表如下：</div>
+      <ul id="alerts-list" style="padding-left:18px;margin-top:8px"></ul>
+    </form>
+
+    <div class="card">
+      <strong>AI 盘面简析</strong>
+      <div class="status-box" id="ai-output" style="white-space:pre-wrap">点击右上角“生成 AI 盘面简析”调用本应用授权的 Agent 能力。</div>
+    </div>
+  </section>
+  <script type="module" src="./alerts.mjs"></script>
+</body>
+</html>

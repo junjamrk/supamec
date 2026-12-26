@@ -6,14 +6,13 @@ import type { Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { duplexPair, type Duplex, type Readable } from 'node:stream'
 import { signSessionToken, verifySessionToken, type SessionTokenClaims } from './session-token.ts'
+import { forwardApprovedAppWrite, type ApprovedAppWrite, type ApprovedAppWriteResult } from './egress-broker/app-egress.ts'
 import { EphemeralCaAuthority } from './egress-broker/ephemeral-ca.ts'
 import { handleBrokerConnectRequest, handleBrokerHttpRequest, sendBrokerJsonError } from './egress-broker/http-connect-handlers.ts'
 import {
-  extractSessionTokenFlexible, headerAsString, isBinaryOrCompressedResponse, isPrivateOrLoopbackHost,
+  extractSessionTokenFlexible, headerAsString, isPrivateOrLoopbackHost,
   matchesAllowlistPattern, matchesDomainPattern, normalizeTargetHost, parseAuthorityHostPort,
-  sanitizeUpstreamHeaders, scrubHeaderRecord, scrubSecrets,
 } from './egress-broker/network-policy.ts'
-import { authenticateBrokerRequest, evaluateBrokerDomainPolicy, resolveBrokerCredentialInjection } from './egress-broker/policy-and-credentials.ts'
 import type {
   BrokerHandlerContext, ConnectTunnelHandler, CredentialProvider, CredentialRule,
   DnsResolver, EgressAuditEntry, EgressBrokerOptions, UpstreamHandler,
@@ -204,7 +203,6 @@ export class EgressBroker {
   }
 
   getAuditLog(): readonly EgressAuditEntry[] { return [...this.auditLog] }
-  clearAuditLog(): void { this.auditLog.length = 0 }
   getCredentialRules(): readonly CredentialRule[] { return [...this.credentialRules] }
 
   registerCredentialRule(rule: CredentialRule): void {
@@ -224,6 +222,7 @@ export class EgressBroker {
     allowedDomains?: readonly string[]
     egressAllowedSecrets?: readonly string[]
     maxSensitivity?: 'normal' | 'unknown'
+    appEgress?: { readonly appId: string }
     ttlMs?: number
   }): string {
     if (!this.sessionTokenSecret) {
@@ -240,6 +239,7 @@ export class EgressBroker {
         sessionId, runId, owner: opts.owner ?? 'owner', maxSensitivity: opts.maxSensitivity ?? 'normal',
         allowedTools, ...(opts.allowedDomains ? { allowedDomains: opts.allowedDomains } : {}),
         ...(opts.egressAllowedSecrets ? { egressAllowedSecrets: opts.egressAllowedSecrets } : {}),
+        ...(opts.appEgress ? { appEgress: opts.appEgress } : {}),
         jti, nowSeconds, ttlSeconds,
       },
       this.sessionTokenSecret,
@@ -413,115 +413,6 @@ export class EgressBroker {
     }
   }
 
-  async evaluateDomainPolicy(
-    host: string,
-    claims?: SessionTokenClaims,
-  ): Promise<{ allowed: boolean; reason: string; normalizedHost: string | null; pinnedIps?: string[] }> {
-    return evaluateBrokerDomainPolicy({
-      allowedDomains: this.allowedDomains, packAuthorizedDomains: this.packAuthorizedDomains,
-      isolatedDomainExclusions: this.isolatedDomainExclusions, deniedDomains: this.deniedDomains,
-      checkDnsPrivateIp: this.checkDnsPrivateIp, dnsResolver: this.dnsResolver,
-    }, host, claims)
-  }
-
-  async prepareHookRequest(opts: {
-    url: string
-    method?: string
-    headers: Record<string, string | string[]>
-    sessionToken?: string
-  }): Promise<
-    | { ok: true; host: string; headers: Record<string, string | string[]>; injectedSecrets: string[]; pinnedIps?: string[] }
-    | { ok: false; statusCode: number; reason: string }
-  > {
-    const method = (opts.method ?? 'GET').toUpperCase()
-    let parsed: URL
-    try { parsed = new URL(opts.url) } catch { return { ok: false, statusCode: 400, reason: 'invalid_target_url' } }
-    const targetPort = parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80)
-    const targetPath = `${parsed.pathname}${parsed.search}`
-
-    const incomingHeaders: IncomingHttpHeaders = {}
-    for (const [k, v] of Object.entries(opts.headers)) incomingHeaders[k.toLowerCase()] = v
-    normalizeMecHeaders(incomingHeaders)
-    if (opts.sessionToken && !incomingHeaders['x-mec-session-token'] && !incomingHeaders['proxy-authorization']) {
-      incomingHeaders['x-mec-session-token'] = opts.sessionToken
-    }
-
-    const revCheck = this.inspectTokenAndRevocation(incomingHeaders)
-    if (revCheck.revokedReason !== null) {
-      this.recordDenyAudit(method, parsed.hostname, targetPort, 403, 'session_token_revoked', revCheck.claims, targetPath)
-      return { ok: false, statusCode: 403, reason: 'session_token_revoked' }
-    }
-
-    const auth = authenticateBrokerRequest(
-      { requireSessionToken: this.requireSessionToken, sessionTokenSecret: this.sessionTokenSecret, nowSeconds: this.nowSeconds },
-      incomingHeaders,
-    )
-    if (!auth.ok) {
-      this.recordDenyAudit(method, parsed.hostname, targetPort, auth.statusCode, auth.reason, undefined, targetPath)
-      return { ok: false, statusCode: auth.statusCode, reason: auth.reason }
-    }
-    if (auth.claims?.maxSensitivity === 'l4') {
-      this.recordDenyAudit(method, parsed.hostname, targetPort, 403, 'l4_taint_egress_blocked', auth.claims, targetPath)
-      return { ok: false, statusCode: 403, reason: 'l4_taint_egress_blocked' }
-    }
-
-    const policy = await this.evaluateDomainPolicy(parsed.hostname, auth.claims)
-    if (!policy.allowed || !policy.normalizedHost) {
-      this.recordDenyAudit(method, parsed.hostname, targetPort, 403, policy.reason, auth.claims, targetPath)
-      return { ok: false, statusCode: 403, reason: policy.reason }
-    }
-
-    const cred = await resolveBrokerCredentialInjection(
-      { credentialRules: this.credentialRules, credentialProvider: this.credentialProvider },
-      policy.normalizedHost, incomingHeaders, auth.claims,
-    )
-    if (!cred.ok) {
-      this.recordDenyAudit(method, policy.normalizedHost, targetPort, cred.statusCode, cred.reason, auth.claims, targetPath)
-      return { ok: false, statusCode: cred.statusCode, reason: cred.reason }
-    }
-
-    const outboundHeaders = sanitizeUpstreamHeaders(incomingHeaders, cred.extraStripHeaders)
-    outboundHeaders.host = parsed.host
-    for (const [k, v] of Object.entries(cred.injectedHeaders)) outboundHeaders[k] = v
-
-    this.recordAudit({
-      timestamp: new Date(this.nowSeconds() * 1000).toISOString(),
-      method, targetHost: policy.normalizedHost, targetPort, path: targetPath, decision: 'allow',
-      statusCode: 200, reason: 'allowed_hook',
-      sessionId: auth.claims?.sessionId, runId: auth.claims?.runId, owner: auth.claims?.owner,
-      credentialInjected: cred.credentialInjected,
-      ...(cred.credentialRuleId !== undefined ? { credentialRuleId: cred.credentialRuleId } : {}),
-      ...(policy.pinnedIps?.[0] ? { pinnedIp: policy.pinnedIps[0] } : {}),
-    })
-    return {
-      ok: true, host: policy.normalizedHost, headers: outboundHeaders, injectedSecrets: cred.injectedSecrets,
-      ...(policy.pinnedIps ? { pinnedIps: policy.pinnedIps } : {}),
-    }
-  }
-
-  redactHookResponse(opts: {
-    headers: Record<string, string | string[]>
-    body: Buffer | string
-    secretsToRedact: readonly string[]
-  }): { headers: Record<string, string | string[]>; body: Buffer | string } {
-    const outHeaders: Record<string, string | string[]> = {}
-    for (const [k, v] of Object.entries(opts.headers)) {
-      if (k.toLowerCase() === 'transfer-encoding') continue
-      outHeaders[k] = v
-    }
-    const scrubbedHeaders = scrubHeaderRecord(outHeaders, opts.secretsToRedact)
-    if (opts.secretsToRedact.length === 0 || isBinaryOrCompressedResponse(scrubbedHeaders)) {
-      return { headers: scrubbedHeaders, body: opts.body }
-    }
-    const text = Buffer.isBuffer(opts.body) ? opts.body.toString('utf8') : opts.body
-    const redactedText = scrubSecrets(text, opts.secretsToRedact)
-    const safeBody = Buffer.isBuffer(opts.body) ? Buffer.from(redactedText, 'utf8') : redactedText
-    for (const k of Object.keys(scrubbedHeaders)) {
-      if (k.toLowerCase() === 'content-length') scrubbedHeaders[k] = String(Buffer.byteLength(redactedText, 'utf8'))
-    }
-    return { headers: scrubbedHeaders, body: safeBody }
-  }
-
   private sendRevokedHttp403(res: ServerResponse, reason: string): void {
     if (res.headersSent || res.destroyed) return
     res.writeHead(403, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
@@ -595,6 +486,11 @@ export class EgressBroker {
     } finally {
       this.activeBindings.delete(binding)
     }
+  }
+
+  /** Performs one state-changing request for an app. The caller has already passed the action gate. */
+  sendApprovedAppWrite(input: ApprovedAppWrite): Promise<ApprovedAppWriteResult> {
+    return forwardApprovedAppWrite(this.buildHandlerContext(), input)
   }
 
   private ensureMitmHttpServer(): Server {

@@ -6,12 +6,14 @@ import type {
   ToolCallItem,
 } from '../../ports.ts'
 import {
+  abortableSleep,
   aggregateSseResponsesBody,
   HttpModel,
   ModelFailure,
   ModelPolicyViolationError,
   parseSseStream,
   retryAfterDelayMs,
+  safeCancelBody,
   type ParsedSseStreamEvent,
   type SseStreamFormat,
 } from '../structured.ts'
@@ -52,6 +54,25 @@ export interface RouterExecutionContext extends SdkTransportContext {
   ): void
 }
 
+function isQuotaExhaustedFailure(error: unknown): boolean {
+  if (error instanceof ModelFailure && error.quotaExhausted === true) return true
+  if (error && typeof error === 'object') {
+    const status = (error as { statusCode?: unknown; status?: unknown }).statusCode
+      ?? (error as { status?: unknown }).status
+    if (status === 429) return true
+  }
+  return false
+}
+
+function isNonQuotaClientFailure(error: unknown): boolean {
+  const status = error instanceof ModelFailure
+    ? error.httpStatus
+    : (error && typeof error === 'object'
+        ? ((error as { statusCode?: unknown; status?: unknown }).statusCode ?? (error as { status?: unknown }).status)
+        : undefined)
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 429
+}
+
 async function fetchWithRetries(
   ctx: RouterExecutionContext,
   candidate: ResolvedRouteCandidate,
@@ -65,6 +86,7 @@ async function fetchWithRetries(
   const provider = ctx.providers.get(candidate.providerId)
   if (!provider || provider.baseUrl !== candidate.baseUrl) throw new ModelFailure('route')
   let transient = 0
+  let lastStatus: number | undefined
   for (;;) {
     if (extSig?.aborted) {
       throw extSig.reason instanceof Error ? extSig.reason : Object.assign(new Error('Aborted'), { name: 'AbortError' })
@@ -72,6 +94,7 @@ async function fetchWithRetries(
     let response: Response | undefined
     let retry = false
     let waitMs: number | undefined
+    lastStatus = undefined
     const { send, output } = providerAttempt(ctx, provider)
     const meter = begin()
     try {
@@ -83,16 +106,20 @@ async function fetchWithRetries(
         body,
       })
       if (response.status === 429 || (response.status >= 500 && response.status <= 599)) {
+        lastStatus = response.status
+        if (response.status === 429) meter.markPreInferenceRejected?.()
         waitMs = retryAfterDelayMs(
           response.status === 429 ? response.headers.get('retry-after') : null,
           transient,
           ctx.now(),
         )
-        await response.body?.cancel()
+        await safeCancelBody(response)
         retry = true
       } else if (!response.ok) {
-        await response.body?.cancel()
-        throw new ModelFailure('transport')
+        lastStatus = response.status
+        if (response.status >= 400 && response.status < 500) meter.markPreInferenceRejected?.()
+        await safeCancelBody(response)
+        throw new ModelFailure('transport', { httpStatus: response.status })
       } else {
         return { response, meter, output }
       }
@@ -107,8 +134,13 @@ async function fetchWithRetries(
     }
     if (!retry) break
     meter.finish('failed')
-    if (transient === 2) throw new ModelFailure('transport')
-    await ctx.sleep(waitMs ?? (transient === 0 ? 2000 : 8000))
+    if (transient === 2) {
+      throw new ModelFailure('transport', {
+        ...(lastStatus !== undefined ? { httpStatus: lastStatus } : {}),
+        ...(lastStatus === 429 ? { quotaExhausted: true } : {}),
+      })
+    }
+    await abortableSleep(ctx.sleep, waitMs ?? (transient === 0 ? 2000 : 8000), extSig)
     transient += 1
   }
   throw new ModelFailure('transport')
@@ -139,7 +171,7 @@ function emitFailureTelemetry(
 
 export async function generateStructuredWithRouter<T>(
   ctx: RouterExecutionContext,
-  req: ModelRequest<T> & { runId?: string },
+  req: ModelRequest<T> & { runId?: string; onResolvedModel?: (modelId: string) => void },
 ): Promise<T> {
   const reqRunId = req.runId ?? 'default'
   const chain = ctx.resolveRouteChain(undefined, req.sensitivity)
@@ -169,6 +201,7 @@ export async function generateStructuredWithRouter<T>(
           })
           const value = req.output.parse(JSON.parse(res.text))
           generated?.('ok')
+          req.onResolvedModel?.(candidate.model)
           return value
         } catch (error) {
           generated?.(interrupted(error, extSig) ? 'interrupted' : 'invalid')
@@ -213,6 +246,7 @@ export async function generateStructuredWithRouter<T>(
       const result = await httpModel.generate(req)
       if (!attempt) throw new ModelFailure('transport')
       const usage = chatUsage(attempt.finish('ok'))
+      req.onResolvedModel?.(candidate.model)
       ctx.options.onTelemetry?.({
         providerId: candidate.providerId,
         model: candidate.model,
@@ -229,6 +263,9 @@ export async function generateStructuredWithRouter<T>(
       if (error instanceof ModelBudgetError || error instanceof ConnectionError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
+      const next = chain[idx + 1]
+      if (next?.failoverOnlyOnQuota && !isQuotaExhaustedFailure(error)) throw error
+      if (next && next.providerId !== candidate.providerId && isNonQuotaClientFailure(error)) throw error
       lastError = error
     }
   }
@@ -297,6 +334,9 @@ export async function executeTurnWithRouter(
       if (error instanceof ModelBudgetError || error instanceof ConnectionError || error instanceof ModelPolicyViolationError) throw error
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
+      const next = chain[idx + 1]
+      if (next?.failoverOnlyOnQuota && !isQuotaExhaustedFailure(error)) throw error
+      if (next && next.providerId !== candidate.providerId && isNonQuotaClientFailure(error)) throw error
       lastError = error
     }
   }
@@ -439,6 +479,9 @@ export async function *executeStreamTurnWithRouter(
       if (error instanceof ModelFailure && error.kind === 'route') throw error
       emitFailureTelemetry(ctx, candidate, started, idx > 0, error)
       if (emittedContent) throw error
+      const next = chain[idx + 1]
+      if (next?.failoverOnlyOnQuota && !isQuotaExhaustedFailure(error)) throw error
+      if (next && next.providerId !== candidate.providerId && isNonQuotaClientFailure(error)) throw error
       lastError = error
     } finally {
       // The consumer can return before the provider sends a final frame.

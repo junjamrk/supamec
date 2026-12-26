@@ -1,179 +1,24 @@
 import { unavailableReason } from '../../reading/policy.ts'
 import { usageQuery, usageReport } from '../../model/usage.ts'
-import { scenarioTrust } from '../../extensions/scenario-manifest.ts'
 import { z } from 'zod'
 import { UNVERIFIED_BADGE } from '../../contract/degrade.ts'
 import { rejectionCodes, verdictShapeSchema } from '../../contract/verdict.ts'
 import { LOGICAL_MODEL_ROLES } from '../../model/router/types.ts'
 import { automationFailureSchema, automationPlanSchema, automationResultSchema } from '../../proactivity/automation-plan.ts'
 import { averageUsageSchema, runUsageSchema } from '../../proactivity/routine-usage.ts'
-import { UNIFIED_LOOP_STATES } from '../../proactivity/loop-ledger/records.ts'
 import { defineRoute, sseEvents } from '../contract.ts'
 import { provenanceSchema } from '../context.ts'
 import {
-  apiSensitivitySchema, harnessSteerRequest, mcpServerUpsertRequest, openLoopActionRequest, pluginActionRequest,
-  policyElevationGrantRequest, policySimulateRequest, policySimulateResponse, routineCreateRequest, routinePatchRequest,
-  workspaceActiveUpdateRequest,
+  apiSensitivitySchema, mcpServerUpsertRequest,
+  policyElevationGrantRequest, routineCreateRequest, routinePatchRequest,
 } from '../schemas.ts'
-import { agentSpecSchema, harnessVerificationBadgeSchema } from './harness.contract.ts'
+import { harnessVerificationBadgeSchema } from './harness.contract.ts'
 import { brainKindSchema, trustTagSchema } from './memory.contract.ts'
 
 const timestamp = z.number().int()
 const strings = z.array(z.string())
 
-// Plugins
-
-export const pluginStatusSchema = z.object({
-  id: z.string(), name: z.string(), version: z.string(), kind: z.string(), enabled: z.boolean(), loaded: z.boolean(),
-  trust: scenarioTrust, permissions: strings.readonly(), sourceDir: z.string(),
-  mcpServerId: z.string().optional(), error: z.string().optional(),
-  origin: z.literal('builtin').optional().describe('Set on built-in scenario packs, which are listed when no dynamic plugin is loaded.'),
-})
-const plugins = z.array(pluginStatusSchema)
-
-export const pluginChangeSchema = z.object({ ok: z.literal(true), plugin: pluginStatusSchema, items: plugins })
-
-const pluginParams = z.object({ pluginId: z.string().min(1) })
-
-export const listPlugins = defineRoute({
-  method: 'GET', path: '/api/plugins', summary: 'Dynamic plugins, or the built-in scenario packs when none is loaded. Owner token only.',
-  response: z.object({ items: plugins, builtinPacks: plugins, dynamicPlugins: plugins }),
-})
-
-export const changePlugins = defineRoute({
-  method: 'POST', path: '/api/plugins',
-  summary: 'Enables, disables or reloads the plugin named by id. Without an id, reloads every plugin in the plugins directory. Owner token only.',
-  body: z.object({
-    action: z.enum(['enable', 'disable', 'reload']).optional().describe('Defaults to what `enabled` says.'),
-    id: pluginActionRequest.shape.id, enabled: pluginActionRequest.shape.enabled,
-  }),
-  response: z.object({
-    ok: z.literal(true), items: plugins,
-    plugin: pluginStatusSchema.optional().describe('The plugin the action changed, when an id was given.'),
-    reloaded: z.object({ loaded: strings, failed: z.array(z.object({ id: z.string(), error: z.string() })) }).optional()
-      .describe('What a reload of the whole plugins directory loaded and what failed, when no id was given.'),
-  }),
-})
-
-export const enablePlugin = defineRoute({
-  method: 'POST', path: '/api/plugins/{pluginId}/enable', summary: 'Enables a dynamic plugin. Owner token only.',
-  params: pluginParams, response: pluginChangeSchema,
-})
-
-export const disablePlugin = defineRoute({
-  method: 'POST', path: '/api/plugins/{pluginId}/disable', summary: 'Disables a dynamic plugin. Owner token only.',
-  params: pluginParams, response: pluginChangeSchema,
-})
-
-export const reloadPlugin = defineRoute({
-  method: 'POST', path: '/api/plugins/{pluginId}/reload', summary: 'Reloads a dynamic plugin from its source directory. Owner token only.',
-  params: pluginParams,
-  response: pluginChangeSchema.extend({ plugin: pluginStatusSchema.nullable().describe('Null when the plugin is not listed after the reload.') }),
-})
-
-// Ambient listening policies
-
-export const ambientGroupPolicySchema = z.enum(['inherit', 'every_message', 'mentions_only'])
-export const ambientBotPolicySchema = z.enum(['ignore', 'group_updates', 'always_act', 'treat_like_person'])
-
-export const ambientStreamPolicySchema = z.object({
-  rawGroupPolicy: ambientGroupPolicySchema,
-  effectiveGroupPolicy: ambientGroupPolicySchema.exclude(['inherit']).describe('The stored policy with `inherit` resolved to the default.'),
-  botPolicy: ambientBotPolicySchema,
-})
-
-export const ambientPolicyRowSchema = z.object({
-  stream: z.string(), groupPolicy: z.string(), botPolicy: z.string(), updatedAt: timestamp,
-})
-
-const ambientPolicyUpdate = z.object({
-  stream: z.string().trim().min(1),
-  groupPolicy: ambientGroupPolicySchema.optional(), group_policy: ambientGroupPolicySchema.optional(),
-  botPolicy: ambientBotPolicySchema.optional(), bot_policy: ambientBotPolicySchema.optional(),
-})
-const ambientPolicyChange = z.object({
-  stream: z.string(), policy: ambientStreamPolicySchema,
-  saved: z.object({ groupPolicy: ambientGroupPolicySchema, botPolicy: ambientBotPolicySchema }),
-})
-
-export const listAmbientPolicies = defineRoute({
-  method: 'GET', path: '/api/ambient/policies', summary: 'Stored ambient listening policies of the owner\'s streams. Owner token only.',
-  query: z.object({ stream: z.string().optional().describe('Only this stream; the response then also carries its effective policy.') }),
-  response: z.object({ stream: z.string().optional(), policy: ambientStreamPolicySchema.optional(), items: z.array(ambientPolicyRowSchema) }),
-})
-
-export const updateAmbientPolicy = defineRoute({
-  method: 'PATCH', path: '/api/ambient/policies', summary: 'Sets the group or bot listening policy of one stream. Owner token only.',
-  body: ambientPolicyUpdate, response: ambientPolicyChange,
-})
-
-export const updateAmbientPolicyViaPut = defineRoute({
-  method: 'PUT', path: '/api/ambient/policies', summary: 'Same as the PATCH form.',
-  body: ambientPolicyUpdate, response: ambientPolicyChange,
-})
-
-export const updateAmbientPolicyViaPost = defineRoute({
-  method: 'POST', path: '/api/ambient/policies', summary: 'Same as the PATCH form, for clients that cannot send PATCH.',
-  body: ambientPolicyUpdate, response: ambientPolicyChange,
-})
-
-// Open loops
-
-const loopState = z.enum(['pending_me', 'waiting_other', 'snoozed', 'done', 'ignored'])
 const loopDirection = z.enum(['i_owe', 'owed_to_me', 'waiting_on'])
-
-export const openLoopSchema = z.object({
-  loopId: z.string(), owner: z.string(), stream: z.string().nullable(), dedupeKey: z.string(), state: loopState, direction: loopDirection,
-  title: z.string(), triggerMsgTs: timestamp.nullable(), stableCardId: z.string().nullable(), supersededById: z.string().nullable(),
-  sourceQuote: z.string().nullable(), staleAfterMs: z.number().nullable(), openedAt: timestamp, updatedAt: timestamp, closedAt: timestamp.nullable(),
-})
-
-export const unifiedLoopSchema = openLoopSchema.extend({
-  unifiedState: z.enum(UNIFIED_LOOP_STATES),
-  kind: z.enum([
-    'commitment', 'waiting_for', 'follow_up', 'question', 'obligation', 'watch', 'candidate', 'deferred_card', 'ambient_triage', 'routine',
-  ]),
-  summary: z.string().nullable(), dueAt: timestamp.nullable(), slaDueAt: timestamp.nullable(), sourceRef: z.string().nullable(),
-  counterparty: z.string().nullable(), snoozeUntil: timestamp.nullable(), resolution: z.string().nullable(),
-  preDraft: z.record(z.unknown()).nullable(), entityKey: z.string().nullable(), project: z.string().nullable(),
-  confidence: z.string().nullable(), urgency: z.string().nullable(), tier: z.string().nullable(), conversationKey: z.string().nullable(),
-  assignee: z.string().nullable(), originSource: z.string(), originId: z.string().nullable(), metadata: z.record(z.unknown()),
-})
-
-export const activeLoopCardSchema = z.object({
-  stableCardId: z.string(), owner: z.string(), stream: z.string().nullable(), primaryLoop: openLoopSchema, foldedLoops: z.array(openLoopSchema),
-  evidenceLinks: z.array(z.object({ loopId: z.string(), entityKey: z.string(), linkKind: z.string(), createdAt: timestamp })),
-  state: loopState, direction: loopDirection, title: z.string(), triggerMsgTs: timestamp.nullable(), waitStartedAt: timestamp, updatedAt: timestamp,
-})
-
-const openLoopChange = z.object({
-  loop: z.union([unifiedLoopSchema, openLoopSchema]).nullable().describe('The loop after the transition; unchanged when the transition was not allowed.'),
-})
-
-export const listOpenLoops = defineRoute({
-  method: 'GET', path: '/api/open-loops', summary: 'The owner\'s open loops in legacy and unified form, and the active loop cards. Owner token only.',
-  query: z.object({
-    stream: z.string().optional(),
-    state: z.string().optional().describe('Comma-separated states. Legacy states filter items; unified states filter unifiedItems.'),
-  }),
-  response: z.object({ items: z.array(openLoopSchema), unifiedItems: z.array(unifiedLoopSchema), cards: z.array(activeLoopCardSchema) }),
-})
-
-export const actOnOpenLoop = defineRoute({
-  method: 'POST', path: '/api/open-loops/{loopId}/action',
-  summary: 'Marks a loop done, snoozes, ignores or reopens it. `resolve` is accepted for `done`. Owner token only.',
-  params: z.object({ loopId: z.string().min(1) }), body: openLoopActionRequest, response: openLoopChange,
-})
-
-export const transitionOpenLoop = defineRoute({
-  method: 'POST', path: '/api/open-loops/{loopId}/{transition}',
-  summary: 'Shorthand for the action route with the action in the path. `resolve` means `done`. Owner token only.',
-  params: z.object({ loopId: z.string().min(1), transition: z.enum(['done', 'resolve', 'snooze', 'ignore', 'reopen']) }),
-  body: z.object({
-    until: z.string().optional().describe('Snooze until this ISO time; defaults to an hour.'), reason: z.string().optional(),
-  }).optional(),
-  response: openLoopChange,
-})
 
 // Voice
 
@@ -320,8 +165,8 @@ export const chiefAskResultSchema = z.object({
   sessionId: z.string().optional(), runId: z.string().optional(), requestId: z.string().optional(), blockedReason: z.string().optional(),
   deduplicated: z.boolean().optional().describe('The request id matched an ask already in flight.'),
   resumed: z.boolean().optional(), replayedTools: strings.optional(), interruptedTools: strings.optional(),
-  verificationBadge: harnessVerificationBadgeSchema.optional(), slowSourceLabel: z.string().optional(),
-  escalationsUsed: z.number().int().optional(), hostFacts: chiefHostFactsSchema.optional(),
+  verificationBadge: harnessVerificationBadgeSchema.optional(),
+  hostFacts: chiefHostFactsSchema.optional(),
 })
 
 const chatUsage = z.object({
@@ -345,7 +190,7 @@ export const chiefAskEventSchema = sseEvents({
       text: z.string(), toolCalls: z.array(toolCallItem), usage: chatUsage, model: z.string(), latencyMs: z.number(),
     }).optional(),
     result: chiefAskResultSchema.optional(),
-    verificationBadge: harnessVerificationBadgeSchema.optional(), slowSourceLabel: z.string().optional(),
+    verificationBadge: harnessVerificationBadgeSchema.optional(),
   }),
   error: z.object({ type: z.literal('error'), error: z.string() }),
 })
@@ -353,12 +198,23 @@ export const chiefAskEventSchema = sseEvents({
 const sessionId = z.string().trim().min(1).max(160)
 const scope = z.string().trim().min(1).max(256)
 
+const chiefFocusSchema = z.object({
+  kind: z.enum(['session', 'app', 'matter', 'brain_page']),
+  targetId: z.string().trim().min(1).max(240),
+  title: z.string().trim().max(240).optional(),
+  activeTabId: z.string().trim().max(160).optional(),
+  stateSummary: z.string().trim().max(1_000).optional(),
+  editAppRequested: z.boolean().optional(),
+}).strict()
+
 export const askChief = defineRoute({
   method: 'POST', path: '/api/chief/ask',
   summary: 'Asks the Chief agent. Streams events when `stream=1`, `stream: true` or `Accept: text/event-stream`; otherwise returns the answer.',
   query: z.object({ stream: z.enum(['1']).optional() }),
   body: z.object({
     question: z.string().trim().min(1).max(4000),
+    chiefFocus: chiefFocusSchema.optional().describe('What the owner has selected. A chat brings its counterpart and recent messages along.'),
+    counterpartRef: z.string().trim().min(1).max(240).optional().describe('The person the question is about.'),
     mainConversation: z.boolean().optional(),
     sensitivity: z.enum(['normal', 'l4', 'unknown']).optional(),
     requestId: sessionId.optional(), request_id: sessionId.optional(),
@@ -375,27 +231,6 @@ export const askChief = defineRoute({
   }).strict(),
   response: chiefAskResultSchema,
   events: chiefAskEventSchema,
-})
-
-const chiefSessionParams = z.object({ sessionId: z.string().min(1) })
-const chiefSessionStop = z.object({ reason: z.string().optional() }).optional()
-
-export const steerChiefSession = defineRoute({
-  method: 'POST', path: '/api/chief/sessions/{sessionId}/steer', summary: 'Sends a steering message to a running Chief session. Owner token only.',
-  params: chiefSessionParams, body: harnessSteerRequest,
-  response: z.object({ ok: z.literal(true), session_id: z.string(), action: harnessSteerRequest.shape.action.unwrap() }),
-})
-
-export const interruptChiefSession = defineRoute({
-  method: 'POST', path: '/api/chief/sessions/{sessionId}/interrupt', summary: 'Interrupts a running Chief session. Owner token only.',
-  params: chiefSessionParams, body: chiefSessionStop,
-  response: z.object({ ok: z.literal(true), session_id: z.string(), action: z.literal('interrupt') }),
-})
-
-export const abortChiefSession = defineRoute({
-  method: 'POST', path: '/api/chief/sessions/{sessionId}/abort', summary: 'Aborts a running Chief session and its loop. Owner token only.',
-  params: chiefSessionParams, body: chiefSessionStop,
-  response: z.object({ ok: z.literal(true), session_id: z.string(), action: z.literal('abort') }),
 })
 
 // Routines
@@ -475,12 +310,6 @@ export const policyElevationGrantSchema = z.object({
   approvedAt: timestamp, reason: z.string().optional(),
 })
 
-export const simulatePolicyDecision = defineRoute({
-  method: 'POST', path: '/api/policy/simulate',
-  summary: 'Dry-runs the tool gate or the outbound red lines for a hypothetical call, with no side effects. Owner token only.',
-  body: policySimulateRequest, response: policySimulateResponse,
-})
-
 export const grantPolicyElevation = defineRoute({
   method: 'POST', path: '/api/policy/elevations', summary: 'Grants an agent spec an elevated capability for its next run. Owner token only.',
   status: 201, body: policyElevationGrantRequest, response: z.object({ grant: policyElevationGrantSchema }),
@@ -514,39 +343,4 @@ export const reloadModelProviders = defineRoute({
     ok: z.literal(true), reloadedAt: timestamp, activeProviderId: z.string(), model: z.string(), firstParty: z.boolean(),
     providers: z.array(modelProviderStatusSchema),
   }),
-})
-
-// Workspace
-
-export const workspaceStateSchema = z.object({
-  activeWorkspaceRoot: z.string().nullable(), agentsDir: z.string().nullable(), skillsDir: z.string().nullable(),
-  updatedAt: timestamp.nullable(), watchersActive: z.number().int(),
-})
-
-export const agentSpecSyncReportSchema = z.object({
-  synced: z.array(z.object({
-    specId: z.string(),
-    action: z.enum(['unchanged', 'file_to_db', 'db_to_file', 'deleted_db', 'deleted_file', 'preset_seeded', 'skipped']),
-    conflict: z.boolean(), conflictPath: z.string().optional(), winner: z.enum(['file', 'db']).optional(),
-    spec: agentSpecSchema.nullable().optional(),
-  })),
-  conflicts: z.array(z.object({ specId: z.string(), conflictPath: z.string(), winner: z.enum(['file', 'db']) })),
-  errors: z.array(z.object({ filePath: z.string(), error: z.string() })),
-})
-
-export const workspaceSwitchResultSchema = workspaceStateSchema.extend({
-  ok: z.literal(true), previousRoot: z.string().nullable(),
-  agentSpecReport: agentSpecSyncReportSchema.nullable().describe('Null when no workspace is active or spec sync is not running.'),
-  skillsCount: z.number().int(), hooksNotified: z.number().int(),
-})
-
-export const getActiveWorkspace = defineRoute({
-  method: 'GET', path: '/api/workspace/active', summary: 'The active workspace root and its agent and skill directories.',
-  response: workspaceStateSchema,
-})
-
-export const setActiveWorkspace = defineRoute({
-  method: 'PUT', path: '/api/workspace/active',
-  summary: 'Switches the active workspace (null clears it) and resyncs its agent specs and skills. Owner token only.',
-  body: workspaceActiveUpdateRequest, response: workspaceSwitchResultSchema,
 })

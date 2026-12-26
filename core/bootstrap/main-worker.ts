@@ -73,7 +73,8 @@ export function buildPersonalWorkerConfig(params: {
       },
       outbound: {
         connector: outboundConnector,
-        observeOnly: cfg.observeOnly || !options.outboundConnector,
+        observeOnly: cfg.observeOnly,
+        observeByDefault: cfg.observeByDefault || !options.outboundConnector,
         grantVersion,
       },
       chief: {
@@ -102,9 +103,17 @@ export function buildPersonalWorkerConfig(params: {
     },
   }
 
+  const hostOutbound = assembled?.personalWorker.outbound
+  const assembledOutbound = hostOutbound && {
+    ...hostOutbound,
+    ...(cfg.observeOnly ? { observeOnly: true } : {}),
+    observeByDefault: hostOutbound.observeByDefault ?? cfg.observeByDefault,
+  }
+
   if (cfg.profile === 'personal' && assembled) {
     return {
       ...assembled.personalWorker,
+      outbound: assembledOutbound,
       reading: cfg.reading,
       ...alerts,
       briefing,
@@ -128,18 +137,6 @@ export function buildPersonalWorkerConfig(params: {
     capabilities: syncCapabilities,
     triageModel,
     chatIntake: assembled?.personalWorker.chatIntake ?? fullProfileChatIntake,
-    ...((assembled?.personalWorker.documents ?? cfg.documents)
-      ? { documents: assembled?.personalWorker.documents ?? cfg.documents }
-      : {}),
-    ...((assembled?.personalWorker.discoveryIntervalMs ?? cfg.discoveryIntervalMs) !== undefined
-      ? { discoveryIntervalMs: assembled?.personalWorker.discoveryIntervalMs ?? cfg.discoveryIntervalMs }
-      : {}),
-    ...((assembled?.personalWorker.discoveryBindings ?? cfg.discoveryBindings)
-      ? { discoveryBindings: assembled?.personalWorker.discoveryBindings ?? cfg.discoveryBindings }
-      : {}),
-    ...((assembled?.personalWorker.cardBindings ?? cfg.cardBindings)
-      ? { cardBindings: assembled?.personalWorker.cardBindings ?? cfg.cardBindings }
-      : {}),
     ...alerts,
     policy: assembled?.personalWorker.policy ?? {
       knowledgeEnabled: true,
@@ -153,9 +150,10 @@ export function buildPersonalWorkerConfig(params: {
       observeOnly: cfg.observeOnly,
       ...(options.cardRouter ?? {}),
     },
-    outbound: assembled?.personalWorker.outbound ?? {
+    outbound: assembledOutbound ?? {
       connector: outboundConnector,
       observeOnly: cfg.observeOnly,
+      observeByDefault: cfg.observeByDefault,
       grantVersion,
     },
     chief: assembled?.personalWorker.chief ?? {

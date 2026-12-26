@@ -1,22 +1,19 @@
 import { CheckpointConflict } from '../../harness/checkpoint-tree.ts'
 import { CheckpointBusy } from '../../harness/store/workspace-checkpoints.ts'
 import { checkedAgentSpecElevation } from '../../harness/facade/lifecycle.ts'
-import { isChiefSpec } from '../../harness/chief-spec.ts'
 import { chiefProviderModel } from '../../chief/dispatch.ts'
 import {
   harnessDiffNoteCreateRequest,
-  harnessDiffNoteSendRequest,
   harnessKillSessionRequest,
   harnessPatchSpecRequest,
   harnessSteerRequest,
-  harnessSwitchModelRequest,
   harnessUpsertSpecRequest,
 } from '../schemas.ts'
 import { reply } from '../contract.ts'
 import {
-  createHarnessDiffNote, createHarnessSpec, deleteHarnessSpec, dryRunHarnessSpec, exportHarnessSpec, getHarnessSessionDiff,
-  getHarnessSessionTranscript, getHarnessSpec, importHarnessSpec, killHarnessSession, listHarnessDiffNotes, listHarnessSpecRevisions,
-  listHarnessSpecs, resumeHarnessSession, rollbackHarnessCheckpoint, rollbackHarnessSpec, sendHarnessDiffNotes, steerHarnessSession, switchHarnessSessionModel,
+  createHarnessDiffNote, createHarnessSpec, getHarnessSessionDiff,
+  getHarnessSessionTranscript, getHarnessSpec, killHarnessSession, listHarnessSpecRevisions,
+  listHarnessSpecs, resumeHarnessSession, rollbackHarnessCheckpoint, rollbackHarnessSpec, steerHarnessSession,
   updateHarnessSpec,
 } from './harness-specs.contract.ts'
 import { normalizeEgressInput, type AgentEffort, type AgentSpecEgress } from '../../harness/agent-spec.ts'
@@ -28,16 +25,11 @@ import {
   type AgentSpec,
   type WorkspaceMode,
 } from '../../harness/schema.ts'
-import { parseSpecMarkdown, serializeSpecMarkdown } from '../../harness/spec-sync.ts'
 import {
-  projectSpecTriggerRoutines,
   syncSpecTriggersWithScheduler,
 } from '../../harness/spec-sync/triggers.ts'
 import {
-  evaluateCronMatch,
-  matchesRoutineEvent,
   RoutineScheduler,
-  type EventTriggerInput,
 } from '../../proactivity/routines.ts'
 import { refuseDispatch, refuseTextDelivery, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
@@ -164,7 +156,7 @@ function syncSpecAndBuildConfirmation(deps: SuperAgentApiDeps, spec: AgentSpec, 
 }
 
 export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): Promise<boolean> {
-  const { req, res, path, url, deps, auth, owner, now, nowMs } = ctx
+  const { req, res, path, deps, auth, owner, now, nowMs } = ctx
   if (!deps.harness) return false
   const harness = deps.harness
   const publishChecked = (input: Parameters<typeof harness.defineAgent>[0]) => harness.defineAgent(input, checkedAgentSpecElevation)
@@ -231,68 +223,6 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     return true
   }
 
-  if (path.length === 5 && path[3] === 'specs' && path[4] === 'import') {
-    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    if (!auth.isOwnerToken) {
-      respond(res, 403, { error: 'Owner token required to import agent specs', code: 'owner_token_required' })
-      return true
-    }
-    const body = importHarnessSpec.spec.body.safeParse(await readJson(req))
-    if (!body.success) {
-      throw new ApiError(400, body.error.issues[0]?.path[0] === 'markdown' ? 'Missing markdown content' : 'Invalid agent spec import payload')
-    }
-    if (!body.data.markdown.trim()) throw new ApiError(400, 'Missing markdown content')
-    const fallbackSpecId = body.data.specId ?? body.data.spec_id
-    const parsed = parseSpecMarkdown(body.data.markdown, { fallbackSpecId, defaultOwner: owner })
-    const importGateCheck = validateSpecSecurityAndElevation(ctx, {
-      specId: parsed.specId,
-      runtimeId: parsed.runtimeId,
-      model: parsed.model,
-      maxSensitivity: parsed.maxSensitivity,
-      needsL4Elevation: parsed.maxSensitivity === 'l4',
-      needsSshElevation: extractCanonicalRuntimeId(parsed.runtimeId) === 'ssh_remote' || parsed.sandboxTier === 'ssh_remote',
-    })
-    if (!importGateCheck.ok) {
-      respond(res, importGateCheck.status, { error: importGateCheck.error, code: importGateCheck.code })
-      return true
-    }
-    const spec = publishChecked({
-      specId: parsed.specId,
-      owner,
-      name: parsed.name,
-      role: parsed.role,
-      runtimeId: parsed.runtimeId,
-      model: parsed.model,
-      sandboxTier: parsed.sandboxTier,
-      maxSensitivity: parsed.maxSensitivity,
-      systemPrompt: parsed.systemPrompt,
-      tools: parsed.tools,
-      avatar: parsed.avatar,
-      description: parsed.description,
-      command: parsed.command,
-      args: parsed.args,
-      workspaceMode: parsed.workspaceMode as WorkspaceMode,
-      defaultCwd: parsed.defaultCwd,
-      workspacePermission: parsed.workspacePermission,
-      memoryScope: parsed.memoryScope,
-      autonomy: parsed.autonomy,
-      budget: parsed.budget,
-      toolsDeny: parsed.toolsDeny,
-      mcpServers: parsed.mcpServers,
-      skills: parsed.skills,
-      triggers: parsed.triggers,
-      dailyCheckins: parsed.dailyCheckins,
-      ...(parsed.enabled !== undefined ? { enabled: parsed.enabled } : {}),
-      ...(parsed.effort !== undefined ? { effort: parsed.effort } : {}),
-      ...(parsed.egress !== undefined ? { egress: parsed.egress } : {}),
-    })
-    writeAgentSpecV4Fields(deps, spec.specId, parsed.effort, parsed.egress)
-    const synced = deps.specSync ? deps.specSync.syncDbToFile(spec.specId).spec ?? spec : spec
-    const { syncConfirmation } = syncSpecAndBuildConfirmation(deps, synced, owner, nowMs)
-    reply(res, importHarnessSpec, { imported: true, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
-    return true
-  }
-
   if (path.length === 6 && path[3] === 'specs' && path[4] && (path[5] === 'revisions' || path[5] === 'rollback')) {
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required for revision history' }); return true }
     const specId = path[4]
@@ -326,79 +256,9 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
     return true
   }
 
-  if (path.length === 6 && path[3] === 'specs' && path[4] && path[5] === 'export') {
-    if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    const existing = deps.harness.store.getAgentSpec(path[4])
-    if (!existing || existing.owner !== owner) {
-      respond(res, 404, { error: 'Agent spec not found' })
-      return true
-    }
-    if (!auth.isOwnerToken && isL4Record(existing)) {
-      respond(res, 403, { error: 'L4 agent spec cannot be accessed with session_token', code: 'sensitivity_exceeded' })
-      return true
-    }
-    const merged = { ...existing, ...readAgentSpecV4Fields(deps, existing.specId) }
-    const markdown = serializeSpecMarkdown(merged)
-    reply(res, exportHarnessSpec, { spec_id: merged.specId, markdown, spec: merged })
-    return true
-  }
-
-  if (path.length === 6 && path[3] === 'specs' && path[4] && path[5] === 'dry-run') {
-    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    const specId = path[4]
-    const existing = deps.harness.store.getAgentSpec(specId)
-    if (!existing || existing.owner !== owner) { respond(res, 404, { error: 'Agent spec not found' }); return true }
-    if (!auth.isOwnerToken && isL4Record(existing)) {
-      respond(res, 403, { error: 'L4 agent spec cannot be accessed with session_token', code: 'sensitivity_exceeded' })
-      return true
-    }
-    const rawBody = await readJsonOptional(req)
-    const parsedBody = dryRunHarnessSpec.spec.body.safeParse(rawBody)
-    const invalid = parsedBody.success ? [] : parsedBody.error.issues.map(issue => issue.path[0])
-    if (invalid.length > 0 && invalid[0] === undefined) throw new ApiError(400, 'Invalid dry-run payload')
-    const requestOwner = (rawBody as { owner?: unknown }).owner
-    if (invalid.includes('owner') || (typeof requestOwner === 'string' && requestOwner.trim() && requestOwner.trim() !== owner)) {
-      respond(res, 403, { error: 'Owner mismatch in dry-run request' })
-      return true
-    }
-    if (!parsedBody.success) {
-      throw new ApiError(400, invalid[0] === 'event' ? 'dry-run event must be an object with string kind' : 'dry-run timestampMs must be a finite number')
-    }
-    const body = parsedBody.data
-    const eventInput: EventTriggerInput | undefined = body.event
-    const hasExplicitTs = body.timestampMs !== undefined
-    const evalTs = body.timestampMs ?? nowMs
-    const evaluateCron = hasExplicitTs || eventInput === undefined
-    const persisted = resolveSpecScheduler(deps).listRoutines(existing.owner).filter(r => r.agentSpecId === specId)
-    const candidates = persisted.length > 0 ? persisted : projectSpecTriggerRoutines(existing)
-    const matchedRoutineIds: string[] = []
-    if (existing.enabled !== false && existing.deletedAt == null) {
-      for (const r of candidates) {
-        if (r.state !== 'active') continue
-        let hit = false
-        if (r.kind === 'cron' && evaluateCron && r.scheduleExpr) {
-          const tz = (typeof r.match?.timeZone === 'string' && r.match.timeZone) || deps.timeZone || 'UTC'
-          hit = evaluateCronMatch(r.scheduleExpr, evalTs, tz).matches
-        } else if ((r.kind === 'event' || r.kind === 'watch_diff') && eventInput) {
-          hit = matchesRoutineEvent(r, eventInput)
-        }
-        if (hit) matchedRoutineIds.push(r.routineId)
-      }
-    }
-    const effectiveRevision = deps.harness.store.specRevisions.latest(existing.owner, specId)?.revision
-      ?? (existing as { version?: number }).version ?? 1
-    reply(res, dryRunHarnessSpec, {
-      ok: true, specId: existing.specId, effectiveRevision,
-      matched: matchedRoutineIds.length > 0, matchedRoutineIds,
-      sandboxTier: existing.sandboxTier, effectiveTools: computeEffectiveTools(existing),
-    })
-    return true
-  }
-
   if (path.length === 5 && path[3] === 'specs' && path[4]) {
     const specId = path[4]
     const existing = deps.harness.store.getAgentSpec(specId)
-    if (req.method === 'PUT' && !existing) return handleSpecUpsert(specId)
     if (!existing || existing.owner !== owner) {
       respond(res, 404, { error: 'Agent spec not found' })
       return true
@@ -411,7 +271,7 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       reply(res, getHarnessSpec, { revision: deps.harness.store.specRevisions.latest(owner, specId)?.revision, spec: { ...existing, ...readAgentSpecV4Fields(deps, existing.specId) } })
       return true
     }
-    if (req.method === 'PATCH' || req.method === 'PUT') {
+    if (req.method === 'PATCH') {
       if (!auth.isOwnerToken) {
         respond(res, 403, { error: 'Owner token required to update agent specs', code: 'owner_token_required' })
         return true
@@ -485,26 +345,6 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       reply(res, updateHarnessSpec, { revision, spec: { ...synced, ...readAgentSpecV4Fields(deps, synced.specId) }, syncConfirmation })
       return true
     }
-    if (req.method === 'DELETE') {
-      if (!auth.isOwnerToken) {
-        respond(res, 403, { error: 'Owner token required to delete agent specs', code: 'owner_token_required' })
-        return true
-      }
-      if (isChiefSpec(existing)) {
-        respond(res, 409, { error: 'The Chief cannot be deleted. Disable it in settings instead.', code: 'chief_spec_required' })
-        return true
-      }
-      if (!deps.specSync) {
-        respond(res, 503, { error: 'Assistant deletion is unavailable on this host' })
-        return true
-      }
-      if (!deps.specSync.deleteSpec(specId, { soft: true, nowMs })) {
-        respond(res, 404, { error: 'Agent spec not found' })
-        return true
-      }
-      reply(res, deleteHarnessSpec, { deleted: true, spec_id: specId })
-      return true
-    }
     respond(res, 405, { error: 'Method not allowed' })
     return true
   }
@@ -528,37 +368,6 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
           action,
         )
     reply(res, steerHarnessSession, { ok: true, session })
-    return true
-  }
-
-  if (path.length === 6 && path[3] === 'sessions' && path[4] && path[5] === 'model') {
-    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    if (!hasSessionToolPermission(auth, ['harness_control'])) {
-      respond(res, 403, { error: 'Session token lacks harness_control permission', code: 'tool_not_allowed' })
-      return true
-    }
-    const existingSess = ownedSession(path[4])
-    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
-    if (!auth.isOwnerToken && auth.sessionClaims?.runId !== existingSess.runId) {
-      respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
-      return true
-    }
-    const switchActor = requestActor(deps, auth)
-    const switchRefusal = refuseDispatch(deps.harness.store, owner, switchActor, { action: 'switch_model', target: existingSess })
-    if (switchRefusal) { respond(res, 403, { error: switchRefusal.reason, code: 'forbidden' }); return true }
-    const parsed = harnessSwitchModelRequest.safeParse(await readJson(req))
-    if (!parsed.success) throw new ApiError(400, 'Invalid switch-model payload')
-    const targetModel = (parsed.data.model ?? parsed.data.targetModel ?? parsed.data.target_model)!
-    const targetCeiling =
-      parsed.data.provider_ceiling ??
-      parsed.data.providerCeiling ??
-      parsed.data.targetProviderCeiling
-    const session = deps.harness.switchModel({
-      sessionId: existingSess.sessionId,
-      targetModel,
-      targetProviderCeiling: targetCeiling,
-    })
-    reply(res, switchHarnessSessionModel, { session: sessionReplyView(switchActor, session) })
     return true
   }
 
@@ -680,15 +489,6 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       respond(res, 503, { error: 'DiffService is not configured on this host' })
       return true
     }
-    if (req.method === 'GET') {
-      const rawStatus = url.searchParams.get('status')
-      const status = rawStatus === 'pending' || rawStatus === 'sent' || rawStatus === 'resolved'
-        ? rawStatus
-        : undefined
-      const notes = deps.diffService.listDiffNotes(existingSess.sessionId, status ? { status } : undefined)
-      reply(res, listHarnessDiffNotes, { notes })
-      return true
-    }
     if (req.method === 'POST') {
       if (!auth.isOwnerToken) {
         respond(res, 403, { error: 'Owner token required to create diff-notes', code: 'owner_token_required' })
@@ -743,36 +543,6 @@ export async function handleHarnessSpecAndSessionRoutes(ctx: ApiRouteContext): P
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })
-    return true
-  }
-
-  if (path.length === 7 && path[3] === 'sessions' && path[4] && path[5] === 'diff-notes' && path[6] === 'send') {
-    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    if (!auth.isOwnerToken) {
-      respond(res, 403, { error: 'Owner token required to send diff-notes', code: 'owner_token_required' })
-      return true
-    }
-    const existingSess = ownedSession(path[4])
-    if (!existingSess) { respond(res, 404, { error: 'Harness session not found' }); return true }
-    if (!deps.diffService) {
-      respond(res, 503, { error: 'DiffService is not configured on this host' })
-      return true
-    }
-    const parsed = harnessDiffNoteSendRequest.safeParse(await readJsonOptional(req))
-    if (!parsed.success) throw new ApiError(400, 'Invalid send diff-notes payload')
-    const noteIds = parsed.data.note_ids ?? parsed.data.noteIds
-    const sent = await deps.diffService.sendDiffNotesToAgent(
-      existingSess.sessionId,
-      async (sid, prompt) => {
-        await deps.harness!.steerSession(sid, prompt, 'steer')
-      },
-      noteIds ? { noteIds } : undefined,
-    )
-    reply(res, sendHarnessDiffNotes, {
-      sent_count: sent.sentCount,
-      note_ids: sent.noteIds,
-      prompt: sent.prompt,
-    })
     return true
   }
 

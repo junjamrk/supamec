@@ -84,6 +84,12 @@ private struct NativeRoomStage: View {
               }
               if let notice = room.notice {
                 banner(notice)
+                  .task(id: notice.key) {
+                    // A confirmation has been read after a while. A warning stays until it is closed.
+                    guard !notice.warning, (try? await Task.sleep(for: .seconds(6))) != nil,
+                          room.notice?.key == notice.key else { return }
+                    room.notice = nil
+                  }
               }
               if let review = room.review {
                 NativeRoomReviewView(room: room, item: review, session: detail.session)
@@ -182,9 +188,6 @@ private struct NativeRoomStage: View {
       let count = room.episodes.count
       guard count > 0 else { return [] }
       return [(sessionText(count == 1 ? "conv_review" : "conv_reviews", ["n": String(count)]), .red)]
-    case .app:
-      let text = session.subtitle.map(sessionCatalogLabel) ?? session.source.map(sessionSourceLabel) ?? session.packId
-      return text.map { [($0, Theme.green)] } ?? []
     default:
       if session.kind == .person, let card = detail.person {
         guard card.waitingOnMe > 0 || card.waitingOnThem > 0 else { return [(sessionText("conv_nothing_open"), Theme.green)] }

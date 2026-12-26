@@ -4,18 +4,6 @@ import { z } from 'zod'
 import { depthLevel, depthState } from '../../reading/depth.ts'
 import { policyUpdate, readingStatus } from '../../reading/policy.ts'
 import { defineRoute } from '../contract.ts'
-import { measureBody, measureResult, qualityReport } from '../../reading/quality.ts'
-
-export const getReadingQuality = defineRoute({
-  method: 'GET', path: '/api/models/reading/quality',
-  summary: 'Review paired decisions and current responsibility for each question.',
-  response: qualityReport,
-})
-export const measureReader = defineRoute({
-  method:'POST', path:'/api/models/reading/measure',
-  summary:'Run one paid batch of the bilingual benchmark. Resume at the returned offset.',
-  body: measureBody, response: measureResult,
-})
 
 export const getReadingLimits = defineRoute({
   method:'GET', path:'/api/models/reading/limits',

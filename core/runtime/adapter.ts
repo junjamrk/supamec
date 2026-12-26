@@ -16,7 +16,6 @@ import {
   type RuntimePermissionRequest,
   type RuntimeSensitivity,
   type RuntimeStartInput,
-  type SandboxBuildOptions,
   type SandboxTier,
   type WorkspaceMode,
   type WorkspacePermission,
@@ -36,7 +35,6 @@ export type {
   RuntimePermissionRequest,
   RuntimeSensitivity,
   RuntimeStartInput,
-  SandboxBuildOptions,
   SandboxTier,
   WorkspaceMode,
   WorkspacePermission,
@@ -113,118 +111,6 @@ export const COMPUTER_PROVIDERS: Readonly<Record<ComputerProviderKind, ComputerP
   },
 }
 
-export function resolveComputerProviderForTier(tier: SandboxTier): ComputerProvider {
-  switch (tier) {
-    case 'seatbelt_ro':
-    case 'seatbelt_egress':
-    case 'seatbelt_rw':
-      return COMPUTER_PROVIDERS.local_seatbelt
-    case 'srt':
-      return COMPUTER_PROVIDERS.local_srt
-    case 'microvm':
-      return COMPUTER_PROVIDERS.apple_container
-    case 'ssh_remote':
-      return COMPUTER_PROVIDERS.ssh_remote
-  }
-}
-
-export function resolveSandboxTierForProvider(
-  providerKind: ComputerProviderKind,
-  opts?: { readOnly?: boolean; preferredTier?: SandboxTier },
-): SandboxTier {
-  return COMPUTER_PROVIDERS[providerKind].resolveTier(opts)
-}
-
-export function resolveComputerProvider(opts: {
-  runtimeId?: string
-  preferredTier?: SandboxTier
-  providerKind?: ComputerProviderKind
-  readOnly?: boolean
-  hasContainerCli?: boolean
-  hasSrt?: boolean
-  hasSeatbelt?: boolean
-  hasSshHost?: boolean
-} = {}): { provider: ComputerProvider; tier: SandboxTier; degraded: boolean; reason?: string } {
-  const runtimeLower = (opts.runtimeId ?? '').trim().toLowerCase()
-  const preferred = opts.preferredTier ?? (opts.providerKind ? resolveSandboxTierForProvider(opts.providerKind, opts) : undefined)
-
-  if (preferred === 'ssh_remote' || opts.providerKind === 'ssh_remote') {
-    if (opts.hasSshHost) {
-      return {
-        provider: COMPUTER_PROVIDERS.ssh_remote,
-        tier: 'ssh_remote',
-        degraded: false,
-      }
-    }
-    const fallbackProvider = opts.hasSeatbelt === false && opts.hasSrt ? COMPUTER_PROVIDERS.local_srt : COMPUTER_PROVIDERS.local_seatbelt
-    return {
-      provider: fallbackProvider,
-      tier: fallbackProvider.resolveTier({ readOnly: opts.readOnly }),
-      degraded: true,
-      reason: 'SSH remote host is not configured; falling back to local sandbox provider',
-    }
-  }
-
-  if (preferred === 'microvm' || opts.providerKind === 'apple_container') {
-    if (opts.hasContainerCli !== false) {
-      return {
-        provider: COMPUTER_PROVIDERS.apple_container,
-        tier: 'microvm',
-        degraded: false,
-      }
-    }
-    if (runtimeLower === 'pty' || runtimeLower === 'opencode') {
-      return {
-        provider: COMPUTER_PROVIDERS.local_srt,
-        tier: 'srt',
-        degraded: true,
-        reason: 'Apple container CLI unavailable; degrading to local_srt',
-      }
-    }
-    const tier = COMPUTER_PROVIDERS.local_seatbelt.resolveTier({ readOnly: opts.readOnly })
-    return {
-      provider: COMPUTER_PROVIDERS.local_seatbelt,
-      tier,
-      degraded: true,
-      reason: 'Apple container CLI unavailable; degrading to local_seatbelt',
-    }
-  }
-
-  if (preferred === 'seatbelt_egress') {
-    return {
-      provider: COMPUTER_PROVIDERS.local_seatbelt,
-      tier: 'seatbelt_egress',
-      degraded: false,
-    }
-  }
-
-  if ((runtimeLower === 'pty' || runtimeLower === 'opencode') && opts.hasSrt === false && opts.hasSeatbelt !== false && preferred !== 'srt') {
-    return {
-      provider: COMPUTER_PROVIDERS.local_seatbelt,
-      tier: 'seatbelt_egress',
-      degraded: false,
-    }
-  }
-
-  if (preferred === 'srt' || opts.providerKind === 'local_srt' || runtimeLower === 'pty' || runtimeLower === 'opencode') {
-    return {
-      provider: COMPUTER_PROVIDERS.local_srt,
-      tier: 'srt',
-      degraded: false,
-    }
-  }
-
-  const tier = COMPUTER_PROVIDERS.local_seatbelt.resolveTier({
-    readOnly: opts.readOnly,
-    preferredTier: preferred,
-  })
-  return {
-    provider: COMPUTER_PROVIDERS.local_seatbelt,
-    tier,
-    degraded: false,
-  }
-}
-
 export interface RuntimeProbeInput {
   cwd?: string
   sandboxTier?: SandboxTier
@@ -243,6 +129,24 @@ export interface RuntimeProbeResult {
   supportedTiers: SandboxTier[]
 }
 
+export interface WarmTurnHandleMeta {
+  readonly adapter?: RuntimeAdapter
+  readonly warmReused?: boolean
+  readonly allowedToolsHash?: string
+  readonly systemPromptHash?: string
+  readonly tokenExpiresAtMs?: number
+  readonly namespace?: string
+  /** Immutable security posture & workspace the live child process was launched with. */
+  readonly launchedWorkspacePermission?: WorkspacePermission
+  readonly launchedSandboxTier?: SandboxTier
+  readonly launchedMaxSensitivity?: RuntimeSensitivity
+  readonly launchedCwd?: string
+  readonly launchedWorktreePath?: string
+  readonly credentialFingerprint?: string
+  /** Per-process cumulative costUsd baseline (resets to 0 on process eviction/respawn). */
+  processReportedCostUsd?: number
+}
+
 export interface RuntimeSessionHandle {
   sessionId: string
   runId: string
@@ -250,6 +154,8 @@ export interface RuntimeSessionHandle {
   pid?: number
   pgid?: number
   nativeSessionId?: string
+  /** True iff this handle actually loaded/resumed a prior native session (false when opened via session/new). */
+  resumedNativeSession?: boolean
   sandboxTier: SandboxTier
   desiredSandboxTier?: SandboxTier
   appliedSandboxTier?: SandboxTier
@@ -258,6 +164,7 @@ export interface RuntimeSessionHandle {
   appliedEvidence?: string
   usedTokens?: number
   worktreePath?: string
+  warmMeta?: WarmTurnHandleMeta
 }
 
 export interface RuntimeSteerInput {
@@ -372,6 +279,7 @@ export type RuntimeEvent =
         cachedInputTokens: number
         outputTokens: number
         totalTokens: number
+        costUsd?: number
       }
       usedTokens?: number
     }

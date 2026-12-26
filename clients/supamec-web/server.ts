@@ -21,7 +21,7 @@ const site = webSite()
 const sandbox = readFileSync(new URL('./public/app-sandbox.html', import.meta.url))
 const sandboxPolicy = [
   "sandbox allow-scripts", "frame-ancestors 'self'", "default-src 'none'", "frame-src 'none'",
-  "script-src 'unsafe-inline'", "style-src 'unsafe-inline'", "connect-src 'none'", "form-action 'none'",
+  "script-src 'unsafe-inline' data:", "style-src 'unsafe-inline'", "connect-src 'none'", "form-action 'none'",
   "base-uri 'none'", "object-src 'none'", "worker-src 'none'",
 ].join('; ')
 

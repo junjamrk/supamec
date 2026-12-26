@@ -15,6 +15,7 @@ private struct ProviderDraft {
   var wire: AddConnectionBody.WireApi?
   var decision: Decision
   var clearKey = false
+  var quotaFallback: String?
   var model: String
   var discovered: [String]
   var thinking = false
@@ -26,6 +27,7 @@ private struct ProviderDraft {
     wire = (provider?.wireApi.rawValue ?? server?.wireApi.rawValue).map { .init(rawValue: $0) }
     decision = provider?.decision.flatMap { Decision(rawValue: $0.rawValue) } ?? .automatic
     model = provider?.defaultModel ?? ""
+    quotaFallback = provider?.quotaFallback
     discovered = provider?.models ?? []
   }
 
@@ -233,6 +235,15 @@ struct NativeMarketProviderSheet: View {
     if draft.reading {
       note(sessionText("connect_trust")).accessibilityIdentifier("settings.provider.trust")
     }
+    let others = directory.state.providers.filter { $0.id != provider?.id }
+    if !others.isEmpty {
+      Picker(sessionText("connect_quota_fallback"), selection: $draft.quotaFallback) {
+        Text(sessionText("connect_quota_none")).tag(String?.none)
+        ForEach(others, id: \.id) { Text(verbatim: $0.name).tag(String?.some($0.id)) }
+      }
+      .disabled(saved != nil)
+      .accessibilityIdentifier("settings.provider.fallback")
+    }
   }
 
   private func note(_ text: String) -> some View {
@@ -296,13 +307,14 @@ struct NativeMarketProviderSheet: View {
         name: draft.name, baseUrl: draft.baseURL, wireApi: .init(rawValue: wire.rawValue),
         decision: draft.explicitDecision.map { .init(rawValue: $0) }, models: models, defaultModel: draft.model,
         costPerMillionInputTokens: provider.costPerMillionInputTokens,
-        costPerMillionOutputTokens: provider.costPerMillionOutputTokens,
+        costPerMillionOutputTokens: provider.costPerMillionOutputTokens, quotaFallback: draft.quotaFallback,
         secret: enteredKey, revision: provider.revision, clearSecret: canKeepKey && draft.clearKey)
       return try await scope.connection(CoreAPI.replaceConnection(id: provider.id, input))
     }
     let input = AddConnectionBody(
       name: draft.name, baseUrl: draft.baseURL, wireApi: wire,
-      decision: draft.explicitDecision.map { .init(rawValue: $0) }, models: models, defaultModel: draft.model, secret: enteredKey)
+      decision: draft.explicitDecision.map { .init(rawValue: $0) }, models: models, defaultModel: draft.model,
+      quotaFallback: draft.quotaFallback, secret: enteredKey)
     return try await scope.connection(CoreAPI.addConnection(input))
   }
 

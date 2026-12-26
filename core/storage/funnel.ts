@@ -1,5 +1,4 @@
 import { alternateInternalRef } from '../legacy-ref-migration.ts'
-import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { UnifiedLoopLedger, type UnifiedLoopRecord } from '../proactivity/unified-loops.ts'
 import { withStoreSavepoint } from './savepoint.ts'
@@ -106,10 +105,6 @@ export class FunnelStore {
     this.db = db
     this.loops = loops
     this.rankFor = rankFor
-  }
-
-  private hasTable(tableName: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName))
   }
 
   // ---- Observe shadow / audit log ----
@@ -266,32 +261,6 @@ export class FunnelStore {
     return this.loops.markCandidateDoneByEntity(owner, entityKey, at)
   }
 
-  applyCandidateFeedback(owner: string, id: string, action: ObserveFeedback, at: number): { candidate: FunnelCandidate, mute?: QuickMute } | null {
-    return withStoreSavepoint(this.db, () => {
-      const record = this.loops.candidateRecord(owner, id)
-      if (!record) return null
-      const existing = this.mapCandidateLoop(record)
-      const nextState: FunnelCandidate['state'] = action === 'promote' ? 'promoted' : action === 'dismiss' ? 'dismissed' : 'muted'
-      const nextTier: Exclude<FunnelTier, 'L0'> = action === 'promote' ? 'L2' : existing.tier
-      this.loops.setCandidateFeedback(owner, record.loopId, nextState, nextTier, at)
-      if (existing.anchor) {
-        this.db.prepare('UPDATE observe_decisions SET feedback = ? WHERE owner = ? AND anchor = ?').run(action, owner, existing.anchor)
-      }
-      let mute: QuickMute | undefined
-      if (action === 'mute_stream') mute = this.addMute(owner, 'stream', existing.stream, `静音会话 ${existing.stream}`, at)
-      else if (action === 'mute_sender' && existing.sender) mute = this.addMute(owner, 'sender', existing.sender, `静音发送者 ${existing.sender}`, at)
-      else if (action === 'mute_template' && existing.template) mute = this.addMute(owner, 'template', existing.template, `静音卡片模板 ${existing.template}`, at)
-      if (this.hasTable('learning_signals')) {
-        const signalId = stableId('sig', [owner, 'funnel_feedback', id, action, at])
-        this.db.prepare(`
-          INSERT OR REPLACE INTO learning_signals(signal_id, owner, kind, scope_key, brain, sensitivity, payload_json, processed_by_dream_id, created_at)
-          VALUES (?, ?, 'funnel_feedback', ?, 'work', 'normal', ?, NULL, ?)
-        `).run(signalId, owner, existing.stream, JSON.stringify({ candidateId: id, action, tier: nextTier, state: nextState, sourceKind: existing.sourceKind, sender: existing.sender, template: existing.template }), new Date(at).toISOString())
-      }
-      return { candidate: this.getCandidate(owner, id)!, ...(mute ? { mute } : {}) }
-    })
-  }
-
   private mapCandidateLoop(r: UnifiedLoopRecord): FunnelCandidate {
     const meta = r.metadata ?? {}
     let state: FunnelCandidate['state'] = 'open'
@@ -313,26 +282,11 @@ export class FunnelStore {
     }
   }
 
-  // ---- Lightweight quick mutes ----
-  addMute(owner: string, kind: 'stream' | 'sender' | 'template', target: string, label: string, at: number): QuickMute {
-    const id = stableId('mute', [owner, kind, target])
-    this.db.prepare(`
-      INSERT INTO quick_mutes(id, owner, kind, target, label, active, created_at, undone_at)
-      VALUES (?,?,?,?,?,1,?,NULL)
-      ON CONFLICT(owner, kind, target) DO UPDATE SET active=1, label=excluded.label, created_at=excluded.created_at, undone_at=NULL
-    `).run(id, owner, kind, target, label.trim() || target, at)
-    return this.getMute(owner, id)!
-  }
-
-  undoMute(owner: string, id: string, at: number): QuickMute | null {
-    const res = this.db.prepare('UPDATE quick_mutes SET active=0, undone_at=? WHERE owner=? AND id=?').run(at, owner, id)
-    if (!res.changes) return null
-    return this.getMute(owner, id)
-  }
-
-  getMute(owner: string, id: string): QuickMute | null {
-    const r = this.db.prepare('SELECT * FROM quick_mutes WHERE owner=? AND id=?').get(owner, id)
-    return r ? this.mapMute(r) : null
+  /** Quick mutes come from earlier releases and nothing makes new ones. Unmuting the conversation lifts them. */
+  liftMutes(owner: string, { streams, authors }: { streams: readonly string[]; authors: readonly string[] }, at: number): void {
+    this.db.prepare(`UPDATE quick_mutes SET active=0, undone_at=? WHERE owner=? AND active=1 AND (
+      kind='stream' AND target IN (SELECT value FROM json_each(?)) OR kind='sender' AND target IN (SELECT value FROM json_each(?)))`)
+      .run(at, owner, JSON.stringify(streams), JSON.stringify(authors))
   }
 
   listMutes(owner: string, activeOnly = true): QuickMute[] {
@@ -391,28 +345,6 @@ export class FunnelStore {
   }
 
   // ---- Poison batch dead-letter tracking ----
-  recordBatchFailure(scope: string, version: string, events: readonly string[], error: string, at: number, maxAttempts = 3): { attempts: number, dead: boolean } {
-    const sorted = [...new Set(events)].sort()
-    const batchKey = createHash('sha256').update(JSON.stringify(sorted)).digest('hex').slice(0, 32)
-    const safeError = error.slice(0, 400)
-    const row = this.db.prepare(`
-      INSERT INTO dead_letter_batches(scope, version, batch_key, events_json, attempts, last_error, dead, created_at, updated_at)
-      VALUES (?,?,?,?,1,?,?,?,?)
-      ON CONFLICT(scope, version, batch_key) DO UPDATE SET
-        attempts = dead_letter_batches.attempts + 1,
-        last_error = excluded.last_error,
-        dead = CASE WHEN dead_letter_batches.attempts + 1 >= ? THEN 1 ELSE 0 END,
-        updated_at = excluded.updated_at
-      RETURNING attempts, dead
-    `).get(scope, version, batchKey, JSON.stringify(sorted), safeError, maxAttempts <= 1 ? 1 : 0, at, at, maxAttempts)
-    return { attempts: Number(row?.attempts ?? 1), dead: Number(row?.dead ?? 0) === 1 }
-  }
-
-  clearBatchFailure(scope: string, version: string, events: readonly string[]): void {
-    const sorted = [...new Set(events)].sort()
-    const batchKey = createHash('sha256').update(JSON.stringify(sorted)).digest('hex').slice(0, 32)
-    this.db.prepare('DELETE FROM dead_letter_batches WHERE scope=? AND version=? AND batch_key=?').run(scope, version, batchKey)
-  }
 
   listDeadLetters(scope?: string): DeadLetterBatch[] {
     const rows = this.db.prepare(`
@@ -460,13 +392,5 @@ export class FunnelStore {
       INSERT OR IGNORE INTO chat_signal_extras(scope, version, signal_id, item, anchor, root, data)
       VALUES (?,?,?,?,?,?,?)
     `).run(scope, version, signalId, item, anchor, root, JSON.stringify(data))
-  }
-
-  listExtraChatSignals(scope: string, version: string, item?: string): unknown[] {
-    return this.db.prepare(`
-      SELECT data FROM chat_signal_extras
-      WHERE scope=? AND version=? AND (? IS NULL OR item=?)
-      ORDER BY signal_id
-    `).all(scope, version, item ?? null, item ?? null).map(r => JSON.parse(String(r.data)))
   }
 }

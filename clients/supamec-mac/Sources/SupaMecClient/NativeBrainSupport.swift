@@ -34,7 +34,7 @@ struct NativeBrainProblem: Error {
     case .badStatus(400), .server(400, _, _): return sessionText("source_invalid")
     case .server(422, let reason, _):
       switch reason {
-      case "secret", "unsafe_path", "binary", "unsupported", "malformed", "empty", "too_large":
+      case "secret", "unsafe_path", "binary", "unsupported", "malformed", "empty", "too_large", "needs_developer_tools":
         return sessionText("docs_" + reason)
       default: return sessionText("docs_unavailable")
       }

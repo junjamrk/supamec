@@ -1,33 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { LearningLedger } from '../learning/store.ts'
-import { ConnectionError } from '../model/connection-types.ts'
 import type { UsageLedger } from '../model/usage.ts'
 import { withStoreSavepoint } from '../storage/savepoint.ts'
-import { examples } from './benchmark.ts'
 import type { Answers, DecisionRequest } from './decision.ts'
 import type { DecisionResult, ReadingContext, ReadingModels } from './models.ts'
-import { conversationDecision, judgment, judgmentKind, readJudgment, rubricVersion, type JudgmentKind } from './rubric.ts'
+import { judgment, judgmentKind, readJudgment, rubricVersion, type JudgmentKind } from './rubric.ts'
 import { qualified, score, scoreSchema, type Comparison, type Score } from './score.ts'
 
-const use = z.enum(['reading','shadow'])
 const phase = z.enum(['shadow','held','promoted','withdrawn'])
 const benchmark = z.object({
   run:z.string(), completed:z.number(), samples:z.string(), scores:z.string().nullable(),
 })
-export const measureBody = z.object({
-  use, run:z.string().uuid().optional(), offset:z.number().int().nonnegative().default(0),
-}).strict()
-export const measureResult = z.object({
-  run:z.string(), use, model:z.string(), completed:z.number(), total:z.number(), scores:z.array(scoreSchema),
-  unavailable:z.string().optional(),
-})
 export const promotionState = z.object({
   kind:judgmentKind, status:phase, updatedAt:z.number(), scores:z.array(scoreSchema),
-})
-export const qualityReport = z.object({
-  rubric:z.string(), reading:z.string().nullable(), shadow:z.string().nullable(),
-  promotions:z.array(promotionState), benchmark:z.array(scoreSchema), pairs:z.number(),
 })
 const hash = (x:unknown) => createHash('sha256').update(JSON.stringify(x)).digest('hex')
 const sampleId = (source:string|undefined, session:string|undefined, id:string) => hash([source,session,id])
@@ -57,7 +43,6 @@ export class JudgeQuality {
   private readonly ledger:UsageLedger
   private readonly learning:LearningLedger
   private readonly models:ReadingModels
-  private readonly running = new Set<string>()
   private readonly issue:Run
   constructor(ledger:UsageLedger, models:ReadingModels, issue:Run) {
     this.ledger=ledger
@@ -88,17 +73,6 @@ export class JudgeQuality {
       WHERE owner=? AND rubric=? AND incumbent=? AND challenger=? ORDER BY kind`).all(...this.ids(pair))
       .map(row=>promotionState.parse({...row,scores:JSON.parse(String(row.scores))}))
   }
-  report():z.infer<typeof qualityReport> {
-    const pair=this.pair()
-    const reader=this.models.describe()?.choice
-    const count=pair && this.ledger.db.prepare(`SELECT COUNT(*) AS n FROM reading_pairs
-      WHERE owner=? AND rubric=? AND incumbent=? AND challenger=?`).get(...this.ids(pair))
-    return {
-      rubric:rubricVersion,reading:reader?.model||reader?.id||null,
-      shadow:pair?.challenger.choice.model||pair?.challenger.choice.id||null,
-      promotions:pair?this.promotions(pair):[],benchmark:pair?this.scores(pair.challenger.judge):[],pairs:Number(count?.n??0),
-    }
-  }
 
   private log(target:Target, kind:JudgmentKind, status:string, scores:readonly Score[]) {
     this.learning.recordTask({
@@ -106,56 +80,6 @@ export class JudgeQuality {
       audience:target.choice.model || target.choice.id,
       input:{rubric:rubricVersion,kind,status,judge:target.judge,scores:scores.filter(s=>s.kind===kind)},
     })
-  }
-
-  // The owner can measure a source in bounded calls. Labels never enter the model input.
-  async measure(input:z.infer<typeof measureBody>):Promise<z.infer<typeof measureResult>> {
-    const target=this.models.describe(input.use)
-    if(!target)throw new ConnectionError('no_reading_source',409)
-    const {db,owner,now}=this.ledger
-    const {judge}=target
-    if(this.running.has(judge))throw new ConnectionError('measurement_busy',409)
-    const prior=this.test(judge)
-    if(input.run ? prior?.run!==input.run || prior.completed!==input.offset : input.offset!==0) {
-      throw new ConnectionError('measurement_changed',409)
-    }
-    const run=input.run??randomUUID()
-    const total=examples.length
-    const offset=input.offset
-    const model=target.choice.model || target.choice.id
-    const base={run,use:input.use,model,total}
-    if(offset===total)return {...base,completed:total,scores:this.scores(judge)}
-    const group=examples.slice(offset,offset+25)
-    this.running.add(judge)
-    try{
-      if(!input.run){
-        db.prepare(`INSERT INTO reading_benchmarks(owner,judge,rubric,run,completed,received,samples)
-          VALUES(?,?,?,?,0,?,'[]') ON CONFLICT(owner,judge,rubric) DO UPDATE SET
-          run=excluded.run,completed=0,received=excluded.received,samples='[]'`).run(owner,judge,rubricVersion,run,now())
-      }
-      const request=conversationDecision(group.map(({id,evidence})=>({id,evidence})))
-      const result=await this.issue(request,{sensitivity:'normal',use:input.use,origin:'owner',source:'benchmark'})
-      if(result.status==='unavailable')return {...base,completed:offset,scores:[],unavailable:result.reason}
-      if(result.judge!==judge)throw new ConnectionError('measurement_changed',409)
-      const observed=input.run && prior ? judgment.array().parse(JSON.parse(prior.samples)) : []
-      for(const {id} of group)observed.push(readJudgment(result.answers[id]))
-      const completed=observed.length
-      const scores=completed===total?score(examples.map(({language,expected},i)=>({language,expected,observed:observed[i]!})),'benchmark'):[]
-      withStoreSavepoint(db,()=>{
-        const written=db.prepare(`UPDATE reading_benchmarks SET completed=?,last_call=?,received=?,samples=?,
-          scores=COALESCE(?,scores) WHERE owner=? AND judge=? AND rubric=? AND run=? AND completed=?`)
-          .run(completed,result.call,now(),JSON.stringify(observed),scores.length?JSON.stringify(scores):null,owner,judge,rubricVersion,run,offset)
-        if(written.changes!==1)throw new ConnectionError('measurement_changed',409)
-        if(scores.length){
-          const pair=this.pair()
-          for(const kind of names){
-            this.log(target,kind,qualified(scores,kind)?'measured':'below',scores)
-          }
-          if(pair?.challenger.judge===judge)this.review(pair,true)
-        }
-      })
-      return {...base,completed,scores}
-    }finally{this.running.delete(judge)}
   }
 
   private review(pair:Pair, force=false) {

@@ -123,12 +123,6 @@ export interface ClaimTaskResult {
   reason?: string
 }
 
-export interface UpdateTaskResult {
-  updated: boolean
-  task: SharedTask | null
-  reason?: string
-}
-
 export interface UpsertAgentSpecInput {
   specId?: string
   owner: string

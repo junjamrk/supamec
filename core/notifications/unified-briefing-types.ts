@@ -2,12 +2,10 @@ import type { GradedFunnelView } from '../derive/funnel.ts'
 import type { Obligation } from '../domain.ts'
 import {
   AttentionEngine,
-  formatAttentionDay,
   type CoalescedDigestSummary,
 } from '../proactivity/attention.ts'
-import { inferDigestSlot, type DigestSlot } from '../proactivity/engine.ts'
+import { type DigestSlot } from '../proactivity/engine.ts'
 import type { Store } from '../storage/store.ts'
-import { hostTimeZone } from '../clock.ts'
 
 export type BriefingScenarioTrigger =
   | 'morning_first_open'
@@ -42,8 +40,6 @@ export interface UnifiedBriefingDreamRun {
   headSha: string | null
   pagesUpdated: number
   diffSummary: string
-  diffRef: string
-  revertRef: string
   createdAt: number
 }
 
@@ -90,10 +86,6 @@ export interface UnifiedBriefingMorningNote {
   status: string | null
   pagesUpdated: number
   diffSummary: string
-  diffRef: string | null
-  revertRef: string | null
-  keepAction: string | null
-  undoAction: string | null
   pendingProposals: number
 }
 
@@ -171,50 +163,6 @@ export interface BuildUnifiedBriefingInput<T extends Obligation & { project?: st
     completed?: UnifiedBriefingItem[]
   }
   sequence?: number
-}
-
-export function formatBriefingSseFrame(ev: UnifiedBriefingSseEvent): string {
-  return `id: ${ev.id}\nevent: ${ev.event}\nretry: ${ev.retry}\ndata: ${JSON.stringify(ev.data)}\n\n`
-}
-
-export function detectBriefingScenarioTrigger(input: {
-  nowMs: number
-  timeZone?: string
-  lastOpenAtMs?: number | null
-  lastActivityAtMs?: number | null
-  recentMeetingEndedAtMs?: number | null
-}): BriefingScenarioTrigger | null {
-  const tz = input.timeZone ?? hostTimeZone()
-  if (
-    input.recentMeetingEndedAtMs != null &&
-    input.nowMs >= input.recentMeetingEndedAtMs &&
-    input.nowMs - input.recentMeetingEndedAtMs <= 30 * 60_000
-  ) {
-    return 'post_meeting'
-  }
-  if (
-    input.lastActivityAtMs != null &&
-    input.nowMs - input.lastActivityAtMs >= 30 * 60_000
-  ) {
-    const slot = inferDigestSlot(input.nowMs, tz)
-    if (
-      slot === 'morning' &&
-      (input.lastOpenAtMs == null ||
-        formatAttentionDay(input.lastOpenAtMs, tz) !== formatAttentionDay(input.nowMs, tz))
-    ) {
-      return 'morning_first_open'
-    }
-    return 'return_after_30m'
-  }
-  const slot = inferDigestSlot(input.nowMs, tz)
-  if (
-    slot === 'morning' &&
-    (input.lastOpenAtMs == null ||
-      formatAttentionDay(input.lastOpenAtMs, tz) !== formatAttentionDay(input.nowMs, tz))
-  ) {
-    return 'morning_first_open'
-  }
-  return null
 }
 
 export function scrubBriefingText(text: string): string {

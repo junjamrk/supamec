@@ -4,17 +4,6 @@ import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import type { ScenarioManifest } from './scenario-manifest.ts'
 
-export interface ScenarioSummary {
-  id: string
-  name: string
-  version: string
-  kind: 'pack' | 'plugin' | 'mcp' | 'hook' | 'connector'
-  description?: string
-  trust: ScenarioManifest['trust']
-  permissions: readonly string[]
-  [key: string]: unknown
-}
-
 export interface ScenarioLoaderStatus {
   id: string
   name: string
@@ -60,10 +49,6 @@ export interface ScenarioLoaderOptions {
 export interface ScenarioLoaderPort {
   readonly pluginsDir: string
   loadAll(): Promise<{ loaded: string[]; failed: Array<{ id: string; error: string }> }>
-  loadPack(scenarioDir: string): Promise<ScenarioLoaderStatus>
-  unloadPack(packId: string): Promise<boolean>
-  enablePack(packId: string): Promise<ScenarioLoaderStatus | null>
   disablePack(packId: string): Promise<ScenarioLoaderStatus | null>
-  listPacks(): ScenarioLoaderStatus[]
   closeAll(): Promise<void>
 }

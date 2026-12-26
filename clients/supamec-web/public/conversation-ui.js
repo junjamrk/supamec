@@ -3,6 +3,13 @@ import { bindVisibleCard } from './session-delivery.js'
 import { outboundRequest } from './data/outbound.js'
 import { isEn, t } from './i18n.js'
 import { detailStatus, sessionLinks } from './session-view.js'
+import {
+  bindSessionAiLabelControl,
+  bindShadowCalibrationBanner,
+  renderSessionAiLabelControlHtml,
+  renderShadowCalibrationBannerHtml,
+} from './decision-log-ui.js'
+import { gatedHoldBannerHtml } from './clue-canvas-panels.js'
 
 const raw = value => String((Array.isArray(value) ? value[isEn() ? 1 : 0] : value) ?? '')
 const twin = ctx => `<span class="sx-twin">${ctx.renderLivingAssistantAvatar(26)}</span>`
@@ -122,6 +129,22 @@ function page(ctx, s, { header, hud, stream, inspector, chips, placeholder, acti
       if (!s.undo && (room?.asking || room?.privateReply)) {
         root.querySelector('[data-private-reply]:last-child')?.scrollIntoView({ block: 'nearest' })
       }
+      bindSessionAiLabelControl(root, ctx, s)
+      bindShadowCalibrationBanner(root, ctx, s)
+      root.querySelectorAll('[data-unlink-hold]').forEach(btn => {
+        btn.onclick = () => ctx.run?.(async () => {
+          btn.disabled = true
+          await ctx.apiPost('/core/canvas/actions', {
+            action: 'unlink',
+            from: btn.dataset.from,
+            to: btn.dataset.to,
+            kind: btn.dataset.kind || 'wait',
+            baseVersion: btn.dataset.ver,
+            requestId: crypto.randomUUID(),
+          })
+          await ctx.refresh?.()
+        })
+      })
     },
   }
 }
@@ -187,7 +210,11 @@ function workInspector(ctx, s) {
       result += side(t('conv_relationship'), `<p>${text(s.card.relationship)}</p>${history}`)
     }
   }
-  return result + sessionLinks(ctx, t('conv_people'), s.people) + sessionLinks(ctx, t('conv_related'), s.related)
+  const canEditAiLabel = ctx.ui?.data?.connection?.mode === 'local' && Boolean(ctx.ui?.data?.can?.sessions)
+  const aiLabelHtml = (s.kind === 'person' || s.kind === 'group') && s.canDeliver
+    ? renderSessionAiLabelControlHtml(s, ctx.esc, canEditAiLabel)
+    : ''
+  return result + aiLabelHtml + sessionLinks(ctx, t('conv_people'), s.people) + sessionLinks(ctx, t('conv_related'), s.related)
 }
 
 // What the owner waits on from this person, one row each: the waiting_other to-dos whose counterparty is this person,
@@ -225,16 +252,36 @@ function suggestionCard(ctx, suggestion, actions) {
   </article>`
 }
 
+/** A message in the owner's name that may or may not have arrived. Only the owner can say, so the choices sit on it. */
+function unsureCard(ctx, { id, text, accepted }) {
+  const choice = (cls, name) => `<button type="button" class="${cls}" data-conv="settle" data-send="${ctx.esc(id)}" data-choice="${name}">${t('send_unsure_' + name)}</button>`
+  return `<article class="mec-focus-card">
+    <div class="between"><div class="row">${twin(ctx)}<strong>${t('send_unsure_title')}</strong></div></div>
+    <div class="mec-draft-box m-pre">${ctx.esc(text)}</div>
+    <div class="text-xs muted">${t(accepted ? 'send_unsure_accepted' : 'send_unsure_stopped')}${isEn() ? ' ' : ''}${t('send_unsure_hint')}</div>
+    ${ctx.ui.data.connection?.mode === 'local' ? `<div class="row-wrap">${choice('btn-pill', 'sent')}${choice('btn-pill', 'drop')}${choice('btn-pill', 'again')}</div>` : ''}
+  </article>`
+}
+
+const unsureSends = s => (s.results ?? []).flatMap(row => row.unconfirmedSend ?? [])
+
+/** Why this reply waits for the owner. A reason this client does not know yet is left out. */
+function askLine(s) {
+  const reasons = (s.askReasons ?? []).map(code => ['ask_' + code, t('ask_' + code)]).filter(([key, label]) => label !== key).map(([, label]) => label)
+  return reasons.length ? `<div class="text-xs" style="color:var(--pc-warn)">${t('ask_because', { reasons: reasons.join(isEn() ? ', ' : '、') })}</div>` : ''
+}
+
 function draftCard(ctx, s, assistant) {
   const { text, badge } = ctx
   const { title, sources, text: content } = s.draft
   const editable = (s.delivery || s.episodeId) && ctx.apiPost
   const unavailable = !s.delivery && s.episodeId && !outboundRequest(ctx.ui.data.episodes?.find(ep => ep.id === s.episodeId), ctx.ui.data, s)
   return `<article class="mec-focus-card">
-    <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
+    <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources && content ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
+    ${s.delivery ? askLine(s) : ''}
     <div class="mec-draft-box">
       <div class="between"><span class="text-xs bold">${t('conv_to')} · ${text(s.name)}</span><span class="text-xs muted">${t('conv_edit_hint')}</span></div>
-      ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
+      ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}" placeholder="${t('desk_no_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
     </div>
     <div class="between">
       <div class="row-wrap">${assistant ? button('btn-purple', 'dispatch', ctx.esc(t('conv_dispatch', assistant))) : ''}${!s.delivery && (ctx.reviseDraft || !ctx.ws.sessionsAvailable) ? button('btn-pill', 'softer', t('conv_softer')) : ''}${s.delivery ? button('btn-pill', 'ignore', t('conv_ignore')) : button('btn-pill', 'source', t('conv_context'))}</div>
@@ -256,6 +303,14 @@ function workStream(ctx, s, assistant) {
     const body = text(m.text).replace(/\r?\n/g, '<br>')
     return `<div class="sx-msg${mine ? ' me' : ''}"><div class="sx-msg-meta">${meta}</div><div class="sx-bubble">${body}${kinds ? `${body ? '<br>' : ''}<span class="text-xs muted" data-parts>${kinds}</span>` : ''}</div></div>`
   })
+  const holdIds = [...new Set([s.episodeId, ...(s.episodeIds ?? [])].filter(Boolean))]
+  const holdHtml = gatedHoldBannerHtml(ctx.ui?.data?.taskCanvas, holdIds, ctx.esc)
+  const calibrationHtml = renderShadowCalibrationBannerHtml(s, s.calibration, ctx.esc)
+  if (holdHtml) parts.push(holdHtml)
+  if (calibrationHtml) parts.push(calibrationHtml)
+  for (const send of unsureSends(s)) parts.push(unsureCard(ctx, send))
+  if (ctx.state.room?.settled) parts.push(`<div role="status">${note(t(ctx.state.room.settled))}</div>`)
+  for (const line of s.readingNotices ?? []) parts.push(note(text(line)))
   if (s.undo) parts.push(undoCard(ctx, s.undo))
   if (!s.delivery && s.replyStatusKey) parts.push(note(t(s.replyStatusKey)))
   if (s.draft) parts.push(draftCard(ctx, s, assistant))
@@ -330,6 +385,7 @@ export function conversationPage(ctx, s) {
         start: () => act('ask', { kind: 'start' }),
         ignore: () => act('ignore'),
         mute30: () => act('mute30'),
+        settle: el => act('settle', { send: unsureSends(s).find(send => send.id === el.dataset.send), choice: el.dataset.choice }),
         approve: () => {
           const text = draft()
           return text.trim() ? act('approve', { text }) : ctx.error(t('conv_empty_text'))
@@ -373,7 +429,7 @@ function pullRequest(ep) {
   return { id: ep.id, number: label, title, meta: [repo, ep.person, wait].filter(Boolean) }
 }
 
-function reviewFeed(ctx, s) {
+export function reviewFeed(ctx, s) {
   const { text, pill, badge } = ctx
   const reviews = (ctx.ui.data.episodes ?? []).filter(ep => ep.roomId === s.id && ep.status === 'pending').map(pullRequest)
   const [first, ...rest] = reviews
@@ -398,22 +454,4 @@ function reviewFeed(ctx, s) {
       review: el => act('source', { episodeId: rest[el.dataset.index].id }),
     }),
   })
-}
-
-// A pack on a built-in surface: what the pack posted into its session. A pending proposal can be questioned privately.
-function packFeed(ctx, s) {
-  const activity = (s.messages ?? []).map(m => ctx.item({ title: ctx.text(m.text), meta: [m.sender, m.time].map(ctx.text).join(' · ') })).join('')
-  const proposal = (ctx.ui.data.episodes ?? []).some(ep => ep.status === 'pending' && ep.memberIds.some(id => s.episodeIds?.includes(id)))
-  return page(ctx, s, {
-    header: ctx.header(s, t('conv_pack_header'), ctx.eagerBar(s.id, { label: t('conv_pack'), inherit: true })),
-    hud: `<div class="row-wrap">${ctx.pill(ctx.text(s.sub || s.source))}</div>`,
-    stream: detailStatus(s) || activity || note(t('conv_pack_empty')),
-    inspector: sessionLinks(ctx, t('conv_related'), s.related),
-    chips: proposal ? [[t('conv_why'), 'why']] : [], placeholder: t('conv_prompt'),
-    actions: ({ act }) => ({ why: () => act('ask', { kind: 'whisper', text: t('conv_why') }) }),
-  })
-}
-
-export function feedPage(ctx, s) {
-  return s.kind === 'connection' ? reviewFeed(ctx, s) : packFeed(ctx, s)
 }

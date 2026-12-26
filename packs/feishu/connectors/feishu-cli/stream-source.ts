@@ -207,29 +207,6 @@ export class FeishuNdjsonEventStreamSource {
 
   start(): void { this.inner.start() }
   stop(): void { this.inner.stop() }
-  getMode(): StreamDeliveryMode { return this.inner.getMode() }
-  getCursorValue(): string | null { return this.inner.getCursorValue() }
-  isReady(): boolean { return this.inner.isReady() }
-
-  async triggerLocalWebhook(payload: { eventId?: string; stream?: string; text: string; senderId?: string; cursorValue?: string }): Promise<void> {
-    const now = this.nowMs()
-    const occurredAt = new Date(now).toISOString()
-    const eventId = payload.eventId ?? `webhook_${now}`
-    const change: Change = {
-      id: formatRef({ platform: 'feishu', tenant: this.tenant, kind: 'message', nativeId: eventId }),
-      stream: (payload.stream?.includes(':')
-        ? payload.stream
-        : formatRef({ platform: 'feishu', tenant: this.tenant, kind: 'conversation', nativeId: payload.stream ?? 'webhook' })) as Ref,
-      author: formatRef({ platform: 'feishu', tenant: this.tenant, kind: 'participant', nativeId: payload.senderId ?? 'webhook' }),
-      isSelf: false,
-      authorKind: 'bot',
-      occurredAt,
-      kind: 'message.created',
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: payload.text }] }] },
-      cursor: payload.cursorValue ?? occurredAt,
-    }
-    await this.inner.triggerLocalSignal(change, change.cursor)
-  }
 
   subscribe(fn: (events: readonly Change[], mode: 'stream' | 'fallback_polling' | 'local_trigger') => void): () => void {
     this.listeners.add(fn)

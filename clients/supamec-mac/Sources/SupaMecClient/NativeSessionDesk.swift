@@ -13,6 +13,7 @@ public struct NativeSessionDesk: View {
   @ObservedObject private var store: SuperAgentStore
   @ObservedObject private var desk: DeskStore
   @State private var droppedLink: DroppedLink?
+  @State private var observedOwner: String?
 
   public init(
     reader: CoreInbox, reduceMotion: Bool, messageSize: CGFloat,
@@ -48,6 +49,13 @@ public struct NativeSessionDesk: View {
           sheet(target, droppedLink: droppedLink).id(target.id)
         }
         .task { await observe() }
+        .onReceive(navigation.agents.$programs.map(NativeAgentConnection.ready).removeDuplicates().dropFirst()) { _ in
+          Task {
+            await context.refresh()
+            await navigation.refreshPrograms(context.client)
+          }
+        }
+        .task(id: ObjectIdentifier(context.client)) { await navigation.agents.follow(context.client) }
         .task(id: navigation.invalidation) {
           do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
           await context.refresh()
@@ -67,7 +75,18 @@ public struct NativeSessionDesk: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .onChange(of: desk.privacyMasked) { masked in
-      if masked { droppedLink = nil }
+      if masked {
+        droppedLink = nil
+        navigation.chiefFocus = nil
+        desk.cancelActiveChiefTurn()
+      }
+    }
+    .onChange(of: navigation.chief?.owner) { nextOwner in
+      if observedOwner != nil && observedOwner != nextOwner {
+        navigation.chiefFocus = nil
+        desk.cancelActiveChiefTurn()
+      }
+      observedOwner = nextOwner
     }
   }
 
@@ -114,6 +133,8 @@ public struct NativeSessionDesk: View {
   @ViewBuilder private func sheet(_ target: SessionSheet, droppedLink: DroppedLink?) -> some View {
     switch target {
     case .newAssistant:
+      NativeAddAssistantView(context: context)
+    case .customAssistant:
       NativeSetupView(context: context, specID: nil)
     case .setup(let id):
       NativeSetupView(context: context, specID: id)
@@ -137,6 +158,8 @@ public struct NativeSessionDesk: View {
                                reduceMotion: reduceMotion, sourceRow: sourceRow)
     case .settings:
       NativeMarketView(context: context)
+    case .market:
+      NativeStoreView(context: context)
     case .briefings:
       NativeBriefingsView(context: context)
     case .execution(let id):
@@ -170,11 +193,15 @@ public struct NativeSessionDesk: View {
       NativeBrainView(context: context)
     case (.assistant, "builtin:assistant"):
       NativeAssistantView(context: context, session: row)
+    case (_, "builtin:table"), (_, "builtin:board"):
+      NativeBuiltinSurfacesView(context: context, session: row)
+    case (.connection, "builtin:feed"), (.connection, "builtin:conversation"):
+      NativeConnectionFeedConversationView(context: context, session: row)
     case (.person, "builtin:conversation"), (.group, "builtin:conversation"),
-         (.connection, "builtin:review"), (.worktree, "builtin:worktree"),
-         (.app, "builtin:feed"), (.app, "builtin:review"):
+         (.connection, "builtin:review"), (.worktree, "builtin:worktree"):
       NativeRoomView(context: context, session: row)
-    case (.app, _) where row.surface.hasPrefix("ui://"):
+    case (.app, _) where row.surface.hasPrefix("ui://"),
+         (.connection, _) where row.surface.hasPrefix("ui://"):
       VStack(spacing: 0) {
         NativeSessionHeader(context: context, row: row)
         Divider()

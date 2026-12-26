@@ -82,6 +82,7 @@ export class HarnessAgentLoop {
   private cachedInputTokens = 0
   private outputTokens = 0
   private totalTokens = 0
+  private budgetedTokens = 0
   private costUsd = 0
   private stoppedReason: HarnessAgentLoopResult['stoppedReason'] = 'completed'
   private timedOut = false
@@ -292,11 +293,30 @@ export class HarnessAgentLoop {
         : undefined,
       finishTurn: async (turn) => {
         this.turns += 1
-        this.lastTurnInputTokens = turn.message.usage.input
-        this.inputTokens += turn.message.usage.input
-        this.cachedInputTokens += turn.message.usage.cacheRead
-        this.outputTokens += turn.message.usage.output
-        this.totalTokens += turn.message.usage.totalTokens
+        const rawInput = Math.max(0, turn.message.usage.input ?? 0)
+        const rawCached = Math.max(0, turn.message.usage.cacheRead ?? 0)
+        const rawOutput = Math.max(0, turn.message.usage.output ?? 0)
+        const rawTotal = Math.max(0, turn.message.usage.totalTokens ?? (rawInput + rawOutput))
+        // Context window occupancy for compaction (includes full prompt prefix seen in this turn):
+        this.lastTurnInputTokens = rawInput >= rawCached && rawTotal <= rawInput + rawOutput + 4
+          ? rawInput
+          : rawInput + rawCached
+        this.inputTokens += rawInput
+        this.cachedInputTokens += rawCached
+        this.outputTokens += rawOutput
+        this.totalTokens += rawTotal
+        // G5: Discount cached prefix tokens (90% discount) in cumulative budget check so
+        // repeated cached system prompts (e.g. 4 turns x 16k cached prefix) never false-abort!
+        const uncachedInput = rawCached > 0 && rawInput >= rawCached && rawTotal <= rawInput + rawOutput + 4
+          ? Math.max(0, rawInput - rawCached)
+          : (rawCached > 0 && rawTotal >= rawInput + rawCached + rawOutput - 4
+              ? rawInput
+              : Math.max(0, rawInput - rawCached))
+        const discountedCached = Math.ceil(rawCached * 0.1)
+        const turnBudgeted = rawCached > 0
+          ? uncachedInput + discountedCached + rawOutput
+          : rawTotal
+        this.budgetedTokens += turnBudgeted
         const turnCostUsd = resolveTurnCostUsd(
           this.modelId,
           {
@@ -307,7 +327,11 @@ export class HarnessAgentLoop {
           },
           this.options.modelPricing,
         )
-        this.costUsd = Math.round((this.costUsd + turnCostUsd) * 1e9) / 1e9
+        const hasDynamicCostProbe = typeof this.options.isExternalCostBudgetExceeded === 'function'
+        const effectiveTurnCost = turnCostUsd > 0
+          ? turnCostUsd
+          : ((this.budgetCostUsd > 0 || hasDynamicCostProbe) && rawTotal > 0 ? (rawTotal / 1_000_000) * 3.0 : 0)
+        this.costUsd = Math.round((this.costUsd + effectiveTurnCost) * 1e9) / 1e9
 
         const text = extractTextContent(turn.message.content)
         if (text.trim()) this.lastText = text.trim()
@@ -320,7 +344,7 @@ export class HarnessAgentLoop {
             cachedInput: turn.message.usage.cacheRead,
             output: turn.message.usage.output,
             total: turn.message.usage.totalTokens,
-            ...(turnCostUsd > 0 ? { costUsd: turnCostUsd } : {}),
+            ...(effectiveTurnCost > 0 ? { costUsd: effectiveTurnCost } : {}),
           },
         })
 
@@ -330,8 +354,9 @@ export class HarnessAgentLoop {
           return { action: 'end' }
         }
         if (
-          (this.budgetTokens > 0 && this.totalTokens >= this.budgetTokens) ||
-          (this.budgetCostUsd > 0 && this.costUsd >= this.budgetCostUsd)
+          (this.budgetTokens > 0 && this.budgetedTokens >= this.budgetTokens) ||
+          (this.budgetCostUsd > 0 && this.costUsd >= this.budgetCostUsd) ||
+          Boolean(this.options.isExternalCostBudgetExceeded?.(this.costUsd))
         ) {
           this.stoppedReason = 'budget_exceeded'
           return { action: 'end' }
@@ -489,6 +514,7 @@ export class HarnessAgentLoop {
     this.cachedInputTokens = 0
     this.outputTokens = 0
     this.totalTokens = 0
+    this.budgetedTokens = 0
     this.costUsd = Math.max(0, this.options.priorCostUsd ?? 0)
     this.stoppedReason = 'completed'
     this.timedOut = false
@@ -510,8 +536,18 @@ export class HarnessAgentLoop {
       init?.totalTokens ??
       persisted?.usedTokens ??
       (this.inputTokens + this.cachedInputTokens + this.outputTokens)
-    this.costUsd = init?.costUsd ?? persisted?.costUsd ?? 0
-    this.lastTurnInputTokens = this.inputTokens
+    const uncached = Math.max(0, this.inputTokens - this.cachedInputTokens)
+    const discountedCached = Math.ceil(this.cachedInputTokens * 0.1)
+    this.budgetedTokens = this.cachedInputTokens > 0
+      ? uncached + discountedCached + this.outputTokens
+      : this.totalTokens
+    const rawCost = init?.costUsd ?? persisted?.costUsd ?? 0
+    this.costUsd = rawCost > 0
+      ? rawCost
+      : (this.budgetCostUsd > 0 && this.totalTokens > 0 ? (this.totalTokens / 1_000_000) * 3.0 : 0)
+    this.lastTurnInputTokens = this.turns > 0
+      ? Math.ceil(Math.max(this.inputTokens, this.cachedInputTokens) / Math.max(1, this.turns))
+      : 0
     this.stoppedReason = 'completed'
     this.timedOut = false
     this.lastText = ''
@@ -651,7 +687,7 @@ export class HarnessAgentLoop {
     }
 
     if (
-      (this.budgetTokens > 0 && this.totalTokens >= this.budgetTokens) ||
+      (this.budgetTokens > 0 && this.budgetedTokens >= this.budgetTokens) ||
       (this.budgetCostUsd > 0 && this.costUsd >= this.budgetCostUsd)
     ) {
       this.stoppedReason = 'budget_exceeded'

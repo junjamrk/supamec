@@ -4,19 +4,16 @@ import { sessionMessages } from '../sessions/streams.ts'
 import type { Store } from '../storage/store.ts'
 import type { AlertEvidence, AttentionEngine } from './attention.ts'
 
-export function alertInstruction(gate: UnifiedPolicyGate | undefined, owner: string, question: string) {
-  const command = /^(?:请)?(少说|多说|少提醒|多提醒)(?:一?点|一些)?[吧。！!]?$/u.exec(question)
-  if (!gate) return
-  if (command) {
-    const less = command[1]!.startsWith('少')
-    gate.setDial(owner, 'owner', 'alertFrequency', less ? 'less' : 'more')
-    return less ? '我会少打扰你。有人等回复时先放进简报，临近截止仍会提醒。'
-      : '我会多提醒你。有人等你回复时也会考虑提醒，仍遵守静音和每日上限。'
-  }
-  if (/^(?:请)?恢复默认提醒[。！!]?$/u.test(question)) {
+/** Sets how readily the owner is interrupted. The chief calls this after reading the owner's request. */
+export function applyAlertFrequency(gate: UnifiedPolicyGate, owner: string, frequency: 'less' | 'more' | 'default'): string {
+  if (frequency === 'default') {
     gate.resetDial(owner, 'owner', 'alertFrequency')
-    return '已恢复默认。等不了的事才会打扰你。'
+    return '已恢复默认。等到下次简报会更糟的事才会打扰你。'
   }
+  gate.setDial(owner, 'owner', 'alertFrequency', frequency)
+  return frequency === 'less'
+    ? '我会少打扰你。有人等回复时先放进简报，临近截止仍会提醒。'
+    : '我会多提醒你。有人等你回复时也会考虑提醒，仍遵守静音和每日注意力预算。'
 }
 
 const RESPONSE_WINDOW_MS = 10 * 60_000

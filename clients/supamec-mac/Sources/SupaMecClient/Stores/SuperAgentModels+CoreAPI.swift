@@ -20,40 +20,6 @@ public struct DreamRun: Codable, Equatable, Identifiable, Sendable {
   public var createdAt: Int64?
   public var revertedAt: Int64?
 
-  public init(
-    dreamId: String,
-    owner: String? = nil,
-    triggerKind: String = "manual",
-    branchName: String? = nil,
-    baseSha: String? = nil,
-    headSha: String? = nil,
-    status: String = "committed",
-    pagesUpdated: Int = 0,
-    diffSummary: String = "",
-    filesChanged: [String] = [],
-    evalScoreBefore: Double? = nil,
-    evalScoreAfter: Double? = nil,
-    regressionSamplePath: String? = nil,
-    createdAt: Int64? = nil,
-    revertedAt: Int64? = nil
-  ) {
-    self.dreamId = dreamId
-    self.owner = owner
-    self.triggerKind = triggerKind
-    self.branchName = branchName
-    self.baseSha = baseSha
-    self.headSha = headSha
-    self.status = status
-    self.pagesUpdated = pagesUpdated
-    self.diffSummary = diffSummary
-    self.filesChanged = filesChanged
-    self.evalScoreBefore = evalScoreBefore
-    self.evalScoreAfter = evalScoreAfter
-    self.regressionSamplePath = regressionSamplePath
-    self.createdAt = createdAt
-    self.revertedAt = revertedAt
-  }
-
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: FlexibleCodingKey.self)
     self.dreamId = c.decodeString("dreamId", "dream_id", "id")
@@ -120,17 +86,6 @@ public struct PolicyDialChosenInt: Codable, Equatable, Sendable {
     self.source = source
     self.revision = revision
   }
-
-  public var displayLabel: String {
-    switch value {
-    case 0: return "静默 (0)"
-    case 1: return "直达确认 (1)"
-    case 2: return "主动拟稿 (2)"
-    case 3: return "有来源可答 (3)"
-    case 4: return "主动预调研 (4)"
-    default: return "\(value)"
-    }
-  }
 }
 
 /// The two owner dials: `autonomyLevel` is the only action scale, `initiative` the notification axis.
@@ -192,54 +147,6 @@ public struct LoadedPackInfo: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
-public struct DynamicPluginEntry: Codable, Equatable, Identifiable, Sendable {
-  public let id: String
-  public let name: String
-  public let version: String
-  public let kind: String
-  public var enabled: Bool
-  public var loaded: Bool
-  public let trust: String
-  public let permissions: [String]
-  public let mcpServerId: String?
-
-  public init(
-    id: String,
-    name: String,
-    version: String = "1.0.0",
-    kind: String = "plugin",
-    enabled: Bool = true,
-    loaded: Bool = true,
-    trust: String = "untrusted",
-    permissions: [String] = [],
-    mcpServerId: String? = nil
-  ) {
-    self.id = id
-    self.name = name
-    self.version = version
-    self.kind = kind
-    self.enabled = enabled
-    self.loaded = loaded
-    self.trust = trust
-    self.permissions = permissions
-    self.mcpServerId = mcpServerId
-  }
-
-  public init(from decoder: Decoder) throws {
-    let c = try decoder.container(keyedBy: FlexibleCodingKey.self)
-    let pid = c.decodeString("id")
-    self.id = pid
-    self.name = c.decodeString("name", "displayName", default: pid)
-    self.version = c.decodeString("version", default: "1.0.0")
-    self.kind = c.decodeString("kind", default: "plugin")
-    self.enabled = c.decodeBool("enabled", default: true)
-    self.loaded = c.decodeBool("loaded", default: false)
-    self.trust = c.decodeString("trust", default: "untrusted")
-    self.permissions = c.decodeStringArray("permissions")
-    self.mcpServerId = c.decodeOptionalString("mcpServerId", "mcp_server_id")
-  }
-}
-
 public struct PolicyDialRow: Equatable, Identifiable, Sendable {
   public var id: String { "\(scopeKey):\(field)" }
   public var scopeKey: String
@@ -247,90 +154,6 @@ public struct PolicyDialRow: Equatable, Identifiable, Sendable {
   public var valueDescription: String
   public var revision: Int
   public var updatedAt: Int64?
-}
-
-public struct HarnessDiffFile: Codable, Equatable, Identifiable, Sendable {
-  public var id: String { path }
-  public let path: String
-  public let status: String
-  public let additions: Int
-  public let deletions: Int
-  public let oldPath: String?
-
-  public init(path: String, status: String, additions: Int, deletions: Int, oldPath: String? = nil) {
-    self.path = path
-    self.status = status
-    self.additions = additions
-    self.deletions = deletions
-    self.oldPath = oldPath
-  }
-}
-
-public struct HarnessDiffResponse: Equatable, Sendable {
-  public let sessionId: String
-  public let runId: String
-  public let worktreePath: String
-  public let branch: String?
-  public let baseSha: String
-  public let headSha: String
-  public let diffIdentity: String
-  public let files: [HarnessDiffFile]
-  public let unifiedDiff: String
-
-  public init(
-    sessionId: String,
-    runId: String,
-    worktreePath: String,
-    branch: String? = nil,
-    baseSha: String = "",
-    headSha: String = "",
-    diffIdentity: String = "",
-    files: [HarnessDiffFile] = [],
-    unifiedDiff: String = ""
-  ) {
-    self.sessionId = sessionId
-    self.runId = runId
-    self.worktreePath = worktreePath
-    self.branch = branch
-    self.baseSha = baseSha
-    self.headSha = headSha
-    self.diffIdentity = diffIdentity
-    self.files = files
-    self.unifiedDiff = unifiedDiff
-  }
-}
-
-public struct HarnessDiffNote: Equatable, Identifiable, Sendable {
-  public var id: String { noteId }
-  public let noteId: String
-  public let sessionId: String
-  public let worktreeId: String?
-  public let diffIdentity: String?
-  public let filePath: String
-  public let startLine: Int
-  public let endLine: Int
-  public let body: String
-  public let status: String
-  public let createdAt: Int64?
-  public let sentAt: Int64?
-}
-
-public struct HarnessTranscriptToolCall: Equatable, Identifiable, Sendable {
-  public let id: String
-  public let name: String
-  public let argumentsSummary: String?
-}
-
-public struct HarnessTranscriptItem: Equatable, Identifiable, Sendable {
-  public let id: String
-  public let seq: Int
-  public let role: String
-  public let content: String
-  public let toolCalls: [HarnessTranscriptToolCall]
-  public let toolCallId: String?
-  public let toolName: String?
-  public let isError: Bool
-  public let createdAt: Int64?
 }
 
 public struct HarnessApprovalEvent: Equatable, Identifiable, Sendable {
@@ -386,44 +209,6 @@ public struct McpServerEntry: Codable, Equatable, Identifiable, Sendable {
   public var sandbox: String?
   public var readOnly: Bool
   public var allowNetwork: Bool
-
-  public init(
-    id: String,
-    transport: String = "stdio",
-    enabled: Bool = true,
-    connected: Bool = false,
-    managed: Bool = false,
-    toolCount: Int = 0,
-    sensitivityCeiling: String = "normal",
-    replay: String = "unsafe",
-    requiresApproval: Bool = true,
-    command: String? = nil,
-    args: [String] = [],
-    cwd: String? = nil,
-    url: String? = nil,
-    hasBearerToken: Bool = false,
-    sandbox: String? = nil,
-    readOnly: Bool = true,
-    allowNetwork: Bool = false
-  ) {
-    self.id = id
-    self.transport = transport
-    self.enabled = enabled
-    self.connected = connected
-    self.managed = managed
-    self.toolCount = toolCount
-    self.sensitivityCeiling = sensitivityCeiling
-    self.replay = replay
-    self.requiresApproval = requiresApproval
-    self.command = command
-    self.args = args
-    self.cwd = cwd
-    self.url = url
-    self.hasBearerToken = hasBearerToken
-    self.sandbox = sandbox
-    self.readOnly = readOnly
-    self.allowNetwork = allowNetwork
-  }
 
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: FlexibleCodingKey.self)
@@ -481,26 +266,6 @@ public struct CoreMemoryItem: Codable, Equatable, Identifiable, Sendable {
   public let reason: String?
   public let origin: String?
   public let revertedAt: Int64?
-
-  public init(
-    id: String,
-    section: String,
-    project: String? = nil,
-    key: String,
-    value: String,
-    reason: String? = nil,
-    origin: String? = nil,
-    revertedAt: Int64? = nil
-  ) {
-    self.id = id
-    self.section = section
-    self.project = project
-    self.key = key
-    self.value = value
-    self.reason = reason
-    self.origin = origin
-    self.revertedAt = revertedAt
-  }
 }
 
 public enum LearningProposalKind: String, Codable, CaseIterable, Equatable, Sendable {
@@ -528,7 +293,6 @@ public enum LearningProposalKind: String, Codable, CaseIterable, Equatable, Send
 public struct LearningProposal: Codable, Equatable, Identifiable, Sendable {
   public let id: String
   public let kindRaw: String
-  public var kind: LearningProposalKind { LearningProposalKind(rawOrUnknown: kindRaw) }
   public var targetKey: String
   public var scopeKey: String
   public var title: String
@@ -536,28 +300,6 @@ public struct LearningProposal: Codable, Equatable, Identifiable, Sendable {
   public var evidence: [String]
   public var status: String
   public var createdAt: Int64?
-
-  public init(
-    id: String,
-    kindRaw: String,
-    targetKey: String = "",
-    scopeKey: String = "owner",
-    title: String = "",
-    summary: String = "",
-    evidence: [String] = [],
-    status: String = "pending",
-    createdAt: Int64? = nil
-  ) {
-    self.id = id
-    self.kindRaw = kindRaw
-    self.targetKey = targetKey
-    self.scopeKey = scopeKey
-    self.title = title
-    self.summary = summary
-    self.evidence = evidence
-    self.status = status
-    self.createdAt = createdAt
-  }
 
   private enum CodingKeys: String, CodingKey {
     case id, proposalId, proposal_id, kind, type, targetKey, target_key, scopeKey, scope_key

@@ -3,6 +3,8 @@
 import { immutableSet } from '../../sdk/collections.ts'
 export type DocumentConversionErrorCode =
   | 'unsafe_path' | 'secret' | 'binary' | 'unsupported' | 'empty' | 'malformed' | 'too_large'
+  /** The text is there but only Apple's reader can decode it, and that needs the developer tools. */
+  | 'needs_developer_tools'
 
 export class DocumentConversionError extends Error {
   readonly code: DocumentConversionErrorCode

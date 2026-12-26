@@ -1,5 +1,6 @@
+import { enforceLocalOnlySources } from '../connectors/local-only.ts'
 import { bindSourceService, prepareReading } from './reading.ts'
-import { ReplayCoordinator, runRecordedSkillEpisode } from '../learning/replay-coordinator.ts'
+import { ReplayCoordinator } from '../learning/replay-coordinator.ts'
 import { streamSessionId } from '../sessions/memory.ts'
 import { ComputerService } from '../computer/service.ts'
 import { sessionAllowed } from '../sessions/authority.ts'
@@ -7,7 +8,6 @@ import { seedAutomations } from '../proactivity/automation-catalog.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { hostTimeZone } from '../clock.ts'
 import { bindRoutineRecovery } from './automation-reading.ts'
-import { ObservationRuntime } from '../extensions/observation-runtime.ts'
 import { packSchedules } from '../proactivity/pack-schedules.ts'
 import { rmSync } from 'node:fs'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
@@ -31,7 +31,7 @@ import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
-import type { CheckedWatchSource, PersonalAgent } from '../personal/agent.ts'
+import type { CheckedWatchSource } from '../personal/agent.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
@@ -45,7 +45,6 @@ import type { SensorBus } from '../connectors/sensor-bus.ts'
 import { Store } from '../storage/store.ts'
 import { initTools } from '../tools/init.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import { CardSource } from '../watch/card-source.ts'
 import type { SourceSnapshot, Watch } from '../watch/decide.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 import {
@@ -58,43 +57,12 @@ import {
 import { wireHarnessAndChief } from './harness-and-chief.ts'
 import { assembleEngineHttpApi } from './http-assembly.ts'
 import { wireProactivitySubsystems } from './proactivity.ts'
-import type { EngineActiveRefs, EngineOptions, MutableBootRefs } from './types.ts'
+import type { EngineOptions, MutableBootRefs } from './types.ts'
+import { createEmptyActiveRefs } from './active-refs.ts'
 import { wireAgentSpecSync, wireCoreSubsystems } from './wiring.ts'
 
-function createEmptyActiveRefs(): EngineActiveRefs {
-  return {
-    activePersonal: undefined,
-    activeDocuments: undefined,
-    activeDiscovery: undefined,
-    activeOutboundGate: undefined,
-    activeCardRouter: undefined,
-    activeHarness: undefined,
-    activeDualBrain: undefined,
-    activeMemoryRouter: undefined,
-    activeDreamEngine: undefined,
-    activeRuntimeRegistry: undefined,
-    activeSpecSync: undefined,
-    activeDiffService: undefined,
-    activePolicyGate: undefined,
-    activeRoutineScheduler: undefined,
-    activeAttentionEngine: undefined,
-    activeAmbientEngagement: undefined,
-    activeBriefingService: undefined,
-    activeSkillLoader: undefined,
-    activeMcpClientHub: undefined,
-    activePackRegistry: undefined,
-    activeHookBus: undefined,
-    activeToolRegistry: undefined,
-    activeOpenLoops: undefined,
-    activeDeferredAgency: undefined,
-    activeChannelRouter: undefined,
-    activeSensorBus: undefined,
-    activeCodeIntelStore: undefined,
-    activeWorkspaceContextManager: undefined,
-  }
-}
-
-export function createEngine(options: EngineOptions) {
+export function createEngine(configured: EngineOptions) {
+  let options = configured
   let starting: Promise<string> | undefined
   let stopping: Promise<void> | undefined
   let shutdown: (() => Promise<void>) | undefined
@@ -108,6 +76,7 @@ export function createEngine(options: EngineOptions) {
 
   async function boot() {
     const store = new Store(options.dbPath, options.context, { nowMs: () => options.clock.now().getTime() })
+    options = enforceLocalOnlySources(configured, store.rawDb)
     const refs: MutableBootRefs = {
       api: undefined,
       activeConnectors: options.connectors,
@@ -117,7 +86,6 @@ export function createEngine(options: EngineOptions) {
       verifyBriefing: undefined,
       chats: undefined,
       documents: undefined,
-      discovery: undefined,
       dualBrain: undefined,
       tempBrainsDir: undefined,
       tempAgentsDir: undefined,
@@ -154,6 +122,7 @@ export function createEngine(options: EngineOptions) {
       if (refs.tempAgentsDir) rmSync(refs.tempAgentsDir, { recursive: true, force: true })
       store.context.services.perceptionBridge?.close()
       store.context.services.usage?.limits.close()
+      store.context.services.readingModels?.close()
       store.context.services.clear()
       store.close()
     })
@@ -171,8 +140,8 @@ export function createEngine(options: EngineOptions) {
     lifecycle.defer('personal_worker', async () => {
       await refs.worker?.stop()
     })
-    lifecycle.defer('documents_discovery_chats', async () => {
-      await Promise.all([refs.documents?.stop(), refs.discovery?.stop(), refs.chats?.stop()])
+    lifecycle.defer('documents_chats', async () => {
+      await Promise.all([refs.documents?.stop(), refs.chats?.stop()])
     })
     lifecycle.defer('harness_and_mcp', async () => {
       ;(deferredAgencyRef ?? active.activeDeferredAgency)?.dispose()
@@ -210,6 +179,7 @@ export function createEngine(options: EngineOptions) {
       await Promise.all([...refs.sources.map(source => source.stop()), refs.caps?.stop()])
     })
     lifecycle.defer('http_api', async () => {
+      refs.harness?.beginClosing()
       await refs.api?.close()
     })
     lifecycle.defer('timers_and_workspace_watchers', () => {
@@ -285,9 +255,8 @@ export function createEngine(options: EngineOptions) {
         store,
         config?.owner ?? access?.owner ?? '',
         options.clock,
-        config?.documents ?? [],
-        config?.documentRefreshMs ?? 300_000,
-        config?.onError ?? (error => console.error('Project document refresh failed', error)),
+        [],
+        300_000,
       )
       refs.documents = bound
 
@@ -388,15 +357,6 @@ export function createEngine(options: EngineOptions) {
       })
       refs.caps = caps
 
-      const cards = config && (config.cardBindings?.length || config.discoveryBindings?.length)
-        ? new CardSource(config.cardBindings ?? [], config.owner, runtimeConnectors, caps, store, options.clock, config.discoveryBindings)
-        : undefined
-      if (cards && config?.discoveryBindings?.length) {
-        refs.discovery = cards.scheduleDiscovery(
-          config.discoveryIntervalMs,
-          config.onError ?? (error => console.error('Private business discovery failed', error)),
-        )
-      }
       reading.bindChatReader(runtimeConnectors)
 
       if (config?.cardRouter) {
@@ -415,12 +375,6 @@ export function createEngine(options: EngineOptions) {
           owner: config.owner,
           registry: effectiveRecognizerRegistry,
           cardHandlers: effectiveCardHandlers,
-          onWakeDiscovery: (signal) => {
-            config.cardRouter?.onWakeDiscovery?.(signal)
-            if (refs.discovery) {
-              void refs.discovery.refresh().catch(error => (config.onError ?? (err => console.error('Private business discovery failed', err)))(error))
-            }
-          },
         })
         active.activeCardRouter = cardRouter
       }
@@ -460,23 +414,18 @@ export function createEngine(options: EngineOptions) {
       active.activeOutboundGate = outboundGate
 
       const evolutionService = new EvolutionService({
-        skillEpisodeRunner: runRecordedSkillEpisode,
         db: store.rawDb,
         owner: ownerForKnowledge,
         dualBrain,
         memoryRouter,
         skillLoader,
         ...(options.skills?.userSkillsDir ? { skillsDir: options.skills.userSkillsDir } : {}),
-        ...(triageChatModel ? { triageDistill: { model: triageChatModel } } : {}),
         nowMs: () => options.clock.now().getTime(),
       })
       store.context.services.evolutionService = evolutionService
       active.activeEvolutionService = evolutionService
       active.activePerceptionBridge = proactivity.perceptionBridge
       lifecycle.defer('evolution_service_flush', () => evolutionService.flush())
-      if (outboundGate) {
-        outboundGate.setEvolutionService(evolutionService)
-      }
 
       workspaceSensor = new ActiveWorkspaceSensor({ sensitiveApps: () => store.context.packRegistry.allSensitiveAppNames(),
         hookBus,
@@ -501,7 +450,7 @@ export function createEngine(options: EngineOptions) {
         }
       })
 
-      const { harness, chief, harnessTools, learning } = wireHarnessAndChief({
+      const { harness, chief, harnessTools, learning, disposePlan9Services } = wireHarnessAndChief({
         resolveStreamSession: (owner, stream) => streamSessionId(store, owner, stream, refs.sourceService),
         options,
         config,
@@ -529,13 +478,14 @@ export function createEngine(options: EngineOptions) {
         delegationCoordinator: proactivity.delegationCoordinator,
         refs,
       })
+      lifecycle.defer('plan9_runtime_services', disposePlan9Services)
       const replay = new ReplayCoordinator({
         owner: ownerForKnowledge, db: store.rawDb, learning, evolution: evolutionService,
         skillPublisher: skillLoader.publisher, specSync, nowMs: () => options.clock.now().getTime(),
       })
       const publishVerified = async () => {
         const report = await replay.run()
-        for (const error of report.errors) config?.onError?.(Error('Decision replay failed: ' + error.reason))
+        for (const error of report.errors) config?.onError?.(Error('Skill replay failed: ' + error.reason))
         if (report.promoted) refs.api?.inboxEvents.changed(ownerForKnowledge)
       }
       active.activeHarness = harness
@@ -548,7 +498,6 @@ export function createEngine(options: EngineOptions) {
         runtimeConnectors,
         store,
         publish,
-        cards,
         chats: refs.chats,
         sensorBus,
         hookBus,
@@ -564,8 +513,8 @@ export function createEngine(options: EngineOptions) {
         const policy = { ...config.policy, canRead: (claim: Claim) => bound.permits(claim) && config.policy.canRead(claim) }
         store.personal.refreshDeliveryPolicy(config.owner, policy, options.clock.now().getTime())
         const source: CheckedWatchSource = {
-          read: async watch => (watch.chatBinding ? refs.chats?.observation(watch) : cards?.read(watch)) ?? null,
-          canDeliver: async (watch, prior) => (watch.chatBinding ? refs.chats?.canDeliver(watch, prior) : cards?.canDeliver(watch, prior)) ?? false,
+          read: async watch => (watch.chatBinding ? refs.chats?.observation(watch) : undefined) ?? null,
+          canDeliver: async (watch, prior) => (watch.chatBinding ? refs.chats?.canDeliver(watch, prior) : undefined) ?? false,
           current: (watch, prior) => !watch.chatBinding || refs.chats?.locallyCurrent(watch, prior) === true,
         }
         refs.verifyBriefing = id => store.personal.checkDigest(config.owner, id, policy, () => options.clock.now().getTime(), source)
@@ -583,6 +532,8 @@ export function createEngine(options: EngineOptions) {
                   groupKey: item.watchId,
                   ref: item.id,
                   title: item.reason,
+                  // The owner asked to be told when this watch fires.
+                  judgedWorse: true,
                   nowMs: atMs,
                 }, proactivity.resolveProactivityPolicy())
                 if (decision.action === 'notify_now') notifyLive = true
@@ -621,7 +572,6 @@ export function createEngine(options: EngineOptions) {
         ownerForKnowledge,
         restricted,
         caps,
-        cards,
         outboundGate,
         cardRouter,
         chief,
@@ -693,24 +643,13 @@ export function createEngine(options: EngineOptions) {
       await Promise.all([
         caps.start(),
         ...refs.sources.filter(source => !source.isPrivate).map(source => source.start()),
-        refs.discovery ? undefined : refs.worker?.start(),
+        refs.worker?.start(),
       ])
-      if (refs.discovery) { await refs.discovery.refresh(); await refs.worker?.start() }
-      const observations=new ObservationRuntime({
-        publishVerified,
-        localWorkflow:options.localWorkflow,
-        store,owner:ownerForKnowledge,clock:options.clock,registry:packRegistry,market:options.appMarket,
-        privateAccess:!!access?.token && access.owner===ownerForKnowledge,configs:options.packConfigs,
-        reserved:Object.keys(runtimeConnectors),scheduler:routineScheduler,decisions:evolutionService.decisions,
-        bridge:proactivity.perceptionBridge,trigger:proactivity.triggerRoutineExecution,
-        onError:config?.onError ?? (err=>console.error('Observation failed',err)),
-      })
-      lifecycle.defer('observation_sources',()=>observations.close())
-      await observations.start()
       await publishVerified().catch(error => config?.onError?.(error))
       const address = await api.listen(options.apiPort)
       refs.coreMcpServerUrl = `${address}/mcp`
       harness.recoverWakeups()
+      harness.resumeQueuedLaunches()
       await proactivity.delegationCoordinator.recoverRetryableDelegations(ownerForKnowledge)
       refs.chats?.start()
       // Private history scans may be long. SupaMec and the private inbox must already be reachable.
@@ -720,8 +659,6 @@ export function createEngine(options: EngineOptions) {
       void refs.sourceService?.restore().catch(() => config?.onError?.(Error('Source restoration failed')))
       if (refs.worker) {
         active.activePersonal = store.personal
-        active.activeDocuments = bound
-        active.activeDiscovery = refs.discovery
       }
       return address
     } catch (error) { await shutdown(); shutdown = undefined; throw error }
@@ -731,14 +668,6 @@ export function createEngine(options: EngineOptions) {
     // Local trusted adapters supply normalized, verified inputs. A pushed observation is
     // stamped on receipt. Only the worker's readSource port can produce a checked read.
     personalInputs: {
-      refreshDiscovery() {
-        if (!active.activeDiscovery || stopping) throw Error('Private discovery is not running')
-        return active.activeDiscovery.refresh()
-      },
-      refreshDocuments() {
-        if (!active.activeDocuments || stopping) throw Error('Personal worker is not running')
-        return active.activeDocuments.refresh()
-      },
       create(watch: Watch) { personal(watch.owner).create(watch, options.clock.now().getTime()) },
       remember(claim: Omit<Claim, 'recordedAt'>) { return personal(claim.owner).remember(claim, options.clock.now().getTime()) },
       observe(snapshot: Omit<SourceSnapshot, 'recordedAt' | 'checkedAt'>) {

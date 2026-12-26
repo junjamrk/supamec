@@ -12,7 +12,15 @@ const summary = z.object({
 })
 export const listSkills = defineRoute({
   method: 'GET', path: '/api/skills', summary: 'List skills and their assistant grants for the current workspace.',
-  response: z.object({ items: z.array(summary), assistants: z.array(assistant) }),
+  response: z.object({
+    items: z.array(summary), assistants: z.array(assistant),
+    /** Skills in the agents' own folders and plugins. Each agent loads its own; nothing here can change them. */
+    inherited: z.array(z.object({ name: z.string(), description: z.string(), path: z.string(), program: z.string(), plugin: z.string().optional() })),
+  }),
+})
+export const readSkillText = defineRoute({
+  method: 'GET', path: '/api/skills/text', summary: 'The text of a listed skill.',
+  query: z.object({ path: z.string() }), response: z.object({ text: z.string() }),
 })
 export const setAssistantSkill = defineRoute({
   method: 'PATCH', path: '/api/skills/{skillName}', summary: 'Enable or disable one installed skill on one assistant.',

@@ -1,25 +1,6 @@
 import { z } from 'zod'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
-export const LEARNING_SIGNAL_KINDS = [
-  'draft_approved_unmodified',
-  'draft_edited',
-  'draft_rejected_explicit',
-  'draft_expired_unattended',
-  'funnel_feedback',
-  'claim_corrected',
-  'dream_reverted',
-  'harness_trajectory',
-  'verdict_violation',
-  'disclosure_corrected',
-  'code_review_feedback',
-  'tool_policy_rejected',
-  'verbal_correction',
-] as const
-
-export type LearningSignalKind = (typeof LEARNING_SIGNAL_KINDS)[number]
-export const learningSignalKindSchema = z.enum(LEARNING_SIGNAL_KINDS)
-
 const signalCommonSchema = z.object({
   signalId: z.string().optional(),
   owner: z.string().min(1),
@@ -281,37 +262,6 @@ export interface ProposalRecord {
   status: ProposalStatus
   createdAt: number
   resolvedAt: number | null
-}
-
-export interface ProposalExecutionResult {
-  applied: boolean
-  detail?: string
-  commitSha?: string
-  skillPath?: string
-}
-
-export interface ProposalExecutor {
-  applyProposal(
-    proposal: ProposalRecord,
-    opts?: { nowMs?: number },
-  ): Promise<ProposalExecutionResult> | ProposalExecutionResult
-}
-
-export interface ProposalPort {
-  listProposals(
-    owner: string,
-    opts?: { status?: ProposalStatus; kind?: ProposalKind; scopeKey?: string },
-  ): ProposalRecord[]
-  getProposal(proposalId: string): ProposalRecord | null
-  createProposal(input: {
-    owner: string
-    kind: ProposalKind
-    scopeKey: string
-    payload: Record<string, unknown>
-    nowMs?: number
-  }): ProposalRecord
-  confirmProposal(owner: string, proposalId: string, nowMs?: number): Promise<ProposalRecord | null> | ProposalRecord | null
-  dismissProposal(owner: string, proposalId: string, nowMs?: number): ProposalRecord | null
 }
 
 export type { BrainKind, SensitivityLevel }

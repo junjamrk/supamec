@@ -16,10 +16,16 @@ import {
   type OutboundOp,
   type Ref,
 } from '../domain.ts'
-import { writeResultSchema, type ManualDelivery, type WriteResult } from '../ports.ts'
+import { writeResultSchema, type ManualDelivery, type SentRecord, type WriteResult } from '../ports.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
 import { extractDomainIntentText, extractOpText, type OutboundIntentRecord } from './intents.ts'
+
+/** The claim stored target, words and time before the source was called. That is what a restarted source looks for. */
+function sentRecord({ target, op, effectiveText, grantVersion: grant, submittedAt }: OutboundIntentRecord): SentRecord | undefined {
+  if (submittedAt === null || (op.kind !== 'send' && op.kind !== 'reply')) return
+  return { target, op: { ...op, text: effectiveText ?? op.text }, grant, at: submittedAt }
+}
 
 export type OutboundConnectorLike = {
   write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult>
@@ -85,10 +91,6 @@ export class OutboundChannelRouter {
   constructor(opts?: { db?: DatabaseSync; publishWorkPage?: WorkPagePublisher }) {
     this.publishWorkPage = opts?.publishWorkPage
     this.driftDb = opts?.db
-  }
-
-  setDriftDb(db?: DatabaseSync): void {
-    this.driftDb = db
   }
 
   setDefaults(defaults: Partial<ChannelPolicyDefaults>): void {
@@ -409,7 +411,7 @@ export class OutboundChannelRouter {
     }
     const writer = this.writers.get(channel)
     if (writer?.reconcile) {
-      const raw = await writer.reconcile(intent.idempotencyKey)
+      const raw = await writer.reconcile(intent.idempotencyKey, isSourceIntent(intent) ? sentRecord(intent) : undefined)
       return writeResultSchema.parse(raw)
     }
     if (writer) return { state: 'unknown' }

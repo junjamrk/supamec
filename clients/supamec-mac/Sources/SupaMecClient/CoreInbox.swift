@@ -24,18 +24,6 @@ struct SourceIssue: Decodable, Hashable {
   let kind: String
   let scope: String?
   let openGaps: Int?
-  func summary(english:Bool) -> String {
-    switch kind {
-    case "feed_offline": return english ? "Live feed disconnected" : "实时采集已断开"
-    case "feed_catching_up": return english ? "Checking chat history" : "正在核对历史消息"
-    case "local_unverified": return english ? "Local messages await server verification" : "本地消息待服务端核对"
-    case "history_gap":
-      let count=openGaps ?? 1
-      return english ? "\(count) history \(count == 1 ? "gap" : "gaps") to recover" : "还有 \(count) 段历史待补"
-    case "auth_missing_scope": return (english ? "Read permission required " : "缺少读取权限 ") + (scope ?? "")
-    default: return english ? "Source unavailable" : "暂时无法查证"
-    }
-  }
 }
 struct CoreDecision: Decodable, Equatable {
   let id: Int
@@ -117,18 +105,6 @@ extension CoreClient {
     return detail
   }
 
-  func observation(_ ref: String, for decision: CoreDecision) async throws -> HistoricalObservation {
-    guard ref == decision.observationRef, decision.evidenceRefs.contains(ref) else { throw CoreError.missing }
-    let id=try observationNumber(ref)
-    let detail: HistoricalObservation = try await request(["api","decisions",String(decision.id),"observations",id])
-    guard detail.owner == decision.owner else { throw CoreError.identityChanged }
-    guard detail.decisionId == decision.id, detail.ref == ref, detail.project == decision.project, detail.asOf == decision.asOf,
-          detail.obligationId==nil,detail.transitionAt==nil,let until=detail.freshUntil,detail.checkedAt<=decision.asOf,
-          until>=detail.observedAt,validFields(detail)
-    else { throw CoreError.badResponse }
-    return detail
-  }
-
   func knowledge(_ id: String, revision: Int?) async throws -> KnowledgeDetail {
     let query = revision.map { [URLQueryItem(name: "revision", value: String($0))] } ?? []
     let detail: KnowledgeDetail = try await request(["api", "knowledge", id], query: query)
@@ -154,31 +130,6 @@ extension CoreClient {
   func notifications(after: String?) async throws -> NoticePage {
     try await request(["api", "notifications"], query: after.map { [URLQueryItem(name: "after", value: $0)] } ?? [])
   }
-  func source(_ anchor: SourceAnchor, for decision: CoreDecision, around: String?) async throws -> SourceWindow {
-    guard decision.evidenceRefs.contains(anchor.citation), decision.messageAnchors?.contains(anchor) == true else { throw CoreError.missing }
-    let result: SourceWindow
-    if let proof = anchor.evidenceRef {
-      let parts = proof.split(separator: "/")
-      guard around == nil, parts.count == 2, parts[0] == "reply-check",
-            let seq = Int(parts[1]), seq > 0, String(seq) == parts[1] else { throw CoreError.missing }
-      result = try await request(["api","decisions",String(decision.id),"replies",String(seq)])
-      guard result.before == nil, result.after == nil, result.items.count == 1 else { throw CoreError.badResponse }
-    } else {
-      result = try await request(["api","conversations",anchor.stream,"context"],
-        query: [URLQueryItem(name:"event",value:anchor.event),URLQueryItem(name:"decision",value:String(decision.id))]
-          + (around.map { [URLQueryItem(name:"around",value:$0)] } ?? []))
-    }
-    guard result.owner == decision.owner else { throw CoreError.identityChanged }
-    let ordered = zip(result.items,result.items.dropFirst()).allSatisfy { a,b in
-      a.at < b.at || (a.at == b.at && a.id.utf8.lexicographicallyPrecedes(b.id.utf8))
-    }
-    guard ordered, result.stream == anchor.stream, result.event == anchor.event, result.focus == (around ?? anchor.event),
-          result.related.decisions.contains(decision.id),
-          Set(result.items.map(\.id)).count == result.items.count,
-          result.items.allSatisfy({ $0.stream == anchor.stream }), result.items.contains(where: { $0.id == result.focus })
-    else { throw CoreError.badResponse }
-    return result
-  }
   func decision(for item: CoreNotice) async throws -> CoreDecision {
     guard item.decisionId > 0 else { throw CoreError.badResponse }
     let result: CoreDecision = try await request(["api", "decisions", String(item.decisionId)])
@@ -190,15 +141,10 @@ extension CoreClient {
 
 @MainActor
 public final class CoreInbox: ObservableObject {
-  public let api: CoreClient
+  public private(set) var api: CoreClient
   @Published private(set) var notices: [CoreNotice] = []
   @Published private(set) var selected: CoreNotice?
   @Published private(set) var decision: CoreDecision?
-  @Published private(set) var sourceAnchor: SourceAnchor?
-  @Published private(set) var sourceWindow: SourceWindow?
-  @Published private(set) var sourceError: String?
-  private var sourceGeneration = UUID()
-  private var sourceRequest: Task<SourceWindow, Error>?
   @Published private(set) var listError: String?
   @Published public private(set) var liveOffline = false
   @Published private(set) var sourceIssues: [SourceIssue] = []
@@ -215,8 +161,8 @@ public final class CoreInbox: ObservableObject {
   private var cursor: String?
   private var selectionGeneration = UUID()
   private var live: LiveInbox?
+  private var liveDefaults: UserDefaults?
 
-  let ledger: LedgerReader
   public lazy var desk: DeskStore = DeskStore(client: api, inbox: self)
   private var _superAgent: SuperAgentStore?
   public var superAgent: SuperAgentStore {
@@ -226,6 +172,9 @@ public final class CoreInbox: ObservableObject {
       bearerToken: api.token,
       urlSessionConfiguration: api.sessionConfiguration
     )
+    created.onCancelActiveChiefTurn = { [weak self] in
+      self?.desk.cancelActiveChiefTurn()
+    }
     created.voice.onCancelledOobSSE = { [weak self] dataStr in
       await self?.desk.handleCancelledOobSSE(dataString: dataStr)
     }
@@ -236,10 +185,28 @@ public final class CoreInbox: ObservableObject {
   public var coreURLString: String { api.baseURL.absoluteString }
   public init(client: CoreClient, superAgent: SuperAgentStore? = nil) {
     api = client
-    ledger = LedgerReader(client)
     _superAgent = superAgent
+    superAgent?.onCancelActiveChiefTurn = { [weak self] in
+      self?.desk.cancelActiveChiefTurn()
+    }
     superAgent?.voice.onCancelledOobSSE = { [weak self] event in
       await self?.desk.handleCancelledOobSSE(dataString: event)
+    }
+  }
+
+  public func reconfigure(baseURL: URL, token: String) {
+    guard let next = try? CoreClient(baseURL: baseURL, token: token, configuration: api.sessionConfiguration),
+          next.baseURL != api.baseURL || next.token != api.token else {
+      return
+    }
+    api = next
+    desk.updateClient(next)
+    if let sa = _superAgent {
+      sa.configureCoreAPI(baseURL: next.baseURL, bearerToken: next.token, urlSessionConfiguration: next.sessionConfiguration)
+    }
+    if let defaults = liveDefaults, live != nil {
+      stopLive()
+      startLive(defaults: defaults)
     }
   }
 
@@ -248,6 +215,7 @@ public final class CoreInbox: ObservableObject {
   }
 
   public func startLive(defaults: UserDefaults) {
+    liveDefaults = defaults
     guard live == nil else { return }
     let sync = LiveInbox(inbox: self, defaults: defaults)
     live = sync
@@ -256,6 +224,8 @@ public final class CoreInbox: ObservableObject {
 
   public func closeSessionWorkspace() {
     guard let store = loadedSuperAgent else { return }
+    desk.cancelActiveChiefTurn()
+    store.navigation.chiefFocus = nil
     store.voice.onSessionAlert = nil
     store.voice.stopCoreEvents()
     store.harness.stopHarnessEventStream()
@@ -288,49 +258,10 @@ public final class CoreInbox: ObservableObject {
   }
 
   func setLiveOffline(_ offline: Bool) { if liveOffline != offline { liveOffline = offline } }
-  func loadMore() async { if hasMore { await load(append: true) } }
 
   public func closeDetail() { clearSelection() }
 
-  func closeSource() {
-    sourceRequest?.cancel()
-    sourceRequest = nil
-    sourceGeneration = UUID()
-    sourceWindow = nil
-    sourceError = nil
-    sourceAnchor = nil
-  }
-  func returnFromSource() async {
-    decision = nil
-    closeSource()
-    guard let selected else { return }
-    await select(selected)
-  }
-  func openSource(_ anchor: SourceAnchor, around: String? = nil) async {
-    guard !loading, !loadingDetail, detailError == nil, let decision, decision.evidenceRefs.contains(anchor.citation),
-          decision.messageAnchors?.contains(anchor) == true else { return }
-    closeSource()
-    sourceAnchor = anchor
-    let turn = sourceGeneration
-    let request = Task { try await api.source(anchor,for:decision,around:around) }
-    sourceRequest = request
-    defer { if sourceGeneration == turn { sourceRequest = nil } }
-    do {
-      let result = try await withTaskCancellationHandler(operation: { try await request.value }, onCancel: { request.cancel() })
-      guard sourceGeneration == turn, self.decision?.id == decision.id else { return }
-      guard !Task.isCancelled, !request.isCancelled else { closeSource(); return }
-      sourceWindow = result
-    } catch {
-      guard sourceGeneration == turn else { return }
-      guard !Task.isCancelled, !request.isCancelled else { closeSource(); return }
-      if let failure = error as? CoreError, failure == .identityChanged || failure == .forbidden {
-        clearInbox(failure.localizedDescription)
-      } else { sourceError = error.localizedDescription }
-    }
-  }
-
   private func clearSelection(_ message: String? = nil) {
-    closeSource()
     selectionGeneration = UUID()
     selected = nil
     decision = nil
@@ -339,6 +270,8 @@ public final class CoreInbox: ObservableObject {
   }
 
   private func clearInbox(_ message: String) {
+    desk.cancelActiveChiefTurn()
+    loadedSuperAgent?.navigation.chiefFocus = nil
     visibilityGeneration = UUID()
     clearSelection(message)
     owner = nil
@@ -362,7 +295,6 @@ public final class CoreInbox: ObservableObject {
 
   private func load(append: Bool) async {
     guard !loading else { return }
-    if !append { closeSource() }
     let generation = visibilityGeneration
     loading = true
     listError = nil
@@ -423,7 +355,6 @@ public final class CoreInbox: ObservableObject {
 
   func select(_ item: CoreNotice) async {
     guard notices.contains(where: { $0 == item }) else { return }
-    closeSource()
     let generation = UUID()
     selectionGeneration = generation
     if selected?.decisionId != item.decisionId || selected?.watchId != item.watchId { decision = nil }

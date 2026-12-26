@@ -1,6 +1,5 @@
 import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
-import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { Capabilities } from '../capabilities.ts'
 import type { ChiefToolContext, McpShapeTool } from '../chief/tools.ts'
 import type { Clock } from '../clock.ts'
@@ -354,15 +353,6 @@ function isToolPermittedByLists(
   return true
 }
 
-function toJsonSchemaParams(schema: z.ZodType<unknown, z.ZodTypeDef, unknown>): Record<string, unknown> {
-  const raw = zodToJsonSchema(schema, { $refStrategy: 'none' }) as Record<string, unknown>
-  const { $schema: _ignored, ...rest } = raw
-  return {
-    type: 'object',
-    ...rest,
-  }
-}
-
 export class ToolRegistry {
   protected readonly tools = new Map<string, RegisteredTool>()
   protected readonly registeredOriginals = new Set<string>()
@@ -472,17 +462,6 @@ export class ToolRegistry {
       items = items.filter(t => isToolPermittedByLists(t.name, filter.allowedTools, filter.denyTools))
     }
     return items.sort((a, b) => a.name.localeCompare(b.name))
-  }
-
-  toModelToolDefinitions(filter?: {
-    allowedTools?: readonly string[]
-    denyTools?: readonly string[]
-  }): Array<{ name: string; description: string; parameters: Record<string, unknown> }> {
-    return this.list(filter).map(tool => ({
-      name: tool.name,
-      description: tool.description,
-      parameters: toJsonSchemaParams(tool.inputSchema),
-    }))
   }
 
   async invoke(name: string, rawArgs: unknown, ctx: ToolExecutionContext): Promise<unknown> {

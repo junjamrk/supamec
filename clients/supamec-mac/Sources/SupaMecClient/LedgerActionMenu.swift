@@ -4,6 +4,7 @@ import SupaMecAPI
 enum LedgerChoice: Equatable {
   case hour, tomorrow, evening, completion, resume, undo
   case reply(String)
+  case undoProgress(event: String)
   case reserve(title: String, start: String, minutes: Int)
 
   func payload(version:String, now:Date = Date(), calendar:Calendar = .autoupdatingCurrent) throws -> Data {
@@ -27,6 +28,7 @@ enum LedgerChoice: Equatable {
       body = ["baseVersion":version, "title":title, "startIso":start, "durationMinutes":minutes, "confirm":true]
     case .resume: body["action"]="resume"
     case .undo: body["action"]="undo"
+    case .undoProgress(let event): body["action"]="undo_progress"; body["event"]=event
     }
     return try JSONSerialization.data(withJSONObject:body)
   }

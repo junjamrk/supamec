@@ -9,7 +9,6 @@ import {
 import { degradeChiefAnswer, UNVERIFIED_BADGE, type ChiefObligationSummary } from './degrade.ts'
 import {
   CONVERSATIONAL_EVIDENCE_CONTRACT_ID,
-  type OutputContractKind,
   type VerdictViolation,
 } from './verdict.ts'
 import { classifyEntity, type EntityFreshnessEntry } from './verdict-validate.ts'
@@ -199,12 +198,6 @@ export function validateConversationalResponse(
     receiptsMatched,
   }
 }
-
-export const ConversationalEvidenceContract = {
-  id: CONVERSATIONAL_EVIDENCE_CONTRACT_ID,
-  mode: 'conversational_evidence' as OutputContractKind,
-  validate: validateConversationalResponse,
-} as const
 
 export interface TaskVerificationReceiptLike {
   receiptId: string; verifierSessionId: string; verifierRole: string; passed: boolean

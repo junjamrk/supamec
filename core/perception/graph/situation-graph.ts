@@ -12,17 +12,15 @@ import type {
   SensitivityLevel,
   SituationClaimRecord,
   SituationEdgeRecord,
-  SituationLoopRecord,
   SituationRecord,
 } from '../types.ts'
-import { canonicalNodePair } from './situation-mappers.ts'
 import { SearchFtsIndex } from '../indexing/cjk-fts.ts'
 import type { PeopleIdentity } from '../../pack-ports.ts'
-import { chatEpisodeId, type ChatEvidence } from '../ingest/disentangler.ts'
+import { artifactEpisodeId, chatEpisodeId, type ChatEvidence } from '../episode-ids.ts'
+import { ClueFrames } from '../clues/clue-frames.ts'
 import type { CrossSourceResolver, SituationMatchDecision } from '../ingest/artifact-resolver.ts'
 import { artifactAnchors } from '../clues/linker.ts'
 import { ClaimEvidence } from './claim-evidence.ts'
-import { CsrPprGraph } from './csr-ppr.ts'
 import type { SituationLoops } from '../../proactivity/loop-ledger/situations.ts'
 import { extractChatLoopCandidates, extractArtifactLoopCandidates, type LoopMutationSummary } from './loop-candidates.ts'
 import { mapEdgeRow, mapEpisodeRow, mapSituationRow, maxSensitivity } from './situation-mappers.ts'
@@ -33,10 +31,6 @@ export type MatterEvidence = ChatEvidence | {
   eventId: string
   /** Omitted for label-only decisions. A missing score never qualifies as high confidence. */
   confidence?: number
-}
-
-export function artifactEpisodeId(owner: string, eventId: string): string {
-  return 'ep_art_' + createHash('sha256').update(`${owner}|${eventId}`).digest('hex').slice(0, 16)
 }
 
 export interface GraphAssimilationEvent {
@@ -59,7 +53,8 @@ export class SituationGraph {
   readonly resolver: CrossSourceResolver
   readonly claims: ClaimEvidence
   readonly loops: SituationLoops
-  readonly ppr: CsrPprGraph
+
+  private readonly frames: ClueFrames
 
   constructor(opts: {
     db: DatabaseSync
@@ -73,9 +68,9 @@ export class SituationGraph {
     this.fts = opts.fts
     this.identity = opts.identity
     this.resolver = opts.resolver
+    this.frames = new ClueFrames(opts.db, opts.resolver.clues.index)
     this.claims = new ClaimEvidence(opts.claimsStore)
     this.loops = opts.loops
-    this.ppr = new CsrPprGraph(opts.db)
   }
 
   prepareEpisodeAssimilation(
@@ -152,7 +147,6 @@ export class SituationGraph {
     }
 
     this.refreshSituationLifecycle(situation.situationId, episode.endTs)
-    this.ppr.markDirty()
 
     return {
       situation: this.getSituation(situation.situationId)!,
@@ -201,6 +195,7 @@ export class SituationGraph {
     this.db
       .prepare('UPDATE artifacts_index SET situation_id = ? WHERE artifact_key = ? AND owner = ?')
       .run(situation.situationId, event.artifactKey, event.owner)
+    this.frames.placeArtifact(event.owner, event.artifactKey)
 
     this.addEdge({
       owner: event.owner,
@@ -243,7 +238,6 @@ export class SituationGraph {
     }
 
     this.refreshSituationLifecycle(situation.situationId, event.timestampMs)
-    this.ppr.markDirty()
 
     return {
       situation: this.getSituation(situation.situationId)!,
@@ -300,59 +294,6 @@ export class SituationGraph {
       sensitivity: event.sensitivity,
     }
     return this.prepareEpisodeAssimilation(ep, { rawChatEvents: [syntheticChat] })
-  }
-
-  /**
-   * 1-Click Unlink Feedback: records permanent anti-resurrection tombstone and invalidates active edges.
-   */
-  unlinkNodes(owner: string, nodeA: string, nodeB: string, nowMs = Date.now()): void {
-    const [a, b] = canonicalNodePair(nodeA, nodeB)
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO blocked_edge_tombstones(owner, node_a, node_b, reason, created_at)
-         VALUES (?, ?, ?, 'owner_unlinked', ?)`,
-      )
-      .run(owner, a, b, nowMs)
-    this.db
-      .prepare(
-        `UPDATE situation_edges
-         SET t_expired_at = ?, t_valid_to = COALESCE(t_valid_to, ?)
-         WHERE owner = ? AND ((src_node = ? AND dst_node = ?) OR (src_node = ? AND dst_node = ?))`,
-      )
-      .run(nowMs, nowMs, owner, nodeA, nodeB, nodeB, nodeA)
-
-    // If unlinking an episode from a situation, detach episode into its own clean situation
-    for (const [epCandidate, sitCandidate] of [
-      [nodeA, nodeB],
-      [nodeB, nodeA],
-    ] as const) {
-      if (epCandidate.startsWith('ep:') && sitCandidate.startsWith('sit:')) {
-        const epId = epCandidate.slice(3)
-        const sitId = sitCandidate.slice(4)
-        const epRow = this.db
-          .prepare('SELECT * FROM situation_episodes WHERE episode_id = ? AND situation_id = ? AND owner = ?')
-          .get(epId, sitId, owner) as Record<string, unknown> | undefined
-        if (epRow) {
-          const detachedEp = mapEpisodeRow(epRow)
-          const freshSit = this.createSituationFromEpisode(detachedEp, { split: true })
-          this.db
-            .prepare('UPDATE situation_episodes SET situation_id = ? WHERE episode_id = ?')
-            .run(freshSit.situationId, epId)
-        }
-      }
-    }
-    this.ppr.markDirty()
-  }
-
-  pinEdge(owner: string, nodeA: string, nodeB: string): void {
-    this.db
-      .prepare(
-        `UPDATE situation_edges
-         SET trust_tier = 'owner_pinned', confidence = 1.0
-         WHERE owner = ? AND ((src_node = ? AND dst_node = ?) OR (src_node = ? AND dst_node = ?))`,
-      )
-      .run(owner, nodeA, nodeB, nodeB, nodeA)
-    this.ppr.markDirty()
   }
 
   addEdge(input: {
@@ -475,6 +416,33 @@ export class SituationGraph {
     const id = from.episode.episodeId
     if (this.resolver.isTombstoned(owner, `ep:${id}`, `sit:${into.situation.situationId}`) ||
         this.resolver.isTombstoned(owner, `ep:${into.episode.episodeId}`, `sit:${from.situation.situationId}`)) return
+    // Respect per-frame owner exclusions ("not in THIS clue", C4/C7).
+    const hasExclusions = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clue_frame_exclusions'").get(),
+    )
+    if (hasExclusions && (
+      this.db.prepare('SELECT 1 FROM clue_frame_exclusions WHERE owner=? AND item_id IN (?,?) AND frame_id IN (?,?) LIMIT 1')
+        .get(owner, id, source.eventId, keep, drop)
+      || this.db.prepare('SELECT 1 FROM clue_frame_exclusions WHERE owner=? AND item_id IN (?,?) AND frame_id IN (?,?) LIMIT 1')
+        .get(owner, into.episode.episodeId, match.eventId, keep, drop)
+    )) return
+    const hasMatters = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get(),
+    )
+    if (hasMatters && this.db.prepare(`
+      SELECT 1 FROM matters
+      WHERE owner = ?
+        AND (matter_id IN (?,?,?,?) OR legacy_id IN (?,?,?,?)
+             OR EXISTS(SELECT 1 FROM json_each(entity_refs_json) WHERE value IN (?,?,?,?)))
+        AND EXISTS(SELECT 1 FROM clue_frame_exclusions x WHERE x.owner=matters.owner AND x.item_id=matters.matter_id AND x.frame_id IN (?,?))
+      LIMIT 1
+    `).get(
+      owner,
+      id, source.eventId, into.episode.episodeId, match.eventId,
+      id, source.eventId, into.episode.episodeId, match.eventId,
+      id, source.eventId, into.episode.episodeId, match.eventId,
+      keep, drop,
+    )) return
     if (keep !== drop) {
       if (!this.resolver.clues.index.union(owner, keep, drop, `same_matter via ${id}`, at)) return
       this.loops.reassignSituation(drop, keep)
@@ -494,7 +462,6 @@ export class SituationGraph {
         sensitivity: maxSensitivity(from.episode.sensitivity, into.episode.sensitivity), validFromMs: at, createdAtMs: at,
       })
     }
-    this.ppr.markDirty()
   }
 
   /** Only the installed account's exact, queued event is provisional. Manual seeds never enter this lane. */
@@ -515,7 +482,6 @@ export class SituationGraph {
     this.db.prepare(`UPDATE situations SET lifecycle='active', title=?, context_revision=context_revision+1
       WHERE owner=? AND situation_id=? AND lifecycle='emerging'`).run(title, owner, situationId)
     this.fts.upsert(`sit:${situationId}`, 'situation', owner, title, synthesizedContext)
-    this.ppr.markDirty()
   }
 
   private createSituationFromEpisode(episode: EpisodeRecord, opts: { split?: boolean, pending?: boolean } = {}): SituationRecord {
@@ -598,6 +564,7 @@ export class SituationGraph {
         ep.endTs,
       )
     this.fts.upsert(`ep:${ep.episodeId}`, 'episode', ep.owner, ep.streamId, ep.cleanDigest)
+    for (const event of ep.eventRefs) this.frames.placeEvent(ep.owner, event)
   }
 
   private refreshSituationLifecycle(situationId: string, nowMs: number): void {

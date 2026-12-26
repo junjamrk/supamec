@@ -20,7 +20,6 @@ final class Inbox: ObservableObject {
   @Published private(set) var ledgerOpen = false
   @Published private(set) var remindersOpen = false
   var canOpenReminders: Bool { personalInbox != nil && identity == "me" }
-  var hasPersonalDesk: Bool { personalInbox != nil }
   var strictHideOnResign: Bool { defaults.bool(forKey: "v2.strictHideOnResign") }
   func toggleStrictHideOnResign() {
     defaults.set(!strictHideOnResign, forKey: "v2.strictHideOnResign")

@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   isAudienceVisible, renderPlaybookBullet, SHARED_AUDIENCE, type LearningArtifactRecord,
 } from '../learning/artifacts.ts'
 import type { LearningLedger } from '../learning/store.ts'
+import { runIsolatedGit } from '../workspace/isolated-git.ts'
 import { assertContainedPath, detectL4OrSecretLeak } from './memfs.ts'
 
 const BLOCK_START = '<!-- supamec:learned:start -->'
@@ -76,6 +77,32 @@ function writeManagedBlock(agentsPath: string, block: string): void {
 }
 
 /**
+ * Takes the pack back out of the worktree once the agent is done with it, so what the owner reviews and merges
+ * is the agent's change alone. Files the repository already tracked are left as the agent left them.
+ */
+export function removeContextPack(worktreePath: string, ledger: LearningLedger, owner: string): void {
+  const untracked = new Set(runIsolatedGit(worktreePath, ['ls-files', '--others', '--', 'AGENTS.md', DEFAULT_SKILLS_DIR]).split('\n'))
+  const agentsPath = join(worktreePath, 'AGENTS.md')
+  if (existsSync(agentsPath)) {
+    const text = readFileSync(agentsPath, 'utf8')
+    const start = text.indexOf(BLOCK_START)
+    const end = text.indexOf(BLOCK_END)
+    if (start >= 0 && end > start) {
+      const rest = `${text.slice(0, start).trimEnd()}\n${text.slice(end + BLOCK_END.length).trimStart()}`
+      if (!rest.trim() && untracked.has('AGENTS.md')) rmSync(agentsPath)
+      else writeFileSync(agentsPath, rest, 'utf8')
+    }
+  }
+  for (const { body } of ledger.listArtifacts(owner, { status: 'active', limit: 500 })) {
+    if (body.kind !== 'skill') continue
+    const relative = `${DEFAULT_SKILLS_DIR}/${body.slug}/SKILL.md`
+    if (untracked.has(relative) && readFileSync(join(worktreePath, relative), 'utf8') === body.markdown) {
+      rmSync(join(worktreePath, DEFAULT_SKILLS_DIR, body.slug), { recursive: true })
+    }
+  }
+}
+
+/**
  * Writes the learned context an external agent should start from into its worktree: playbook
  * bullets and preferences as a managed block in `AGENTS.md`, promoted skills as `SKILL.md`
  * files. Bounded by a token budget, and never carrying another audience's private material.
@@ -136,6 +163,7 @@ export function compileContextPack(input: {
   for (const artifact of skills) {
     if (artifact.body.kind !== 'skill') continue
     if (!fits(artifact.body.markdown)) { result.skippedArtifactIds.push(artifact.artifactId); continue }
+    mkdirSync(skillsRoot, { recursive: true })
     const skillPath = assertContainedPath(skillsRoot, join(skillsRoot, artifact.body.slug, 'SKILL.md'))
     mkdirSync(dirname(skillPath), { recursive: true })
     writeFileSync(skillPath, artifact.body.markdown, 'utf8')

@@ -4,40 +4,7 @@ import SupaMecAPI
 
 @MainActor
 private extension SourceListing {
-  var catalogKey: String? {
-    switch id {
-    case "slack.user": return "slack"
-    case "telegram.user": return "telegram"
-    case "github.user": return "github"
-    case "feishu.cli": return "feishu_cli"
-    case "feishu.larkagentx": return "feishu_larkagentx"
-    case "dingtalk.dws": return "dingtalk"
-    case "wechat.reader": return "wechat_reader"
-    case "wechat.pad": return "wechat_pad"
-    case "wechat.desktop": return "wechat_desktop"
-    case "wecom.reader": return "wecom_reader"
-    case "wecom.desktop": return "wecom_desktop"
-    default: return nil
-    }
-  }
-
-  var displayName: String { catalogKey.map { sessionText("source_" + $0) } ?? name }
-  var platformName: String? {
-    ["feishu", "slack", "telegram", "github", "dingtalk", "wechat", "wecom"].contains(platform)
-      ? sessionText("source_platform_" + platform) : nil
-  }
-  var warning: String { catalogKey.map { sessionText("source_risk_" + $0) } ?? risk.note }
-  var riskLevel: Risk.Level {
-    if id == "wechat.pad" || id == "feishu.larkagentx" { return .high }
-    if id == "telegram.user", risk.level == .low { return .medium }
-    return risk.level
-  }
-  var riskLabel: String { sessionText("source_risk_" + riskLevel.rawValue) }
-  var readsMessages: Bool { capabilities.history || capabilities.realtime }
-
-  /// What the source can do. The market lists it ("历史 · 实时 · 以你的身份发"); a connected account leads with
-  /// who it acts as and lists the rest ("以你的身份 · 历史、实时、可发送").
-  private func abilities(market: Bool) -> [String] {
+  func abilities(market: Bool) -> [String] {
     let github = catalogKey == "github"
     let reads = !capabilities.history ? [] : github
       ? [sessionText("source_github_prs"), sessionText("source_github_issues")] : [sessionText("source_history")]
@@ -60,10 +27,18 @@ private extension SourceListing {
   }
 }
 
-private struct NativeMarketSourceIntent: Identifiable {
-  let source: SourceListing
-  let disconnect: Bool
-  var id: String { source.id + (disconnect ? ".disconnect" : ".install") }
+struct RegisteredDeclarativeSource: Identifiable, Equatable {
+  let id: String
+  let name: String
+  let platform: String
+  let transport: String
+  let riskNote: String
+  let trusted: Bool
+  let localOnly: Bool
+  let enabled: Bool
+  let hasOAuth2: Bool
+  /// Came with the product. It can be switched off, not removed.
+  let builtin: Bool
 }
 
 @MainActor
@@ -104,8 +79,24 @@ struct NativeMarketSources: View {
   let items: [SourceListing]
   let sessions: [SessionRecord]
   let managing: Bool
+  var searchQuery: String = ""
+  var installedOnly: Bool = false
   let reload: @MainActor () async -> Void
+
   @State private var intent: NativeMarketSourceIntent?
+  @State private var oauthConsentTarget: NativeOAuthConsentTarget?
+  @State private var showMcpWizard = false
+  @State private var sourceFlags: [String: (enabled: Bool, trusted: Bool, localOnly: Bool)] = [:]
+  @State private var registeredSources: [RegisteredDeclarativeSource] = []
+  @State private var proposals: [ProposedSource] = []
+  @State private var approving: ProposedSource?
+  @State private var removing: RegisteredDeclarativeSource?
+  /// Sources whose recent history the owner already agreed to.
+  @State private var historyAnswered: Set<String> = []
+  @State private var oauthSourceIDs: Set<String> = []
+  @State private var oauthStatuses: [String: String] = [:]
+  @State private var policyError: String?
+  @State private var declarationsError: String?
   @State private var history: [GetReadingHistoryResponse.Item] = []
   @State private var readingMode: String?
 
@@ -113,8 +104,7 @@ struct NativeMarketSources: View {
     let items = try await scope.client.send(CoreAPI.listSources()).items
     guard Set(items.map(\.id)).count == items.count,
           items.allSatisfy({ item in
-            item.id.count <= 96 && item.id.wholeMatch(of: #/[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+/#) != nil &&
-            !item.name.isEmpty && !item.connectorId.isEmpty && item.identity.undocumentedValue == nil &&
+            !item.id.isEmpty && item.id.count <= 96 && !item.name.isEmpty && !item.connectorId.isEmpty &&
             item.phase.undocumentedValue == nil && item.risk.level.undocumentedValue == nil
           }) else { throw CoreError.badResponse }
     return items
@@ -126,41 +116,236 @@ struct NativeMarketSources: View {
     history.first { $0.source == listing.connectorId }?.forecast ?? sessionText("intake_estimate_unavailable")
   }
 
+  static func filterRegisteredSources(
+    _ sources: [RegisteredDeclarativeSource],
+    excludingIds listedIDs: Set<String>,
+    searchQuery: String,
+    installedOnly: Bool
+  ) -> [RegisteredDeclarativeSource] {
+    let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return sources.filter { decl in
+      guard !listedIDs.contains(decl.id) else { return false }
+      if installedOnly && !decl.enabled { return false }
+      guard !q.isEmpty else { return true }
+      return decl.name.lowercased().contains(q)
+        || decl.id.lowercased().contains(q)
+        || decl.platform.lowercased().contains(q)
+        || decl.transport.lowercased().contains(q)
+    }
+  }
+
   var body: some View {
+    let listedIDs = Set(items.map(\.id))
+    let extraRegistered = Self.filterRegisteredSources(
+      registeredSources,
+      excludingIds: listedIDs,
+      searchQuery: managing ? "" : searchQuery,
+      installedOnly: !managing && installedOnly
+    )
     VStack(alignment: .leading, spacing: 12) {
+      if let policyError { NativeMarketFailure(message: policyError) }
+      if let declarationsError { NativeMarketFailure(message: declarationsError) }
+      if !proposals.isEmpty {
+        NativeMarketHeading(title: "source_pending")
+        ForEach(proposals) { proposal in proposalRow(proposal) }
+      }
       if managing {
         let pending = items.filter { $0.phase != .connected && $0.phase != .available }
-        if accounts.isEmpty && pending.isEmpty {
+        if accounts.isEmpty && pending.isEmpty && extraRegistered.isEmpty {
           Text(sessionText("settings_empty_accounts")).foregroundStyle(.secondary)
         }
         ForEach(accounts, id: \.id) { source in row(source, manage: true) }
+        if !extraRegistered.isEmpty {
+          NativeMarketHeading(title: "source_registered_group").padding(.top, 6)
+          ForEach(extraRegistered) { decl in registeredRow(decl) }
+        }
         if !pending.isEmpty {
           NativeMarketHeading(title: "source_pending").padding(.top, 8)
           ForEach(pending, id: \.id) { source in row(source, manage: false) }
         }
-        Button { scope.navigation.showSettings(.market) } label: {
-          Label(sessionText("settings_market_add"), systemImage: "plus")
-        }
+        Button { showMcpWizard = true } label: { Label(sessionText("mcpsrc_add_btn"), systemImage: "plus.rectangle.on.folder") }
+          .accessibilityIdentifier("settings.sources.addMcp")
+        Button { scope.navigation.showMarket() } label: { Label(sessionText("settings_market_add"), systemImage: "plus") }
       } else {
-        if items.isEmpty { Text(sessionText("settings_empty_sources")).foregroundStyle(.secondary) }
+        if items.isEmpty && extraRegistered.isEmpty { Text(sessionText("settings_empty_sources")).foregroundStyle(.secondary) }
         ForEach(items, id: \.id) { source in row(source, manage: false) }
+        if !extraRegistered.isEmpty {
+          NativeMarketHeading(title: "source_registered_group").padding(.top, 6)
+          ForEach(extraRegistered) { decl in registeredRow(decl) }
+        }
+        Button { showMcpWizard = true } label: { Label(sessionText("mcpsrc_add_btn"), systemImage: "plus.rectangle.on.folder") }
+          .accessibilityIdentifier("settings.market.addMcp")
       }
     }
-    .task(id: items) {
-      guard items.contains(where: \.readsMessages), (try? scope.check()) != nil else { return }
-      let client = scope.client
-      async let report = try? client.send(CoreAPI.getReadingHistory())
-      async let limits = try? client.send(CoreAPI.getReadingLimits())
-      let (rows, mode) = await (report?.items, nativeReadingMode(limits))
-      guard (try? scope.check()) != nil else { return }
-      history = rows ?? []
-      readingMode = mode
+    .task(id: items) { await loadDeclarationsAndReading() }
+    .sheet(item: $intent, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { selected in
+      NativeMarketSourceSheet(
+        scope: scope, intent: selected, forecast: forecast(selected.source),
+        hasOAuth2: oauthSourceIDs.contains(selected.source.id),
+        asksHistory: asksHistory(selected.source.id, selected.source.capabilities.history)
+      ) { intent = nil }
     }
-    .sheet(item: $intent, onDismiss: {
-      Task { await reload() }
-    }) { selected in
-      NativeMarketSourceSheet(scope: scope, intent: selected, forecast: forecast(selected.source)) { intent = nil }
+    .sheet(item: $approving, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { proposal in
+      NativeProposedSourceSheet(scope: scope, source: proposal) { approving = nil }
     }
+    .sheet(item: $removing, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { source in
+      NativeRemoveSourceSheet(scope: scope, source: source) { removing = nil }
+    }
+    .sheet(item: $oauthConsentTarget) { target in
+      NativeSourceOAuthConsentSheet(
+        scope: scope,
+        target: target,
+        onConnected: {
+          oauthStatuses[target.sourceId] = sessionText("source_oauth_connected")
+          oauthConsentTarget = nil
+          await scope.context.refresh()
+          await reload()
+          await loadDeclarationsAndReading()
+        },
+        onInputRequired: { continuation, readHistory in
+          oauthStatuses[target.sourceId] = nil
+          oauthConsentTarget = nil
+          await reload()
+          let directory = (try? await Self.directory(scope)) ?? items
+          if let found = directory.first(where: { $0.id == target.sourceId }) {
+            intent = NativeMarketSourceIntent(source: found, disconnect: false, initialStep: continuation, readHistory: readHistory)
+          }
+        },
+        onClose: { oauthConsentTarget = nil }
+      )
+    }
+    .sheet(isPresented: $showMcpWizard, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) {
+      NativeMcpSourceWizardSheet(scope: scope) { showMcpWizard = false }
+    }
+  }
+
+  private func asksHistory(_ id: String, _ canRead: Bool) -> Bool { canRead && !historyAnswered.contains(id) }
+
+  private func loadDeclarationsAndReading() async {
+    guard (try? scope.check()) != nil else { return }
+    let client = scope.client
+    let hasReadingSources = items.contains { $0.readsMessages }
+    async let reportRes: [GetReadingHistoryResponse.Item]? = hasReadingSources
+      ? (try? await client.send(CoreAPI.getReadingHistory()))?.items
+      : nil
+    async let limitsRes: GetReadingLimitsResponse? = hasReadingSources
+      ? (try? await client.send(CoreAPI.getReadingLimits()))
+      : nil
+
+    let decls: JSONValue?
+    do {
+      decls = try await client.send(CoreRequest<JSONValue>(method: .get, path: ["api", "sources", "declarations"]))
+      declarationsError = nil
+    } catch {
+      decls = nil
+      declarationsError = scope.failure(error, "source_sources_failed")
+    }
+
+    let (rows, limits) = await (reportRes, limitsRes)
+    guard (try? scope.check()) != nil else { return }
+
+    if let rows { history = rows }
+    readingMode = nativeReadingMode(limits)
+
+    if let decls {
+      var oauthSet = Set<String>()
+      var nextFlags: [String: (enabled: Bool, trusted: Bool, localOnly: Bool)] = [:]
+      var nextRegistered: [RegisteredDeclarativeSource] = []
+      var answered = Set<String>()
+
+      if case .array(let builtins) = decls["builtin"] {
+        for raw in builtins {
+          guard let id = raw["id"]?.stringValue else { continue }
+          if Self.declarationHasOAuth2(raw) { oauthSet.insert(id) }
+        }
+      }
+      if case .array(let regs) = decls["registered"] {
+        proposals = regs.compactMap(ProposedSource.init)
+        for raw in regs where raw["proposed"] != .bool(true) {
+          guard let id = raw["id"]?.stringValue else { continue }
+          let hasOAuth = Self.declarationHasOAuth2(raw)
+          if hasOAuth { oauthSet.insert(id) }
+          let tr = Self.boolVal(raw["trusted"], default: false)
+          let lo = Self.boolVal(raw["localOnly"], default: false)
+          let en = Self.boolVal(raw["enabled"], default: true)
+          let note = raw["risk"]?["note"]?.stringValue ?? ""
+          if ["approved", "completed"].contains(raw["historyConsentStatus"]?.stringValue) { answered.insert(id) }
+          nextFlags[id] = (enabled: en, trusted: tr, localOnly: lo)
+          nextRegistered.append(RegisteredDeclarativeSource(
+            id: id, name: raw["name"]?.stringValue ?? id, platform: raw["platform"]?.stringValue ?? "custom",
+            transport: raw["transport"]?.stringValue ?? "declarative", riskNote: note,
+            trusted: tr, localOnly: lo, enabled: en, hasOAuth2: hasOAuth,
+            builtin: raw["origin"]?.stringValue == "builtin"
+          ))
+        }
+      }
+      oauthSourceIDs = oauthSet
+      sourceFlags = nextFlags
+      registeredSources = nextRegistered
+      historyAnswered = answered
+    }
+  }
+
+  private static func boolVal(_ raw: JSONValue?, default fallback: Bool) -> Bool {
+    if case .bool(let b) = raw { return b }
+    return fallback
+  }
+
+  private static func declarationHasOAuth2(_ raw: JSONValue) -> Bool {
+    guard case .array(let fields) = raw["configFields"] else { return false }
+    return fields.contains { field in
+      field["kind"]?.stringValue == "oauth2_pkce" && field["oauth2"] != nil && field["oauth2"] != .null
+    }
+  }
+
+  private func proposalRow(_ proposal: ProposedSource) -> some View {
+    NativeMarketRow(symbol: "link.badge.plus", title: proposal.name, badge: nil, detail: proposal.note, meta: proposal.lastFailure ?? "") {
+      Button(sessionText("source_setup")) { approving = proposal }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("settings.proposedSource." + proposal.id)
+    }
+  }
+
+  private func registeredRow(_ decl: RegisteredDeclarativeSource) -> some View {
+    let flags = sourceFlags[decl.id] ?? (enabled: decl.enabled, trusted: decl.trusted, localOnly: decl.localOnly)
+    let badge = NativeMarketPill(
+      text: sessionText(flags.enabled ? "settings_connected" : "package_disable"),
+      color: flags.enabled ? .green : .secondary
+    )
+    return NativeMarketRow(
+      symbol: "link.badge.plus", title: decl.name, badge: badge,
+      detail: "\(decl.platform) · \(decl.transport)",
+      meta: [decl.id, oauthStatuses[decl.id]].compactMap { $0 }.joined(separator: " · ")
+    ) {
+      if decl.hasOAuth2 {
+        Button(sessionText("source_oauth_btn")) {
+          oauthConsentTarget = NativeOAuthConsentTarget(
+            sourceId: decl.id, displayName: decl.name, warning: decl.riskNote, readsMessages: true,
+            asksHistory: asksHistory(decl.id, true)
+          )
+        }
+        .buttonStyle(.bordered)
+        .accessibilityIdentifier("settings.source.oauth." + decl.id)
+      }
+      Button(sessionText(flags.enabled ? "package_disable" : "package_enable")) {
+        patchSourcePolicy(decl.id, enabled: !flags.enabled, trusted: flags.trusted, localOnly: flags.localOnly)
+      }
+      .accessibilityIdentifier("settings.source.enable." + decl.id)
+      Button((flags.trusted ? "✓ " : "") + sessionText("source_trust_toggle")) {
+        patchSourcePolicy(decl.id, enabled: flags.enabled, trusted: !flags.trusted, localOnly: flags.localOnly)
+      }
+      .help(sessionText("source_trust_note"))
+      Button((flags.localOnly ? "✓ " : "") + sessionText("source_local_only_toggle")) {
+        patchSourcePolicy(decl.id, enabled: flags.enabled, trusted: flags.trusted, localOnly: !flags.localOnly)
+      }
+      .help(sessionText("source_local_only_note"))
+      if !decl.builtin {
+        Button(sessionText("settings_remove"), role: .destructive) { removing = decl }
+          .accessibilityLabel(sessionText("settings_remove") + " · " + decl.name)
+          .accessibilityIdentifier("settings.source.remove." + decl.id)
+      }
+    }
+    .accessibilityIdentifier("settings.registeredSource." + decl.id)
   }
 
   private func row(_ item: SourceListing, manage: Bool) -> some View {
@@ -169,6 +354,7 @@ struct NativeMarketSources: View {
     let badge = manage ? NativeMarketPill(text: sessionText("settings_connected"), color: .green)
       : item.riskLevel == .low ? nil : NativeMarketPill(text: item.riskLabel, color: .orange)
     var notes = [String]()
+    if let oauthNote = oauthStatuses[item.id] { notes.append(oauthNote) }
     if item.readsMessages {
       if item.phase == .connected {
         if let readingMode, readingMode != "full" { notes.append(sessionText("intake_status_" + readingMode)) }
@@ -201,7 +387,6 @@ struct NativeMarketSources: View {
     .accessibilityIdentifier("settings.source." + item.id)
   }
 
-  /// Count the sessions produced by this account, grouped by scenario and kind.
   private func usage(_ rows: [SessionRecord]) -> String {
     func count(_ key: String, _ n: Int) -> String { sessionText(key + (n == 1 ? "" : "s"), ["n": String(n)]) }
     var scenarios = [String]()
@@ -233,6 +418,21 @@ struct NativeMarketSources: View {
         .font(.caption).foregroundStyle(.secondary)
     case .connected:
       if manage {
+        // Only show /api/sources/:id/policy toggles for declared registered sources (hide for undeclared builtin-only adapters).
+        if let declared = registeredSources.first(where: { $0.id == item.id }) {
+          let flags = sourceFlags[item.id] ?? (enabled: declared.enabled, trusted: declared.trusted, localOnly: declared.localOnly)
+          Button(sessionText(flags.enabled ? "package_disable" : "package_enable")) {
+            patchSourcePolicy(item.id, enabled: !flags.enabled, trusted: flags.trusted, localOnly: flags.localOnly)
+          }
+          Button((flags.trusted ? "✓ " : "") + sessionText("source_trust_toggle")) {
+            patchSourcePolicy(item.id, enabled: flags.enabled, trusted: !flags.trusted, localOnly: flags.localOnly)
+          }
+          .help(sessionText("source_trust_note"))
+          Button((flags.localOnly ? "✓ " : "") + sessionText("source_local_only_toggle")) {
+            patchSourcePolicy(item.id, enabled: flags.enabled, trusted: flags.trusted, localOnly: !flags.localOnly)
+          }
+          .help(sessionText("source_local_only_note"))
+        }
         disconnect(item)
       } else {
         Button(sessionText("settings_installed")) { scope.navigation.showSettings(.sources) }
@@ -243,6 +443,19 @@ struct NativeMarketSources: View {
         if item.phase != .available { disconnect(item) }
       } else {
         if item.phase == .failed { NativeMarketPill(text: sessionText("source_failed"), color: .orange) }
+        if oauthSourceIDs.contains(item.id) {
+          Button(sessionText("source_oauth_btn")) {
+            oauthConsentTarget = NativeOAuthConsentTarget(
+              sourceId: item.id,
+              displayName: item.displayName,
+              warning: item.warning,
+              readsMessages: item.readsMessages,
+              asksHistory: asksHistory(item.id, item.capabilities.history)
+            )
+          }
+          .buttonStyle(.bordered)
+          .accessibilityIdentifier("settings.source.oauth." + item.id)
+        }
         if item.phase != .failed || item.reason != "retirement" {
           let key = item.phase == .failed ? "tree_retry" : item.phase == .setup ? "source_setup" : "settings_install"
           Button(sessionText(key)) { intent = NativeMarketSourceIntent(source: item, disconnect: false) }
@@ -264,223 +477,27 @@ struct NativeMarketSources: View {
     .accessibilityLabel(sessionText("settings_disconnect") + " · " + item.displayName)
     .accessibilityIdentifier("settings.disconnect." + item.id)
   }
-}
 
-@MainActor
-private struct NativeMarketSourceSheet: View {
-  typealias Step = ConnectorSetupResult.InputRequired
-  let scope: NativeMarketScope
-  let intent: NativeMarketSourceIntent
-  let forecast: String
-  let finished: () -> Void
-  @State private var step: Step?
-  @State private var awaitingInput: SourceListing?
-  @State private var values: [String: String] = [:]
-  @State private var acknowledged = false
-  @State private var retryingInput = false
-  @State private var busy = false
-  @State private var error: String?
-  @State private var changed = false
-  @State private var started = false
-
-  private var source: SourceListing { intent.source }
-  private var needsConsent: Bool { !intent.disconnect && source.riskLevel != .low && step == nil }
-  private var submitLabel: String {
-    if intent.disconnect { return sessionText("source_confirm_erase") }
-    if step != nil { return sessionText("source_continue") }
-    return sessionText(needsConsent ? "settings_install" : "tree_retry")
-  }
-
-  var body: some View {
-    let title = sessionText(intent.disconnect ? "settings_disconnect" : "settings_install") + " · " + source.displayName
-    NativeMarketSheet(title: title, busy: busy, close: finished) {
-      if !intent.disconnect, source.readsMessages {
-        VStack(alignment: .leading, spacing: 5) {
-          Text(verbatim: forecast).font(.callout)
-            .accessibilityIdentifier("settings.sourceEstimate." + source.id)
-          Text(sessionText("intake_estimate_hint")).font(.caption).foregroundStyle(.secondary)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-      }
-      if intent.disconnect {
-        Text(verbatim: source.account.map(\.label).flatMap { $0.isEmpty ? nil : $0 } ?? source.displayName).font(.headline)
-        NativeMarketFailure(message: sessionText("source_erase"))
-      } else if let step {
-        if let copy = hint(step) { Text(verbatim: copy).foregroundStyle(.secondary) }
-        if let artifact = step.artifact { artifactView(artifact) }
-        ForEach(step.fields, id: \.name) { field in
-          let label = fieldLabel(field)
-          VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: label).fontWeight(.medium)
-            Group {
-              if field.secret {
-                SecureField(label, text: binding(field.name), prompt: Text(verbatim: field.placeholder ?? ""))
-              } else {
-                TextField(label, text: binding(field.name), prompt: Text(verbatim: field.placeholder ?? ""))
-                  .disableAutocorrection(true)
-              }
-            }
-            .accessibilityLabel(label)
-            .accessibilityIdentifier("settings.sourceField." + field.name)
-          }
-        }
-      } else if needsConsent {
-        Text(verbatim: source.riskLabel).font(.headline)
-        Text(verbatim: source.warning)
-        Toggle(sessionText("source_ack"), isOn: $acknowledged)
-          .accessibilityIdentifier("settings.sourceConsent")
-      }
-    } footer: {
-      if let error { NativeMarketFailure(message: error) }
-      if busy {
-        Text(sessionText(intent.disconnect ? "source_disconnecting" : "source_connecting")).foregroundStyle(.secondary)
-      }
-      Button(submitLabel, role: intent.disconnect ? .destructive : nil) {
-        Task { await submit() }
-      }
-      .buttonStyle(.borderedProminent)
-      .disabled(changed || (needsConsent && !acknowledged))
-      .accessibilityIdentifier("settings.sourceSubmit")
-    }
-    .task {
-      if !started && !intent.disconnect && !needsConsent {
-        started = true
-        await submit()
-      }
-    }
-    .onDisappear { values.removeAll(); step = nil; acknowledged = false }
-  }
-
-  private func binding(_ key: String) -> Binding<String> {
-    Binding(get: { values[key] ?? "" }, set: { values[key] = $0 })
-  }
-
-  private func fieldLabel(_ field: Step.Field) -> String {
-    if source.id == "github.user" && field.name == "token" { return sessionText("source_github_token") }
-    let keys = [
-      "appToken": "app_token", "userToken": "user_token", "apiId": "api_id", "apiHash": "api_hash",
-      "phone": "phone", "code": "code", "password": "password", "token": "token", "accessToken": "token",
-      "endpoint": "endpoint", "baseUrl": "endpoint", "url": "endpoint",
-      "accountId": "account_id", "accountLabel": "account_label",
-    ]
-    return keys[field.name].map { sessionText("source_" + $0) } ?? field.label
-  }
-
-  private func hint(_ step: Step) -> String? {
-    switch (source.id, step.step) {
-    case ("slack.user", "tokens"): return sessionText("source_slack_hint")
-    case ("slack.user", "restore"): return sessionText("source_slack_restore", ["name": step.hint ?? "Slack"])
-    case ("github.user", "connect"): return sessionText("source_github_hint")
-    case ("telegram.user", "credentials"), ("telegram.user", "code"), ("telegram.user", "password"):
-      return sessionText("source_telegram_" + step.step)
-    case ("wechat.reader", _), ("wecom.reader", _): return sessionText("source_reader_hint")
-    default: return step.hint
-    }
-  }
-
-  @ViewBuilder private func artifactView(_ artifact: Step.Artifact) -> some View {
-    if let url = artifact.url.flatMap(URL.init(string:)), url.scheme?.lowercased() == "https",
-       let host = url.host, !host.isEmpty, url.user == nil, url.password == nil {
-      Link(sessionText("settings_open") + " · " + host, destination: url)
-    }
-    if !artifact.content.isEmpty {
-      if ["image/png", "image/jpeg", "image/webp"].contains(artifact.mediaType) {
-        let prefix = "data:" + artifact.mediaType + ";base64,"
-        let payload = artifact.content.hasPrefix(prefix) ? String(artifact.content.dropFirst(prefix.count)) : artifact.content
-        if let data = Data(base64Encoded: payload), let image = NSImage(data: data) {
-          Image(nsImage: image).resizable().interpolation(.none).scaledToFit()
-            .frame(maxWidth: 230, maxHeight: 230).accessibilityLabel(sessionText("source_qr"))
-        } else {
-          NativeMarketFailure(message: sessionText("mac_settings_invalidCode"))
-        }
-      } else {
-        Text(verbatim: artifact.name).font(.headline)
-        Text(verbatim: artifact.content).textSelection(.enabled).font(.system(.caption, design: .monospaced))
-      }
-    }
-  }
-
-  private func submit() async {
-    guard !busy, !changed, !needsConsent || acknowledged else { return }
-    var body: InstallSourceBody = [:]
-    if let step {
-      body["step"] = .string(step.step)
-      for field in step.fields {
-        let value = values[field.name] ?? ""
-        if ["slack.user", "telegram.user"].contains(source.id), value.isEmpty {
-          error = sessionText("source_invalid")
-          return
-        }
-        body[field.name] = .string(value)
-      }
-    }
-    busy = true
-    error = nil
-    values.removeAll()
-    acknowledged = false
-    defer { busy = false }
-    do {
-      try scope.check(writing: true)
-      let directory = try await NativeMarketSources.directory(scope)
-      try scope.check(writing: true)
-      guard let latest = directory.first(where: { $0.id == source.id }) else { throw CoreError.identityChanged }
-      var expected = awaitingInput ?? source
-      if retryingInput && !intent.disconnect && latest.phase == .failed && latest.reason == "authorization" {
-        expected.phase = .failed
-        expected.reason = "authorization"
-      }
-      guard latest == expected else { throw CoreError.identityChanged }
-      retryingInput = false
-
-      let change: SourceChange
-      if intent.disconnect {
-        change = try await scope.client.send(CoreAPI.disconnectSource(sourceId: source.id), timeout: 60)
-      } else {
-        change = try await scope.client.send(CoreAPI.installSource(sourceId: source.id, body), timeout: 60)
-      }
-      try scope.check()
-      let next = change.source
-      guard next.id == source.id, next.connectorId == source.connectorId, next.risk == source.risk,
-            next.capabilities == source.capabilities, next.identity == source.identity else { throw CoreError.identityChanged }
-      if intent.disconnect {
-        guard next.phase == .available, next.account == nil else { throw CoreError.badResponse }
-      } else {
-        switch change.result {
-        case .inputRequired(let form):
-          guard next.phase == .setup, !form.step.isEmpty, Set(form.fields.map(\.name)).count == form.fields.count,
-                form.fields.allSatisfy({ $0.name.wholeMatch(of: #/[A-Za-z][A-Za-z0-9]{0,63}/#) != nil &&
-                  !["step", "constructor", "prototype"].contains($0.name) }) else { throw CoreError.badResponse }
-          if step?.step == form.step && !form.fields.isEmpty { error = sessionText("source_invalid") }
-          awaitingInput = next
-          step = form
-          return
-        case .connected(let result):
-          guard next.phase == .connected, next.account?.id == nil || next.account?.id == result.account.id
-          else { throw CoreError.identityChanged }
-        case nil:
-          guard next.phase == .connected else { throw CoreError.badResponse }
-        case .undocumented: throw CoreError.badResponse
-        }
-      }
-      await scope.context.refresh()
-      try scope.check()
-      finished()
-    } catch {
-      guard !Task.isCancelled else { return }
-      if error as? CoreError == .identityChanged {
-        changed = true
-        self.error = sessionText("source_source_changed")
-      } else if intent.disconnect {
-        changed = true
-        self.error = sessionText("source_disconnect_failed")
-      } else {
-        switch error {
-        case CoreError.badStatus(400): retryingInput = true; self.error = sessionText("source_invalid")
-        case CoreError.forbidden: retryingInput = true; self.error = sessionText("source_denied")
-        case CoreError.badStatus(409): changed = true; self.error = sessionText("source_conflict")
-        case CoreError.badStatus(429): retryingInput = true; self.error = sessionText("source_limited")
-        default: self.error = sessionText("source_submit_failed")
-        }
+  private func patchSourcePolicy(_ id: String, enabled: Bool, trusted: Bool, localOnly: Bool) {
+    let previous = sourceFlags[id]
+    policyError = nil
+    sourceFlags[id] = (enabled: enabled, trusted: trusted, localOnly: localOnly)
+    Task {
+      do {
+        try scope.check(writing: true)
+        let body: JSONValue = .object([
+          "enabled": .bool(enabled),
+          "trusted": .bool(trusted),
+          "localOnly": .bool(localOnly),
+        ])
+        _ = try await scope.client.send(CoreRequest<JSONValue>(
+          method: .patch, path: ["api", "sources", id, "policy"], body: body
+        ))
+        await reload()
+        await loadDeclarationsAndReading()
+      } catch {
+        sourceFlags[id] = previous
+        policyError = scope.failure(error, "mac_settings_policyFailed")
       }
     }
   }

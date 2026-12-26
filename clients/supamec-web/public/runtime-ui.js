@@ -1,6 +1,7 @@
 import { cliIconHtml, setupButton, detailStatus } from './session-view.js'
 import { activeDetail } from './data/active-detail.js'
 import { applyExecutionDetail } from './data/runtime-model.js'
+import { bindHarnessCockpitEvents, renderHarnessCockpitHtml } from './harness-cockpit-ui.js'
 
 const REDUCED_MOTION = () =>
   Boolean(document.body?.classList.contains('reduce-motion')) ||
@@ -170,6 +171,38 @@ export function createRuntimeController(ctx) {
     toastTimer: null,
     draggingSlot: null, // { id, hostId }
     initializedSeen: false,
+    cockpits: new Map(), // runId -> { rev, value, loading }
+  }
+
+  function ensureRunCockpits(runs = []) {
+    if (!ctx.apiGet || ui.data?.connection?.mode !== 'local') return rui.cockpits
+    const now = Date.now()
+    const map = new Map()
+    for (const run of runs.slice(0, 8)) {
+      const rev = `${run.updatedAt ?? 0}:${run.state ?? ''}`
+      const cached = rui.cockpits.get(run.runId)
+      if (cached?.value) map.set(run.runId, cached.value)
+      const backoffActive = cached?.retryAfterMs && now < cached.retryAfterMs
+      if (!cached || (cached.rev !== rev && !cached.loading && !backoffActive)) {
+        rui.cockpits.set(run.runId, { rev: cached?.rev ?? null, value: cached?.value ?? null, loading: true, retryAfterMs: 0 })
+        void ctx.apiGet(`/core/harness/runs/${encodeURIComponent(run.runId)}/cockpit`)
+          .then(res => {
+            const cockpit = res?.cockpit ?? res
+            rui.cockpits.set(run.runId, { rev, value: cockpit, loading: false, retryAfterMs: 0 })
+            if (ui.route.startsWith('runtime:')) renderAll()
+          })
+          .catch(() => {
+            // Never cache the failed GET revision as succeeded and never erase prior valid cockpit state (#104.13)
+            rui.cockpits.set(run.runId, {
+              rev: cached?.rev ?? null,
+              value: cached?.value ?? null,
+              loading: false,
+              retryAfterMs: Date.now() + 3000,
+            })
+          })
+      }
+    }
+    return map
   }
 
   const execution = activeDetail(async s => {
@@ -549,7 +582,7 @@ export function createRuntimeController(ctx) {
     const groupsEl = $('dock-groups')
     groupsEl.innerHTML = st.hosts.map((host, hIdx) => {
       const list = st.runtimes
-        .filter((r) => r.hostId === host.id && !r.hidden)
+        .filter((r) => r.hostId === host.id && !r.hidden && r.listed !== false)
         .sort((a, b) => a.order - b.order)
       const isExpanded = !accordion || rui.expandedHostId === host.id
       const sep = hIdx > 0 ? '<div class="dock-sep"></div>' : ''
@@ -577,7 +610,7 @@ export function createRuntimeController(ctx) {
       return `
         ${sep}
         <div class="dock-group">
-          <div class="dock-group-label" title="${esc(host.label)} · ${esc(host.address)}">${esc(host.id === 'local' ? t('host_local') : host.shortLabel)}</div>
+          ${st.hosts.length > 1 ? `<div class="dock-group-label" title="${esc(host.label)} · ${esc(host.address)}">${esc(host.id === 'local' ? t('host_local') : host.shortLabel)}</div>` : ''}
           <div class="dock-slot-col">${slotsHtml}${extraHtml}${moreHtml}</div>
         </div>
       `
@@ -600,7 +633,7 @@ export function createRuntimeController(ctx) {
       b.onclick = (e) => {
         e.stopPropagation()
         const host = st.hosts.find((h) => h.id === b.dataset.moreHost)
-        const extra = st.runtimes.filter((r) => r.hostId === b.dataset.moreHost && !r.hidden).sort((a, b2) => a.order - b2.order).slice(4)
+        const extra = st.runtimes.filter((r) => r.hostId === b.dataset.moreHost && !r.hidden && r.listed !== false).sort((a, b2) => a.order - b2.order).slice(4)
         if (host) {
           showOverflowPopover(host, extra, b)
           if (host.id === 'local' && e.detail === 0) $('dock-overflow-pop')?.querySelector('[data-ov-rt]')?.focus()
@@ -773,6 +806,16 @@ export function createRuntimeController(ctx) {
       <div class="rt-stage-wrap">
         <div class="rt-stage-scroll">
           <div class="rt-stage-inner">
+            ${renderHarnessCockpitHtml({
+              esc,
+              assistantName: id => st.runtimes.find(r => r.id === id || r.specId === id)?.name || id,
+            }, {
+              runs: st.runs ?? [],
+              sessions: st.sessions ?? [],
+              tasks: ui.data?.harnessTasks ?? [],
+              cockpits: ensureRunCockpits((st.runs ?? []).filter(run => (st.sessions ?? []).some(s => s.runId === run.runId && s.runtimeId === rt.id))),
+              filterRuntimeId: rt.id,
+            })}
             ${blockedSess.length ? `
               <section class="stack-sm">
                 <div class="rt-sec-head"><span class="led-dot amber"></span><span>${esc(t('rtui_pending_count', { n: blockedSess.length }))}</span></div>
@@ -874,6 +917,14 @@ export function createRuntimeController(ctx) {
     })
 
     bindPermissionButtons($('stage-body'))
+    bindHarnessCockpitEvents($('stage-body'), {
+      apiPost,
+      onCockpitMutated: (runId, cockpit) => {
+        rui.cockpits.set(runId, { rev: `mut:${Date.now()}`, value: cockpit, loading: false })
+      },
+      refresh,
+      showToast: showMicroToast,
+    })
     $('stage-body').querySelectorAll('[data-open-sess]').forEach((b) => {
       b.onclick = () => openSessionStage(b.dataset.openSess)
     })
@@ -1242,6 +1293,14 @@ export function createRuntimeController(ctx) {
       b.onclick = () => openSessionStage(b.dataset.openSess)
     })
     bindPermissionButtons($('stage-body'))
+    bindHarnessCockpitEvents($('stage-body'), {
+      apiPost,
+      onCockpitMutated: (runId, cockpit) => {
+        rui.cockpits.set(runId, { rev: `mut:${Date.now()}`, value: cockpit, loading: false })
+      },
+      refresh,
+      showToast: showMicroToast,
+    })
 
     $('sess-turn-input')?.addEventListener('input', event => {
       if (event.target.value) rui.turnDrafts.set(s.id, event.target.value)

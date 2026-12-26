@@ -8,7 +8,6 @@ import {
   type AnyHookEventName,
   type AnyHookRegistration,
   type BeforeDraftCreatePayload,
-  type BeforeMemoryWritePayload,
   type BeforeOutboundSubmitPayload,
   type BeforeToolCallPayload,
   type HookCliRunner,
@@ -28,8 +27,6 @@ export {
   type AnyHookRegistration,
   type BeforeDraftCreateDecision,
   type BeforeDraftCreatePayload,
-  type BeforeMemoryWriteDecision,
-  type BeforeMemoryWritePayload,
   type BeforeOutboundSubmitDecision,
   type BeforeOutboundSubmitPayload,
   type BeforeToolCallDecision,
@@ -56,7 +53,6 @@ const DEFAULT_HOOK_TIMEOUT_MS = 5_000
 
 const FAIL_CLOSED_BY_DEFAULT = immutableSet<AnyHookEventName>([
   'beforeToolCall',
-  'beforeMemoryWrite',
   'beforeDraftCreate',
   'beforeOutboundSubmit',
 ])
@@ -136,7 +132,7 @@ async function runWithTimeout<T>(work: Promise<T>, timeoutMs: number, label: str
 }
 
 /**
- * 14-event unified HookBus supporting in-process, sandboxed CLI, and HTTP hook executors,
+ * Unified HookBus supporting in-process, sandboxed CLI, and HTTP hook executors,
  * per-hook timeout & fail-closed/fail-open semantics.
  */
 export class HookBus {
@@ -171,14 +167,6 @@ export class HookBus {
     return () => this.unregister(hook.event, hook.id)
   }
 
-  registerChecked<E extends AnyHookEventName>(hook: HookRegistration<E>): Promise<() => void>
-  registerChecked(hook: AnyHookRegistration): Promise<() => void>
-  async registerChecked(hook: AnyHookRegistration): Promise<() => void> {
-    if (hook.kind === 'http') {
-      await assertSafeHttpUrl(hook.url, { allowLoopback: hook.allowLoopback, dnsResolver: hook.dnsResolver })
-    }
-    return this.register(hook)
-  }
 
   unregister(event: AnyHookEventName, hookId: string): boolean {
     const list = this.hooksByEvent.get(event)
@@ -302,45 +290,6 @@ export class HookBus {
     return { blocked: false, decision: 'allow', args: currentArgs }
   }
 
-  async emitBeforeMemoryWrite(payload: BeforeMemoryWritePayload): Promise<{
-    blocked: boolean
-    reason?: string
-    blockedBy?: string
-    content?: string
-  }> {
-    let content = payload.content
-    for (const hook of this.hooksByEvent.get('beforeMemoryWrite') ?? []) {
-      try {
-        const res = await this.invokeSingle(hook as HookRegistration<'beforeMemoryWrite'>, {
-          ...payload,
-          ...(content !== undefined ? { content } : {}),
-        })
-        if (!res) continue
-        if (typeof res.content === 'string') {
-          content = res.content
-        }
-        if (res.block) {
-          return {
-            blocked: true,
-            reason: res.reason ?? `Blocked by hook '${hook.id}'`,
-            blockedBy: hook.id,
-            content,
-          }
-        }
-      } catch (err) {
-        if (this.resolveFailMode(hook) === 'closed') {
-          return {
-            blocked: true,
-            reason: err instanceof Error ? err.message : String(err),
-            blockedBy: hook.id,
-            content,
-          }
-        }
-      }
-    }
-    return { blocked: false, ...(content !== undefined ? { content } : {}) }
-  }
-
   async emitBeforeDraftCreate(payload: BeforeDraftCreatePayload): Promise<{
     blocked: boolean
     reason?: string
@@ -402,7 +351,7 @@ export class HookBus {
     return { blocked: false, text, metadata }
   }
 
-  async emit<E extends Exclude<AnyHookEventName, 'beforeToolCall' | 'beforeMemoryWrite' | 'beforeDraftCreate' | 'beforeOutboundSubmit'>>(
+  async emit<E extends Exclude<AnyHookEventName, 'beforeToolCall' | 'beforeDraftCreate' | 'beforeOutboundSubmit'>>(
     event: E,
     payload: HookPayloadMap[E],
   ): Promise<HookExecutionFailure[]> {

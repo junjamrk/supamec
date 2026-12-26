@@ -1,16 +1,13 @@
 import { isScopedPage } from '../scope.ts'
 import { RRF_K } from './fusion.ts'
-import { immutableSet } from '../../sdk/collections.ts'
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, relative, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { Obligation } from '../../domain.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import { estimateTokens, truncateToTokenBudget } from '../../model/tokens.ts'
 import type { Store } from '../../storage/store.ts'
 import { CjkFtsIndex, segmentForCjkFts, splitCodeIdentifier } from '../cjk-fts.ts'
 import { type DualBrainKB } from '../dual-brain.ts'
+import { openMatters } from '../fixed-context-data.ts'
 import { detectL4OrSecretLeak, MEMFS_LIMITS, type MemFS } from '../memfs.ts'
 import { parseDualZonePage } from '../dual-brain-pages.ts'
 import { isPrivateMemoryScope, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
@@ -21,9 +18,9 @@ import {
   type MemoryConflictGroup,
   type RetrievedClaimHit,
 } from './conflicts.ts'
-import type { NLEmbeddingReranker, PageCandidateAcc, RetrievedSectionHit, RetrievalStage, SourcesInspectResult } from './types.ts'
+import type { PageCandidateAcc, RetrievedSectionHit, RetrievalStage } from './types.ts'
 
-export type { PageCandidateAcc, RetrievalStage, SourcesInspectResult }
+export type { PageCandidateAcc, RetrievalStage }
 
 export const DEFAULT_PROMPT_BUDGET_TOKENS = 2_400
 export const PROMPT_SLOT_RATIOS = {
@@ -42,9 +39,6 @@ export const WRRF_WEIGHTS = {
 } as const
 
 export const WRRF_K = RRF_K
-
-const INCLUDED_SOURCE_EXTS = immutableSet(['.md', '.mdx', '.txt', '.rst', '.adoc', '.json', '.yaml', '.yml', '.toml', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.go', '.rs', '.swift', '.java', '.sql', '.sh'])
-const EXCLUDED_DIR_NAMES = immutableSet(['.git', 'node_modules', '.next', 'dist', 'build', '.cache', '.venv', 'venv'])
 
 export const LOCAL_BILINGUAL_SYNONYMS: ReadonlyArray<readonly [triggers: readonly string[], expansions: readonly string[]]> = [
   [['线上故障复盘', '故障复盘', '线上复盘', '事故复盘', '故障总结'], ['incident', 'postmortem', 'outage', 'rca', 'root cause']],
@@ -121,95 +115,6 @@ export function formatRelativeDateFrame(targetIsoOrMs: string | number, nowMs: n
   const dateStr = new Date(ts).toISOString().slice(0, 10)
   const diffDays = Math.max(0, Math.floor((nowMs - ts) / 86_400_000))
   return `${dateStr}, ${diffDays}d ago`
-}
-
-export function inferMemorySensitivity(
-  row: {
-    section?: unknown
-    project?: unknown
-    key?: unknown
-    value?: unknown
-    sourceRef?: unknown
-    source_ref?: unknown
-    sensitivity?: unknown
-  },
-): SensitivityLevel {
-  if (row.sensitivity === 'normal' || row.sensitivity === 'l4' || row.sensitivity === 'unknown') {
-    return row.sensitivity
-  }
-  const sec = String(row.section ?? '').trim().toLowerCase()
-  if (sec === 'soul' || sec === 'user') return 'l4'
-  const combined = `${String(row.project ?? '')}\0${String(row.key ?? '')}\0${String(row.sourceRef ?? row.source_ref ?? '')}\0${String(row.value ?? '')}`
-  if (/\b(?:l4|private[-_]brain|secret|credential|password|passwd|salary|compensation)\b/iu.test(combined)) {
-    return 'l4'
-  }
-  if (detectL4OrSecretLeak(combined).leaked) {
-    return 'l4'
-  }
-  return 'normal'
-}
-
-export function sourcesInspect(dirPath: string): SourcesInspectResult {
-  const root = resolve(dirPath)
-  if (!existsSync(root)) {
-    throw new Error(`sourcesInspect path does not exist: '${dirPath}'`)
-  }
-  const included: string[] = []
-  const excluded: Array<{ path: string, reason: string }> = []
-  const unsupported: Array<{ path: string, reason: string }> = []
-  const detectedSecrets: Array<{ path: string, reason: string }> = []
-  let totalIncludedBytes = 0
-
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name)
-      const rel = relative(root, full).replace(/\\/g, '/')
-      if (entry.isDirectory()) {
-        if (EXCLUDED_DIR_NAMES.has(entry.name) || entry.name.startsWith('.')) {
-          excluded.push({ path: rel, reason: 'excluded_directory' })
-          continue
-        }
-        walk(full)
-        continue
-      }
-      if (!entry.isFile()) continue
-      if (entry.name.startsWith('.') || /\.(?:env|key|pem|p12|pfx|crt|sqlite|db)$/iu.test(entry.name)) {
-        excluded.push({ path: rel, reason: 'sensitive_or_hidden_file' })
-        continue
-      }
-      const extMatch = /(\.[a-z0-9]+)$/iu.exec(entry.name)
-      const ext = extMatch?.[1]?.toLowerCase() ?? ''
-      if (!INCLUDED_SOURCE_EXTS.has(ext)) {
-        unsupported.push({ path: rel, reason: ext ? `unsupported_extension:${ext}` : 'no_extension' })
-        continue
-      }
-      const st = statSync(full)
-      if (st.size > 512 * 1024) {
-        unsupported.push({ path: rel, reason: `file_too_large:${st.size}` })
-        continue
-      }
-      const content = readFileSync(full, 'utf8')
-      const leak = detectL4OrSecretLeak(content)
-      if (leak.leaked) {
-        detectedSecrets.push({ path: rel, reason: leak.reason ?? 'secret_detected' })
-        excluded.push({ path: rel, reason: `secret_detected:${leak.reason ?? 'secret'}` })
-        continue
-      }
-      included.push(rel)
-      totalIncludedBytes += st.size
-    }
-  }
-  walk(root)
-  included.sort()
-  const estimatedPages = totalIncludedBytes === 0 ? 0 : Math.max(1, Math.ceil(totalIncludedBytes / 3_500))
-  return {
-    dirPath: root,
-    included,
-    excluded,
-    unsupported,
-    estimatedPages,
-    detectedSecrets,
-  }
 }
 
 export function gentlePageDecayFactor(updatedAtMs: number, nowMs: number): number {
@@ -527,10 +432,11 @@ export function buildAssembledPromptFromRetrieval(params: {
   sourceLastSyncedAt?: Record<string, string | number>
   owner?: string
   scopeKey?: string
+  maxSensitivity?: SensitivityLevel
+  mattersAttached?: boolean
 }): {
   promptText: string
   dateFrame: string
-  obligations: { pendingMe: Obligation[]; waitingOther: Obligation[] }
   warnings: string[]
   appliedRuleIds: string[]
   budget: {
@@ -543,11 +449,8 @@ export function buildAssembledPromptFromRetrieval(params: {
   const { deps, caller, brainsQueried, claims, sections, anchors, conflicts, nowMs, nowIso } = params
   const assemblyNonce = randomBytes(6).toString('hex')
   const dateFrame = `Current Date: ${formatRelativeDateFrame(nowMs, nowMs)} (${nowIso})`
-  const midnight = new Date(nowMs)
-  midnight.setUTCHours(0, 0, 0, 0)
-  const ledger = deps.store.ledger(midnight.toISOString())
-  const pendingMe = ledger.pending_me
-  const waitingOther = ledger.waiting_other
+  const matters = params.mattersAttached ? [] : openMatters(deps.store, params.owner ?? 'owner', nowMs,
+    { caller: caller === 'owner' ? 'owner' : 'external', maxSensitivity: params.maxSensitivity ?? 'l4' })
 
   const warnings: string[] = []
   for (const ah of anchors) {
@@ -640,11 +543,12 @@ export function buildAssembledPromptFromRetrieval(params: {
   }
 
   const claimBlocks: string[] = []
-  if (pendingMe.length > 0 || waitingOther.length > 0) {
-    const obLines: string[] = []
-    for (const ob of pendingMe.slice(0, 8)) obLines.push(`- [pending_me|${ob.priority}] ${ob.id}: ${ob.conclusion}${ob.dueAt ? ` (due ${ob.dueAt})` : ''} [${ob.entityKey}]`)
-    for (const ob of waitingOther.slice(0, 8)) obLines.push(`- [waiting_other|${ob.priority}] ${ob.id}: ${ob.conclusion}${ob.dueAt ? ` (due ${ob.dueAt})` : ''} [${ob.entityKey}]`)
-    claimBlocks.push(`<obligations source="sql_deterministic">\n${obLines.join('\n')}\n</obligations>`)
+  if (matters.length > 0) {
+    const waiting = matters.filter(matter => matter.status === 'waiting_other')
+    const mine = matters.filter(matter => matter.status !== 'waiting_other')
+    const lines = [...mine.slice(0, 8), ...waiting.slice(0, 8)].map(matter =>
+      `- [${matter.status}] ${matter.matterId}: ${matter.title}${matter.dueAtMs ? ` (due ${new Date(matter.dueAtMs).toISOString()})` : ''}`)
+    claimBlocks.push(`<obligations source="sql_deterministic">\n${lines.join('\n')}\n</obligations>`)
   }
   const conflictedClaimIds = new Set<string>()
   for (const group of conflicts) {
@@ -716,7 +620,6 @@ export function buildAssembledPromptFromRetrieval(params: {
   return {
     promptText: parts.join('\n\n'),
     dateFrame,
-    obligations: { pendingMe, waitingOther },
     warnings,
     appliedRuleIds,
     budget: { totalBudgetTokens, allocated: baseAlloc, used, totalUsedTokens: used.core + used.claims + used.sections + used.anchors },
@@ -759,32 +662,4 @@ export async function applyWeKnoraSidecarLane(params: {
       })
     }
   })
-}
-
-export async function applyNlEmbeddingRerank(params: {
-  reranker: NLEmbeddingReranker
-  query: string
-  accumulators: readonly PageCandidateAcc[]
-}): Promise<void> {
-  const { reranker, query, accumulators } = params
-  if (accumulators.length <= 1 || !reranker.isAvailable() || !reranker.rerank) return
-  try {
-    const topForRerank = [...accumulators].sort((a, b) => b.rrfScore - a.rrfScore).slice(0, 12)
-    const scores = await reranker.rerank(
-      query,
-      topForRerank.map(a => ({ brain: a.brain, slug: a.slug, title: a.title, sectionContent: a.sectionContent, baseScore: a.rrfScore })),
-      { timeoutMs: 800 },
-    )
-    const getScore = (k: string): number | undefined =>
-      scores instanceof Map ? scores.get(k) : (scores as Record<string, number>)[k]
-    for (const acc of topForRerank) {
-      const boost = getScore(`${acc.brain}:${acc.slug}`)
-      if (typeof boost === 'number' && Number.isFinite(boost) && boost > 0) {
-        acc.rrfScore += Math.min(0.25, boost * 0.05)
-        acc.stages.add('nl_rerank')
-      }
-    }
-  } catch {
-    // Graceful fallback to 256-dim bilingual projection on Linux/headless or helper failure
-  }
 }

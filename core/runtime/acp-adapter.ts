@@ -1,52 +1,32 @@
 import {
-  client,
-  ndJsonStream,
-  PROTOCOL_VERSION,
-  RequestError,
-  type ClientConnection,
-  type ContentBlock,
-  type InitializeResponse,
-  type NewSessionResponse,
-  type PromptResponse,
-  type SessionConfigOption,
-  type SessionModeState,
-  type ToolCallUpdate,
+  client, ndJsonStream, PROTOCOL_VERSION, RequestError,
+  type ClientConnection, type ContentBlock, type InitializeResponse, type NewSessionResponse,
+  type PromptResponse, type SessionConfigOption, type SessionModeState, type ToolCallUpdate,
 } from '@agentclientprotocol/sdk'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { isAbsolute, resolve } from 'node:path'
 import { Readable, Writable } from 'node:stream'
-import { z } from 'zod'
+import { MCP_SERVER_NAME } from '../mcp/server/env.ts'
+import { usageCostUsd } from '../model/router/pricing.ts'
 import type { UsageLedger, UsageReading, UsageTicket } from '../model/usage.ts'
 import { acpPermissionDisposition, acpToolScope, acpWorkspace, resolveInsideRoot } from './acp-adapter/client-policy.ts'
+import { claudeChiefSession } from './acp-adapter/claude-chief.ts'
 import { acpLineDecoder } from './acp-adapter/line-transport.ts'
 import {
-  CANCELLED_PERMISSION,
-  chooseSessionMode,
-  mapSessionUpdate,
-  matchModelValue,
-  modeControl,
-  modelControl,
-  readTextWithinRoot,
-  selectPermissionOutcome,
-  toAcpMcpServers,
-  writeTextWithinRoot,
+  CANCELLED_PERMISSION, chooseSessionMode, coreToolName, mapSessionUpdate, matchModelValue, modeControl,
+  modelControl, readTextWithinRoot, selectPermissionOutcome, toAcpMcpServers, toolCallEvents, writeTextWithinRoot,
 } from './acp-adapter/protocol.ts'
-import type { AcpRuntimeAdapterOptions, AcpSessionState, AcpTurn, SpawnProcessFn, TurnEnd } from './acp-adapter/types.ts'
-import { isProgramCommand } from './acp-launch.ts'
+import { promptResult, promptUsage } from './acp-adapter/prompt-receipt.ts'
 import {
-  AsyncEventQueue,
-  normalizeWorkspacePermission,
-  terminateProcessGroup,
-  type RuntimeAdapter,
-  type RuntimeCapabilities,
-  type RuntimeEvent,
-  type RuntimePermissionDecision,
-  type RuntimeProbeInput,
-  type RuntimeProbeResult,
-  type RuntimeSessionHandle,
-  type RuntimeStartInput,
-  type RuntimeSteerInput,
-  type RuntimeSwitchModelResult,
+  AGENT_CANCELLED_TURN, type AcpRuntimeAdapterOptions, type AcpSessionState, type AcpTurn, type SpawnProcessFn, type TurnEnd,
+} from './acp-adapter/types.ts'
+import { isProgramCommand } from './acp-launch.ts'
+import { spawnWithProtectedSettings } from './programs/launch.ts'
+import {
+  AsyncEventQueue, normalizeWorkspacePermission, terminateProcessGroup,
+  type RuntimeAdapter, type RuntimeCapabilities, type RuntimeEvent, type RuntimePermissionBridge,
+  type RuntimePermissionDecision, type RuntimeProbeInput, type RuntimeProbeResult,
+  type RuntimeSessionHandle, type RuntimeStartInput, type RuntimeSteerInput, type RuntimeSwitchModelResult,
 } from './adapter.ts'
 import { assertSensitivityAllowed, defaultBinaryResolver, sanitizeChildEnv, type SandboxBinaryResolver } from './sandbox.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
@@ -55,25 +35,6 @@ import { ACP_TIERS } from './types.ts'
 export type { AcpAgentConfig, AcpRuntimeAdapterOptions, SpawnProcessFn } from './acp-adapter/types.ts'
 
 const IDENTITY_ENV_KEYS: readonly string[] = Object.freeze(['USER', 'LOGNAME', 'SHELL'])
-
-// Only a prompt receipt describes the cost of this turn. A usage_update is
-// a context-window snapshot and may include cumulative cost across turns.
-const tokenCount = z.number().int().nonnegative().safe()
-const promptResult = z.object({
-  stopReason: z.enum(['end_turn', 'max_tokens', 'max_turn_requests', 'refusal', 'cancelled']),
-})
-const promptReceipt = z.object({
-  usage: z.object({ inputTokens: tokenCount, outputTokens: tokenCount, cachedReadTokens: tokenCount.nullish() }),
-})
-
-function promptUsage(response: PromptResponse | undefined): UsageReading {
-  const receipt = promptReceipt.safeParse(response)
-  if (!receipt.success) return { kind: 'unreported' }
-  const { inputTokens: input, outputTokens: output, cachedReadTokens } = receipt.data.usage
-  const cached = cachedReadTokens ?? 0
-  if (cached > input || !Number.isSafeInteger(input + output)) return { kind: 'unreported' }
-  return { kind: 'measured', input, output, cached, cacheReported: cachedReadTokens != null }
-}
 
 /**
  * Drives an owner-installed coding agent over the Agent Client Protocol. The agent runs unwrapped
@@ -87,11 +48,16 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
   private readonly env: Readonly<Record<string, string>>
   private readonly ephemeral: boolean
   private readonly mode: string | undefined
+  private readonly confined: boolean
+  private readonly modelPrefix: string
+  private readonly refuseModel: AcpRuntimeAdapterOptions['refuseModel']
   private readonly rpcTimeoutMs: number
   private readonly cancelGraceMs: number
   private readonly spawnFn: SpawnProcessFn
   private readonly binaryResolver: SandboxBinaryResolver
   private readonly getUsage?: () => UsageLedger | undefined
+  private readonly usageAttribution?: AcpRuntimeAdapterOptions['usageAttribution']
+  private readonly allowLocalOnlyL4: boolean
   private readonly sessions = new Map<string, AcpSessionState>()
 
   constructor(opts: AcpRuntimeAdapterOptions = {}) {
@@ -101,11 +67,19 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     this.env = opts.env ?? {}
     this.ephemeral = opts.ephemeral ?? false
     this.mode = opts.mode
+    this.confined = opts.confined ?? false
+    this.modelPrefix = opts.modelPrefix ?? ''
+    this.refuseModel = opts.refuseModel
     this.rpcTimeoutMs = opts.rpcTimeoutMs ?? 30_000
     this.cancelGraceMs = opts.cancelGraceMs ?? 10_000
-    this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => spawn(cmd, args, options))
+    this.spawnFn = opts.spawnFn ?? ((cmd, args, options) => {
+      if (process.platform === 'darwin') return spawnWithProtectedSettings(cmd, args, options)
+      return spawn(cmd, args, options)
+    })
     this.binaryResolver = opts.binaryResolver ?? defaultBinaryResolver
     this.getUsage = opts.getUsage
+    this.usageAttribution = opts.usageAttribution
+    this.allowLocalOnlyL4 = opts.allowLocalOnlyL4 === true
   }
 
   capabilities(): RuntimeCapabilities {
@@ -142,12 +116,19 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
   }
 
   async start(input: RuntimeStartInput): Promise<RuntimeSessionHandle> {
-    assertSensitivityAllowed(this.id, input.sandboxTier, input.maxSensitivity)
+    if (!(this.allowLocalOnlyL4 && input.maxSensitivity === 'l4')) {
+      assertSensitivityAllowed(this.id, input.sandboxTier, input.maxSensitivity)
+    }
     if (!ACP_TIERS.includes(input.sandboxTier)) {
       throw new RuntimeSandboxError('policy_violation', {
         runtimeId: this.id,
         tier: input.sandboxTier,
         detail: `ACP agents run in their own sandbox; tier ${input.sandboxTier} is not supported`,
+      })
+    }
+    if (this.refuseModel?.(input.model)) {
+      throw new RuntimeSandboxError('policy_violation', {
+        runtimeId: this.id, tier: input.sandboxTier, detail: 'A Claude subscription runs only in Claude Code; choose another model for this program',
       })
     }
     const command = this.executable(input.command ?? this.command, input.baseEnv ?? process.env)
@@ -167,6 +148,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     try {
       child = this.spawnFn(command, [...this.args, ...(input.args ?? []), ...(input.commandArgs ?? [])], {
         cwd: workspace.cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+        ...(input.confineToWorkspace && { confineTo: [workspace.root, ...(input.sessionTmpDir ? [input.sessionTmpDir] : [])] }),
       })
     } catch {
       throw new Error('Failed to launch the ACP agent')
@@ -187,7 +169,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     }
 
     let state: AcpSessionState | undefined
-    const connection = this.connect(child, () => state, input, readOnly)
+    const connection = this.connect(child, () => state, readOnly)
     state = {
       handle,
       usagePurpose: input.usagePurpose ?? 'assistant',
@@ -200,9 +182,13 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       model: null,
       turn: null,
       turnTimeoutMs: input.timeoutMs ?? input.budget?.timeoutMs,
+      permissionBridge: input.permissionBridge,
+      readOnly,
+      coreMounted: Array.isArray(input.mcpServers) && input.mcpServers.some(s => (s as { name?: unknown })?.name === MCP_SERVER_NAME),
       closing: false,
       disposed: false,
       exited: false,
+      warmIdle: false,
     }
     const session = state
     this.sessions.set(input.sessionId, session)
@@ -229,6 +215,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
 
     try {
       const prompt = await this.openSession(session, this.ephemeral ? { ...input, nativeSessionId: undefined } : input, permission)
+      if (input.mayBegin?.() === false) throw new Error('refused')
       this.push(session, { type: 'started', pid: handle.pid, pgid: handle.pgid, nativeSessionId: handle.nativeSessionId })
       this.runTurn(session, prompt)
       return handle
@@ -240,13 +227,82 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
 
   async steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput): Promise<void> {
     const state = this.requireSession(handle.sessionId)
+    this.setProcessRef(state, true)
+    state.warmIdle = false
     if (state.turn && !(await this.endTurn(state, 'steer', 'steered'))) {
-      throw new Error(`ACP agent '${this.id}' did not acknowledge cancellation; cannot steer`)
+      const msg = `ACP agent '${this.id}' did not acknowledge cancellation; cannot steer`
+      this.push(state, { type: 'error', code: 'cancel_failed', message: msg, fatal: true })
+      await this.abort(handle, 'cancel_failed')
+      await this.dispose(handle)
+      throw new Error(msg)
     }
     if (state.closing || state.disposed) return
     const prefix = input.action === 'conclude_now' ? '[Conclude now] ' : input.action === 'rethink' ? '[Rethink] ' : ''
     this.push(state, { type: 'steered', message: input.message })
     this.runTurn(state, [{ type: 'text', text: `${prefix}${input.message}` }])
+  }
+
+  /** True while this session still has an alive, non-closing, non-disposed process & connection. */
+  hasSession(sessionId: string): boolean {
+    const state = this.sessions.get(sessionId)
+    if (!state || state.disposed || state.closing || state.exited) return false
+    return state.child.exitCode === null && state.child.signalCode === null && !state.connection.signal.aborted
+  }
+
+  /** True when this session's underlying ACP child process is alive, idle, and ready for instant warm reuse (A2). */
+  isSessionWarm(sessionId: string): boolean {
+    const state = this.sessions.get(sessionId)
+    if (!state || state.disposed || state.closing || state.exited || state.turn) return false
+    return state.child.exitCode === null && state.child.signalCode === null && !state.connection.signal.aborted
+  }
+
+  /** Parks a warm idle ACP process so it stays resident across turns without blocking short-lived process exit. */
+  parkWarm(handle: RuntimeSessionHandle): boolean {
+    const state = this.sessions.get(handle.sessionId)
+    if (!state || state.disposed || state.closing || state.exited || state.turn) return false
+    state.warmIdle = true
+    this.setProcessRef(state, false)
+    return true
+  }
+
+  /**
+   * Executes a subsequent turn on an already-warm persistent ACP process without respawning or
+   * re-running `initialize` / `session/new`. Replaces the per-turn event queue so new consumers
+   * observe only this turn's streaming deltas, tool events, and completion receipt.
+   */
+  async continueTurn(
+    handle: RuntimeSessionHandle,
+    input: { prompt: string; timeoutMs?: number; permissionBridge?: RuntimePermissionBridge },
+  ): Promise<void> {
+    const state = this.requireSession(handle.sessionId)
+    if (state.exited || state.closing || state.child.exitCode !== null || state.child.signalCode !== null || state.connection.signal.aborted) {
+      await this.dispose(handle)
+      throw new Error(`ACP warm session is no longer alive: ${handle.sessionId}`)
+    }
+    if (state.turn && !(await this.endTurn(state, 'steer', 'new_turn'))) {
+      await this.dispose(handle)
+      throw new Error(`ACP agent '${this.id}' did not acknowledge cancellation; cannot continue warm turn`)
+    }
+    if (state.closing || state.disposed || state.exited || state.connection.signal.aborted) {
+      await this.dispose(handle)
+      throw new Error(`ACP warm session closed before turn start: ${handle.sessionId}`)
+    }
+    state.warmIdle = false
+    this.setProcessRef(state, true)
+    state.turnTimeoutMs = input.timeoutMs
+    state.permissionBridge = input.permissionBridge
+    state.queue = new AsyncEventQueue<RuntimeEvent>()
+    this.push(state, { type: 'started', pid: handle.pid, pgid: handle.pgid, nativeSessionId: handle.nativeSessionId })
+    this.runTurn(state, [{ type: 'text', text: input.prompt }])
+  }
+
+  private setProcessRef(state: AcpSessionState, active: boolean): void {
+    type Refable = { ref?: () => void; unref?: () => void }
+    const method = active ? 'ref' : 'unref'
+    ;(state.child as unknown as Refable)[method]?.()
+    ;(state.child.stdin as unknown as Refable | null)?.[method]?.()
+    ;(state.child.stdout as unknown as Refable | null)?.[method]?.()
+    ;(state.child.stderr as unknown as Refable | null)?.[method]?.()
   }
 
   events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent> {
@@ -261,7 +317,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const state = this.requireSession(handle.sessionId)
     const control = state.model
     const value = control ? matchModelValue(control.available, model) : undefined
-    if (!control || !value || typeof control.via !== 'object') {
+    if (!control || !value || typeof control.via !== 'object' || this.refuseModel?.(model)) {
       return { status: 'unsupported', desiredModel: model, ...(control ? { appliedModel: control.current } : {}) }
     }
     await this.applyModel(state, control.via.configId, value)
@@ -273,9 +329,9 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
 
   private async applyModel(state: AcpSessionState, configId: string, value: string): Promise<void> {
     const res = await this.rpc('session/set_config_option', (options) => state.connection.agent.request(
-      'session/set_config_option', { sessionId: state.nativeSessionId, configId, value }, options,
+      'session/set_config_option', { sessionId: state.nativeSessionId, configId, value: this.modelPrefix + value }, options,
     ))
-    state.model = modelControl(res.configOptions)
+    state.model = modelControl(res.configOptions, this.modelPrefix)
     if (state.model?.current !== value) throw new Error('ACP agent did not confirm the requested model')
   }
 
@@ -316,6 +372,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         baseEnv: base,
         envAllowlist: input.envAllowlist,
         egressSessionToken: input.egressSessionToken,
+        sessionTmpDir: input.sessionTmpDir,
         runtimeId: this.id,
         tier: input.sandboxTier,
         extraEnv: { GIT_CONFIG_GLOBAL: undefined, GIT_CONFIG_NOSYSTEM: undefined },
@@ -328,7 +385,6 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
   private connect(
     child: ChildProcess,
     current: () => AcpSessionState | undefined,
-    input: RuntimeStartInput,
     readOnly: boolean,
   ): ClientConnection {
     if (!child.stdin || !child.stdout) throw new Error('ACP agent was spawned without stdio pipes')
@@ -347,17 +403,22 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       if (!turn || state.closing || state.exited) return 'cancelled'
       const cancelled = AbortSignal.any([signal, state.connection.signal, turn.controller.signal])
       if (cancelled.aborted) return 'cancelled'
-      if (!input.permissionBridge) return 'reject'
+      // Core checks its own tools where they run, against the owner's policy and the real arguments.
+      const named = Boolean(tool.name || tool.title)
+      if (source === 'permission' && state.coreMounted
+        && (named ? coreToolName(tool) : turn.tools.get(tool.toolCallId)?.core)) return 'allow'
+      const permissionBridge = state.permissionBridge
+      if (!permissionBridge) return 'reject'
       const scope = acpToolScope(tool, source === 'permission' ? turn.toolScopes.get(tool.toolCallId) : undefined)
       if (source === 'permission') turn.toolScopes.set(tool.toolCallId, scope)
       const access = acpPermissionDisposition({
-        workspace: state.workspace, sessionId: state.nativeSessionId, tool, source, readOnly,
+        workspace: state.workspace, sessionId: state.nativeSessionId, tool, source, readOnly, confined: this.confined,
         writeGrants: turn.writeGrants, scope,
       })
       if (access.disposition === 'deny') return 'reject'
       if (access.disposition === 'allow') return 'allow'
 
-      const answer = raceAbort(input.permissionBridge(access.request, cancelled).catch(() => 'reject' as const), cancelled)
+      const answer = raceAbort(permissionBridge(access.request, cancelled).catch(() => 'reject' as const), cancelled)
       turn.permissions.add(answer)
       const decision = await answer
       turn.permissions.delete(answer)
@@ -406,14 +467,16 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
         }
         if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text' && state.turn) state.turn.text += update.content.text
         if (update.sessionUpdate === 'usage_update') state.handle.usedTokens = update.used
-        if (update.sessionUpdate === 'config_option_update') state.model = modelControl(update.configOptions)
-        for (const event of mapSessionUpdate(update, this.base(state))) state.queue.push(event)
+        if (update.sessionUpdate === 'config_option_update') state.model = modelControl(update.configOptions, this.modelPrefix)
+        const events = turn && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
+          ? toolCallEvents(turn.tools, update, this.base(state), state.coreMounted) : mapSessionUpdate(update, this.base(state))
+        for (const event of events) state.queue.push(event)
       })
-    if (!readOnly && input.permissionBridge) {
+    if (!readOnly) {
       app.onRequest('fs/write_text_file', async ({ params, signal, requestId }) => {
         const state = owned(params.sessionId)
         const turn = state.turn
-        if (!turn || !isAbsolute(params.path)) throw RequestError.invalidParams(undefined, 'Invalid ACP write')
+        if (!turn || !state.permissionBridge || !isAbsolute(params.path)) throw RequestError.invalidParams(undefined, 'Invalid ACP write')
         const decision = await authorize(state, {
           kind: 'edit', toolCallId: `fs/write_text_file:${requestId}`, title: `Write ${params.path}`,
           rawInput: { path: params.path },
@@ -442,7 +505,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     const agent = state.connection.agent
     const init: InitializeResponse = await this.rpc('initialize', (options) => agent.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
-      clientCapabilities: { fs: { readTextFile: true, writeTextFile: permission !== 'read_only' && Boolean(input.permissionBridge) } },
+      clientCapabilities: { fs: { readTextFile: true, writeTextFile: permission !== 'read_only' && Boolean(input.permissionBridge) }, session: { notices: {} } },
       clientInfo: { name: 'supamec', version: '0.1.0' },
     }, options))
     if (init.protocolVersion !== PROTOCOL_VERSION) {
@@ -450,39 +513,71 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
     }
     const caps = init.agentCapabilities ?? {}
     const mcpServers = toAcpMcpServers(input.mcpServers, caps.mcpCapabilities ?? undefined)
+    const chief = input.usagePurpose === 'chief' && permission === 'read_only' && state.coreMounted
+      ? claudeChiefSession(init.agentInfo?.name) : undefined
+    const session = { cwd: state.workspace.cwd, mcpServers, ...(chief ? { _meta: chief.meta } : {}) }
     const systemPrompt = input.systemPrompt?.trim()
     const loading = input.nativeSessionId && caps.loadSession
-    const spec = systemPrompt && !loading && caps.sessionCapabilities?.systemPrompt
+    const systemPromptSpec = systemPrompt && caps.sessionCapabilities?.systemPrompt
       ? { mode: 'append' as const, content: [{ type: 'text' as const, text: systemPrompt }] }
       : undefined
 
     let opened: { modes?: SessionModeState | null; configOptions?: SessionConfigOption[] | null }
-    const promptPrefix = systemPrompt && !spec ? `${systemPrompt}\n\n` : ''
+    let systemPromptAttachedViaRpc = false
+    let historyFallbackPrefix = ''
+    let resumedExisting = false
+    const openNewSession = async (injectFallbackHistory: boolean) => {
+      const created: NewSessionResponse = await this.rpc('session/new', (options) => agent.request('session/new', {
+        ...session, ...(systemPromptSpec ? { systemPrompt: systemPromptSpec } : {}),
+      }, options))
+      state.nativeSessionId = created.sessionId
+      systemPromptAttachedViaRpc = Boolean(systemPromptSpec)
+      resumedExisting = false
+      if (injectFallbackHistory && input.fallbackHistoryPrefix?.trim()) {
+        historyFallbackPrefix = `${input.fallbackHistoryPrefix.trim()}\n\n`
+      }
+      return created
+    }
+
     if (loading) {
       state.replaying = true
       try {
         opened = await this.rpc('session/load', (options) => agent.request('session/load', {
-          sessionId: state.nativeSessionId, cwd: state.workspace.cwd, mcpServers,
+          sessionId: state.nativeSessionId, ...session,
         }, options))
+        resumedExisting = true
+      } catch (err) {
+        state.replaying = false
+        if (!input.fallbackToNewOnLoadFailure || state.exited || state.connection.signal.aborted) throw err
+        process.stderr.write(`[supamec][acp-adapter] session/load failed for stale '${state.nativeSessionId}', falling back to session/new: ${err instanceof Error ? err.message : String(err)}\n`)
+        state.nativeSessionId = ''
+        opened = await openNewSession(true)
       } finally {
         state.replaying = false
       }
     } else if (input.nativeSessionId && caps.sessionCapabilities?.resume) {
-      opened = await this.rpc('session/resume', (options) => agent.request('session/resume', {
-        sessionId: state.nativeSessionId, cwd: state.workspace.cwd, mcpServers, ...(spec ? { systemPrompt: spec } : {}),
-      }, options))
+      try {
+        opened = await this.rpc('session/resume', (options) => agent.request('session/resume', {
+          sessionId: state.nativeSessionId, ...session, ...(systemPromptSpec ? { systemPrompt: systemPromptSpec } : {}),
+        }, options))
+        systemPromptAttachedViaRpc = Boolean(systemPromptSpec)
+        resumedExisting = true
+      } catch (err) {
+        if (!input.fallbackToNewOnLoadFailure || state.exited || state.connection.signal.aborted) throw err
+        process.stderr.write(`[supamec][acp-adapter] session/resume failed for stale '${state.nativeSessionId}', falling back to session/new: ${err instanceof Error ? err.message : String(err)}\n`)
+        state.nativeSessionId = ''
+        opened = await openNewSession(true)
+      }
     } else {
-      const created: NewSessionResponse = await this.rpc('session/new', (options) => agent.request('session/new', {
-        cwd: state.workspace.cwd, mcpServers, ...(spec ? { systemPrompt: spec } : {}),
-      }, options))
-      state.nativeSessionId = created.sessionId
-      opened = created
+      opened = await openNewSession(Boolean(input.nativeSessionId))
     }
+    state.handle.resumedNativeSession = resumedExisting
+    const promptPrefix = systemPrompt && !systemPromptAttachedViaRpc ? `${systemPrompt}\n\n` : ''
     if (!this.ephemeral) state.handle.nativeSessionId = state.nativeSessionId
 
     const mode = modeControl(opened.modes, opened.configOptions)
     if (mode) {
-      const choice = chooseSessionMode(mode.current, mode.available, permission, this.mode)
+      const choice = chooseSessionMode(mode.current, mode.available, permission, this.mode ?? chief?.mode)
       if (choice.change && mode.via === 'mode') {
         await this.rpc('session/set_mode', (options) => agent.request('session/set_mode', { sessionId: state.nativeSessionId, modeId: choice.modeId }, options))
       } else if (choice.change && typeof mode.via === 'object') {
@@ -495,22 +590,26 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       }
     }
 
-    state.model = modelControl(opened.configOptions)
+    state.model = modelControl(opened.configOptions, this.modelPrefix)
     if (input.model && state.model && input.model !== state.model.current) {
       const wanted = matchModelValue(state.model.available, input.model)
       if (!wanted || typeof state.model.via !== 'object') throw new Error('ACP agent does not offer the requested model')
       await this.applyModel(state, state.model.via.configId, wanted)
     }
     state.handle.appliedModel = state.model?.current
-    return [{ type: 'text', text: `${promptPrefix}${input.prompt}` }]
+    return [{ type: 'text', text: `${promptPrefix}${historyFallbackPrefix}${input.prompt}` }]
   }
 
   private runTurn(state: AcpSessionState, prompt: ContentBlock[]): void {
+    const { activeModel, pricing } = this.resolveTurnPricing(state)
     const turn: AcpTurn = {
       controller: new AbortController(),
       permissions: new Set(),
       toolScopes: new Map(),
+      tools: new Map(),
       writeGrants: new Map(),
+      activeModel,
+      ...(pricing ? { pricing } : {}),
       done: Promise.resolve(),
       text: '',
     }
@@ -527,10 +626,18 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       .then((res) => this.finishTurn(state, turn, res), (err: unknown) => this.finishTurn(state, turn, undefined, err))
   }
 
+  private resolveTurnPricing(state: AcpSessionState) {
+    const activeModel = state.model?.current ?? state.handle.appliedModel ?? state.handle.desiredModel ?? 'unknown'
+    return { activeModel, pricing: this.usageAttribution?.resolvePricing?.(activeModel) ?? this.usageAttribution?.pricing }
+  }
+
   private async sendPrompt(state: AcpSessionState, turn: AcpTurn, prompt: ContentBlock[]): Promise<PromptResponse> {
+    const attr = this.usageAttribution
     const ticket = this.getUsage?.()?.begin({
-      provider: 'acp', sourceKind: 'subscription', program: this.id.replace(/^acp:/u, ''),
-      model: state.model?.current ?? state.handle.appliedModel ?? state.handle.desiredModel ?? 'unknown',
+      provider: attr?.provider ?? 'acp',
+      sourceKind: attr?.sourceKind ?? 'subscription',
+      program: attr?.program ?? this.id.replace(/^acp:/u, ''),
+      model: turn.activeModel,
       context: { origin: 'owner', purpose: state.usagePurpose, session: state.handle.sessionId },
     })
     let response: PromptResponse | undefined
@@ -545,7 +652,11 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       return response
     } finally {
       const interrupted = turn.endedBy || state.disposed || response?.stopReason === 'cancelled'
-      ticket?.settle(interrupted ? 'interrupted' : outcome, promptUsage(response))
+      const rawReading = promptUsage(response)
+      const reading: UsageReading = rawReading.kind === 'measured' && turn.pricing
+        ? { ...rawReading, costUsd: usageCostUsd(turn.pricing, rawReading) }
+        : rawReading
+      ticket?.settle(interrupted ? 'interrupted' : outcome, reading)
     }
   }
 
@@ -566,17 +677,21 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       const message = err instanceof Error ? err.message : String(err)
       this.push(state, { type: 'error', code: 'prompt_failed', message: `ACP prompt failed: ${message}`, fatal: true })
     } else if (stopReason === 'cancelled') {
-      this.push(state, { type: 'aborted', reason: 'agent cancelled the turn' })
+      this.push(state, { type: 'aborted', reason: AGENT_CANCELLED_TURN })
     } else if (stopReason === 'refusal') {
       this.push(state, { type: 'error', code: 'refusal', message: 'agent refused to continue the turn', fatal: true })
     } else {
       const reading = promptUsage(response)
+      const costUsd = reading.kind === 'measured' && turn.pricing
+        ? usageCostUsd(turn.pricing, reading)
+        : undefined
       this.push(state, {
         type: 'completed',
         text: turn.text,
         ...(reading.kind === 'measured' ? { usage: {
           inputTokens: reading.input, cachedInputTokens: reading.cached, outputTokens: reading.output,
           totalTokens: reading.input + reading.output,
+          ...(costUsd !== undefined ? { costUsd } : {}),
         } } : {}),
         stopReason,
         nativeSessionId: state.handle.nativeSessionId,
@@ -595,7 +710,9 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
       clearTimeout(state.timeoutTimer)
       await Promise.allSettled([...turn.permissions])
       await new Promise<void>((resolve) => setImmediate(resolve))
-      await state.connection.agent.notify('session/cancel', { sessionId: state.nativeSessionId }).catch(() => undefined)
+      await state.connection.agent.notify('session/cancel', { sessionId: state.nativeSessionId }).catch(err => {
+        process.stderr.write(`[supamec][acp-adapter] session/cancel notify failed (${this.id}): ${err instanceof Error ? err.message : String(err)}\n`)
+      })
     }
     let timer: NodeJS.Timeout | undefined
     const settled = await Promise.race([

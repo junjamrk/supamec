@@ -1,5 +1,4 @@
 import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
-import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import type { ChatModelPort } from '../../ports.ts'
@@ -12,10 +11,15 @@ import {
 import { canonicalizePath } from '../../runtime/sandbox/env.ts'
 import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
 import type { HarnessAgentLoop } from '../agent-loop.ts'
+import { isChiefSpec } from '../chief-spec.ts'
+import { SKILL_READING_TOOLS } from '../skill-access.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
-import { packageTestCommand } from '../coding-evidence.ts'
+import { isDefaultChiefTool, usesDefaultChiefTools } from '../chief-spec.ts'
+import { repositoryTestCommand } from '../host-checks.ts'
 import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
+import { LaunchQueue } from '../launch-queue.ts'
 import { createLcmTools, LcmContextManager } from '../lcm.ts'
+import { getStoreDb } from '../run-controls.ts'
 import {
   EXTERNAL_CLI_RUNTIMES,
   extractCanonicalRuntimeId,
@@ -25,7 +29,7 @@ import {
   type HarnessSession,
   type WorkspaceMode,
 } from '../schema.ts'
-import { type HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store.ts'
 import {
   defaultWorktreePreparer,
   HarnessPolicyError,
@@ -265,7 +269,9 @@ export function createHarnessCoreState(
         const live = store.getAgentSpec(pinned.specId)
         if (!live?.enabled || pinned.specId !== node.agentSpecId || live.owner !== store.getRun(node.runId)?.owner) return new Set()
         for (const spec of [pinned, live]) {
-          if (spec.tools.length > 0 && !spec.tools.includes('*')) {
+          if (usesDefaultChiefTools(spec)) {
+            allowed = new Set([...allowed].filter((t) => isDefaultChiefTool(options.toolRegistry?.get(t), spec)))
+          } else if (spec.tools.length > 0 && !spec.tools.includes('*')) {
             allowed = new Set([...allowed].filter((t) => spec.tools.some((p) => matchesToolPattern(t, p))))
           }
           const toolsDeny = spec.toolsDeny
@@ -285,6 +291,7 @@ export function createHarnessCoreState(
           // A workspace change can remove a skill, but cannot lift its tool restrictions.
           const active = loader.namesForWorkspace(grants, node.cwd)
           for (const tool of allowed) {
+            if (SKILL_READING_TOOLS.includes(tool)) continue
             if (!loader.isToolAllowed(tool, grants) || !loader.isToolAllowed(tool, active)) allowed.delete(tool)
           }
         }
@@ -312,7 +319,6 @@ export function createHarnessCoreState(
     workBrainDir: options.workBrainDir,
     defaultLoopTools: options.defaultLoopTools,
     outboundGate: options.outboundGate,
-    outboundExecutor: options.outboundExecutor,
     freezeRunOutboundIntents: options.freezeRunOutboundIntents,
     cancelRunHelpers: options.cancelRunHelpers,
     resolveCwd: ({ owner, cwd, defaultCwd, parentCwd }) => {
@@ -334,7 +340,7 @@ export function createHarnessCoreState(
     },
     worktreePreparer,
     remoteWorkspacePreparer,
-    codingExecutor: { testCommand: packageTestCommand, ...options.codingExecutor },
+    codingExecutor: { testCommand: repositoryTestCommand, ...options.codingExecutor },
     terminateProcess: options.terminateProcess ?? ((pid, pgid) => terminateProcessGroup(pid, pgid)),
     runCanaryProbeOnSpawn: options.runCanaryProbeOnSpawn ?? true,
     memoryRouter: options.memoryRouter,
@@ -353,7 +359,7 @@ export function createHarnessCoreState(
     caCertPath: options.caCertPath,
     sessionTokenSecret: options.sessionTokenSecret,
     get coreMcpServerUrl() { return options.coreMcpServerUrl },
-    enableStdioMcpMount: options.enableStdioMcpMount ?? existsSync(join(process.cwd(), 'core', 'mcp', 'stdio.ts')),
+    agentReadCeiling: options.agentReadCeiling,
     mcpDbPath: options.mcpDbPath,
     mcpBrainsDir: options.mcpBrainsDir,
     onLearningSignal: options.onLearningSignal,
@@ -371,6 +377,9 @@ export function createHarnessCoreState(
     sessionToolsDeny,
     inflightSpawns,
     inflightHandoffs,
+    launchQueue: new LaunchQueue({ db: getStoreDb(options), sessionToolsDeny }),
+    sessionRetryCounts: new Map(),
+    activeToolCalls: new Map(),
     finishContracts: new Map(),
     sessionStyles: new Map(),
     closed: false,
@@ -400,6 +409,9 @@ export function createHarnessCoreState(
       })
     },
     recordProgress: (sessionId, signature) => {
+      if (typeof signature === 'string' && signature.startsWith('heartbeat:')) {
+        return
+      }
       const now = nowMs()
       const existing = progress.get(sessionId)
       const nextSig = signature ?? `tick:${now}`

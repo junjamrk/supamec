@@ -1,33 +1,6 @@
-import AppKit
+import Foundation
 import Testing
 @testable import SupaMecClient
-
-private final class PathsMockCoreProtocol: URLProtocol, @unchecked Sendable {
-  private static let lock = NSLock()
-  private static var handlers: [Int: (String, String, [String: Any]?) -> (Int, Any)] = [:]
-
-  static func install(port: Int, handler: @escaping (String, String, [String: Any]?) -> (Int, Any)) {
-    lock.withLock { handlers[port] = handler }
-  }
-
-  override class func canInit(with request: URLRequest) -> Bool { true }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-  override func stopLoading() {}
-
-  override func startLoading() {
-    guard let url = request.url, let port = url.port else {
-      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-      return
-    }
-    let handler = Self.lock.withLock { Self.handlers[port] }
-    let (status, payload) = handler?(request.httpMethod ?? "GET", url.path, nil) ?? (404, ["error": "not found"])
-    let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
-    let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
-    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: data)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-}
 
 @MainActor
 @Test func canonicalRootURLAndLosslessSuperagentMigration() throws {
@@ -87,53 +60,6 @@ private final class PathsMockCoreProtocol: URLProtocol, @unchecked Sendable {
   // Idempotent on second run
   let secondRun = SuperAgentStore.migrateLegacySuperAgentDirectoryIfNeeded(from: legacy, to: canonical)
   #expect(secondRun == false)
-}
-
-@MainActor
-@Test func refreshCoreStatusAlignsWithCorePathsRootDir() async throws {
-  let root = FileManager.default.temporaryDirectory.appendingPathComponent("aiu-paths-\(UUID().uuidString)", isDirectory: true)
-  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-  defer { try? FileManager.default.removeItem(at: root) }
-
-  let port = 29488
-  PathsMockCoreProtocol.install(port: port) { method, path, _ in
-    if method == "GET" && path == "/api/status" {
-      return (200, [
-        "connectors": [],
-        "capabilities": [],
-        "paths": [
-          "rootDir": root.path,
-          "stateDir": root.path,
-          "configPath": "\(root.path)/config.json",
-          "dbPath": "\(root.path)/super-agent.sqlite",
-          "agentsDir": "\(root.path)/agents",
-          "skillsDir": "\(root.path)/skills",
-          "pluginsDir": "\(root.path)/plugins",
-          "brainsDir": "\(root.path)/brains",
-          "workBrainDir": "\(root.path)/brains/work-brain",
-          "privateBrainDir": "\(root.path)/brains/private-brain",
-          "vmDir": "\(root.path)/vm",
-          "filesDir": "\(root.path)/files",
-        ],
-      ])
-    }
-    return (404, ["error": "not found"])
-  }
-
-  let cfg = URLSessionConfiguration.ephemeral
-  cfg.protocolClasses = [PathsMockCoreProtocol.self]
-  let store = SuperAgentStore(
-    rootDirectory: root,
-    autoProbe: false,
-    vaultStorage: InMemoryVaultStorage(),
-    coreBaseURL: URL(string: "http://127.0.0.1:\(port)")!,
-    bearerToken: "path-token",
-    urlSessionConfiguration: cfg,
-    demoMode: false
-  )
-
-  await store.policy.refreshCoreStatus()
-  #expect(store.policy.coreResolvedRootPath == root.path)
 }
 
 @Test func activeWorkspaceSensorFiltersBlocklistedAppsAndSanitizesTitles() {

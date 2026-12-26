@@ -64,7 +64,7 @@ export interface BatchDigestEntry {
   anchor: string
   sender: string
   cardKind: 'table' | 'digest'
-  tier: 'L1' | 'L2'
+  tier: 'L1' | 'L2' | 'L3'
   urgency: 'immediate' | 'today' | 'soon' | 'fyi'
   reason: string
   template: string

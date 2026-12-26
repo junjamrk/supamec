@@ -118,7 +118,7 @@ final class CoreHostWorkspace {
             !row.muted, row.level != .observe else { return }
       let content = UNMutableNotificationContent()
       content.title = "SupaMec"
-      content.body = sessionText(alert.kind == .waiting ? "session_alert_waiting" : "session_alert_deadline")
+      content.body = alert.text ?? sessionText(alert.kind == .waiting ? "session_alert_waiting" : "session_alert_deadline")
       content.threadIdentifier = domain
       content.userInfo = ["workspace": domain, "alert": alert.id, "target": routeHash(for: row, alert: alert.id)]
       if prefs.sound { content.sound = .default }
@@ -189,7 +189,7 @@ struct DeskHostOverlays: View {
   }
 
   private func focusSlot(_ index: Int) {
-    let rows = superAgent.navigation.assistants
+    let rows = superAgent.navigation.railAssistants
     guard rows.indices.contains(index) else { return }
     superAgent.navigation.open(rows[index].id)
   }
@@ -364,47 +364,5 @@ struct SuperAgentModalHost: View {
     .focusable(false)
     .accessibilityHidden(true)
     .ignoresSafeArea()
-  }
-}
-
-struct DeskPaletteButton: View {
-  let title: String
-  let action: () -> Void
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: 7) {
-        Image(systemName: "sparkles")
-          .font(.system(size: 12.5, weight: .semibold))
-          .foregroundStyle(Theme.agent)
-        Text(title).font(Theme.font(13.5, .semibold)).lineLimit(1)
-        Spacer(minLength: 4)
-        Text("⌘K")
-          .font(.system(size: 11, weight: .medium, design: .monospaced))
-          .foregroundStyle(Theme.muted)
-      }
-      .padding(.horizontal, 14)
-      .frame(maxWidth: .infinity)
-      .frame(height: 38)
-      .background(.white.opacity(0.92), in: Capsule())
-      .overlay(Capsule().strokeBorder(Theme.ink, lineWidth: 1.5))
-      .contentShape(Capsule())
-    }
-    .buttonStyle(.plain)
-    .padding(.horizontal, 3)
-    .padding(.bottom, 8)
-  }
-}
-
-struct DeskSidebarLabel: View {
-  let text: String
-  var body: some View {
-    Text(text)
-      .font(Theme.font(11.5, .semibold))
-      .foregroundStyle(Theme.muted)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.horizontal, 10)
-      .padding(.top, 12)
-      .padding(.bottom, 5)
   }
 }

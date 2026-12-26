@@ -28,23 +28,6 @@ export interface RecordEchoInput {
   ttlMs?: number
 }
 
-export interface CheckSelfEchoInput {
-  owner: string
-  stream: string
-  messageId?: string
-  text?: string
-  replyPrefixText?: string
-  nowMs: number
-}
-
-export type SelfEchoMatch =
-  | { matched: false }
-  | {
-    matched: true
-    reason: 'message_id' | 'content_hash' | 'reply_prefix_hash'
-    record: EchoRecord
-  }
-
 function requireText(value: string, label: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new TypeError(`Expected a non-empty ${label}`)
@@ -164,77 +147,6 @@ export class OutboundEchoRegistry {
       expiresAt,
       createdAt,
     }
-  }
-
-  isSelfEcho(input: CheckSelfEchoInput): SelfEchoMatch {
-    const owner = requireText(input.owner, 'owner')
-    const stream = requireText(input.stream, 'stream')
-    const nowMs = validTime(input.nowMs, 'nowMs')
-
-    if (input.messageId !== undefined && input.messageId.trim().length > 0) {
-      const byId = this.db
-        .prepare(`
-          SELECT owner, message_id, stream, content_hash, reply_prefix_hash,
-                 source_intent_id, send_channel, expires_at, created_at
-          FROM outbound_echo_registry
-          WHERE owner = ? AND message_id = ? AND expires_at > ?
-        `)
-        .get(owner, input.messageId, nowMs)
-      if (byId) {
-        return { matched: true, reason: 'message_id', record: rowToRecord(byId) }
-      }
-    }
-
-    if (input.text !== undefined && input.text.trim().length > 0) {
-      const contentHash = hashEchoContent(input.text)
-      const byContent = this.db
-        .prepare(`
-          SELECT owner, message_id, stream, content_hash, reply_prefix_hash,
-                 source_intent_id, send_channel, expires_at, created_at
-          FROM outbound_echo_registry
-          WHERE owner = ? AND stream = ? AND content_hash = ? AND expires_at > ?
-          ORDER BY created_at DESC
-          LIMIT 1
-        `)
-        .get(owner, stream, contentHash, nowMs)
-      if (byContent) {
-        return { matched: true, reason: 'content_hash', record: rowToRecord(byContent) }
-      }
-
-      const prefixHash = hashReplyPrefix4Lines(input.text)
-      const byPrefix = this.db
-        .prepare(`
-          SELECT owner, message_id, stream, content_hash, reply_prefix_hash,
-                 source_intent_id, send_channel, expires_at, created_at
-          FROM outbound_echo_registry
-          WHERE owner = ? AND stream = ? AND reply_prefix_hash = ? AND expires_at > ?
-          ORDER BY created_at DESC
-          LIMIT 1
-        `)
-        .get(owner, stream, prefixHash, nowMs)
-      if (byPrefix) {
-        return { matched: true, reason: 'reply_prefix_hash', record: rowToRecord(byPrefix) }
-      }
-    }
-
-    if (input.replyPrefixText !== undefined && input.replyPrefixText.trim().length > 0) {
-      const prefixHash = hashReplyPrefix4Lines(input.replyPrefixText)
-      const byExplicitPrefix = this.db
-        .prepare(`
-          SELECT owner, message_id, stream, content_hash, reply_prefix_hash,
-                 source_intent_id, send_channel, expires_at, created_at
-          FROM outbound_echo_registry
-          WHERE owner = ? AND stream = ? AND reply_prefix_hash = ? AND expires_at > ?
-          ORDER BY created_at DESC
-          LIMIT 1
-        `)
-        .get(owner, stream, prefixHash, nowMs)
-      if (byExplicitPrefix) {
-        return { matched: true, reason: 'reply_prefix_hash', record: rowToRecord(byExplicitPrefix) }
-      }
-    }
-
-    return { matched: false }
   }
 
   listActive(owner: string, stream: string, nowMs: number): EchoRecord[] {

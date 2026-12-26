@@ -71,10 +71,12 @@ export function defaultSkillRoots(opts: SkillLoaderOptions = {}): SkillRoot[] {
       roots.push({ dir, layer: 'workspace', source: 'workspace' })
     }
   }
-  for (const { id, dir } of globalSkillRoots(home)) {
-    roots.push(id === 'shared'
-      ? { dir, layer: 'user', source: 'shared' }
-      : { dir, layer: 'user', source: 'cli', sourceId: id })
+  if (opts.includeGlobalRoots !== false) {
+    for (const { id, dir } of globalSkillRoots(home)) {
+      roots.push(id === 'shared'
+        ? { dir, layer: 'user', source: 'shared' }
+        : { dir, layer: 'user', source: 'cli', sourceId: id })
+    }
   }
   roots.push({
     dir: resolve(opts.userSkillsDir ?? resolveMecPaths({ homeDir: home, stateDir: opts.stateDir }).skillsDir),

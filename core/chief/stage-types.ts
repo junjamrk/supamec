@@ -17,7 +17,7 @@ import type { ToolRegistry, GroundingReceipt as ContractGroundingReceipt } from 
 import type { ChiefHostFacts } from './host-facts.ts'
 import type { ChiefDispatch } from './dispatch.ts'
 import type { ModelRouter } from '../model/router.ts'
-import type { ChiefIntentClassification, RecommendedHarnessPlan } from './intent-router.ts'
+import type { ChiefIntentClassification } from './intent-router.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel, toModelToolSpecs } from './tools.ts'
 
 export interface ChiefLimits {
@@ -55,20 +55,7 @@ export interface ChiefAnswerValidation {
   violations: VerdictViolation[]
 }
 
-export type ChiefVerificationBadge = 'verifier_independent' | 'slow_tail_converged'
-
-export interface ChiefSwarmSubtask {
-  id: string
-  sourceLabel: string
-  run: (signal: AbortSignal) => Promise<{ ok: boolean; summary: string; citations?: readonly string[] }>
-}
-
-export type ChiefReadonlyHelperRunner = (input: {
-  reason: string
-  sources: readonly string[]
-  timeoutMs: number
-  signal: AbortSignal
-}) => Promise<{ ok: boolean; evidence: string; citations?: readonly string[]; timedOutSources?: readonly string[] }>
+export type ChiefVerificationBadge = 'verifier_independent'
 
 export interface ChiefAskResult {
   answer: string
@@ -89,8 +76,6 @@ export interface ChiefAskResult {
   replayedTools?: string[]
   interruptedTools?: string[]
   verificationBadge?: ChiefVerificationBadge
-  slowSourceLabel?: string
-  escalationsUsed?: number
   hostFacts?: ChiefHostFacts
 }
 
@@ -108,8 +93,6 @@ export interface ChiefAskInput {
   runId?: string
   enforceIndependentVerification?: boolean
   precreateDag?: boolean
-  swarmSubtasks?: readonly ChiefSwarmSubtask[]
-  readonlyHelperRunner?: ChiefReadonlyHelperRunner
   abortSignal?: AbortSignal
   onChunk?: (chunk: ChiefStreamChunk) => void | Promise<void>
 }
@@ -131,7 +114,6 @@ export interface PostTurnEvolutionPayload {
   draftKeys: readonly string[]
   stoppedReason: ChiefAskResult['stoppedReason']
   verificationBadge?: ChiefVerificationBadge
-  slowSourceLabel?: string
   dispatchedAtMs: number
 }
 
@@ -151,11 +133,6 @@ export interface ChiefAgentOptions {
   onAsyncEvolutionDispatch?: (payload: PostTurnEvolutionPayload) => void | Promise<void>
 }
 
-export interface SwarmReadonlySubquery {
-  source: string
-  prompt: string
-}
-
 export interface TurnContextState {
   question: string
   requestId: string | undefined
@@ -173,8 +150,6 @@ export interface TurnContextState {
   dispatch: ChiefDispatch
   caller: 'owner' | 'external'
   isFirstPartyModel: boolean
-  triageModel?: ChatModelPort | ModelPort
-  isTriageFirstParty: boolean
   hasLiveHarnessBackend: boolean
   durableStore: HarnessStore
   harness: HarnessFacade
@@ -183,7 +158,6 @@ export interface TurnContextState {
   toolRegistry: ToolRegistry
   lcm: LcmContextManager
   intentClassification: ChiefIntentClassification
-  harnessPlan: RecommendedHarnessPlan
   perceptionStats?: PerceptionStatsSnapshot
   instructions: string
   modelContext: ModelPromptContext
@@ -218,49 +192,9 @@ export interface PrecreatedDagPair {
   verifyTask: SharedTaskWithVerification
 }
 
-export interface ReadonlyHelperFanoutSpec {
-  enabled: boolean
-  sandboxTier: 'seatbelt_ro'
-  readOnly: true
-  toolsDeny: readonly string[]
-  maxHelpers: number
-  noVerifierDagNode: true
-}
-
 export interface AdaptivePlanResult {
-  mode: ChiefIntentClassification['mode']
-  requiresVerification: boolean
   precreatedDag: PrecreatedDagPair | null
-  readonlyHelperSpec: ReadonlyHelperFanoutSpec
-  escalationPolicy: {
-    maxEscalations: 1
-    minTokenRemainingRatio: number
-    minTimeRemainingRatio: number
-    slowTailAbortFraction: number
-  }
   ensureMutatingDag: () => PrecreatedDagPair | null
-  deriveReadonlySubqueries: (opts?: { timeoutMs?: number }) => Promise<SwarmReadonlySubquery[]>
-  fanoutReadonlyHelpers: (opts: {
-    subtasks?: readonly ChiefSwarmSubtask[]
-    helperRunner?: ChiefReadonlyHelperRunner
-    queries?: readonly SwarmReadonlySubquery[]
-    reason?: string
-    sources?: readonly string[]
-    timeoutMs: number
-    abortSignal?: AbortSignal
-  }) => Promise<SlowTailConvergenceResult>
-}
-
-export interface SlowTailConvergenceResult {
-  converged: boolean
-  timedOut: boolean
-  timedOutSources: string[]
-  slowSourceLabel?: string
-  verificationBadge?: 'slow_tail_converged'
-  evidenceSummaries: string[]
-  citations: string[]
-  completedCount: number
-  totalCount: number
 }
 
 export interface ActiveSessionEntry {
@@ -285,6 +219,4 @@ export interface LoopExecutionOutput {
   approvalBlockedReason?: string
   failedCallsAndFixes: Array<{ tool: string; error: string; fix?: string }>
   recentToolFailures: Map<string, { tool: string; error: string }>
-  escalationsUsed: number
-  slowTailMeta?: SlowTailConvergenceResult
 }

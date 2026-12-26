@@ -1,6 +1,6 @@
 import Foundation
 
-/// Namespace for the generated request factories, one per operation in `core/api/openapi.json`.
+/// Namespace for the generated request factories, one per `defineRoute` export in `core/api`.
 public enum CoreAPI {}
 
 public enum CoreHTTPMethod: String, Sendable {

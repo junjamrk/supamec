@@ -1,6 +1,4 @@
 import { emptyPeopleDirectory, type PeopleDirectory, type PeopleIdentity, type PerceptionVocabulary } from '../pack-ports.ts'
-import { readSharedMatter, type AuthorizeSharedMatter } from './shared-matter.ts'
-import { MeetingReschedules } from './meeting-reschedule.ts'
 import { PerceptionPipeline, type IngestOptions, type IngestResult } from './pipeline.ts'
 export type { IngestResult } from './pipeline.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
@@ -9,10 +7,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
-  AgentSituationContext,
-  FeedbackSignal,
   PerceptionEvent,
-  PullContextQuery,
   RegisteredActor,
   StreamRoster,
 } from './types.ts'
@@ -23,13 +18,11 @@ import { PresenceSynthesizer } from './ingest/presence-synthesizer.ts'
 import { StreamDisentangler } from './ingest/disentangler.ts'
 import { CrossSourceResolver } from './ingest/artifact-resolver.ts'
 import { SituationGraph } from './graph/situation-graph.ts'
-import { AudienceTaintAssembler } from './proactivity/context-assembler.ts'
 import { consolidateClues, type ConsolidationReport } from './clues/consolidation.ts'
 import { ClueView } from './clues/view.ts'
 
 export interface PerceptionEngineOptions {
   people?: PeopleDirectory
-  authorizeSharedMatter?: AuthorizeSharedMatter
   vocabulary?: PerceptionVocabulary
   loopLedger?: UnifiedLoopLedger
   claimsStore?: ClaimsStore
@@ -58,10 +51,8 @@ export class PerceptionEngine {
   readonly resolver: CrossSourceResolver
   readonly clues: ClueView
   readonly graph: SituationGraph
-  readonly assembler: AudienceTaintAssembler
   readonly pipeline: PerceptionPipeline
   private readonly ownsDb: boolean
-  private readonly authorizeSharedMatter?: AuthorizeSharedMatter
   private closed = false
 
   constructor(opts: PerceptionEngineOptions = {}) {
@@ -83,7 +74,6 @@ export class PerceptionEngine {
       }
     }
     this.defaultOwner = opts.defaultOwner ?? 'owner'
-    this.authorizeSharedMatter = opts.authorizeSharedMatter
     this.fts = new SearchFtsIndex(this.db, opts.conceptGroups, opts.vocabulary)
     this.identity = (opts.people ?? emptyPeopleDirectory).identity
     this.presence = new PresenceSynthesizer(this.db, opts.vocabulary?.imAppPatterns)
@@ -99,18 +89,7 @@ export class PerceptionEngine {
       resolver: this.resolver,
     })
     this.clues = new ClueView(this.db, this.resolver.clues.index, this.graph.loops)
-    this.assembler = new AudienceTaintAssembler(this.db, this.graph)
     this.pipeline = new PerceptionPipeline(this, opts.maxRawChatCacheSize)
-  }
-
-  sharedBusinessMatter(leftLoopId: string, rightLoopId: string) {
-    return readSharedMatter(this.db, this.defaultOwner, this.authorizeSharedMatter,
-      this.graph.loops.getById(leftLoopId), this.graph.loops.getById(rightLoopId), this.identity)
-  }
-
-  /** Owner-only host API. Nothing from the other conversation enters either draft. */
-  meetingReschedules() {
-    return new MeetingReschedules(this.db, this.defaultOwner, this.graph.loops, this.authorizeSharedMatter, this.identity)
   }
 
   registerActor(actor: RegisteredActor, owner = this.defaultOwner, nowMs = Date.now()): void {
@@ -121,49 +100,17 @@ export class PerceptionEngine {
     this.identity.registerStreamRoster(owner, roster, nowMs)
   }
 
-  getRawChatCacheSize(): number { return this.pipeline.getRawChatCacheSize() }
-
   ingest(event: PerceptionEvent, options?: IngestOptions): Promise<IngestResult> {
     return this.pipeline.ingest(event, options)
-  }
-
-  ingestBatch(events: readonly PerceptionEvent[], options?: { flushAtEnd?: boolean }): Promise<IngestResult> {
-    return this.pipeline.ingestBatch(events, options)
   }
 
   flushWarmMicroBatch(owner?: string, options?: Pick<IngestOptions, 'runSyncCommit' | 'afterSyncCommit'> & { nowMs?: number }): Promise<IngestResult> {
     return this.pipeline.flushWarmMicroBatch(owner, options)
   }
 
-  /**
-   * Northbound Pull API: assembles audience-taint-checked, nonce-fenced context for an upper Agent in <10ms.
-   */
-  pullContext(query: PullContextQuery): AgentSituationContext {
-    const { workflowState } = this.presence.getCurrentState(query.owner)
-    return this.assembler.assemble(query, workflowState)
-  }
-
-  /** Owner corrections to the situation graph: unlink or pin an edge, retract a claim. */
-  recordFeedback(signal: FeedbackSignal): void {
-    const now = signal.timestampMs ?? Date.now()
-    switch (signal.kind) {
-      case 'unlink_edge':
-        this.graph.unlinkNodes(signal.owner, signal.nodeA, signal.nodeB, now)
-        return
-      case 'pin_edge':
-        this.graph.pinEdge(signal.owner, signal.nodeA, signal.nodeB)
-        return
-      case 'retract_claim':
-        this.graph.claims.retractClaim(signal.owner, signal.claimId, signal.blockDays ?? 30, now)
-        return
-    }
-  }
-
   /** Nightly: re-applies anchor union-find over the whole index and archives finished clues. */
   consolidateClues(owner = this.defaultOwner, nowMs = Date.now()): ConsolidationReport {
-    const report = consolidateClues(this.db, this.resolver.clues.index, owner, nowMs)
-    this.graph.ppr.markDirty()
-    return report
+    return consolidateClues(this.db, this.resolver.clues.index, owner, nowMs)
   }
 
   close(): void {

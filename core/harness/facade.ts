@@ -5,40 +5,45 @@ import type { HookBus } from '../hooks/bus.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
-import type { RuntimeAdapter, RuntimeSessionHandle } from '../runtime/adapter.ts'
+import type { RuntimeAdapter } from '../runtime/adapter.ts'
 import type { SkillLoader } from '../skills/loader.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { HarnessAgentLoop } from './agent-loop.ts'
 import { TaskDagScheduler } from './dag-scheduler.ts'
 import { createHarnessCoreState, registerBuiltinLcmToolsOnFacade, type DeltaBufferEntry } from './facade/core-builder.ts'
 import {
-  checkHardWriteGate,
   defineAgentSpecWithSync,
-  executeExternalActionBoundary,
-  recordReversibleWriteEvent,
   startRunWithRootSession,
 } from './facade/lifecycle.ts'
 import {
   configureSessionFinishContract,
+  createFinishContractLoopTool,
+  getSessionFinishContract,
   getSessionFinishedOutput,
   type SessionFinishContractConfig,
   type SessionFinishContractState,
 } from './finish-contract.ts'
-import { LcmContextManager } from './lcm.ts'
-import { executeForkSessionOnSpawner } from './lcm-fork.ts'
+import { drainConcurrencyQueue, isSessionQueued } from './launch-queue.ts'
 import { MailboxRouter } from './mailbox.ts'
+import {
+  buildRunCockpitView,
+  enforceRunBudgetCeiling,
+  pauseHarnessRun,
+  resumeHarnessRun,
+  updateHarnessRunBudgetCeiling,
+  type RunCockpitView,
+} from './run-cockpit.ts'
 import { waitForMcpApproval } from './runner/acp-permissions.ts'
 import { SessionRunner } from './runner/lifecycle.ts'
+import { settleClaimedSessionTasksOnSuccess, settleFinishedTurns } from './task-completion.ts'
 import {
   extractCanonicalRuntimeId,
   INTERNAL_RUNTIMES,
   isExternalCliRuntime,
   type AgentSpec,
-  type HardWriteGateKind,
   type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
-  type HarnessTrustTag,
   type ProviderCeiling,
   type SharedTask,
   type WorkflowMode,
@@ -53,15 +58,12 @@ import {
   type AddressingResolution,
   type CanonicalSseEvent,
   type ChiefTurnContinuation,
-  type ForkSessionInput,
-  type ForkSessionResult,
   type HandoffInput,
   type HandoffResult,
   type HarnessCoreState,
   type HarnessEngineLike,
   type HarnessEngineOptions,
   type LaunchSessionInput,
-  type OutboundDispatchResult,
   type PendingPolicyApproval,
   type PostBoardInput,
   type ReadBoardResult,
@@ -105,7 +107,7 @@ export class HarnessFacade implements HarnessEngineLike {
   constructor(options: HarnessEngineOptions) {
     this.store = options.store
     this.bootEpoch = options.bootEpoch ?? `boot_${randomUUID()}`
-    this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? 12)
+    this.maxConcurrentSessions = Math.max(1, options.maxConcurrentSessions ?? 16)
     this.stallThresholdMs = Math.max(1, options.stallThresholdMs ?? 60_000)
     this.maxNoProgressPolls = Math.max(1, options.maxNoProgressPolls ?? 3)
     this.memoryRouter = options.memoryRouter
@@ -135,6 +137,29 @@ export class HarnessFacade implements HarnessEngineLike {
     this.workflowExecutor = new WorkflowExecutor(this.core)
     this.workflowExecutor.bind(this)
 
+    this.core.onSessionTurnSettled = async (sessionId, summaryText, stoppedReason) => {
+      if (stoppedReason !== 'budget_exceeded' && (summaryText || stoppedReason === 'completed' || stoppedReason === undefined)) {
+        await settleClaimedSessionTasksOnSuccess({
+          core: this.core,
+          dagScheduler: this.dagScheduler,
+          sessionId,
+          summaryText,
+          stoppedReason,
+        })
+      }
+      const sess = this.store.getSession(sessionId)
+      if (sess) {
+        await enforceRunBudgetCeiling({
+          core: this.core,
+          interruptSession: (sid, reason) => this.interruptSession(sid, reason),
+          runId: sess.runId,
+        })
+      }
+    }
+    this.core.onSessionSlotFreed = () => {
+      drainConcurrencyQueue(this.core, sessionId => this.runner.startQueued(sessionId))
+    }
+
     registerBuiltinLcmToolsOnFacade(
       this.store,
       (tool) => this.registerTool(tool),
@@ -146,6 +171,36 @@ export class HarnessFacade implements HarnessEngineLike {
 
   resolveRuntimeAdapter(runtimeId: string): RuntimeAdapter | undefined {
     return this.core.resolveRuntimeAdapter(runtimeId)
+  }
+
+  getRunCockpit(runId: string): RunCockpitView {
+    return buildRunCockpitView(this.core, runId)
+  }
+
+  isSessionQueued(sessionId: string): boolean {
+    return isSessionQueued(this.core, sessionId)
+  }
+
+  pauseRun(runId: string, reason?: string): Promise<RunCockpitView> {
+    return pauseHarnessRun({
+      core: this.core,
+      interruptSession: (sid, r) => this.interruptSession(sid, r),
+      runId,
+      reason,
+    })
+  }
+
+  resumeRun(runId: string): Promise<RunCockpitView> {
+    return resumeHarnessRun({ core: this.core, runId })
+  }
+
+  setRunBudgetCeiling(runId: string, budgetCeilingUsd: number | null): Promise<RunCockpitView> {
+    return updateHarnessRunBudgetCeiling({
+      core: this.core,
+      interruptSession: (sid, r) => this.interruptSession(sid, r),
+      runId,
+      budgetCeilingUsd,
+    })
   }
 
   resolveSessionAllowedTools(
@@ -168,14 +223,6 @@ export class HarnessFacade implements HarnessEngineLike {
       )
     }
     this.core.tools.set(name, tool as RegisteredEngineTool)
-  }
-
-  getRegisteredTool(name: string): RegisteredEngineTool | undefined {
-    return this.core.tools.get(name)
-  }
-
-  listRegisteredTools(): string[] {
-    return [...this.core.tools.keys()].sort()
   }
 
   hasExecutionBackend(): boolean {
@@ -203,24 +250,6 @@ export class HarnessFacade implements HarnessEngineLike {
     this.core.chiefContinuation = fn
   }
 
-  attachRuntimeHandle(sessionId: string, handle: RuntimeSessionHandle): void {
-    this.core.runtimeHandles.set(sessionId, handle)
-  }
-
-  getLcmManager(sessionId: string): LcmContextManager {
-    let mgr = this.core.lcmManagers.get(sessionId)
-    if (!mgr) {
-      mgr = new LcmContextManager({
-        store: this.store,
-        sessionId,
-        modelPort: this.core.triageModel ?? this.core.modelPort,
-        now: this.core.nowMs,
-      })
-      this.core.lcmManagers.set(sessionId, mgr)
-    }
-    return mgr
-  }
-
   // ---- Subscriptions ----
 
   subscribeEvents(listener: (event: HarnessEvent) => void): () => void {
@@ -235,10 +264,6 @@ export class HarnessFacade implements HarnessEngineLike {
     return () => {
       this.core.sseListeners.delete(listener)
     }
-  }
-
-  subscribeStreamEvents(listener: (event: CanonicalSseEvent) => void): () => void {
-    return this.subscribeSseEvents(listener)
   }
 
   // ---- Run Lifecycle ----
@@ -260,12 +285,14 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.spawner.spawn(input)
   }
 
-  forkSession(input: ForkSessionInput): Promise<ForkSessionResult> {
-    return executeForkSessionOnSpawner(this.store, (spawnInput) => this.spawner.spawn(spawnInput), input)
-  }
-
   bindFinishContract(sessionId: string, config: SessionFinishContractConfig): SessionFinishContractState {
     return configureSessionFinishContract(this.core, sessionId, config)
+  }
+
+  /** The tool that hands in the result this session owes, if it owes one. */
+  sessionFinishTool(session: HarnessSession) {
+    const contract = getSessionFinishContract(this.core, session.sessionId)
+    return contract && createFinishContractLoopTool({ core: this.core, session, contract })
   }
 
   getFinishedOutput<T = unknown>(sessionId: string): T | undefined {
@@ -321,6 +348,15 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.mailbox.openWorkflow(callerId)
   }
 
+  turnSignal(sessionId: string): AbortSignal | undefined {
+    return this.runner.turnSignal(sessionId)
+  }
+
+  /** Core is about to close. A turn that is cut off from here on was not stopped by the owner. */
+  beginClosing(): void {
+    this.core.closing = true
+  }
+
   isSessionActivelyExecuting(sessionId: string): boolean {
     return this.runner.isSessionActivelyExecuting(sessionId)
   }
@@ -366,24 +402,6 @@ export class HarnessFacade implements HarnessEngineLike {
     return { run: this.store.getRun(runId) ?? res.run, stoppedSessions: res.stoppedSessions }
   }
 
-  recordProgress(sessionId: string, signature?: string): void {
-    this.core.recordProgress(sessionId, signature)
-  }
-
-  recordNoProgressPoll(sessionId: string): void {
-    const now = this.core.nowMs()
-    const existing = this.core.progress.get(sessionId)
-    if (!existing) {
-      this.core.progress.set(sessionId, {
-        lastProgressAt: now,
-        lastSignature: 'initial',
-        noProgressPolls: 1,
-      })
-      return
-    }
-    existing.noProgressPolls += 1
-  }
-
   detectStalls(
     runId: string,
     opts: { stallThresholdMs?: number; maxNoProgressPolls?: number } = {},
@@ -422,7 +440,15 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.mailbox.listPendingWakeups(targetSessionId)
   }
 
-  recoverWakeups(): void { this.mailbox.recover() }
+  /** What was owed when Core last stopped: work a crash cut off, turns that had ended and wake-ups not delivered. */
+  recoverWakeups(): void {
+    this.core.launchQueue.reload()
+    void settleFinishedTurns(this.core, this.dagScheduler)
+    this.mailbox.recover()
+  }
+
+  /** Starts what was queued when Core last stopped. Paused runs keep waiting for the owner. */
+  resumeQueuedLaunches(): void { this.core.onSessionSlotFreed?.() }
 
   flushWakeups(targetSessionId?: string): Promise<number> {
     return this.mailbox.flushWakeups(targetSessionId)
@@ -487,41 +513,5 @@ export class HarnessFacade implements HarnessEngineLike {
 
   runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult> {
     return this.workflowExecutor.runWorkflow(input)
-  }
-
-  // ---- Side-Effect Boundary (I2) & Write Gates (I6) ----
-
-  executeExternalAction(input: {
-    runId: string
-    sessionId: string
-    actionKey: string
-    payload: unknown
-    idempotencyKey?: string
-  }): Promise<OutboundDispatchResult> {
-    return executeExternalActionBoundary(this.core, input)
-  }
-
-  checkWriteGate(input: {
-    runId: string
-    sessionId?: string
-    targetPath: string
-    gateKind?: HardWriteGateKind
-    sourceTrustTag?: HarnessTrustTag
-    ownerApproved?: boolean
-  }): void {
-    checkHardWriteGate(this.core, input)
-  }
-
-  recordReversibleWrite(input: {
-    runId: string
-    sessionId?: string
-    targetPath: string
-    content: string
-    previousSha256?: string | null
-    gateKind?: HardWriteGateKind
-    sourceTrustTag?: HarnessTrustTag
-    ownerApproved?: boolean
-  }): HarnessEvent {
-    return recordReversibleWriteEvent(this.core, input)
   }
 }

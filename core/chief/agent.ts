@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { WakeupQueueItem } from '../harness/store.ts'
 import type { ChatModelPort } from '../ports.ts'
 import {
-  buildChiefInstructions,
   buildToolFreeSynthesisMessages,
   ContextAssembler,
   createSanitizedChunkForwarder,
@@ -11,7 +10,7 @@ import {
   wrapUntrustedData,
 } from './context-assembler.ts'
 import { ChiefSpecError } from './dispatch.ts'
-import { mainQuestion } from './main-conversation.ts'
+import { mainQuestion, postChildResults } from './main-conversation.ts'
 import { IntentRouter } from './intent-router.ts'
 import type {
   ActiveSessionEntry,
@@ -21,9 +20,7 @@ import type {
   ChiefAskResult,
   ChiefLimits,
   ChiefMeterSnapshot,
-  ChiefReadonlyHelperRunner,
   ChiefStreamChunk,
-  ChiefSwarmSubtask,
   ChiefToolTrace,
   ChiefVerificationBadge,
   PostTurnEvolutionPayload,
@@ -34,25 +31,20 @@ import { TurnContextStage } from './stages/turn-context.ts'
 import { VerifyAndLearnStage } from './stages/verify-and-learn.ts'
 import {
   createChiefTools,
-  isLocalActionGroundedTurn,
   toModelToolSpecs,
   type ChiefToolContext,
   type McpShapeTool,
 } from './tools.ts'
 
 export {
-  buildChiefInstructions,
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
-  isLocalActionGroundedTurn,
   type ChiefAgentOptions,
   type ChiefAnswerValidation,
   type ChiefAskInput,
   type ChiefAskResult,
   type ChiefLimits,
   type ChiefMeterSnapshot,
-  type ChiefReadonlyHelperRunner,
   type ChiefStreamChunk,
-  type ChiefSwarmSubtask,
   type ChiefToolTrace,
   type ChiefVerificationBadge,
   type PostTurnEvolutionPayload,
@@ -107,14 +99,6 @@ export class ChiefAgent {
     await active.harness.interruptSession(sessionId, reason)
   }
 
-  async abortSession(sessionId: string, reason = 'Cancelled on disconnect'): Promise<void> {
-    const active = this.activeSessions.get(sessionId)
-    if (!active) return
-    active.aborted = true
-    active.loop?.abort()
-    await active.harness.interruptSession(sessionId, reason).catch(() => {})
-  }
-
   async continueFromWakeup(
     sessionId: string,
     wakeups: readonly WakeupQueueItem[],
@@ -128,16 +112,21 @@ export class ChiefAgent {
     if (!ctx) throw new Error('Wakeup context unavailable')
     const durableSession = ctx.store.harness.getSession(sessionId)
     if (!durableSession || durableSession.state === 'stopped' || ctx.store.harness.getRun(durableSession.runId)?.owner !== ctx.owner) throw new Error('Wakeup session unavailable')
+    const batch = createHash('sha256').update(JSON.stringify(wakeups.map(w => w.id).sort())).digest('hex')
+    const notify = ctx.onProactiveTurn ?? this.options.onProactiveTurn
+    if (ctx.store.context.services.connections?.allowsUnattended(durableSession.runtimeId) === false) {
+      const answer = postChildResults(ctx.store.harness, ctx.owner, durableSession, wakeups, `wakeup_${batch}`, this.now())
+      if (answer) notify?.({ sessionId, runId: durableSession.runId, owner: ctx.owner, answer, wakeups: wakeups.length })
+      return
+    }
     const wakeupLines = wakeups.map(
       (w, idx) => `${idx + 1}. [${w.kind}${w.sourceSessionId ? ` from ${w.sourceSessionId}` : ''}] ${JSON.stringify(w.payload ?? {}).slice(0, 400)}`,
     )
     const prompt = ['后台协作子任务触发了唤醒事件（Wakeup），请结合会话上下文继续处理并给出简要汇报：', wrapUntrustedData(wakeupLines.join('\n'), {
       nonce: ctx.store.harness.contextNonce(sessionId), source: 'wakeup',
     }).wrapped].join('\n')
-    const batch = createHash('sha256').update(JSON.stringify(wakeups.map(w => w.id).sort())).digest('hex')
-    const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked')
+    const summarizingWakeup = wakeups.every(w => w.kind === 'child_completed' || w.kind === 'child_blocked' || w.kind === 'child_quiet')
     const result = await this.ask({ question: prompt, sessionId, requestId: `wakeup_${batch}`, runId: durableSession.runId, limits: { maxTurns: 6 } }, { ...ctx, summarizingWakeup })
-    const notify = ctx.onProactiveTurn ?? this.options.onProactiveTurn
     if (!result.deduplicated) notify?.({ sessionId, runId: result.runId ?? durableSession.runId, owner: ctx.owner, answer: result.answer, wakeups: wakeups.length })
   }
 
@@ -242,7 +231,7 @@ export class ChiefAgent {
     this.sessionContextCache.set(turn.sessionId, baseCtx)
 
     try {
-      // Stage 2: AdaptivePlanStage (DAG task_generate -> task_verify lock or seatbelt_ro readonly plan)
+      // Stage 2: AdaptivePlanStage (DAG task_generate -> task_verify lock)
       const plan = this.adaptivePlanStage.execute({
         turn,
         precreateDag: input.precreateDag === true || input.enforceIndependentVerification === true,
@@ -252,7 +241,7 @@ export class ChiefAgent {
         ? { ...input, onChunk: createSanitizedChunkForwarder(input.onChunk) }
         : input
 
-      // Stage 3: LoopExecutionStage (fast_path + 1-wave escalation + 75% slow-tail abort / DAG)
+      // Stage 3: LoopExecutionStage (ACP turn or in-process loop, then the verification gate)
       const exec = await this.loopExecutionStage.execute({
         input: sanitizedInput,
         turn,
@@ -319,6 +308,9 @@ export class ChiefAgent {
         onAsyncEvolutionDispatch: this.options.onAsyncEvolutionDispatch,
       })
     } catch (error) {
+      if (!this.activeSessions.has(turn.sessionId) && turn.durableStore.getSession(turn.sessionId)?.state === 'running') {
+        turn.durableStore.updateSession(turn.sessionId, { state: 'waiting', hasLiveExec: false }, this.now())
+      }
       if (requestId) {
         turn.durableStore.upsertDurableRequest({
           owner: baseCtx.owner,

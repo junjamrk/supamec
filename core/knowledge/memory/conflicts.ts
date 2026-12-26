@@ -2,7 +2,6 @@ import { ownerProfile, removeOwnerProfileField, updateOwnerProfile } from '../ow
 import { ClaimsStore } from '../claims-store.ts'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import { withStoreSavepoint } from '../../storage/savepoint.ts'
 import type { MemorySection, OwnerMemoryRecord, OwnerMemoryWrite } from '../../storage/owner-memory.ts'
@@ -11,8 +10,8 @@ import { splitCodeIdentifier } from '../cjk-fts.ts'
 import type { ClaimStatus, KbClaimRecord } from '../claims-store.ts'
 import type { BrainCallerKind, DualBrainKB } from '../dual-brain.ts'
 import type { MemFS } from '../memfs.ts'
-import { allowedBrainsForCaller, canAccessBrainSensitivity, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
-import { inferMemorySensitivity } from './signals.ts'
+import { detectL4OrSecretLeak } from '../memfs-guards.ts'
+import { allowedBrainsForCaller, brainForMemory, canAccessBrainSensitivity, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
 import type { MemoryConflictGroup, RetrievedClaimHit, SupersededProvenance } from './types.ts'
 
 export type { MemoryConflictGroup, RetrievedClaimHit, SupersededProvenance }
@@ -206,6 +205,9 @@ export function migrateOwnerMemoryOnStartupImpl(
   deps: CompatDeps,
   owner?: string,
 ): { migratedCore: number, migratedClaims: number, alreadyMigrated: boolean } {
+  if (owner && deps.store.knowledgeJournal.isMemoryPaused(owner).paused) {
+    return { migratedCore: 0, migratedClaims: 0, alreadyMigrated: false }
+  }
   const workDb = (deps.dualBrain.workAdapter as unknown as { getDatabase?: () => DatabaseSync }).getDatabase?.()
   const markerRow = workDb?.prepare("SELECT value FROM kb_meta WHERE key = 'owner_memory_migrated_v3'").get() as { value?: string } | undefined
   if (markerRow?.value === '1') return { migratedCore: 0, migratedClaims: 0, alreadyMigrated: true }
@@ -219,18 +221,22 @@ export function migrateOwnerMemoryOnStartupImpl(
 
   let migratedCore = 0
   let migratedClaims = 0
+  let skippedPausedOwner = false
   const humanAdditions: string[] = []
   const soulAdditions: string[] = []
 
   for (const r of rows) {
     const rowOwner = String(r.owner)
+    if (deps.store.knowledgeJournal.isMemoryPaused(rowOwner).paused) {
+      skippedPausedOwner = true
+      continue
+    }
     const section = String(r.section) as MemorySection
     const project = String(r.project ?? 'global')
     const key = String(r.key)
     const value = String(r.value)
     const sourceRef = String(r.source_ref ?? 'owner_memory:migrated')
     const updatedAtIso = new Date(Number(r.updated_at || deps.nowMs())).toISOString()
-    const sensitivity = inferMemorySensitivity({ section, project, key, value, source_ref: sourceRef, sensitivity: r.sensitivity })
     if (section === 'user') {
       humanAdditions.push(`- [${project}] **${key}**: ${value} _(migrated ${updatedAtIso})_`)
       migratedCore += 1
@@ -238,11 +244,11 @@ export function migrateOwnerMemoryOnStartupImpl(
       soulAdditions.push(`- [${project}] **${key}**: ${value} _(migrated ${updatedAtIso})_`)
       migratedCore += 1
     } else {
-      const targetBrain: BrainKind = sensitivity === 'l4' ? 'private' : 'work'
+      // These rows predate the brains and say nothing about who may read them.
       deps.claims.reconcileClaim({
-        owner: rowOwner, brain: targetBrain, subjectId: project || 'global',
+        owner: rowOwner, brain: 'private', subjectId: project || 'global',
         predicate: section === 'fact' ? 'invariant' : 'decision', qualifier: key, value,
-        effect: 'changes', trustTag: 'owner_verified', sensitivity,
+        effect: 'changes', trustTag: 'owner_verified', sensitivity: 'l4',
         occurredAt: updatedAtIso, recordedAt: updatedAtIso, sourceRef,
       })
       migratedClaims += 1
@@ -268,7 +274,9 @@ export function migrateOwnerMemoryOnStartupImpl(
       })
     }
   }
-  workDb?.prepare("INSERT OR REPLACE INTO kb_meta(key, value) VALUES ('owner_memory_migrated_v3', '1')").run()
+  if (!skippedPausedOwner) {
+    workDb?.prepare("INSERT OR REPLACE INTO kb_meta(key, value) VALUES ('owner_memory_migrated_v3', '1')").run()
+  }
   return { migratedCore, migratedClaims, alreadyMigrated: false }
 }
 
@@ -277,6 +285,7 @@ export function listCompatMemoryImpl(
   owner: string,
   opts: { section?: MemorySection; project?: string; includeReverted?: boolean; maxSensitivity?: SensitivityLevel; caller?: BrainCallerKind } = {},
 ): Array<OwnerMemoryRecord & { brain?: BrainKind, sensitivity?: SensitivityLevel }> {
+  if (deps.store.knowledgeJournal.isMemoryPaused(owner).paused) return []
   const out: Array<OwnerMemoryRecord & { brain?: BrainKind, sensitivity?: SensitivityLevel }> = []
   const isExternal = opts.caller === 'external'
   const maxSensitivity: SensitivityLevel = isExternal ? (opts.maxSensitivity === 'unknown' ? 'unknown' : 'normal') : (opts.maxSensitivity ?? 'l4')
@@ -303,9 +312,8 @@ export function listCompatMemoryImpl(
   const migrated = (workDb?.prepare("SELECT value FROM kb_meta WHERE key = 'owner_memory_migrated_v3'").get() as { value?: string } | undefined)?.value === '1'
   if (!migrated && deps.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_memory'").get()) {
     for (const rec of deps.store.ownerMemory.listMemory(owner, opts)) {
-      const sens = inferMemorySensitivity(rec)
-      if (!canAccessBrainSensitivity(sens, maxSensitivity, isExternal)) continue
-      out.push({ ...rec, brain: sens === 'l4' ? 'private' : 'work', sensitivity: sens })
+      if (!canAccessBrainSensitivity('l4', maxSensitivity, isExternal)) continue
+      out.push({ ...rec, brain: 'private', sensitivity: 'l4' })
     }
   }
   return out
@@ -320,8 +328,8 @@ export function writeCompatMemoryImpl(
   const value = input.value.trim()
   const sourceRef = input.sourceRef ?? 'owner:local'
   const atIso = new Date(input.at).toISOString()
-  const inferredSens = inferMemorySensitivity({ section: input.section, project, key, value, sourceRef })
-  const targetBrain: BrainKind = (input.section === 'user' || input.section === 'soul' || inferredSens === 'l4') ? 'private' : 'work'
+  const secret = detectL4OrSecretLeak([project, key, sourceRef, value].join('\0')).leaked
+  const targetBrain = secret ? 'private' : brainForMemory({ section: input.section, project, brain: input.brain })
   const sensitivity: SensitivityLevel = targetBrain === 'private' ? 'l4' : 'normal'
   let writtenClaimId: string | undefined
   if (input.section === 'user' || input.section === 'soul') {
@@ -574,50 +582,4 @@ export function collectAnchorHits(params: {
   }
   anchorHits.sort((a, b) => b.score - a.score)
   return anchorHits
-}
-
-const QUERY_EXPANSION_CACHE_TTL_MS = 10 * 60_000
-const QUERY_EXPANSION_CACHE_MAX = 256
-
-export async function expandQueryWithTriageModelImpl(params: {
-  cache: Map<string, { terms: string[]; expiresAt: number }>
-  query: string
-  modelPort: ChatModelPort
-  maxSensitivity: SensitivityLevel
-  nowMs: () => number
-}): Promise<string[]> {
-  const { cache, query, modelPort, maxSensitivity, nowMs } = params
-  const cacheKey = `${maxSensitivity}:${query.trim().toLowerCase()}`
-  const now = nowMs()
-  const cached = cache.get(cacheKey)
-  if (cached && cached.expiresAt > now) {
-    cache.delete(cacheKey)
-    cache.set(cacheKey, cached)
-    return cached.terms
-  }
-  try {
-    const resp = await modelPort.turn({
-      usageContext: { origin: 'reading', stage: 'digest', purpose: 'memory_conflict' },
-      instructions: 'Expand the search query into up to 6 concise bilingual/synonym search keywords or phrases. Return strict JSON: {"terms":["..."]}.',
-      messages: [{ role: 'user', content: query }],
-      tools: [],
-      sensitivity: maxSensitivity === 'l4' ? 'l4' : 'normal',
-    })
-    const trimmed = resp.text.trim()
-    const first = trimmed.indexOf('{')
-    const last = trimmed.lastIndexOf('}')
-    let terms: string[] = []
-    if (first >= 0 && last > first) {
-      const parsed = JSON.parse(trimmed.slice(first, last + 1)) as { terms?: unknown }
-      if (Array.isArray(parsed.terms)) terms = parsed.terms.map(t => String(t ?? '').trim()).filter(Boolean).slice(0, 6)
-    }
-    if (cache.size >= QUERY_EXPANSION_CACHE_MAX) {
-      const oldestKey = cache.keys().next().value
-      if (oldestKey !== undefined) cache.delete(oldestKey)
-    }
-    cache.set(cacheKey, { terms, expiresAt: now + QUERY_EXPANSION_CACHE_TTL_MS })
-    return terms
-  } catch {
-    return []
-  }
 }

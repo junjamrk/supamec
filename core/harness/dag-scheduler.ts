@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import { validateTaskVerificationGrounding } from '../contract/validate.ts'
-import { extractCanonicalRuntimeId, isExternalCliRuntime, type SharedTask } from './schema.ts'
+import type { SharedTask } from './schema.ts'
 import {
   isReceiptIndependentAndPassing,
   isTaskDependencySatisfied,
@@ -18,7 +18,8 @@ import {
   type AutonomousVerificationResult,
 } from './dag-auto-verifier.ts'
 import { isSessionBlockedByUnmetFinishContract } from './finish-contract.ts'
-import { findHelperSpec, listHelperSpecs } from './helper-spec.ts'
+import { emitLearningSignal } from './runner/shared.ts'
+import { wakeUnlockedDagTasks } from './task-completion.ts'
 
 export type { AutonomousVerificationInput, AutonomousVerificationResult }
 
@@ -543,7 +544,7 @@ export class TaskDagScheduler {
       verifiedAt: now,
     }
     if (input.decision === 'approve') {
-      return this.updateTask({
+      const approved = this.updateTask({
         runId: input.runId,
         taskId: input.taskId,
         sessionId: verifierId,
@@ -551,6 +552,32 @@ export class TaskDagScheduler {
         status: 'done',
         verificationReceipt: receipt,
       })
+      if (approved.updated) {
+        const run = this.core.store.getRun(input.runId)
+        const genSess = this.core.store.getSession(claimedBy)
+        const genSpec = genSess ? this.core.store.executionSpec(genSess) : null
+        if (run && genSpec?.memoryScope !== 'none') {
+          emitLearningSignal(this.core, {
+            kind: 'harness_trajectory',
+            owner: run.owner,
+            brain: 'work',
+            scopeKey: `verified:${genSess?.role ?? 'worker'}`,
+            payload: {
+              runId: input.runId,
+              sessionId: claimedBy,
+              role: genSess?.role ?? 'worker',
+              goal: current.title.slice(0, 240),
+              summary: (current.resultSummary ?? cleanEvidence).slice(0, 360),
+              steps: [`Execute task "${current.title}"`, `Pass independent verification by ${receipt.verifierRole}`],
+              toolsUsed: ['task_claim', 'task_update'],
+              outcome: 'success',
+              completed: true,
+              verdict: 'verified',
+            },
+          })
+        }
+      }
+      return approved
     }
     const rejectionNote = `[rejected by ${verifierId}]: ${rejReason}`
     const nextSummary = current.resultSummary ? `${current.resultSummary}\n${rejectionNote}` : rejectionNote
@@ -596,147 +623,15 @@ export class TaskDagScheduler {
     sourceSessionId: string | null,
     nowMs: number,
   ): void {
-    const { runId } = completedTask
-    const allTasks = this.core.store.listTasks(runId)
-    const doneIds = new Set(allTasks.filter(isTaskDependencySatisfied).map(t => t.taskId))
-    const newlyUnlocked = allTasks.filter(
-      (t) =>
-        t.status === 'open' &&
-        t.dependsOn.includes(completedTask.taskId) &&
-        t.dependsOn.every((depId) => doneIds.has(depId)),
-    )
-    if (newlyUnlocked.length === 0) return
-
-    const run = this.core.store.getRun(runId)
-    if (!run || run.state === 'stopped' || run.outboxFrozen) return
-    const reservations = this.core.store.orchestration.listDispatches({ runId, owner: run.owner, activeOnly: true })
-      .filter(dispatch => dispatch.status === 'pending')
-    const reservedSessions = new Set(reservations.map(dispatch => dispatch.sessionId))
-    const runSessions = this.core.store.listSessions({ runId }).filter((s) => s.state !== 'stopped')
-    const specs = listHelperSpecs(this.core.store, run.owner)
-    const rootCoord =
-      runSessions.find((s) => s.kind === 'chief' || s.kind === 'coordinator' || s.role === 'chief_coordinator' || s.depth === 0) ??
-      null
-
-    for (const unlocked of newlyUnlocked) {
-      this.core.emitAndRecordEvent({
-        runId,
-        sessionId: sourceSessionId,
-        kind: 'task.unlocked',
-        payload: {
-          taskId: unlocked.taskId,
-          title: unlocked.title,
-          requiredRole: unlocked.requiredRole,
-          unlockedByTaskId: completedTask.taskId,
-        },
-        nowMs,
-        canonicalSse: {
-          event: 'task.updated',
-          payload: {
-            taskId: unlocked.taskId,
-            title: unlocked.title,
-            status: unlocked.status,
-            unlocked: true,
-            unlockedByTaskId: completedTask.taskId,
-          },
-        },
-      })
-
-      const canExecute = (sess: { runtimeId: string }): boolean =>
-        (extractCanonicalRuntimeId(sess.runtimeId) === 'internal' &&
-          !isExternalCliRuntime(sess.runtimeId) &&
-          Boolean(this.core.modelPort)) ||
-        Boolean(this.core.resolveRuntimeAdapter(sess.runtimeId))
-
-      const buildTaskPrompt = (t: SharedTask): string =>
-        `Execute unlocked task "${t.title}" (taskId: ${t.taskId}).${t.description ? `\n\nDescription:\n${t.description}` : ''}\n\nUpstream task completed: "${completedTask.title}" (${completedTask.taskId})${completedTask.resultSummary ? ` — ${completedTask.resultSummary}` : ''}`
-
-      const reservation = reservations.find(dispatch => dispatch.taskId === unlocked.taskId)
-      const target = runSessions.find(s => {
-        if (s.state !== 'waiting' || this.core.executions.has(s.sessionId)) return false
-        if (reservation) return s.sessionId === reservation.sessionId
-        if (s.agentSpecId && !specs.some(spec => spec.specId === s.agentSpecId)) return false
-        return s.role === unlocked.requiredRole && s.kind !== 'chief'
-          && s.sessionId !== sourceSessionId && !reservedSessions.has(s.sessionId)
-      })
-      if (target && this.runner && canExecute(target)) {
-        const claimed = this.claimTask({
-          runId,
-          taskId: unlocked.taskId,
-          sessionId: target.sessionId,
-          expectedVersion: unlocked.version,
-        })
-        if (claimed.claimed) {
-          const runner = this.runner
-          const prompt = buildTaskPrompt(unlocked)
-          queueMicrotask(() => {
-            if (this.core.closed) return
-            const latest = this.core.store.getTask(unlocked.taskId)
-            if (latest?.status !== 'claimed' || latest.claimedBySessionId !== target.sessionId) return
-            void runner.launchSession(target.sessionId, { prompt }).catch(() => {})
-          })
-          continue
-        }
-      }
-
-      if (!reservation && !target && unlocked.requiredRole && this.spawner && this.runner && rootCoord) {
-        const matchingSpec = specs.find(s => s.specId === unlocked.requiredRole) ?? findHelperSpec(specs, unlocked.requiredRole)
-        if (matchingSpec) {
-          const spawner = this.spawner
-          const runner = this.runner
-          const prompt = buildTaskPrompt(unlocked)
-          const role = unlocked.requiredRole
-          queueMicrotask(() => {
-            void (async () => {
-              try {
-                const latestTask = this.core.store.getTask(unlocked.taskId)
-                if (!latestTask || latestTask.status !== 'open') return
-                const spawned = await spawner.spawn({
-                  runId,
-                  parentSessionId: rootCoord.sessionId,
-                  kind: 'worker',
-                  agentSpecId: matchingSpec.specId,
-                  role,
-                  mode: 'single',
-                  summary: `Auto-spawned for unlocked task: ${unlocked.title}`,
-                })
-                const spawnedSession = spawned.sessions[0]
-                if (spawnedSession && canExecute(spawnedSession)) {
-                  const claimed = this.claimTask({
-                    runId,
-                    taskId: unlocked.taskId,
-                    sessionId: spawnedSession.sessionId,
-                    expectedVersion: unlocked.version,
-                  })
-                  if (claimed.claimed) {
-                    await runner.launchSession(spawnedSession.sessionId, { prompt })
-                  }
-                }
-              } catch {
-                // Best-effort auto-spawn
-              }
-            })()
-          })
-          continue
-        }
-      }
-
-      const wakeTarget = target ?? rootCoord
-      if (wakeTarget && wakeTarget.sessionId !== sourceSessionId) {
-        this.mailbox.enqueueWakeup({
-          targetSessionId: wakeTarget.sessionId,
-          sourceSessionId,
-          priority: 6,
-          kind: 'task_unlocked',
-          payload: {
-            taskId: unlocked.taskId,
-            title: unlocked.title,
-            requiredRole: unlocked.requiredRole,
-            unlockedByTaskId: completedTask.taskId,
-          },
-          dedupeKey: `task_unlocked:${unlocked.taskId}:${wakeTarget.sessionId}`,
-        })
-      }
-    }
+    wakeUnlockedDagTasks({
+      core: this.core,
+      dagScheduler: this,
+      mailbox: this.mailbox,
+      runner: this.runner,
+      spawner: this.spawner,
+      completedTask,
+      sourceSessionId,
+      nowMs,
+    })
   }
 }

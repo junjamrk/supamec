@@ -10,8 +10,11 @@ import { fileURLToPath } from 'node:url'
 import type { ChatModelPort } from '../../ports.ts'
 import { UnifiedLoopLedger } from '../../proactivity/unified-loops.ts'
 import { Store } from '../../storage/store.ts'
-import { proposeHarness2Variants, type Harness2OptimizationInput } from './v3-harness2-propose.ts'
-import type { SkillCandidateReplayEpisode } from './v3-types.ts'
+import {
+  proposeHarness2Variants,
+  type Harness2OptimizationInput,
+  type SkillCandidateReplayEpisode,
+} from '../../knowledge/skill-variants.ts'
 
 type Kind = 'waiting_for' | 'commitment' | 'question'
 type Item = { message: string; expected: Kind; group: 'repeat' | 'new' | 'old' }

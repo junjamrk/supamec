@@ -32,7 +32,7 @@ export const learnedRuleSchema = z.object({
   kind: z.literal('rule'),
   ruleText: text,
   scopeKey: z.string().trim().min(1).max(240),
-  /** Mirrors the DecisionLoop rule this artifact publishes through. */
+  /** The evolution rule this artifact publishes through. */
   ruleId: z.string().trim().min(1).max(512).optional(),
 }).strict()
 

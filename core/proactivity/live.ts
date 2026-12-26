@@ -1,4 +1,4 @@
-import { isLegacyProductWindowTitle, readMecEnv } from '../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../bootstrap/legacy-compat.ts'
 import { execFile } from 'node:child_process'
 import {
   normalizePresenceSnapshot,
@@ -22,27 +22,11 @@ export interface ProactiveNotificationRecord {
   deliveredMacOs: boolean
 }
 
-export function sanitizeNotificationText(raw: string): string {
-  const cleaned = raw
-    .replace(/[\r\n\t]+/gu, ' ')
-    .replace(/[\u0000-\u001f\u007f]/gu, '')
-    .trim()
-  return [...cleaned].slice(0, 240).join('')
-}
-
 // An embedded host may acknowledge a delivery. A queued request alone is not confirmation.
 export type MacOsNotifier = (title: string, body: string, subtitle?: string) => unknown
 
 export function isHeadlessOrNonDarwin(): boolean {
   return process.platform !== 'darwin' || readMecEnv(process.env, 'MEC_HEADLESS') === '1'
-}
-
-export function isImOrSupaMecApp(frontApp?: string, patterns: readonly RegExp[] = []): boolean {
-  const trimmed = frontApp?.trim()
-  if (!trimmed) return false
-  if (isLegacyProductWindowTitle(trimmed)) return true
-  if (/\b(?:supamec|slack|discord|telegram|wechat|messages|mail)\b|微信/iu.test(trimmed)) return true
-  return patterns.some((re) => re.test(trimmed))
 }
 
 export interface FrontAppTracker {
@@ -183,13 +167,13 @@ export class ProactiveDecisionDispatcher {
 
   handle(
     decision: ProactiveDecision,
-    context: { kind: 'candidate' | 'receipt', ref: string, title: string, alert?: 'waiting' | 'deadline' },
+    context: { kind: 'candidate' | 'receipt', ref: string, title: string, alert?: 'waiting' | 'deadline' | 'app' },
     at = Date.now(),
   ): ProactiveNotificationRecord {
     let deliveredMacOs = false
     if (context.alert && context.kind === 'candidate' && decision.action === 'notify_now' &&
         decision.attention?.delivery === 'mac' && this.notifyMacOs) {
-      const body = context.alert === 'waiting' ? '有人在等你回复' : '有件事快到期了'
+      const body = context.alert === 'waiting' ? '有人在等你回复' : context.alert === 'app' ? '有应用需要你看一下' : '有件事快到期了'
       try { deliveredMacOs = this.notifyMacOs('SupaMec', body) === true } catch { deliveredMacOs = false }
     }
     const record: ProactiveNotificationRecord = {

@@ -4,7 +4,8 @@ import type { SourceService } from '../connectors/source-service.ts'
 import { messageRefSchema, parseRef, participantRefSchema, refSchema, type Ref } from '../domain.ts'
 import type { OutboundGate, CreateDraftInput } from '../outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord, type ProvenanceItem } from '../outbound/intents.ts'
-import type { AutonomyLevel } from '../policy/autonomy.ts'
+import { askReasons } from './ask-reasons.ts'
+import { isAutoLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { Store } from '../storage/store.ts'
 import type { DeliveryDecision, SessionMessage, SessionRecord, StreamSeed } from './model.ts'
 import { replyPermit } from '../reading/task-gate.ts'
@@ -22,14 +23,17 @@ export function canDeliver(sources: SourceService | undefined, seed: StreamSeed)
 const project = (session: SessionRecord) => 'session/' + session.id
 
 export function belongs({ record, seed }: Conversation, intent: OutboundIntentRecord) {
-  return intent.owner === record.owner && intent.project === project(record) && seed.streams.includes(intent.target)
+  const kindMatches = seed.kind === 'person' ? intent.targetKind === 'dm' : intent.targetKind !== 'dm'
+  return kindMatches && intent.owner === record.owner && intent.project === project(record) && seed.streams.includes(intent.target)
     && intent.sendChannel?.startsWith('source.') && intent.grantVersion.startsWith('source:')
     && (intent.op.kind === 'send' || intent.op.kind === 'reply')
 }
 
 export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
   const card = cardOf(row)
+  const reasons = row.state === 'draft' && !(row.autonomy && isAutoLevel(row.autonomy)) ? askReasons(row) : []
   return {
+    ...(reasons.length && { reasons }),
     ...(card && { channel: card.channel, messageId: card.messageId }),
     ...(row.autonomy === 'auto_undo' && gate && { undo: gate.undoStatus(row.owner, row.idempotencyKey) }),
     id: row.idempotencyKey, state: row.state, level: row.autonomy ?? 'ask' as const,
@@ -39,16 +43,63 @@ export function deliveryView(row: OutboundIntentRecord, gate?: OutboundGate) {
   }
 }
 
-export async function resolveDelivery(sources: SourceService, { seed }: Conversation) {
+/**
+ * The members the directory knows of, for showing who a message reaches. It may be the people seen speaking so far,
+ * or a list from before someone joined, so it never permits an automatic send.
+ */
+function directoryMembers(
+  store: Store | undefined,
+  target: Ref,
+  member: Ref,
+  observedAuthors: readonly string[],
+): string[] | null {
+  if (!store) return null
+  const row = store.rawDb.prepare('SELECT data FROM conversations WHERE ref = ?').get(target) as { data?: string } | undefined
+  if (!row?.data) return null
+  try {
+    const conv = JSON.parse(String(row.data)) as { members?: unknown; rosterComplete?: unknown }
+    if (!Array.isArray(conv.members) || conv.rosterComplete === false) return null
+    if (conv.members.length < 2) return null
+    if (!conv.members.every((m): m is string => typeof m === 'string' && participantRefSchema.safeParse(m).success)) {
+      return null
+    }
+    const memberSet = new Set(conv.members)
+    if (memberSet.size < 2 || !memberSet.has(member)) return null
+    if (observedAuthors.some(a => !memberSet.has(a))) return null
+    return [...memberSet]
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Who a message reaches. A group's roster counts as verified only when the source just returned the complete list
+ * and it contains the owner and everyone seen speaking. Without that, automatic sends ask the owner.
+ */
+export async function resolveDelivery(sources: SourceService, { seed }: Conversation, store?: Store) {
   if (!canDeliver(sources, seed)) throw new OutboundError(403, 'invalid_state', 'Select a connected conversation')
   const target = refSchema.parse(seed.streams[0])
   const member = participantRefSchema.parse(seed.key[2])
-  const { groupMembers, outsideMembers = [], confirmMessage, confirmHead, ...route } =
-    await sources.route(seed.readers ?? [seed.source.id], member, target)
-  // Recent authors are presentation data. Only a live roster can authorize group automation.
-  const recipients = seed.kind === 'person' ? seed.authors : groupMembers?.includes(member) ? groupMembers : []
+  const routed = await sources.route(seed.readers ?? [seed.source.id], member, target) as
+    Awaited<ReturnType<SourceService['route']>> & { rosterComplete?: boolean }
+  const { groupMembers, outsideMembers = [], confirmMessage, confirmHead, rosterComplete, ...route } = routed
+  let rosterVerified = true
+  let recipients: readonly string[]
+  if (seed.kind === 'person') {
+    recipients = seed.authors
+  } else if (groupMembers !== undefined) {
+    const allValid = rosterComplete !== false
+      && Array.isArray(groupMembers)
+      && groupMembers.every(m => typeof m === 'string' && participantRefSchema.safeParse(m).success)
+    const set = allValid ? new Set(groupMembers) : new Set<string>()
+    rosterVerified = allValid && set.size >= 2 && set.has(member) && seed.authors.every(a => set.has(a))
+    recipients = rosterVerified ? [...set] : []
+  } else {
+    rosterVerified = false
+    recipients = directoryMembers(store, target, member, seed.authors) ?? seed.authors
+  }
   const audience = [...new Set(recipients.map(ref => participantRefSchema.parse(ref)))].sort()
-  return { route, target, member, audience, outsideMembers, confirmMessage, confirmHead }
+  return { route, target, member, audience, outsideMembers, rosterVerified, confirmMessage, confirmHead }
 }
 
 function replySource({ provenance }: Pick<CreateDraftInput, 'provenance'>) {
@@ -82,6 +133,29 @@ export async function matchesThread(
   const { member, confirmMessage } = delivery
   const card = cardOf(row)
   if (automatic && card?.messageId && !await headIsCurrent(store, seed, member, delivery.confirmHead)) return false
+  const latest = () => sessionMessages(store, seed, 1)[0]
+  const timerFollowUp = row.sourceReply?.followUp
+  const source = replySource(row)
+  // Major #10/#11 (M3): Route timer-driven follow-ups strictly from the timer anchor's thread context
+  // (preserving threaded replies even when `confirmMessage` is absent!), verifying head separately.
+  if (timerFollowUp?.timerId && card?.messageId === timerFollowUp.event) {
+    const anchorRow = store.archive.forAccount(messageRefSchema.parse(card.messageId), { connector: seed.source.id, sessionOwner: member })
+    if (!anchorRow || anchorRow.stream !== row.target || anchorRow.thread !== anchorRow.replyTo || anchorRow.thread === anchorRow.id) {
+      return false
+    }
+    if (anchorRow.thread) {
+      if (row.op.kind !== 'reply' || !row.op.inThread || row.op.target !== anchorRow.thread || source !== anchorRow.id) return false
+    } else if (row.op.kind !== 'send' || source || row.sourceAuto?.inboundReplyTo) {
+      return false
+    }
+    if (confirmMessage && !await confirmMessage(anchorRow, automatic ? row.audience : undefined)) return false
+    const head = latest()
+    if (!head) return true
+    const headRow = store.archive.forAccount(messageRefSchema.parse(head.id), { connector: seed.source.id, sessionOwner: member })
+    if (!headRow || headRow.stream !== row.target) return false
+    if (confirmMessage && !await confirmMessage(headRow, automatic ? row.audience : undefined)) return false
+    return latest()?.id === headRow.id
+  }
   if (!confirmMessage) return row.op.kind !== 'reply'
   if (card && !card.messageId) {
     return row.op.kind === 'send' && row.runId?.startsWith('automation-') === true &&
@@ -90,14 +164,12 @@ export async function matchesThread(
   const replaced = row.sourceReply?.replaces && store.outbound.getIntent(row.owner, row.sourceReply.replaces.id)
   const scheduled = replaced && cardOf(replaced)
   if (scheduled && !scheduled.messageId) return row.op.kind === 'send'
-  const latest = () => sessionMessages(store, seed, 1)[0]
   const original = threadOrigin(store, seed, member, latest())
-  const source = replySource(row)
   if (original?.thread) {
     if (row.op.kind !== 'reply' || !row.op.inThread || row.op.target !== original.thread || source !== original.id) return false
   } else if (row.op.kind !== 'send' || source || row.sourceAuto?.inboundReplyTo) return false
   const completion = row.sourceReply?.task?.completion
-  if (!original && (row.sourceReply?.followUp?.kind === 'reminder' || (completion && completion === card?.messageId)) && latest()?.isSelf) {
+  if (!original && (timerFollowUp?.kind === 'reminder' || (completion && completion === card?.messageId)) && latest()?.isSelf) {
     const head = latest()
     if (!head || head.id !== card?.messageId) return false
     const sent = store.archive.forAccount(messageRefSchema.parse(head.id), { connector: seed.source.id, sessionOwner: member })
@@ -119,25 +191,30 @@ type ReplyReview = {
 export async function deliveryDraft(
   store: Store, sources: SourceService, entry: Conversation, text: string, requestId: string,
   level: AutonomyLevel, purpose: 'reply' | 'scheduled' | 'inbound' = 'reply', review?: ReplyReview,
+  anchorMessageId?: Ref,
 ): Promise<CreateDraftInput> {
   const { seed, record } = entry
   if (level === 'observe') throw new OutboundError(403, 'invalid_state', 'Observation only')
   const history = sessionChanges(store, seed)
-  const last = history.at(-1)?.message
+  const last = anchorMessageId
+    ? history.find(item => item.message.id === anchorMessageId)?.message
+    : history.at(-1)?.message
   const context = purpose === 'reply' ? replyContext(store, sources, entry) : undefined
   const obligations = review?.obligations
-  if (review && obligations && (context?.card || !pendingReply(store, entry, obligations) ||
-      !(await replyPermit(store, record.owner, obligations, review.now))?.())) {
+  if (review && obligations && (context?.card || !pendingReply(store, entry, obligations))) {
     throw new OutboundError(409, 'stale_approval', 'Review the current items in the conversation')
+  }
+  if (review && obligations && !(await replyPermit(store, record.owner, obligations, review.now))?.()) {
+    throw new OutboundError(409, 'held_by_task', '请先核对前件和冲突，再回复这组待办')
   }
   if (review && review.replyRevision !== context?.revision) {
     throw new OutboundError(409, 'stale_approval', 'The conversation changed before review')
   }
   const sourceReply = context ? { ...context.sourceReply, ...(obligations && { obligations }) }
     : purpose === 'inbound' ? { head: replyHead(store, seed) } : undefined
-  const { route, member, audience, outsideMembers, target, confirmMessage } = await resolveDelivery(sources, entry)
+  const { route, member, audience, outsideMembers, target, confirmMessage } = await resolveDelivery(sources, entry, store)
   const threaded = purpose !== 'scheduled' && (!context?.card || cardOf(context.card)?.messageId)
-  const original = threaded && confirmMessage ? threadOrigin(store, seed, member, last) : undefined
+  const original = threaded && (confirmMessage || Boolean(anchorMessageId)) ? threadOrigin(store, seed, member, last) : undefined
   const provenance: ProvenanceItem[] = [{ kind: 'conversation', ref: target, sensitivity: 'unknown' }]
   if (original?.thread) provenance.push({ kind: 'entity', ref: original.id, sensitivity: 'unknown' })
   const hasSent = history.some(item => ownerSpoke(item) && item.message.stream === target && item.message.author === member)
@@ -157,11 +234,6 @@ export async function deliveryDraft(
     knowledgeRevisions: review?.knowledgeRevisions ?? [], provenance,
     requestedLevel: level,
   }
-}
-
-export function deliveryHistory(gate: OutboundGate, entry: Conversation, sources: SourceService | undefined) {
-  return gate.listIntents(entry.record.owner, { project: project(entry.record), limit: 50, order: 'desc' })
-    .filter(row => belongs(entry, row) && currentDelivery(sources, entry.seed, row)).map(row => deliveryView(row, gate))
 }
 
 export async function prepareDelivery(gate: OutboundGate, draft: CreateDraftInput, entry: Conversation) {
@@ -205,14 +277,14 @@ export async function decideDelivery(
   }
   if (entry.record.level === 'observe') throw new OutboundError(403, 'invalid_state', 'Observation only')
   if (gate.getStop(owner).stopped) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-  const delivery = await resolveDelivery(sources, entry)
+  const delivery = await resolveDelivery(sources, entry, store)
   const { route, audience } = delivery
   if (route.sendChannel !== row.sendChannel || route.grantVersion !== row.grantVersion || !isDeepStrictEqual(audience, row.audience)) {
     throw new OutboundError(409, 'stale_approval', 'Sender or audience changed')
   }
   const items = row.sourceReply?.obligations
   if (items && !(await replyPermit(store, owner, items, nowMs))?.()) {
-    throw new OutboundError(409, 'stale_approval', '请先核对前件和冲突，再回复这组待办')
+    throw new OutboundError(409, 'held_by_task', '请先核对前件和冲突，再回复这组待办')
   }
   if (!await matchesThread(store, entry, delivery, row) || !currentReply(store, sources, entry, row)) {
     throw new OutboundError(409, 'stale_approval', 'Reply target changed or could not be verified')

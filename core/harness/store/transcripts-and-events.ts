@@ -91,11 +91,6 @@ export class TranscriptsAndEventsStore {
     return row ? this.mapEvent(row) : null
   }
 
-  getLatestEventSeq(runId: string): number {
-    const row = this.db.prepare('SELECT MAX(seq) AS max_seq FROM harness_events WHERE run_id = ?').get(runId)
-    return row?.max_seq == null ? 0 : Number(row.max_seq)
-  }
-
   private mapEvent(row: Record<string, unknown>): HarnessEvent {
     return {
       seq: Number(row.seq),

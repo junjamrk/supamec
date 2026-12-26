@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>CI 沙箱修复</title>
+  <style>
+    body { margin: 0; padding: 20px; background: #FFF8F0; color: #18181B; font-family: -apple-system, sans-serif; }
+    h1 { margin: 0 0 12px; font-size: 18px; border-bottom: 1.5px solid #18181B; padding-bottom: 8px; }
+    .card { background: #FFF; border: 1.5px solid #18181B; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <h1>CI 沙箱修复 · CI Repair</h1>
+  <div id="repairs">等待修复记录...</div>
+  <script type="module">
+    import { createAppSdk } from 'supamec/sdk'
+    const sdk = createAppSdk({ appName: 'CI Repair', appVersion: '2.0.0' })
+    const el = document.getElementById('repairs')
+    const render = (items) => {
+      el.innerHTML = (items || []).map((x) =>
+        `<div class="card"><strong>${x.caseId}</strong> · ${x.verified ? '已核验' : '待复核'}<pre>${x.patch}</pre></div>`
+      ).join('') || '<div class="card">暂无修复候选</div>'
+    }
+    sdk.ready().then(async () => render(await sdk.storage.get('repairs')))
+    sdk.data.subscribe('repairs', (f) => render(f.payload?.items))
+  </script>
+</body>
+</html>

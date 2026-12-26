@@ -1,4 +1,5 @@
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { resolveMecPaths } from '../storage/paths.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChatModelPort } from '../ports.ts'
 import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
@@ -36,24 +37,15 @@ import {
   type RunDreamResult,
   type WeeklyDreamSummary,
 } from './dream-types.ts'
+import { maintenanceReceipt } from './maintenance.ts'
 import type { NightlyReading } from './nightly-reading.ts'
-import { runDreamInWorktree } from './dream-worktree.ts'
+import { runDreamInWorktree, settleDreamRun } from './dream-worktree.ts'
 import { DualBrainKB, runGit } from './dual-brain.ts'
-import {
-  applyProposal,
-  KnowledgeProposalExecutor,
-  ProposalApplier,
-  resolveProposalSkillsDir,
-  type KnowledgeProposalExecutorDeps,
-  type ProposalApplierDeps,
-  type SkillLoaderReloader,
-} from './proposal-applier.ts'
 import type { SkillToolRegistryLike } from './ace-curator.ts'
 import type { BrainKind } from './trust.ts'
 
 export { DREAM_FACT_PROMOTION } from './dream-types.ts'
 export {
-  applyProposal,
   createDefaultDreamEvalRunner,
   createLlmDreamConsolidator,
   DREAM_NIGHTLY_MAX_CPU_LOAD_RATIO,
@@ -65,10 +57,7 @@ export {
   inferDreamLayer,
   isDreamConsolidationAllowed,
   isFirstPartyDreamModel,
-  KnowledgeProposalExecutor,
   MAX_NIGHTLY_DREAM_EDITS,
-  ProposalApplier,
-  resolveProposalSkillsDir,
   type DreamConsolidateContext,
   type DreamConsolidator,
   type DreamDeviceState,
@@ -78,15 +67,23 @@ export {
   type DreamIsolationContext,
   type DreamLayer,
   type DreamPageConsolidation,
-  type KnowledgeProposalExecutorDeps,
   type L0RealtimeCheckResult,
   type NightlyDualBrainResult,
-  type ProposalApplierDeps,
   type RevertDreamResult,
   type RunDreamInput,
   type RunDreamResult,
-  type SkillLoaderReloader,
   type WeeklyDreamSummary,
+}
+
+function resolveSkillsDir(deps: {
+  skillsDir?: string
+  stateDir?: string
+  dualBrain?: Pick<DualBrainKB, 'baseDir'>
+}): string {
+  if (deps.skillsDir) return resolve(deps.skillsDir)
+  if (deps.stateDir) return resolve(deps.stateDir, 'skills')
+  if (deps.dualBrain?.baseDir) return resolve(dirname(deps.dualBrain.baseDir), 'skills')
+  return resolveMecPaths().skillsDir
 }
 
 export class DreamEngine {
@@ -128,7 +125,7 @@ export class DreamEngine {
     this.nightlyReading = options.nightlyReading
     this.defaultConsolidate = options.defaultConsolidate
     this.defaultEvalRunner = options.defaultEvalRunner
-    this.skillsDir = resolveProposalSkillsDir({
+    this.skillsDir = resolveSkillsDir({
       skillsDir: options.skillsDir,
       stateDir: options.stateDir,
       dualBrain: this.dualBrain,
@@ -141,6 +138,14 @@ export class DreamEngine {
 
   private getDb(): DatabaseSync | undefined {
     return this.store.rawDb
+  }
+
+  /** Core calls this as it starts, before any run of its own: a run still open belongs to a Core that stopped. */
+  async settleInterruptedRuns(owner: string): Promise<void> {
+    for (const run of this.store.knowledgeJournal.listDreamRuns(owner, { status: 'running', limit: 200 })) {
+      const brain = inferBrainFromBranch(run.branchName)
+      await this.dualBrain.memfs.gitLocks.run(brain, () => settleDreamRun({ store: this.store, dualBrain: this.dualBrain }, run, 'Core stopped during the run'), this.dualBrain.repoDirFor(brain))
+    }
   }
 
   runL0RealtimeChecks(owner: string, brain: BrainKind = 'work', nowMs = this.nowMs()): L0RealtimeCheckResult {
@@ -226,6 +231,7 @@ export class DreamEngine {
     weeklyIntervalMs?: number
     workModelPort?: ChatModelPort & { firstParty?: boolean }
     privateModelPort?: ChatModelPort & { firstParty?: boolean }
+    stillAllowed?: () => boolean
     evalRunner?: DreamEvalRunner
     nowMs?: number
   }): Promise<{
@@ -250,12 +256,15 @@ export class DreamEngine {
     }
 
     const lastNightlyAt = this.store.ops.getLastDreamRunAt(opts.owner, 'L2_nightly', { brain: 'work' })
-    const nightlyOverdue = lastNightlyAt === null || now - lastNightlyAt >= overdueNightlyMs
+    // A night without a reader recorded a run but left its evidence unread. It is due again once one is available.
+    const readerReturned = maintenanceReceipt(this.store, opts.owner, 'nightly:work').reason === 'no_reading_source'
+      && this.store.context.services.readingModels?.describe()?.available === true
+    const nightlyOverdue = lastNightlyAt === null || now - lastNightlyAt >= overdueNightlyMs || readerReturned
     let nightly: NightlyDualBrainResult | undefined
     if (nightlyOverdue) {
       nightly = await this.runNightlyDualBrain({
         owner: opts.owner,
-        minIntervalMs: 8 * 3_600_000,
+        minIntervalMs: readerReturned ? 0 : 8 * 3_600_000,
         deviceState: {
           isIdle: true,
           idleSeconds: Math.max(900, devState?.idleSeconds ?? 900),
@@ -263,7 +272,8 @@ export class DreamEngine {
           charging: isCharging,
           ...(battery !== undefined ? { batteryPercent: battery } : {}),
         },
-        workModelPort: opts.workModelPort,
+        ...(Object.hasOwn(opts, 'workModelPort') ? { workModelPort: opts.workModelPort } : {}),
+        ...(opts.stillAllowed ? { stillAllowed: opts.stillAllowed } : {}),
         ...(opts.privateModelPort ? { privateModelPort: opts.privateModelPort } : {}),
         ...(opts.evalRunner ? { evalRunner: opts.evalRunner } : {}),
         nowMs: now,
@@ -377,36 +387,6 @@ export class DreamEngine {
     )
   }
 
-  async runCatchUpIfMissed(opts: Omit<RunDreamInput, 'triggerKind' | 'brain' | 'layer'> & {
-    workModelPort?: ChatModelPort & { firstParty?: boolean }
-    privateModelPort?: ChatModelPort & { firstParty?: boolean }
-    maxStaleMs?: number
-    minLowPeakIdleSeconds?: number
-  }): Promise<{ due: boolean; reason?: string; result?: NightlyDualBrainResult }> {
-    const now = opts.nowMs ?? this.nowMs()
-    const maxStaleMs = Math.max(3_600_000, opts.maxStaleMs ?? 24 * 3_600_000)
-    const db = this.getDb()
-    let lastNightlyAt = 0
-    if (db) {
-      try {
-        const row = db.prepare("SELECT MAX(created_at) AS ts FROM kb_dream_runs WHERE owner = ? AND trigger_kind = 'nightly' AND status = 'committed'").get(opts.owner) as { ts?: number | null } | undefined
-        lastNightlyAt = Number(row?.ts ?? 0)
-      } catch { /* optional */ }
-    }
-    if (lastNightlyAt > 0 && now - lastNightlyAt < maxStaleMs) {
-      return { due: false, reason: 'recent_dream_exists' }
-    }
-    const dev = opts.deviceState ?? this.deviceStateProvider?.()
-    if (dev) {
-      const idleOk = dev.idleSeconds !== undefined ? dev.idleSeconds >= (opts.minLowPeakIdleSeconds ?? 120) : (dev.isIdle ?? true)
-      const lowCpuOk = dev.lowCpuLoad !== undefined ? dev.lowCpuLoad : (dev.cpuLoadRatio !== undefined ? dev.cpuLoadRatio <= DREAM_NIGHTLY_MAX_CPU_LOAD_RATIO : true)
-      const batteryOk = Boolean(dev.isCharging ?? dev.charging) || dev.batteryPercent === undefined || dev.batteryPercent >= DREAM_NIGHTLY_MIN_BATTERY_PERCENT
-      if (!idleOk || !lowCpuOk || !batteryOk) return { due: true, reason: 'waiting_for_low_peak' }
-    }
-    const result = await this.runNightlyDualBrain({ ...opts, requireIdleAndCharging: false, nowMs: now })
-    return { due: true, ...(result.skipped && result.reason ? { reason: result.reason } : {}), result }
-  }
-
   private persistMorningNote(owner: string, brain: BrainKind, morningNote: string, atMs: number): void {
     const db = this.getDb()
     if (!db) return
@@ -417,15 +397,6 @@ export class DreamEngine {
         ON CONFLICT(owner, brain, note_key) DO UPDATE SET note_value = excluded.note_value, updated_at = excluded.updated_at
       `).run(owner, brain, morningNote, atMs)
     } catch { /* kb_brain_notes optional in pre-041 mocks */ }
-  }
-
-  getMorningNote(owner: string, brain: BrainKind = 'work'): string | null {
-    const db = this.getDb()
-    if (!db) return null
-    try {
-      const row = db.prepare("SELECT note_value FROM kb_brain_notes WHERE owner = ? AND brain = ? AND note_key = 'morning_note'").get(owner, brain) as { note_value?: string } | undefined
-      return row?.note_value ?? null
-    } catch { return null }
   }
 
   getDreamDiff(owner: string, dreamId: string): DreamDiffResult {

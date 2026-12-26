@@ -1,14 +1,11 @@
 import { sessionMemory } from '../../sessions/memory.ts'
 import { z } from 'zod'
 import { messageRefSchema, participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../../domain.ts'
-import {
-  resolveDraftRuleProvenance,
-  type AppliedRuleSnapshot,
-} from '../../knowledge/evolution/causal-attribution.ts'
-import { isPrivateMemoryScope, TRUST_TAGS } from '../../knowledge/trust.ts'
-import type { OutboundGate } from '../../outbound/gate.ts'
+import { resolveSessionBackedStreams } from '../../knowledge/fixed-context-data.ts'
+import { TRUST_TAGS } from '../../knowledge/trust.ts'
+import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import type { Store } from '../../storage/store.ts'
-import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
+import type { ChiefToolContext, SensitivityLevel } from '../tools.ts'
 
 export function resolveChiefReadCaller(ctx: ChiefToolContext): 'owner' | 'external' {
   if (ctx.origin === 'owner_local') return 'owner'
@@ -36,6 +33,13 @@ export function isStreamAllowed(stream: Ref | string, ctx: ChiefToolContext): bo
   return isSensitivityAllowed(level, ctx.maxSensitivity)
 }
 
+/** The same words whether or not something matched: a count would let an agent probe chats it may not read. */
+export function chatsLeftOut(ctx: ChiefToolContext): { note?: string } {
+  return !ctx.maxSensitivity || ctx.maxSensitivity === 'l4' ? {} : {
+    note: 'Chats you may not read are always left out: those of a source the owner keeps on this Mac, and every private chat until the owner enables this agent to read chats. Finding nothing does not mean there are no messages; say so.',
+  }
+}
+
 export function isEntityAllowed(entityKey: string, ctx: ChiefToolContext): boolean {
   if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
   if (ctx.entitySensitivity) {
@@ -56,16 +60,10 @@ export function isEntityAllowed(entityKey: string, ctx: ChiefToolContext): boole
     if (cand.entityKey !== entityKey) continue
     if (cand.stream && !isStreamAllowed(cand.stream, ctx)) return false
   }
-  const ledgerGroups = ctx.store.ledger('1970-01-01T00:00:00.000Z')
-  const allObs = [
-    ...ledgerGroups.pending_me,
-    ...ledgerGroups.waiting_other,
-    ...ledgerGroups.done_today,
-    ...ledgerGroups.life,
-  ]
-  for (const ob of allObs) {
-    if (ob.entityKey !== entityKey) continue
-    if (ob.streams.some(s => !isStreamAllowed(s, ctx))) return false
+  for (const matter of new UnifiedMatterLedger(ctx.store.rawDb).listMatters(ctx.owner, { entityRef: entityKey })) {
+    // A source's own session key is no chat. It counts only when the owner keeps that source on this Mac.
+    if (resolveSessionBackedStreams(ctx.store, ctx.owner, matter.sessionIds)
+      .some(s => s.startsWith('ref:') ? !isStreamAllowed(s, ctx) : ctx.streamSensitivity?.(s as Ref) === 'l4')) return false
   }
   if (!ctx.entitySensitivity) {
     const level = ctx.streamSensitivity ? ctx.streamSensitivity(entityKey as Ref) : 'unknown'
@@ -80,13 +78,8 @@ export function isMemoryRecordAllowed(
 ): boolean {
   if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
   let level: SensitivityLevel = record.sensitivity ?? 'normal'
-  if (level === 'normal') {
-    const combined = `${record.project}\0${record.key}\0${record.sourceRef}`
-    if (/\b(?:l4|private-brain|private_brain|secret|credential|password)\b/iu.test(combined)) {
-      level = 'l4'
-    } else if (ctx.streamSensitivity && record.sourceRef.startsWith('ref:')) {
-      level = ctx.streamSensitivity(record.sourceRef as Ref)
-    }
+  if (level === 'normal' && ctx.streamSensitivity && record.sourceRef.startsWith('ref:')) {
+    level = ctx.streamSensitivity(record.sourceRef as Ref)
   }
   return isSensitivityAllowed(level, ctx.maxSensitivity)
 }
@@ -161,6 +154,10 @@ export const manageMemorySchema = z.object({
   value: z.string().trim().min(1).max(2000).optional().describe('内容（write 必填）'),
   reason: z.string().trim().max(300).optional().describe('原因说明'),
   sourceRef: z.string().trim().max(256).optional().describe('来源证据 ref'),
+  about: z.string().trim().min(1).max(120).optional().describe('这件事说的是谁：主人本人的事和主人立的规矩填 owner，其他人填主人说的名字。主人在本轮说到某人的事或立规矩时必填'),
+  quote: z.string().trim().min(1).max(500).optional().describe('主人本轮消息里说这件事的原话，逐字照抄（填了 about 时必填）'),
+  until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).optional().describe('这件事最后有效的那天，YYYY-MM-DD；长期有效则不填'),
+  tellable: z.boolean().optional().describe('主人能否当面对这个人提起而不泄露看法、秘密或别人说的话；拿不准填 false；规矩填 true'),
   memoryId: z.string().trim().min(1).max(128).optional().describe('记忆 ID（undo 必填）'),
 }).strict()
 
@@ -181,66 +178,3 @@ export const createDraftSchema = z.object({
   claimRevisions: z.array(z.string().trim().min(1)).optional().describe('可选：显式引用的结构化 claim 修订列表'),
   kbPageShas: z.array(z.string().trim().min(1)).optional().describe('可选：显式引用的 KB 页面 SHA 列表'),
 }).strict()
-
-export function withExplicitDraftRuleSnapshots(ctx: ChiefToolContext, rawInput: unknown): ChiefToolContext {
-  const gate = ctx.outboundGate
-  if (!gate) return ctx
-  const inputObj = rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {}
-  const target = typeof inputObj.target === 'string' ? inputObj.target : undefined
-  const contextScopeKey = typeof inputObj.contextScopeKey === 'string' ? inputObj.contextScopeKey : undefined
-  const draftText = typeof inputObj.text === 'string' ? inputObj.text : undefined
-  const project = typeof inputObj.project === 'string' ? inputObj.project : ctx.defaultProject
-  const evo =
-    ctx.evolutionService
-    ?? ctx.store?.context?.services?.evolutionService
-    ?? gate.getEvolutionService()
-  const caller = resolveChiefReadCaller(ctx)
-  const allowPrivate = caller === 'owner' && ctx.maxSensitivity !== 'normal'
-  const allowDisclosure = caller !== 'external'
-  const appliedRules: AppliedRuleSnapshot[] = resolveDraftRuleProvenance({
-    injectedRules: ctx.injectedEvolutionRules,
-    initiatedBy: 'agent',
-    evolutionService: evo,
-    owner: ctx.owner,
-    defaultScopeKey: contextScopeKey ?? target,
-    draftText,
-    scopes: [
-      contextScopeKey,
-      target,
-      project ? `project:${project}` : undefined,
-      project,
-      ctx.workspaceRoot ? `repo:${ctx.workspaceRoot}` : undefined,
-      ...(ctx.appliesTo ?? []),
-    ],
-    filterRule: (rule) => {
-      if (isPrivateMemoryScope(rule.scopeKey)) return allowPrivate
-      return allowDisclosure || rule.sourceKind !== 'disclosure_rule'
-    },
-  })
-  const wrappedGate = new Proxy(gate, {
-    get(targetGate, prop) {
-      if (prop === 'createDraft') {
-        return (payload: Parameters<OutboundGate['createDraft']>[0]) =>
-          targetGate.createDraft(payload.appliedRules !== undefined ? payload : { ...payload, appliedRules })
-      }
-      if (prop === 'createDraftAsync') {
-        return (payload: Parameters<OutboundGate['createDraftAsync']>[0]) =>
-          targetGate.createDraftAsync(payload.appliedRules !== undefined ? payload : { ...payload, appliedRules })
-      }
-      const val = Reflect.get(targetGate, prop, targetGate)
-      return typeof val === 'function' ? val.bind(targetGate) : val
-    },
-  })
-  return { ...ctx, outboundGate: wrappedGate }
-}
-
-export function wrapDeskToolsWithExplicitRuleProvenance(tools: readonly McpShapeTool[]): readonly McpShapeTool[] {
-  return tools.map((tool) =>
-    tool.name === 'create_draft'
-      ? {
-          ...tool,
-          execute: (input, ctx) => tool.execute(input, withExplicitDraftRuleSnapshots(ctx, input)),
-        }
-      : tool,
-  )
-}

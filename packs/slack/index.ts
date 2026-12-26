@@ -34,11 +34,68 @@ function connectSlack(context: SourceContext, api?: SlackApiFactory) {
   })
 }
 
+export const SLACK_SOURCE_DECLARATION: NonNullable<SourceAdapter['declaration']> = {
+  id: 'slack.user',
+  platform: 'slack',
+  name: 'Slack',
+  version: '1.0.0',
+  origin: 'builtin',
+  transport: 'builtin_connector',
+  configFields: [
+    {
+      key: 'oauth',
+      label: 'Sign in with Slack (OAuth2 PKCE)',
+      kind: 'oauth2_pkce',
+      required: false,
+      secret: true,
+      oauth2: {
+        authorizationEndpoint: 'https://slack.com/oauth/v2/authorize',
+        tokenEndpoint: 'https://slack.com/api/oauth.v2.access',
+        revocationEndpoint: 'https://slack.com/api/auth.revoke',
+        scopes: [...slackReadScopes, 'chat:write'],
+        codeChallengeMethod: 'S256',
+        redirectMode: 'loopback',
+        extraAuthParams: {
+          user_scope: [...slackReadScopes, 'chat:write'].join(','),
+        },
+      },
+    },
+    { key: 'appToken', label: 'App-level token (xapp-…)', kind: 'secret', required: true, secret: true, placeholder: 'xapp-' },
+    { key: 'userToken', label: 'User OAuth token (xoxp-…)', kind: 'secret', required: true, secret: true, placeholder: 'xoxp-' },
+  ],
+  itemSchema: {
+    idField: 'id',
+    statusField: 'status',
+    refField: 'ref',
+    titleField: 'title',
+    bodyField: 'text',
+    occurredAtField: 'occurredAt',
+  },
+  risk: {
+    level: 'low',
+    readOnly: false,
+    allowedDomains: ['slack.com', 'wss-primary.slack.com'],
+    identityMode: 'oauth_user',
+    note: 'A private Slack app reads your conversations and can send as you when granted chat:write.',
+  },
+  trusted: true,
+  localOnly: false,
+  sessionProjection: {
+    unit: 'per-stream',
+    surface: 'builtin:conversation',
+    supportsOutboundReply: true,
+    supportedActions: ['send', 'reply'],
+  },
+}
+
 export function createSlackSource(api?: SlackApiFactory): SourceAdapter {
   return defineSource({
     id: 'slack.user', platform: 'slack', connectorId: 'slack', name: 'Slack', identity: 'owner',
     capabilities: { history: true, realtime: true, send: true, media: false },
     risk: { level: 'low', note: 'A private Slack app reads your conversations and can send as you when granted chat:write.' },
+    trusted: true,
+    localOnly: false,
+    declaration: SLACK_SOURCE_DECLARATION,
     setup: createSlackSetup(api),
     connect: context => connectSlack(context, api),
   })

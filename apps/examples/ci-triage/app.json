@@ -1,0 +1,46 @@
+{
+  "protocol": "supamec.app.v2",
+  "id": "ci-triage",
+  "name": "CI 失败分诊",
+  "version": "2.0.0",
+  "author": "SupaMec",
+  "description": "对失败构建进行分类分诊并记录暂缓/复查建议，支持按负责人回读校准决策。",
+  "provenance": "builtin_sample",
+  "zeroNpmInstall": true,
+  "tabs": [
+    {
+      "id": "queue",
+      "title": "分诊队列",
+      "entryPath": "ui/index.html",
+      "default": true
+    }
+  ],
+  "workerEntryPath": "worker/index.mjs",
+  "sources": [],
+  "actions": [
+    {
+      "id": "triage_failure",
+      "title": "提交分诊结论",
+      "description": "为一条 CI 失败记录分诊建议（hold 或 review）。",
+      "kind": "local_state",
+      "defaultAutonomy": "auto_undo",
+      "monetary": { "involvesMoney": false, "tradingMode": "none" },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "runId": { "type": "string" },
+          "category": { "type": "string" },
+          "recommendation": { "type": "string", "enum": ["hold", "review"] }
+        },
+        "required": ["runId", "recommendation"]
+      },
+      "exposeToChief": true
+    }
+  ],
+  "permissions": {
+    "egressDomains": [],
+    "sourceIdsReadOnly": [],
+    "agent": { "enabled": false },
+    "notifications": false
+  }
+}

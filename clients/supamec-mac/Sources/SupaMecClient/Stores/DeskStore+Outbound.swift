@@ -170,7 +170,7 @@ extension DeskStore {
     let body = PrepareDeliveryBody(requestId: UUID().uuidString, text: source.text, replyRevision: head.revision,
                                    obligations: source.members.map(\.obligation),
                                    knowledgeRevisions: source.knowledgeRevisions)
-    let draft = try await api.send(CoreAPI.prepareDelivery(sessionId: source.session.id, body))
+    let draft = try await api.reply(CoreAPI.prepareDelivery(sessionId: source.session.id, body))
     guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
     guard draft.state == .draft else { throw NativeRoomFailure.message(draft.taskStatusKey) }
     guard !draft.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, draft.version > 0,
@@ -197,7 +197,7 @@ extension DeskStore {
     guard !Task.isCancelled, isCurrent() else { throw CancellationError() }
     let body = DecideDeliveryBody(decision: approve ? .approve : .reject, version: draft.version,
                                   acknowledgedRedLines: approve && acknowledged)
-    let result = try await api.send(CoreAPI.decideDelivery(sessionId: source.session.id, deliveryId: draft.id, body))
+    let result = try await api.reply(CoreAPI.decideDelivery(sessionId: source.session.id, deliveryId: draft.id, body))
     guard result.id == draft.id, result.version == draft.version, result.channel == nil, result.messageId == nil,
           result.text.utf8.elementsEqual(draft.text.utf8) else { throw CoreError.badResponse }
     guard let inbox, let store = inbox.loadedSuperAgent, inbox.receiptVisibility == source.visibility,
@@ -361,6 +361,15 @@ extension DeskStore {
     }
   }
 
+  public func setDriftWarning(_ warning: OutboundDriftWarning?, for episodeId: String) {
+    if let warning {
+      overlay.driftWarnings[episodeId] = warning
+    } else {
+      overlay.driftWarnings.removeValue(forKey: episodeId)
+    }
+    reproject()
+  }
+
   /// Surface 4: Explicit one-click replacement when user clicks `[一键换新口径]`.
   /// Never silently mutates the user's draft text without explicit action.
   public func applyDriftReplacement(for episodeId: String) {
@@ -413,6 +422,41 @@ extension DeskStore {
     }
   }
 
+  /// The owner says it is finished, whatever the source says. `reopen` takes it back.
+  func markDone(_ ep: DeskEpisode) async {
+    await change(ep) { [api] item in
+      guard item.state != "done" else { return }
+      _ = try await api.requestData(["api", "matters", item.id, "resolve"], method: "POST", body: Data("{}".utf8))
+    }
+  }
+
+  func reopen(_ ep: DeskEpisode) async {
+    await change(ep) { [api] item in
+      switch item.reopening {
+      case .progress(let event):
+        guard let version = item.actionVersion else { throw CoreError.badStatus(409) }
+        let body = try LedgerChoice.undoProgress(event: event).payload(version: version)
+        let _: LedgerItem = try await api.request(["api", "obligations", item.id, "actions"], body: body)
+      case .owner:
+        _ = try await api.requestData(["api", "matters", item.id, "reopen"], method: "POST", body: Data("{}".utf8))
+      case nil: return
+      }
+    }
+  }
+
+  private func change(_ ep: DeskEpisode, _ send: (LedgerItem) async throws -> Void) async {
+    do {
+      for item in ep.members { try await send(item) }
+      await refresh()
+    } catch CoreError.badStatus(409) {
+      await refresh()
+      errorMessage = sessionText("macLedgerActionChanged")
+    } catch {
+      await refresh()
+      errorMessage = sessionText("desk_done_failed")
+    }
+  }
+
   func applyCoreAction(_ ep: DeskEpisode, choice: LedgerChoice) async {
     do {
       for m in ep.members where m.actionVersion != nil {
@@ -425,20 +469,6 @@ extension DeskStore {
       errorMessage = sessionText("macLedgerActionChanged")
     } catch {
       errorMessage = "操作失败：\(error.localizedDescription)"
-    }
-  }
-
-  func reviseKnowledge(_ summary: DeskKnowledgeSummary, hours: Int, episodeId: String?) async {
-    do {
-      let receipt = try await api.correct(summary.version, value: String(hours * 3_600_000), requestId: UUID())
-      if let episodeId {
-        overlay.customDrafts.removeValue(forKey: episodeId)
-        overlay.feedback[episodeId] = "真实 Core 知识已修订：\(summary.id) 更新为 \(hours) 小时（v\(receipt.version.revision)），影响关注 \(receipt.impact.watches.count) 条。"
-      }
-      await refresh()
-      await inbox?.refresh()
-    } catch {
-      errorMessage = "知识修订失败：\(error.localizedDescription)"
     }
   }
 
@@ -485,7 +515,7 @@ extension DeskStore {
     let connection = SessionConnection(context, owner: owner)
     let visibility = inbox.receiptVisibility
     let generation = outboundGeneration
-    let prompt = sessionText("mac_room_rewrite", ["instruction": instruction, "draft": episode.plainDraftText])
+    let prompt = draftPrompt(instruction, draft: episode.plainDraftText, about: episode.title)
     guard prompt.utf16.count <= 4000 else {
       rewriteError = sessionText("mac_room_replyLimit")
       return false
@@ -523,7 +553,6 @@ extension DeskStore {
     return true
   }
 
-
   public func resetOverlays() {
     dismissPendingRedLineApproval()
     cancelUndo(runCancel: false)
@@ -552,62 +581,8 @@ extension DeskStore {
     if runCancel, let cancelFn { Task { @MainActor in await cancelFn() } }
   }
 
-  @discardableResult
-  public func cancelOutboundIntent(idempotencyKey: String, reason: String = "owner_undo") async -> Bool {
-    let cleanKey = idempotencyKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanKey.isEmpty else { return false }
-    let payloadData = (try? JSONSerialization.data(withJSONObject: ["reason": reason])) ?? Data("{}".utf8)
-    do {
-      let (data, _) = try await api.requestData(
-        ["api", "intents", cleanKey, "cancel"],
-        method: "POST",
-        body: payloadData
-      )
-      if let decoded = try? JSONDecoder().decode(DeskCancelIntentResponse.self, from: data) {
-        let state = (decoded.state ?? decoded.intent?.state ?? "").lowercased()
-        if !state.isEmpty && !["rejected", "cancelled", "canceled", "abandoned"].contains(state) {
-          let msg = "撤回响应状态异常：\(state)"
-          errorMessage = msg
-          superAgentToast = msg
-          return false
-        }
-      }
-      errorMessage = nil
-      superAgentToast = "已撤回外发意图"
-      reproject()
-      return true
-    } catch {
-      let msg = "撤回外发意图失败：\(error.localizedDescription)"
-      errorMessage = msg
-      superAgentToast = msg
-      return false
-    }
-  }
-
   public func handleChiefSSEEvent(eventName: String, dataString: String) {
     inbox?.loadedSuperAgent?.chief.handleProactiveTurnSSE(eventName: eventName, dataString: dataString)
-  }
-
-  public func presentOutboundUndoToast(
-    idempotencyKey: String,
-    text: String,
-    duration: TimeInterval = 60,
-    onCancel: (@MainActor () async -> Void)? = nil
-  ) {
-    startUndo(
-      text: text,
-      isWal: true,
-      duration: duration,
-      idempotencyKey: idempotencyKey,
-      commit: {},
-      cancel: {
-        if let onCancel {
-          await onCancel()
-        } else {
-          _ = await self.cancelOutboundIntent(idempotencyKey: idempotencyKey)
-        }
-      }
-    )
   }
 
   func startUndo(

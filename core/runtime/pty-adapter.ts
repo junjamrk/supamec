@@ -522,20 +522,6 @@ export class PtyRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  async sendEof(handle: RuntimeSessionHandle): Promise<void> {
-    const state = this.sessions.get(handle.sessionId)
-    if (!state || state.disposed) return
-    if (state.ptyProcess) {
-      state.ptyProcess.write('\x04')
-      return
-    }
-    try {
-      state.child?.stdin?.end()
-    } catch {
-      // ignore
-    }
-  }
-
   async steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput): Promise<void> {
     const state = this.sessions.get(handle.sessionId)
     if (!state || state.disposed) {

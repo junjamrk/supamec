@@ -111,6 +111,11 @@ struct NativeSessionControls: View {
       }
       if saving { ProgressView().controlSize(.small) }
       Spacer(minLength: 0)
+      if let row, [.person, .group].contains(row.kind), row.canDeliver == true {
+        NativeSessionAiLabelToggle(session: row, client: context.client) {
+          await context.refresh()
+        }
+      }
       if let row {
         ForEach(tools, id: \.self) { tool in
           switch tool {
@@ -185,37 +190,46 @@ struct NativeLevelBar: View {
   let update: (String) -> Void
   /// The bar's label; the page names it ("对这个人", "这个助手"), else the default for its scope.
   var title: String? = nil
+  /// A form row always has room for the bar. The setup form hung whenever something read the window's accessibility
+  /// tree, and rows that choose between two layouts were what set it apart from the new-assistant form, which did not.
+  var inForm = false
   /// A session's five levels; an assistant has no draft level (web agentLevels).
   var choices: [String] = SessionPatch.Level.wireValues.map(\.1)
 
   var body: some View {
-    ViewThatFits(in: .horizontal) {
-      HStack(spacing: 9) {
-        Text(title ?? sessionText(global ? "settings_default" : "level_title")).foregroundStyle(.secondary)
-        HStack(spacing: 3) {
-          ForEach(choices.indices, id: \.self) { index in
-            let choice = choices[index]
-            let filled = (choices.firstIndex(of: value) ?? -1) >= index
-            Button { update(choice) } label: {
-              Capsule().fill(filled ? Theme.agent : Theme.muted.opacity(0.8))
-                .frame(width: 20, height: choice == value ? 9 : 6)
-                .opacity(filled && inherited ? 0.86 : 1).frame(height: 24).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("level." + choice)
-            .accessibilityLabel(sessionText("level_" + choice))
-            .accessibilityAddTraits(choice == value ? .isSelected : [])
-            .help(sessionText("level_" + choice) + " · " + sessionText("hint_" + choice))
+    if inForm { bar } else {
+      ViewThatFits(in: .horizontal) {
+        bar
+        Menu(label) {
+          ForEach(choices, id: \.self) { choice in
+            Button(sessionText("level_" + choice)) { update(choice) }
           }
-        }
-        Text(label).foregroundStyle(Theme.agent)
-      }.fixedSize()
-      Menu(label) {
-        ForEach(choices, id: \.self) { choice in
-          Button(sessionText("level_" + choice)) { update(choice) }
         }
       }
     }
+  }
+
+  private var bar: some View {
+    HStack(spacing: 9) {
+      Text(title ?? sessionText(global ? "settings_default" : "level_title")).foregroundStyle(.secondary)
+      HStack(spacing: 3) {
+        ForEach(choices.indices, id: \.self) { index in
+          let choice = choices[index]
+          let filled = (choices.firstIndex(of: value) ?? -1) >= index
+          Button { update(choice) } label: {
+            Capsule().fill(filled ? Theme.agent : Theme.muted.opacity(0.8))
+              .frame(width: 20, height: choice == value ? 9 : 6)
+              .opacity(filled && inherited ? 0.86 : 1).frame(height: 24).contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("level." + choice)
+          .accessibilityLabel(sessionText("level_" + choice))
+          .accessibilityAddTraits(choice == value ? .isSelected : [])
+          .help(sessionText("level_" + choice) + " · " + sessionText("hint_" + choice))
+        }
+      }
+      Text(label).foregroundStyle(Theme.agent)
+    }.fixedSize()
   }
 
   private var label: String {

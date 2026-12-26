@@ -1,4 +1,4 @@
-import { t } from './i18n.js'
+import { catalogCopy, t } from './i18n.js'
 import { scopeName } from './session-view.js'
 import { automationControls } from './automation-ui.js'
 
@@ -66,6 +66,44 @@ export function assistantControls(ctx) {
     return `<div class="pill-switch compact">${choices.join('')}</div>` + note
   }
 
+  const isWritablePermission = perm => ['accept_edits', 'ask', 'full_access'].includes(perm)
+
+  function permissionControl(s) {
+    const perm = s.spec?.workspacePermission ?? s.workspacePermission ?? 'read_only'
+    const writable = isWritablePermission(perm)
+    if (!canEdit() || !s.spec) return esc(t(writable ? 'setup_perm_worktree' : 'setup_perm_readonly'))
+    return `<div class="pill-switch compact">
+      <button type="button" data-sx-perm="read_only" class="${!writable ? 'active' : ''}">${esc(t('setup_perm_readonly'))}</button>
+      <button type="button" data-sx-perm="accept_edits" class="${writable ? 'active' : ''}">${esc(t('setup_perm_worktree'))}</button>
+    </div>`
+  }
+
+  function turnLimitsRow(s) {
+    if (!canEdit() || !s.spec) return ''
+    const b = s.spec.budget ?? {}
+    const stepsVal = Number.isSafeInteger(b.maxTurns) ? String(b.maxTurns) : ''
+    const tokensVal = Number.isSafeInteger(b.maxTokens) ? String(b.maxTokens) : ''
+    const origTimeoutMs = Number.isSafeInteger(b.timeoutMs) ? b.timeoutMs : null
+    const secVal = origTimeoutMs !== null ? String(origTimeoutMs / 1000) : ''
+    return `<form class="sx-setup-row stack-sm" data-turn-limits>
+      <h5><span>${t('setup_turn_limits')}</span>
+        <button type="button" class="btn-link" data-limits-reset>${t('setup_limit_restore')}</button></h5>
+      <div class="row-wrap" style="gap:8px">
+        <label class="stack-sm text-xs" style="flex:1">${t('setup_limit_steps')}
+          <input name="maxTurns" class="inline-input" type="text" inputmode="numeric" value="${esc(stepsVal)}">
+        </label>
+        <label class="stack-sm text-xs" style="flex:1">${t('setup_limit_tokens')}
+          <input name="maxTokens" class="inline-input" type="text" inputmode="numeric" value="${esc(tokensVal)}">
+        </label>
+        <label class="stack-sm text-xs" style="flex:1">${t('setup_limit_seconds')}
+          <input name="timeoutSec" class="inline-input" type="text" inputmode="decimal" data-orig-sec="${esc(secVal)}" data-orig-ms="${esc(origTimeoutMs ?? '')}" value="${esc(secVal)}">
+        </label>
+      </div>
+      <div class="between"><span role="status" class="text-xs muted" data-limits-status></span>
+        <button type="submit" class="btn-ink-sm">${t('setup_limit_save')}</button></div>
+    </form>`
+  }
+
   function renderSetup() {
     const old = $('sx-setup')
     const scroll = old?.querySelector('.sx-setup-body')?.scrollTop || 0
@@ -88,7 +126,10 @@ export function assistantControls(ctx) {
       <div class="sx-setup-body">
         ${row('setup_program', `<div>${text(s.program)}</div>`, editButton('program', 'setup_change'))}
         ${row('setup_model', `<div>${text(s.model)}</div>`, editButton('model', 'setup_change'))}
+        ${row('setup_description', `<div>${text(s.spec?.description || s.description) || `<span class="muted">${t('setup_empty')}</span>`}</div>`, editButton('description', 'setup_edit'))}
+        ${row('setup_permission', permissionControl(s))}
         ${row('setup_brief', `<div>${text(s.brief)}</div>`, editButton('brief', 'setup_edit'))}
+        ${turnLimitsRow(s)}
         ${row('setup_skills', `<div>${text(s.skills)}</div>`, s.spec ? editButton('skills', 'setup_edit') : `<button class="btn-link" data-sx-brain-open="skills">${t('setup_choose')}</button>`)}
         ${row('setup_scope', scopeControl(s), specId && canEdit() ? `<button class="btn-link" data-docs-note="${esc(specId)}">${t('docs_notes')} →</button>` : '')}
         ${row('level_title', ctx.eagerBar('asst:' + id, { label: t('setup_eager'), inherit: true }))}
@@ -96,6 +137,58 @@ export function assistantControls(ctx) {
         ${s.spec ? editButton('history', 'setup_history') : ''}
       </div>`
     document.body.appendChild(el)
+    el.querySelectorAll('[data-sx-perm]').forEach(btn => {
+      btn.onclick = () => void run(() => patch(id, { workspacePermission: btn.dataset.sxPerm }))
+    })
+    const limitsForm = el.querySelector('[data-turn-limits]')
+    if (limitsForm) {
+      limitsForm.querySelector('[data-limits-reset]')?.addEventListener('click', () => {
+        limitsForm.elements.maxTurns.value = ''
+        limitsForm.elements.maxTokens.value = ''
+        limitsForm.elements.timeoutSec.value = ''
+      })
+      limitsForm.onsubmit = ev => {
+        ev.preventDefault()
+        const statusEl = limitsForm.querySelector('[data-limits-status]')
+        if (statusEl) statusEl.textContent = ''
+        const rawTurns = limitsForm.elements.maxTurns.value.trim()
+        const rawTokens = limitsForm.elements.maxTokens.value.trim()
+        const secEl = limitsForm.elements.timeoutSec
+        const rawSec = secEl.value.trim()
+
+        if ((rawTurns !== '' && !/^[1-9]\d*$/u.test(rawTurns)) ||
+            (rawTokens !== '' && !/^[1-9]\d*$/u.test(rawTokens)) ||
+            (rawSec !== '' && !/^\d+(?:\.\d+)?$/u.test(rawSec))) {
+          if (statusEl) statusEl.textContent = t('source_invalid')
+          return
+        }
+
+        const existing = s.spec?.budget && typeof s.spec.budget === 'object' ? { ...s.spec.budget } : {}
+        delete existing.maxTurns
+        delete existing.maxTokens
+        delete existing.timeoutMs
+        const next = { ...existing }
+        if (rawTurns !== '') {
+          next.maxTurns = Math.min(100_000, Number(rawTurns))
+        }
+        if (rawTokens !== '') {
+          next.maxTokens = Math.min(100_000_000, Number(rawTokens))
+        }
+        if (rawSec !== '') {
+          if (rawSec === secEl.dataset.origSec && secEl.dataset.origMs !== '') {
+            next.timeoutMs = Number(secEl.dataset.origMs)
+          } else {
+            const sec = Number(rawSec)
+            if (!Number.isFinite(sec) || sec <= 0) {
+              if (statusEl) statusEl.textContent = t('source_invalid')
+              return
+            }
+            next.timeoutMs = Math.min(2_147_483_000, Math.max(1000, Math.round(sec * 1000)))
+          }
+        }
+        void run(() => patch(id, { budget: Object.keys(next).length ? next : null }))
+      }
+    }
     el.querySelector('.sx-setup-body').scrollTop = scroll
     return el
   }
@@ -143,6 +236,14 @@ export function assistantControls(ctx) {
       `<datalist id="sx-models">${choices.join('')}</datalist>`)
   }
 
+  const descriptionField = (desc = '') => field('setup_description', `<textarea class="composer-textarea" name="description" rows="2" maxlength="600" placeholder="${esc(t('setup_description_ph'))}">${esc(desc)}</textarea>`)
+  const permissionField = (perm = 'read_only') => {
+    const selected = isWritablePermission(perm) ? 'accept_edits' : 'read_only'
+    return field('setup_permission', `<select class="inline-input" name="workspacePermission">
+      ${option('read_only', t('setup_perm_readonly'), selected)}
+      ${option('accept_edits', t('setup_perm_worktree'), selected)}
+    </select>`)
+  }
   const briefField = (prompt = '') => field('setup_brief', `<textarea class="composer-textarea" name="systemPrompt" rows="5" maxlength="16000">${esc(prompt)}</textarea>`)
   function launchHelp() {
     const programs = ui.data.runtime.discovered ?? []
@@ -156,12 +257,19 @@ export function assistantControls(ctx) {
 
   const programField = options => field('setup_program', `<select class="inline-input" name="runtimeId" required>${options}</select>`) + launchHelp()
 
+  /** The assistants that are already here and wait to be added to the left side. */
+  function offeredAssistants() {
+    const rows = ctx.ws.sessions.filter(row => row.listed === false)
+    return rows.length ? `<div class="stack-sm text-xs"><strong>${t('assistant_offered')}</strong><div class="row-wrap">${rows.map(row =>
+      `<button type="button" class="btn-pill" data-sx-list="${esc(row.id)}">+ ${text(catalogCopy(row.title))}</button>`).join('')}</div></div>` : ''
+  }
+
   function newAssistant() {
     if (!canEdit()) return ctx.error(t('session_locked'))
     const options = programOptions()
     if (!options) return openInfo(t('setup_new_assistant'), t('setup_not_ready') + launchHelp())
     form(t('setup_new_assistant'), field('setup_name', input('name', '', 'required maxlength="120"')) +
-      programField(options) + modelField() + briefField(), async data => {
+      programField(options) + modelField() + descriptionField() + permissionField() + briefField() + offeredAssistants(), async data => {
       const { spec } = await apiPost(specs, { ...data, role: data.name, memoryScope: 'work', autonomy: 'ask' })
       await refresh()
       openSetup(spec.specId)
@@ -240,6 +348,7 @@ export function assistantControls(ctx) {
     const fields = {
       program: () => programField(programOptions(s.spec?.runtimeId)),
       model: () => modelField(s.spec?.model),
+      description: () => descriptionField(s.spec?.description ?? ''),
       brief: () => briefField(s.spec?.systemPrompt),
     }
     form(title, fields[key](), async data => {

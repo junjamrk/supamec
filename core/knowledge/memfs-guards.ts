@@ -209,16 +209,64 @@ export type MemfsWriterKind = 'owner' | 'agent' | 'dream' | 'external'
 
 const OWNER_LOCKED_BLOCK_RE = /<!--\s*owner-locked:start\s*-->([\s\S]*?)<!--\s*owner-locked:end\s*-->/giu
 
+const DOC_PLACEHOLDER_LITERAL_RE =
+  /^(?:\.{2,}|\*{3,}|x{4,}|0+|1+|123456(?:789)?|abcdef|<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\[(?:REDACTED|EXAMPLE|PLACEHOLDER|DEMO|TEST|MOCK|FAKE|YOUR_[A-Z0-9_]+)\]|none|null|undefined|empty|default|bearer|header|string|number|boolean|unknown)$/iu
+
+const DOC_ENV_REF_RE =
+  /^(?:(?:process|import\.meta)\.env\.[A-Za-z_]\w*|os\.environ(?:\.get\([^)]*\)|\[[^\]]+\])|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|(?:os\.)?getenv\([^)]*\)|env\([^)]*\))$/u
+
+const PLACEHOLDER_MARKER_WORDS = immutableSet([
+  'demo', 'test', 'mock', 'fake', 'example', 'sample', 'dummy', 'placeholder', 'redacted', 'changeme', 'todo',
+  'replaceme', 'inserthere',
+])
+
+const PLACEHOLDER_CONTEXT_WORDS = immutableSet([
+  'your', 'my', 'our', 'replace', 'me', 'insert', 'here', 'api', 'apikey', 'auth', 'access', 'refresh', 'core',
+  'app', 'client', 'user', 'service', 'secret', 'private', 'public', 'bearer', 'key', 'token',
+  'password', 'passwd', 'cred', 'credential', 'value', 'val', 'id', 'str', 'string',
+])
+
+const COMPLETE_PLACEHOLDER_LITERALS = immutableSet([
+  'replaceme', 'replace_me', 'inserthere', 'insert_here',
+  'your_apikey', 'yourapikey', 'your_api_key', 'your_key', 'yourkey',
+  'your_token', 'yourtoken', 'your_secret', 'yoursecret', 'your_password', 'yourpassword',
+  'secret_here', 'secrethere', 'token_here', 'tokenhere', 'api_key_here', 'apikeyhere',
+  'key_here', 'keyhere', 'password_here', 'passwordhere',
+])
+
+export function isDocumentationPlaceholderValue(rawValue: string): boolean {
+  const trimmed = rawValue.trim()
+  if (!trimmed) return true
+  if (DOC_PLACEHOLDER_LITERAL_RE.test(trimmed) || DOC_ENV_REF_RE.test(trimmed)) return true
+  const normalizedLiteral = trimmed.toLowerCase().replace(/-/gu, '_')
+  if (COMPLETE_PLACEHOLDER_LITERALS.has(normalizedLiteral)) return true
+  const parts = normalizedLiteral.split(/_+/u).filter(Boolean)
+  if (parts.length === 0 || parts.length > 8) return false
+  if (!parts.every(p => /^[a-z]+$/u.test(p) && (PLACEHOLDER_MARKER_WORDS.has(p) || PLACEHOLDER_CONTEXT_WORDS.has(p) || /^x{3,}$/u.test(p)))) {
+    return false
+  }
+  if (parts.some(p => PLACEHOLDER_MARKER_WORDS.has(p) || /^x{3,}$/u.test(p))) return true
+  const joined = parts.join('_')
+  if (COMPLETE_PLACEHOLDER_LITERALS.has(joined)) {
+    return true
+  }
+  return parts.includes('your') && parts.some(p => p === 'key' || p === 'apikey' || p === 'token' || p === 'secret' || p === 'password' || p === 'passwd' || p === 'value' || p === 'here')
+}
+
 const SECRET_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: 'PEM private key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u },
   { label: 'OpenAI/Anthropic API key', re: /\b(?:sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,})\b/u },
   { label: 'GitHub/GitLab token', re: /\b(?:ghp_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{24,}|glpat-[A-Za-z0-9_-]{20,})\b/u },
   { label: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/u },
-  { label: 'Bearer/Core token', re: /\b(?:(?:MEC|AIU)_CORE_TOKEN\s*[:=]\s*\S+|Bearer\s+[A-Za-z0-9._-]{24,})\b/iu },
-  { label: 'Explicit password/secret assignment', re: /\b(?:password|passwd|secret_key|api_secret|private_token)\s*[:=]\s*["']?[^\s"']{6,}/iu },
   { label: 'L4 sensitivity marker in work-brain', re: /(?:^|\n)sensitivity:\s*l4\b/imu },
   { label: 'private-brain cross-reference', re: /\bprivate[-_]brain\b/iu },
 ]
+
+const CORE_OR_BEARER_TOKEN_RE =
+  /\b(?:(?:MEC|AIU)_CORE_TOKEN\s*[:=]\s*(?:"([^"\n]{6,})"|'([^'\n]{6,})'|([^\s"'(),;}\[\]]{6,}))|Bearer\s+(<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|[\w.+/=-]{20,}))/giu
+
+const SECRET_ASSIGNMENT_RE =
+  /\b(?:password|passwd|secret|secret[_-]?(?:access[_-]?)?key|api[_-]?(?:key|secret)|private[_-]?key|(?:access|auth|private|refresh|core)[_-]?token)\s*[:=]\s*(?:"([^"\n]{6,})"|'([^'\n]{6,})'|([^\s"'(),;}\[\]]{6,}))/giu
 
 export function memfsGitEnv(): NodeJS.ProcessEnv {
   const clean: NodeJS.ProcessEnv = {}
@@ -260,7 +308,17 @@ export function shannonEntropy(input: string): number {
 }
 
 export function workBrainSecretPattern(content: string) {
-  return SECRET_PATTERNS.find(pattern => pattern.re.test(content))?.label
+  const direct = SECRET_PATTERNS.find(pattern => pattern.re.test(content))?.label
+  if (direct) return direct
+  for (const m of content.matchAll(CORE_OR_BEARER_TOKEN_RE)) {
+    const val = m[1] ?? m[2] ?? m[3] ?? m[4] ?? ''
+    if (!isDocumentationPlaceholderValue(val)) return 'Bearer/Core token'
+  }
+  for (const m of content.matchAll(SECRET_ASSIGNMENT_RE)) {
+    const val = m[1] ?? m[2] ?? m[3] ?? ''
+    if (!isDocumentationPlaceholderValue(val)) return 'Explicit password/secret assignment'
+  }
+  return undefined
 }
 
 export function detectL4OrSecretLeak(content: string): { leaked: boolean; reason?: string } {

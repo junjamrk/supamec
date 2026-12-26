@@ -1,5 +1,5 @@
 // The HTTP contract. Every route is a `defineRoute` export; `npm run api:contract`
-// discovers those exports and generates openapi.json plus the Swift and TypeScript clients.
+// discovers those exports and generates the Swift client.
 import type { ServerResponse } from 'node:http'
 import { z } from 'zod'
 
@@ -30,8 +30,6 @@ export function defineRoute<const S extends RouteSpec>(spec: S): Route<S> {
 }
 
 type Spec<R> = R extends Route<infer S> ? S : never
-export type RouteBody<R> = Spec<R>['body'] extends z.ZodTypeAny ? z.output<Spec<R>['body']> : never
-export type RouteQuery<R> = Spec<R>['query'] extends z.AnyZodObject ? z.output<Spec<R>['query']> : never
 export type RouteResponse<R> = Spec<R>['response'] extends z.ZodTypeAny ? z.input<Spec<R>['response']> : never
 export type RouteEvent<R> = Spec<R>['events'] extends SseEventsSchema ? z.input<Spec<R>['events']> : never
 

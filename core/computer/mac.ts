@@ -1,8 +1,7 @@
 import { spawn } from 'node:child_process'
 import { isAbsolute } from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
 import { computerActionSchema, type ComputerAction, type ComputerProvider } from './provider.ts'
-import { bundleId, computerState, decodeSnapshot, inputCommand, type Command, type Snapshot } from './protocol.ts'
+import { bundleId, computerState, decodeSnapshot, inputCommand, isTargetStable, type Command, type Snapshot } from './protocol.ts'
 
 const maxResponseBytes = 4 * 1024 * 1024
 
@@ -95,9 +94,10 @@ function openSession(executable: string, appId: string) {
       } else {
         if (!last) throw new Error('Observe the target window first.')
         const command = inputCommand(action, last)
-        // An unpinned read detects a switch that explicitly selecting the old window would hide.
+        // An unpinned read detects a switch that explicitly selecting the old window would hide,
+        // checking target element frame/role/identity stability instead of full-window deep equality.
         const current = await request({ method: 'getAppState' }, signal)
-        if (last.snapshotId === current.snapshotId || !isDeepStrictEqual(last.view, current.view)) {
+        if (!isTargetStable(action, last, current)) {
           throw new Error('Computer target changed.')
         }
         const after = await request(command, signal, current)

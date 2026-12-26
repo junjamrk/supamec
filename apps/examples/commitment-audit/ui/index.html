@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>个人承诺台账</title>
+  <style>
+    body { margin: 0; padding: 20px; background: #FFF8F0; color: #18181B; font-family: -apple-system, sans-serif; }
+    h1 { margin: 0 0 12px; font-size: 18px; border-bottom: 1.5px solid #18181B; padding-bottom: 8px; }
+    .card { background: #FFF; border: 1.5px solid #18181B; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <h1>个人承诺台账 · Commitment Audit</h1>
+  <div id="ledger">加载承诺台账...</div>
+  <script type="module">
+    import { createAppSdk } from 'supamec/sdk'
+    const sdk = createAppSdk({ appName: 'Commitment Audit', appVersion: '2.0.0' })
+    const el = document.getElementById('ledger')
+    const render = (rows) => {
+      el.innerHTML = (rows || []).map((r) =>
+        `<div class="card"><strong>${r.direction === 'owed_by_me' ? '我承诺' : '等对方'}</strong> · ${r.counterpart || ''} · v${r.revision}<br>${r.summary}</div>`
+      ).join('') || '<div class="card">暂无承诺记录</div>'
+    }
+    sdk.ready().then(async () => render(await sdk.storage.get('commitments')))
+    sdk.data.subscribe('commitments', (f) => render(f.payload?.rows))
+  </script>
+</body>
+</html>

@@ -10,7 +10,7 @@ import type { CardFallbackHandler, Recognizer } from './derive/recognizers/types
 import type { ActionIntent, Category, ExtensibleSendChannel, Ref } from './domain.ts'
 import type { AgentSpecSeed } from './harness/agent-spec.ts'
 import type { AnyHookRegistration, HookBus } from './hooks/bus.ts'
-import type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioSummary, ScenarioLoaderStatus } from './extensions/scenario-loader-ports.ts'
+import type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioLoaderStatus } from './extensions/scenario-loader-ports.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { OutboundStore } from './outbound/intents.ts'
 import type { Capability, Clock, UserSessionConnector, WriteResult } from './ports.ts'
@@ -20,7 +20,7 @@ import type { WorkspaceContextManager } from './workspace/context-manager.ts'
 
 export * from './people-ports.ts'
 export type * from './pack-voice-ports.ts'
-export type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioSummary,
+export type { ScenarioLoaderOptions, ScenarioLoaderPort,
   ScenarioLoaderStatus, PluginHostGrants } from './extensions/scenario-loader-ports.ts'
 export type { SourcePerception } from './perception/source-events.ts'
 export type { UserSessionConnector } from './ports.ts'
@@ -96,10 +96,8 @@ export interface ChannelWriter {
   redlineCheck?(intent: ActionIntent): Promise<ChannelWriterRedlineResult> | ChannelWriterRedlineResult
   autoSendDelayMs?(target: Ref): number
   write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
-  reconcile?(idempotencyKey: string): Promise<WriteResult>
+  reconcile?(idempotencyKey: string, sent?: import('./ports.ts').SentRecord): Promise<WriteResult>
 }
-
-export type DomainActionAdapter = ChannelWriter
 
 export interface PackRoutineSeed {
   readonly plan?: import('./proactivity/automation-plan.ts').AutomationPlan
@@ -223,7 +221,6 @@ export interface ScenarioPack extends
   readonly version: string
   readonly description?: string
   readonly manifest?: ScenarioManifest
-  readonly observations?: readonly import('./connectors/observation-source.ts').ObservationEntry[]
   readonly packAuthorizedDomains?: readonly string[]
   readonly hooks?: readonly AnyHookRegistration[]
   readonly policyDefaults?: PackPolicyDefaults
@@ -340,8 +337,6 @@ export class ScenarioPackRegistry {
   }
 
   runtime?: {
-    activateApp?(pack: ScenarioPack): Promise<void>
-    retireApp?(pack: ScenarioPack): Promise<void>
     rememberDynamicChoice?(id: string, enabled: boolean): void
     disabledPacks(): Set<string>
     bind(install: (pack: ScenarioPack) => PackRelease | Promise<PackRelease>): Promise<void>
@@ -393,7 +388,7 @@ export class ScenarioPackRegistry {
       throw new Error(`Duplicate ScenarioPack id: ${pack.id}`)
     }
     const manifest = pack.manifest && scenarioManifestSchema.parse(pack.manifest)
-    if (manifest && manifest.id !== pack.id && !pack.id.startsWith('app.' + manifest.id + '.')) {
+    if (manifest && manifest.id !== pack.id) {
       throw new Error('Scenario identifier does not match this registration')
     }
     const grant = opts.skillGrant ?? (this.catalog?.builtinDir && this.catalog.builtinIds.includes(pack.id)
@@ -438,16 +433,6 @@ export class ScenarioPackRegistry {
     return out
   }
 
-  allCategories(): ScenarioPackCategory[] {
-    const seen = new Map<string, ScenarioPackCategory>()
-    for (const pack of this.list()) {
-      for (const cat of pack.categories ?? []) {
-        if (!seen.has(cat.id)) seen.set(cat.id, cat)
-      }
-    }
-    return [...seen.values()]
-  }
-
   allRecognizers(): Recognizer[] {
     const seen = new Map<string, Recognizer>()
     for (const pack of this.list()) {
@@ -474,16 +459,6 @@ export class ScenarioPackRegistry {
 
   getCardHandlers(): CardFallbackHandler[] {
     return this.allCardHandlers()
-  }
-
-  allHooks(): AnyHookRegistration[] {
-    const out: AnyHookRegistration[] = []
-    for (const pack of this.list()) {
-      for (const hook of pack.hooks ?? []) {
-        out.push(hook)
-      }
-    }
-    return out
   }
 
   allDomainContractKeywords(): string[] {
@@ -544,16 +519,6 @@ export class ScenarioPackRegistry {
     return [...out]
   }
 
-  allCliProbes(): Array<PackCliProbe & { packId: string }> {
-    const out: Array<PackCliProbe & { packId: string }> = []
-    for (const pack of this.list()) {
-      for (const probe of pack.cliProbes ?? []) {
-        out.push({ ...probe, packId: pack.id })
-      }
-    }
-    return out
-  }
-
   private async ensureDynamicLoader(
     pluginsDir?: string,
     opts: Omit<ScenarioLoaderOptions, 'pluginsDir' | 'packRegistry'> = {},
@@ -577,26 +542,6 @@ export class ScenarioPackRegistry {
     return await loader.loadAll()
   }
 
-  async loadDynamicPack(
-    pluginDir: string,
-    opts: Omit<ScenarioLoaderOptions, 'packRegistry'> = {},
-  ) {
-    const loader = await this.ensureDynamicLoader(opts.pluginsDir, opts)
-    return await loader.loadPack(pluginDir)
-  }
-
-  async unloadDynamicPack(packId: string): Promise<boolean> {
-    if (!this.dynamicLoader) return false
-    return await this.dynamicLoader.unloadPack(packId)
-  }
-
-  async enableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
-    if (!this.dynamicLoader) return null
-    const status = await this.dynamicLoader.enablePack(packId)
-    if (status?.loaded) this.runtime?.rememberDynamicChoice?.(packId, true)
-    return status
-  }
-
   async disableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
     if (!this.dynamicLoader) return null
     const status = await this.dynamicLoader.disablePack(packId)
@@ -604,29 +549,11 @@ export class ScenarioPackRegistry {
     return status
   }
 
-  listDynamicPacks(): ScenarioLoaderStatus[] {
-    return this.dynamicLoader?.listPacks() ?? []
-  }
-
-  getDynamicLoader<T extends ScenarioLoaderPort = ScenarioLoaderPort>(): T | undefined {
-    return this.dynamicLoader as T | undefined
-  }
-
   async closeDynamicPacks(): Promise<void> {
     if (this.dynamicLoader) {
       await this.dynamicLoader.closeAll()
       this.dynamicLoader = undefined
     }
-  }
-
-  allTools(): McpShapeTool[] {
-    const seen = new Map<string, McpShapeTool>()
-    for (const pack of this.list()) {
-      for (const tool of pack.tools ?? []) {
-        if (!seen.has(tool.name)) seen.set(tool.name, tool)
-      }
-    }
-    return [...seen.values()]
   }
 
   mergedUiLabels(): Record<string, string> {
@@ -649,43 +576,11 @@ export class ScenarioPackRegistry {
     }
   }
 
-  scenarioSummaries(): ScenarioSummary[] {
-    return this.list().map(pack => ({
-      id: `pack.${pack.id}`,
-      name: pack.displayName,
-      version: pack.version,
-      kind: 'pack' as const,
-      description: pack.description,
-      trust: pack.manifest?.trust ?? 'trusted-worker',
-      permissions: pack.manifest?.trust === 'trusted-worker' ? pack.manifest.worker.permissions : [],
-    }))
-  }
-
-  allChannelWriters(): Array<ChannelWriter & { packId: string }> {
-    const out: Array<ChannelWriter & { packId: string }> = []
-    for (const pack of this.list()) {
-      for (const writer of pack.channelWriters ?? []) {
-        out.push({ ...writer, packId: pack.id })
-      }
-    }
-    return out
-  }
-
   allAgentPresets(): AgentSpecSeed[] {
     const out: AgentSpecSeed[] = []
     for (const pack of this.list()) {
       for (const preset of pack.agentPresets ?? []) {
         out.push(preset)
-      }
-    }
-    return out
-  }
-
-  allRoutines(): Array<PackRoutineSeed & { packId: string }> {
-    const out: Array<PackRoutineSeed & { packId: string }> = []
-    for (const pack of this.list()) {
-      for (const r of pack.routines ?? []) {
-        out.push({ ...r, packId: pack.id })
       }
     }
     return out
@@ -728,10 +623,7 @@ export class ScenarioPackRegistry {
     }
   }
 
-
 }
-
-export const ExtensionPackRegistry = ScenarioPackRegistry
 
 /** Read-only citations from work-brain pages visible to an external research caller. */
 export interface ResearchRetrievalPort {

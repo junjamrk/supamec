@@ -1,7 +1,6 @@
 import { isScopedPage, type BrainFocus } from '../knowledge/scope.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
-import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { Capabilities } from '../capabilities.ts'
 import type { Clock } from '../clock.ts'
 import {
@@ -32,12 +31,12 @@ import type {
   ToolRegistry,
   ToolSandboxRequirement,
 } from '../tools/registry.ts'
-import { createDeskChiefTools } from './tools/desk-tools.ts'
-import { wrapDeskToolsWithExplicitRuleProvenance } from './tools/desk-helpers.ts'
+import { modelSchema } from '../tools/tool-shelf.ts'
+import { createClueChiefTools, createDeskChiefTools } from './tools/desk-tools.ts'
 import { createHarnessChiefTools } from './tools/harness-tools.ts'
+import { createOwnerChiefTools } from './tools/owner-tools.ts'
 import { createKbChiefTools } from './tools/kb-tools.ts'
 import { collectToolGrounding, rehydrateChiefStateFromPersistedTools } from './tools/rehydrate.ts'
-import { containsAnyAsciiWord, containsAnyPhrase } from './lexicon-match.ts'
 
 export { collectToolGrounding, rehydrateChiefStateFromPersistedTools }
 
@@ -100,6 +99,7 @@ export interface MemoryRouterRetrieveLike {
 
 export interface MemoryRouterPort {
   readonly directory?: Pick<import('../knowledge/memory/directory.ts').MemoryDirectory, 'ready' | 'navigate' | 'outline' | 'signposts' | 'grep' | 'readPage' | 'listPages'>
+  readonly pages?: Pick<import('../knowledge/memory/page-publisher.ts').PagePublisher, 'publish'>
   writeNote?(input: import('../knowledge/assistant-notes.ts').AssistantNoteInput): import('../knowledge/scoped-documents.ts').DocumentRef
   retrieve?(input: {
     focus?: BrainFocus
@@ -142,6 +142,7 @@ export interface MemoryRouterPort {
     mode?: 'fast' | 'deep'
     fastPath?: boolean
     disableQueryExpansion?: boolean
+    mattersAttached?: boolean
   }): Promise<{
     text?: string
     prompt?: string
@@ -214,9 +215,7 @@ export interface ChiefToolContext {
   readonly mcpClientHub?: { toChiefTools(): readonly McpShapeTool[] }
   readonly workspaceSensor?: { getLatest(owner: string): unknown }
   readonly evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
-  readonly injectedEvolutionRules?: readonly import('../knowledge/evolution/causal-attribution.ts').AppliedRuleSnapshot[]
   readonly perceptionBridge?: import('../proactivity/perception-bridge.ts').PerceptionBridge
-  readonly intentPlan?: import('./intent-router.ts').RecommendedHarnessPlan
   readonly egressBroker?: unknown
   readonly egressSessionToken?: string
   readonly workspaceRoot?: string
@@ -250,14 +249,16 @@ export interface ChiefToolContext {
 }
 
 export function createChiefTools(): readonly McpShapeTool[] {
-  return wrapDeskToolsWithExplicitRuleProvenance(createDeskChiefTools())
+  return createDeskChiefTools()
 }
 
 export function createExtendedChiefTools(): readonly McpShapeTool[] {
   return [
-    ...wrapDeskToolsWithExplicitRuleProvenance(createDeskChiefTools()),
+    ...createDeskChiefTools(),
+    ...createClueChiefTools(),
     ...createKbChiefTools(),
     ...createHarnessChiefTools(),
+    ...createOwnerChiefTools(),
   ]
 }
 
@@ -270,6 +271,7 @@ const CHIEF_ORCHESTRATION_TOOLS = immutableSet([
 const CHIEF_KNOWLEDGE_WRITE_TOOLS = immutableSet([
   'record_memory', 'manage_memory', 'memory_write', 'write_knowledge_page',
   'create_watch', 'dream_now', 'revert_dream',
+  'owner_rules', 'adjust_alerts', 'watch_name',
 ])
 
 function inferChiefCategory(tool: McpShapeTool): ToolCategory {
@@ -282,7 +284,7 @@ function inferChiefCategory(tool: McpShapeTool): ToolCategory {
 export function registerChiefToolsInRegistry(
   registry: ToolRegistry,
   tools: readonly McpShapeTool[] = createExtendedChiefTools(),
-  resolveCtx?: () => ChiefToolContext,
+  resolveCtx?: (sessionId?: string) => ChiefToolContext,
 ): void {
   const hasCanonicalKb = tools.some((t) => t.name === 'query_kb')
   for (const tool of tools) {
@@ -340,7 +342,7 @@ export function registerChiefToolsInRegistry(
       toolKind: tool.readOnly ? 'read' : 'chief',
       execute: (args, ctx) => {
         const parsed = tool.inputSchema.parse(args ?? {})
-        const resolved = resolveCtx?.()
+        const resolved = resolveCtx?.(ctx.sessionId)
         if (!resolved) throw new Error(`ChiefToolContext resolver required to invoke '${tool.name}'`)
         if (ctx.owner !== resolved.owner) throw new Error('Tool owner mismatch')
         return tool.execute(parsed, {
@@ -361,11 +363,7 @@ export function registerChiefToolsInRegistry(
 }
 
 export function toModelToolSpecs(tools: readonly McpShapeTool[]): ToolDefinitionSpec[] {
-  return tools.map(tool => {
-    const raw = zodToJsonSchema(tool.inputSchema, { $refStrategy: 'none' }) as Record<string, unknown>
-    const { $schema: _ignored, ...parameters } = raw
-    return { name: tool.name, description: tool.description, parameters }
-  })
+  return tools.map(tool => ({ name: tool.name, description: tool.description, parameters: modelSchema(tool.inputSchema) }))
 }
 
 export interface ChiefToolTraceLike {
@@ -384,34 +382,6 @@ export interface ChiefAnswerValidationLike {
   violations: VerdictViolation[]
 }
 
-const LOCAL_ACTION_ONLY_TOOLS = immutableSet([
-  'write_knowledge_page', 'manage_memory',
-  'invoke_subagent', 'send_message', 'run_workflow',
-  'harness_spawn', 'harness_board',
-  'harness_control', 'define_agent', 'delete_agent_spec', 'handoff_to_agent',
-])
-const UNEXEMPT_BUSINESS_COMPLETION_PHRASES = [
-  '已发送', '已代发', '消息已发', '已回复', '审批已通过', '已审批',
-  '已拒绝', '已合入', '已合并', '已解决', '已关闭', '构建成功', '流水线通过',
-] as const
-const UNEXEMPT_BUSINESS_COMPLETION_WORDS = [
-  'merged', 'approved', 'rejected', 'resolved', 'closed', 'deployed', 'sent',
-] as const
-
-export function isLocalActionGroundedTurn(
-  toolCalls: readonly ChiefToolTraceLike[],
-  answer: string,
-  draftKeys: readonly string[],
-): boolean {
-  if (draftKeys.length > 0 || toolCalls.length === 0) return false
-  const hasOkLocal = toolCalls.some(t => t.ok && LOCAL_ACTION_ONLY_TOOLS.has(t.name))
-  if (!hasOkLocal || toolCalls.some(t => !LOCAL_ACTION_ONLY_TOOLS.has(t.name))) return false
-  const lower = answer.toLowerCase()
-  return (
-    !containsAnyPhrase(lower, UNEXEMPT_BUSINESS_COMPLETION_PHRASES) &&
-    !containsAnyAsciiWord(lower, UNEXEMPT_BUSINESS_COMPLETION_WORDS)
-  )
-}
 
 export function toContractGroundingReceipts(
   planeReceipts: readonly GroundingReceipt[],

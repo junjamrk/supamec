@@ -11,6 +11,12 @@ function order(a: SessionRecord, b: SessionRecord): number {
     b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)
 }
 
+/** The left side holds what the owner added, and any assistant that is working or waiting on them. */
+function unlisted(seed: SessionSeed, listed: boolean | null | undefined): boolean {
+  if (seed.kind !== 'assistant' || seed.signals?.needs || seed.signals?.working) return false
+  return !(listed ?? !seed.supplied)
+}
+
 type Entry = { record: SessionRecord; seed: SessionSeed }
 
 export class SessionDirectory {
@@ -32,10 +38,11 @@ export class SessionDirectory {
         ...seed, id, owner, avatar: sessionAvatar({ ...seed, id, avatar: seed.specAvatar }),
         ...transitionAttention({ type: 'reconcile', signals: seed.signals ?? {} }),
         ...((seed.kind === 'person' || seed.kind === 'group') && { aiLabel: choice?.aiLabel ?? true }),
-        level: choice?.level ?? null, muted: choice?.muted ?? false,
+        level: choice?.level ?? null, muted: !!choice?.muted || 'quickMuted' in seed && !!seed.quickMuted,
         pinned: seed.kind === 'superagent' || seed.kind === 'brain' || !!choice?.pinned,
         updatedAt: Math.max(seed.updatedAt, choice?.updatedAt ?? 0),
         ...(seed.kind === 'worktree' && { remote: seed.key[0] === 'remote' }),
+        ...(unlisted(seed, choice?.listed) && { listed: false }),
         ...(foreground && { foregroundSpecId: foreground }),
       })
       this.index.set(id, { record, seed })

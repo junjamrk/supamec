@@ -27,7 +27,6 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createPeopleDirectory } from './people.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { openScopedVectors } from '../knowledge/memory/scoped-vectors.ts'
-import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -103,7 +102,6 @@ export interface WiredCoreSubsystems {
   defaultDreamEvalRunner: DreamEvalRunner
   dreamEngine: DreamEngine
   diffService: DiffService
-  proposalApplier: ProposalApplier
   codeIntelStore: CodeIntelStore
   workspaceContextManager: WorkspaceContextManager
   disposePackBindings: () => Promise<void>
@@ -164,7 +162,6 @@ export async function wireCoreSubsystems(params: {
       registeredPackIds.add(loadedPack.id)
     }
   }
-  for (const app of options.appMarket?.mount(ownerForKnowledge) ?? []) packRegistry.register(app)
   const bootstrapPacks = new Map((options.packs ?? []).map(pack => [pack.id, pack]))
   const packRuntime = new ScenarioPackRuntime(packRegistry, store.rawDb, ownerForKnowledge,
     async id => {
@@ -281,7 +278,6 @@ export async function wireCoreSubsystems(params: {
   })
   await memoryRouter.init(ownerForKnowledge)
   store.ownerMemory.attachMemoryRouter(memoryRouter, { retireOwnerMemoryWrites: true })
-  store.personal.attachMemoryRouter(memoryRouter, { retireLegacyKnowledgeWrites: true })
 
   const voicePackEntry = packRegistry.voiceCapability()
   const voiceService: VoiceStreamPort | undefined = voicePackEntry?.createVoiceService({
@@ -318,10 +314,8 @@ export async function wireCoreSubsystems(params: {
   }
   packCleanups.push(packRegistry.bindSkillLoader(skillLoader))
   workspaceContextManager.bindRuntime({ skillLoader })
-  const proposalApplier = new ProposalApplier({ store, dualBrain, skillLoader, policyGate })
 
   const sensorBus = new SensorBus({
-    sourceHooks: store.context.sourceHooks,
     onError: config?.onError,
     clock: options.clock,
     hookBus,
@@ -414,6 +408,7 @@ export async function wireCoreSubsystems(params: {
     deviceStateProvider: readDeviceStateFromPresence,
     toolRegistry: toolPlane,
   })
+  await dreamEngine.settleInterruptedRuns(ownerForKnowledge).catch(error => config?.onError?.(error))
 
   const diffService = new DiffService({
     store: store.harness,
@@ -438,7 +433,6 @@ export async function wireCoreSubsystems(params: {
     defaultDreamEvalRunner,
     dreamEngine,
     diffService,
-    proposalApplier,
     codeIntelStore,
     workspaceContextManager,
     disposePackBindings: async () => {
@@ -478,6 +472,8 @@ export function wireAgentSpecSync(params: {
   if (config?.chief) {
     seedChiefSpec(store.harness, ownerForKnowledge, options.initialChiefModel ?? config.chief.model.model, options.clock.now().getTime())
   }
+  // The helper that looked things up ahead of a reply is gone. An older install still holds its spec.
+  if (store.harness.getAgentSpec('pre-research-worker')) specSync.deleteSpec('pre-research-worker')
   const report = specSync.syncAll()
   if (options.runtime?.watchAgentSpecs) {
     specSync.startWatch()

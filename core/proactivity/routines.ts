@@ -5,8 +5,10 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { ensureAutomationRunsSchema } from '../storage/migrations/067-automation-runs.ts'
+import { ensureUnifiedInboxTimersSourcesSchema } from '../storage/migrations/098-unified-inbox-timers-sources.ts'
 import { isAutomationOutcome } from './automation-plan.ts'
-import { evaluateCronMatch, hashWatchSnapshot } from './routine-evaluators.ts'
+import { evaluateCronCatchUp, evaluateCronMatch, type CronMatchOptions, type CronMatchResult } from './scheduler/cron.ts'
+import { nextBriefingAt } from './automation-catalog.ts'
 import { runDailyCheckinItemsFlow, runSlaDueScanFlow, type RoutineScanHost } from './routine-scans.ts'
 import {
   automationPlanSchema,
@@ -28,7 +30,6 @@ import {
   type SlaCandidateItem,
   type SlaEscalationResult,
   type UpdateRoutineInput,
-  type WatchDiffResult,
 } from './routine-types.ts'
 import { RoutineEventAdmission } from './scheduler/admission.ts'
 import { matchesRoutineEvent } from './scheduler/events.ts'
@@ -37,7 +38,7 @@ import { UnifiedLoopLedger } from './unified-loops.ts'
 
 export * from './routine-types.ts'
 export { detectOutboundFollowupIntent } from './routine-evaluators.ts'
-export { evaluateCronMatch, hashWatchSnapshot, matchesRoutineEvent }
+export { evaluateCronCatchUp, evaluateCronMatch, matchesRoutineEvent, type CronMatchOptions, type CronMatchResult }
 
 type TriggerContext = { routineId: string; claimId: string; failedAt?: number }
 type Trigger = (routine: RoutineRecord, occurrenceKey: string) => AutomationTriggerResult
@@ -52,7 +53,6 @@ export class RoutineScheduler {
 
   private readonly db: DatabaseSync
   private readonly nowMs: () => number
-  private readonly activeRounds = new Set<string>()
   private readonly admission = new RoutineEventAdmission()
   private readonly runs: AutomationRunStore
   private readonly callback = new AsyncLocalStorage<TriggerContext>()
@@ -72,8 +72,23 @@ export class RoutineScheduler {
     this.defaultWaitingOtherSlaMs = Math.max(60_000, opts.defaultWaitingOtherSlaMs ?? DEFAULT_WAITING_OTHER_MS)
     ensureRoutinesAndAttentionSchema(this.db)
     ensureAutomationRunsSchema(this.db)
+    ensureUnifiedInboxTimersSourcesSchema(this.db)
     this.runs = new AutomationRunStore(this.db, this.nowMs)
     this.loops = opts.loops ?? new UnifiedLoopLedger(this.db, { nowMs: this.nowMs })
+  }
+
+  getScheduleUpdatedAt(routineId: string): number | null {
+    const row = this.db.prepare('SELECT schedule_updated_at_ms FROM routine_schedule_meta WHERE routine_id = ?')
+      .get(routineId) as { schedule_updated_at_ms?: number } | undefined
+    return row?.schedule_updated_at_ms != null ? Number(row.schedule_updated_at_ms) : null
+  }
+
+  private setScheduleUpdatedAt(routineId: string, atMs: number): void {
+    this.db.prepare(`
+      INSERT INTO routine_schedule_meta (routine_id, schedule_updated_at_ms)
+      VALUES (?, ?)
+      ON CONFLICT(routine_id) DO UPDATE SET schedule_updated_at_ms = excluded.schedule_updated_at_ms
+    `).run(routineId, atMs)
   }
 
   createRoutine(input: CreateRoutineInput): RoutineRecord {
@@ -102,6 +117,7 @@ export class RoutineScheduler {
         now,
         now,
       )
+    this.setScheduleUpdatedAt(routineId, now)
     return this.getRoutine(routineId)!
   }
 
@@ -139,13 +155,10 @@ export class RoutineScheduler {
     const nextExpr = patch.scheduleExpr !== undefined ? patch.scheduleExpr : existing.scheduleExpr
     const exprChanged = patch.scheduleExpr !== undefined && patch.scheduleExpr !== existing.scheduleExpr
     const prevMatchJson = existing.match ? JSON.stringify(existing.match) : null
-    const nextMatchJson =
-      patch.match !== undefined
-        ? patch.match
-          ? JSON.stringify(patch.match)
-          : null
-        : prevMatchJson
+    const nextMatch = patch.match !== undefined ? patch.match : existing.match
+    const nextMatchJson = nextMatch ? JSON.stringify(nextMatch) : null
     const matchChanged = patch.match !== undefined && nextMatchJson !== prevMatchJson
+    const tzChanged = patch.match !== undefined && patch.match?.timeZone !== existing.match?.timeZone
     const triggerDefinitionChanged = kindChanged || exprChanged || matchChanged
     const nextState = patch.state ?? existing.state
     const nextOccurrenceKey =
@@ -170,24 +183,23 @@ export class RoutineScheduler {
       )
       .run(nextTitle, nextSpecId, nextPlan == null ? null : JSON.stringify(automationPlanSchema.parse(nextPlan)),
         nextKind, nextExpr, nextMatchJson, nextState, nextOccurrenceKey, nextHash, now, routineId)
+    // Persist schedule_updated_at_ms in dedicated metadata table preserved across unrelated match/title edits (#17).
+    if (exprChanged || kindChanged || tzChanged) {
+      this.setScheduleUpdatedAt(routineId, now)
+    }
     return this.getRoutine(routineId)
   }
 
   deleteRoutine(owner: string, routineId: string): boolean {
     const res = this.db.prepare('DELETE FROM routines WHERE owner = ? AND routine_id = ?').run(owner, routineId)
-    return Number(res.changes) > 0
-  }
-
-  markRoundActive(routineId: string): void {
-    this.activeRounds.add(routineId)
-  }
-
-  markRoundFinished(routineId: string): void {
-    this.activeRounds.delete(routineId)
+    if (Number(res.changes) > 0) {
+      this.db.prepare('DELETE FROM routine_schedule_meta WHERE routine_id = ?').run(routineId)
+      return true
+    }
+    return false
   }
 
   isRoundActive(routineId: string): boolean {
-    if (this.activeRounds.has(routineId)) return true
     const routine = this.getRoutine(routineId)
     return routine !== null && this.runs.isRunning(routine.owner, routineId)
   }
@@ -234,7 +246,6 @@ export class RoutineScheduler {
     onTrigger?: Trigger,
   ): Promise<AutomationDispatchResult> {
     const { routineId } = routine
-    if (this.activeRounds.has(routineId)) return { executed: false, skippedReason: 'previous_round_active' }
     const admission = this.runs.claim(routine, occurrenceKey, nowMs, mode)
     if (!('claim' in admission)) return admission
 
@@ -273,12 +284,13 @@ export class RoutineScheduler {
     nowMs = this.nowMs(),
     opts: {
       timeZone?: string
+      maxCatchUpWindowMs?: number
       isPreviousRoundActive?: (routine: RoutineRecord) => boolean
       onTrigger?: Trigger
     } = {},
-  ): Promise<CronTickResult[]> {
+  ): Promise<Array<CronTickResult & { catchUp?: boolean; delayedByMs?: number; coalescedMissCount?: number }>> {
     this.runs.interruptStale()
-    const results: CronTickResult[] = []
+    const results: Array<CronTickResult & { catchUp?: boolean; delayedByMs?: number; coalescedMissCount?: number }> = []
     for (const routine of this.listRoutines(owner, { kind: 'cron' })) {
       const { routineId, scheduleExpr } = routine
       if (routine.state !== 'active' || !scheduleExpr) {
@@ -287,14 +299,34 @@ export class RoutineScheduler {
         continue
       }
       const tz = routine.match?.timeZone ?? opts.timeZone ?? 'UTC'
-      const { matches, occurrenceIso: occurrenceKey } = evaluateCronMatch(scheduleExpr, nowMs, tz)
-      if (!matches || opts.isPreviousRoundActive?.(routine)) {
-        results.push({ routineId, occurrenceKey, executed: false, skippedReason: matches ? 'previous_round_active' : 'not_due' })
+      const metaUpdatedAt = this.getScheduleUpdatedAt(routineId)
+      const legacyMatchUpdatedAt = typeof routine.match?.scheduleUpdatedAt === 'number'
+        ? routine.match.scheduleUpdatedAt
+        : null
+      const scheduleUpdatedAtMs = metaUpdatedAt !== null && legacyMatchUpdatedAt !== null
+        ? Math.max(metaUpdatedAt, legacyMatchUpdatedAt)
+        : (metaUpdatedAt ?? legacyMatchUpdatedAt)
+      const match = evaluateCronMatch(scheduleExpr, nowMs, tz, {
+        lastRunAtMs: routine.lastRunAt,
+        createdAtMs: routine.createdAt,
+        scheduleUpdatedAtMs,
+        maxCatchUpWindowMs: opts.maxCatchUpWindowMs,
+      })
+      const occurrenceKey = match.occurrenceIso
+      if (!match.matches || opts.isPreviousRoundActive?.(routine)) {
+        results.push({ routineId, occurrenceKey, executed: false, skippedReason: match.matches ? 'previous_round_active' : 'not_due' })
         continue
       }
       const result = await this.runOccurrence(routine, occurrenceKey, nowMs, 'cron', opts.onTrigger)
-      results.push({ routineId, occurrenceKey, executed: result.executed,
-        ...(!result.executed && { skippedReason: result.skippedReason }) })
+      results.push({
+        routineId,
+        occurrenceKey,
+        executed: result.executed,
+        ...(match.catchUp ? { catchUp: true } : {}),
+        ...(match.delayedByMs !== undefined ? { delayedByMs: match.delayedByMs } : {}),
+        ...(match.coalescedMissCount !== undefined ? { coalescedMissCount: match.coalescedMissCount } : {}),
+        ...(!result.executed && { skippedReason: result.skippedReason }),
+      })
     }
     return results
   }
@@ -336,88 +368,6 @@ export class RoutineScheduler {
     }
   }
 
-  async evaluateWatchDiff<T>(
-    routineId: string,
-    fetchSnapshot: () => Promise<T> | T,
-    opts: {
-      nowMs?: number
-      onDiff?: (change: {
-        routine: RoutineRecord
-        previousHash: string | null
-        currentHash: string
-        snapshot: T
-      }) => Promise<void> | void
-    } = {},
-  ): Promise<WatchDiffResult<T>> {
-    const routine = this.getRoutine(routineId)
-    if (!routine) {
-      throw new Error(`Routine not found: ${routineId}`)
-    }
-    if (routine.state !== 'active') {
-      const currentHash = routine.lastBaselineHash ?? ''
-      return {
-        routineId,
-        changed: false,
-        woken: false,
-        llmInvoked: false,
-        previousHash: routine.lastBaselineHash,
-        currentHash,
-      }
-    }
-
-    const now = opts.nowMs ?? this.nowMs()
-    const snapshot = await fetchSnapshot()
-    const currentHash = hashWatchSnapshot(snapshot)
-    const previousHash = routine.lastBaselineHash
-
-    if (previousHash === currentHash) {
-      this.db
-        .prepare('UPDATE routines SET last_run_at = ?, updated_at = ? WHERE routine_id = ?')
-        .run(now, now, routineId)
-      return {
-        routineId,
-        changed: false,
-        woken: false,
-        llmInvoked: false,
-        previousHash,
-        currentHash,
-      }
-    }
-
-    const wakeOnFirst = routine.match?.wakeOnFirst !== false
-    const shouldWake = previousHash !== null || wakeOnFirst
-
-    this.db
-      .prepare('UPDATE routines SET last_baseline_hash = ?, last_run_at = ?, updated_at = ? WHERE routine_id = ?')
-      .run(currentHash, now, now, routineId)
-
-    let llmInvoked = false
-    if (shouldWake && opts.onDiff) {
-      this.activeRounds.add(routineId)
-      try {
-        await opts.onDiff({
-          routine: this.getRoutine(routineId)!,
-          previousHash,
-          currentHash,
-          snapshot,
-        })
-        llmInvoked = true
-      } finally {
-        this.activeRounds.delete(routineId)
-      }
-    }
-
-    return {
-      routineId,
-      changed: true,
-      woken: shouldWake,
-      llmInvoked,
-      previousHash,
-      currentHash,
-      snapshot,
-    }
-  }
-
   collectSlaCandidates(owner: string): SlaCandidateItem[] {
     let pendingMeSlaMs = this.defaultPendingMeSlaMs
     let waitingOtherSlaMs = this.defaultWaitingOtherSlaMs
@@ -455,6 +405,7 @@ export class RoutineScheduler {
       listRoutines: (owner, opt) => this.listRoutines(owner, opt),
       updateRoutine: (id, patch) => this.updateRoutine(id, patch),
       recordSuccess: (id, at) => this.recordSuccess(id, at),
+      nextBriefingAt: (owner, at) => nextBriefingAt(this, owner, at),
       trigger: onTrigger && ((routine, key) => this.runOccurrence(routine, key, nowMs, 'event', onTrigger)),
     }
   }
@@ -491,5 +442,3 @@ export class RoutineScheduler {
     return runDailyCheckinItemsFlow(this.scanHost(nowMs, opts.onTrigger), owner, nowMs, opts)
   }
 }
-
-export class TriggerEngine extends RoutineScheduler {}

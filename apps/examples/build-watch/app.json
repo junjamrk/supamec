@@ -1,0 +1,47 @@
+{
+  "protocol": "supamec.app.v2",
+  "id": "build-watch",
+  "name": "构建观察",
+  "version": "2.0.0",
+  "author": "SupaMec",
+  "description": "实时跟踪本地 CI 构建结果，按提交与测试阶段归纳失败原因，并将关键构建异常上报至幕僚收件箱。",
+  "provenance": "builtin_sample",
+  "zeroNpmInstall": true,
+  "tabs": [
+    {
+      "id": "runs",
+      "title": "构建记录",
+      "entryPath": "ui/index.html",
+      "default": true
+    }
+  ],
+  "workerEntryPath": "worker/index.mjs",
+  "sources": [],
+  "actions": [
+    {
+      "id": "record_build",
+      "title": "记录构建结果",
+      "description": "记录一条 CI 构建提交与阶段结果并更新看板。",
+      "kind": "local_state",
+      "defaultAutonomy": "auto_undo",
+      "monetary": { "involvesMoney": false, "tradingMode": "none" },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "commit": { "type": "string" },
+          "stage": { "type": "string" },
+          "status": { "type": "string", "enum": ["passed", "failed"] },
+          "summary": { "type": "string" }
+        },
+        "required": ["commit", "status"]
+      },
+      "exposeToChief": true
+    }
+  ],
+  "permissions": {
+    "egressDomains": [],
+    "sourceIdsReadOnly": [],
+    "agent": { "enabled": false },
+    "notifications": true
+  }
+}

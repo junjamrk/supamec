@@ -45,7 +45,6 @@ export interface DelegationRuntimeDeps {
   getHarness?: () => HarnessExecutionPort | undefined; proactiveArbitrator?: ProactiveArbitrator
   hasPendingProjection?: (logicalEventKey: string) => boolean
   getRoutineState?: (routineId: string) => RoutineRecord['state'] | null
-  getActiveWorkspace?: (owner: string) => string | undefined
   onNotifyInbox?: (owner: string) => void; onError?: (err: unknown) => void
 }
 
@@ -366,7 +365,6 @@ export async function executeRoutineDelegationFlow(params: {
           : {}),
       },
       {
-        activeWorkspace: runtimeDeps?.getActiveWorkspace?.(routine.owner),
         deferOnQuota: triggerOpts?.deferOnQuota,
         ...(Array.isArray(routine.match?.mutedTopics)
           ? { mutedTopics: routine.match.mutedTopics.filter((t): t is string => typeof t === 'string') }

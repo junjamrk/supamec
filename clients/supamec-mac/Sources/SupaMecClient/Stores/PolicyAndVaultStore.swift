@@ -15,7 +15,6 @@ public final class PolicyAndVaultStore: ObservableObject {
 
   @Published public var activePacks: [LoadedPackInfo] = []
   @Published public var availablePacks: [LoadedPackInfo] = []
-  @Published public var dynamicPlugins: [DynamicPluginEntry] = []
   @Published public var connectors: [SuperConnector] = []
   @Published public var mcpServers: [McpServerEntry] = []
   @Published public var vault: [VaultSecret] = []
@@ -106,43 +105,6 @@ public final class PolicyAndVaultStore: ObservableObject {
     try? vaultStorage.deleteSecret(forKey: id)
     appendAudit("删除密钥：\(removed.name)")
     onToast?("已移除：\(removed.name)")
-  }
-
-  public func rawVaultSecret(for id: String) -> String? {
-    try? vaultStorage.getSecret(forKey: id)
-  }
-
-  public func vaultHostInjectionEnvironment() -> [String: String] {
-    var env: [String: String] = [:]
-    for secret in vault {
-      guard let raw = try? vaultStorage.getSecret(forKey: secret.id), !raw.isEmpty else { continue }
-      let sanitizedName = secret.name.uppercased().map { ch -> Character in
-        (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "_"
-      }
-      env["MEC_SECRET_\(String(sanitizedName))"] = raw
-    }
-    return env
-  }
-
-  // MARK: - Connectors (In-memory / Core Status)
-
-  public var activeConnectorsCount: Int {
-    connectors.filter { $0.level != .off }.count
-  }
-
-  @discardableResult
-  public func setConnectorLevel(_ id: String, level: ConnectorLevel) -> Bool {
-    guard let idx = connectors.firstIndex(where: { $0.id == id }) else { return false }
-    if let reason = connectors[idx].lockReason, level.rank > connectors[idx].maxLevel.rank {
-      onToast?(reason)
-      return false
-    }
-    let maxLvl = connectors[idx].maxLevel
-    let clamped = level.rank <= maxLvl.rank ? level : maxLvl
-    connectors[idx].level = clamped
-    appendAudit("调整连接器 \(connectors[idx].name) 权限 -> \(clamped.label)")
-    onToast?("\(connectors[idx].name)：\(clamped.label)")
-    return level.rank <= maxLvl.rank
   }
 
   // MARK: - Core Status & Packs
@@ -257,83 +219,6 @@ public final class PolicyAndVaultStore: ObservableObject {
     }
   }
 
-  public func toggleScenarioPack(_ packId: String, enabled: Bool) async {
-    guard transport.isCoreAPIConfigured else { return }
-    let action = enabled ? "enable" : "disable"
-    do {
-      let data = try await transport.performCoreRequest(method: "POST", segments: ["api", "packs", packId, action])
-      guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-            result["ok"] as? Bool == true, result["id"] as? String == packId else {
-        throw CoreError.badResponse
-      }
-      let message: String
-      if result["restartRequired"] as? Bool == true {
-        message = "已保存选择，重启 Core 后\(enabled ? "启用" : "停用")场景包 \(packId)"
-      } else {
-        guard result["enabled"] as? Bool == enabled else { throw CoreError.badResponse }
-        message = "场景包 \(packId) 已\(enabled ? "启用" : "停用")"
-      }
-      lastActionError = nil
-      appendAudit(message)
-      onToast?(message)
-      await fetchPacksFromCore()
-    } catch {
-      lastActionError = "切换场景包失败：\(error.localizedDescription)"
-      onToast?("切换场景包失败：\(error.localizedDescription)")
-    }
-  }
-
-  public func fetchPluginsFromCore() async {
-    guard transport.isCoreAPIConfigured else { return }
-    do {
-      let data = try await transport.performCoreRequest(method: "GET", segments: ["api", "plugins"])
-      guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-      if let rawDyn = obj["dynamicPlugins"],
-         let dynData = try? JSONSerialization.data(withJSONObject: rawDyn),
-         let decoded = try? JSONDecoder().decode([DynamicPluginEntry].self, from: dynData) {
-        dynamicPlugins = decoded
-      } else if let rawItems = obj["items"],
-                let itemsData = try? JSONSerialization.data(withJSONObject: rawItems),
-                let decoded = try? JSONDecoder().decode([DynamicPluginEntry].self, from: itemsData) {
-        dynamicPlugins = decoded.filter { !$0.id.hasPrefix("pack.") }
-      }
-    } catch {
-      appendAudit("拉取动态插件失败：\(error.localizedDescription)")
-    }
-  }
-
-  public func toggleDynamicPlugin(_ pluginId: String, enabled: Bool) async {
-    guard transport.isCoreAPIConfigured else { return }
-    let action = enabled ? "enable" : "disable"
-    do {
-      _ = try await transport.performCoreRequest(method: "POST", segments: ["api", "plugins", pluginId, action])
-      appendAudit("\(enabled ? "启用" : "停用")动态插件：\(pluginId)")
-      onToast?("插件 \(pluginId) 已\(enabled ? "启用" : "停用")")
-      await fetchPluginsFromCore()
-    } catch {
-      lastActionError = "切换动态插件失败：\(error.localizedDescription)"
-      onToast?("切换插件失败：\(error.localizedDescription)")
-    }
-  }
-
-  public func reloadDynamicPlugins() async {
-    guard transport.isCoreAPIConfigured else { return }
-    do {
-      _ = try await transport.performCoreRequest(
-        method: "POST",
-        segments: ["api", "plugins"],
-        jsonBody: ["action": "reload"]
-      )
-      appendAudit("已重新扫描并热加载 ~/.mec/plugins 动态插件目录")
-      onToast?("已热重载动态插件目录")
-      await fetchPluginsFromCore()
-      await fetchPacksFromCore()
-    } catch {
-      lastActionError = "热重载插件失败：\(error.localizedDescription)"
-      onToast?("热重载插件失败：\(error.localizedDescription)")
-    }
-  }
-
   // MARK: - Orca Policy Dials
 
   public func fetchPolicyDials(scopeKey: String = "owner", scopeChain: [String]? = nil) async {
@@ -414,56 +299,6 @@ public final class PolicyAndVaultStore: ObservableObject {
     }
   }
 
-  @discardableResult
-  public func setPolicyDial(scopeKey: String, field: String, value: Any) async -> Bool {
-    guard transport.isCoreAPIConfigured else { return false }
-    let cleanScope = scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    let resolvedScope = cleanScope.isEmpty ? "owner" : cleanScope
-    do {
-      _ = try await transport.performCoreRequest(
-        method: "PUT",
-        segments: ["api", "policy", "dials"],
-        jsonBody: [
-          "scopeKey": resolvedScope,
-          "field": field,
-          "value": value,
-          "source": "owner_ui",
-        ]
-      )
-      await fetchPolicyDials(scopeKey: resolvedScope)
-      onToast?("已保存策略刻度 \(field)")
-      return true
-    } catch {
-      lastActionError = "保存策略刻度失败：\(error.localizedDescription)"
-      onToast?("保存策略刻度失败")
-      return false
-    }
-  }
-
-  @discardableResult
-  public func resetPolicyDial(scopeKey: String, field: String) async -> Bool {
-    guard transport.isCoreAPIConfigured else { return false }
-    let cleanScope = scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    let resolvedScope = cleanScope.isEmpty ? "owner" : cleanScope
-    do {
-      _ = try await transport.performCoreRequest(
-        method: "DELETE",
-        segments: ["api", "policy", "dials"],
-        query: [
-          URLQueryItem(name: "scopeKey", value: resolvedScope),
-          URLQueryItem(name: "field", value: field),
-        ]
-      )
-      await fetchPolicyDials(scopeKey: resolvedScope)
-      onToast?("已重置策略刻度 \(field)")
-      return true
-    } catch {
-      lastActionError = "重置策略刻度失败：\(error.localizedDescription)"
-      onToast?("重置策略刻度失败")
-      return false
-    }
-  }
-
   // MARK: - MCP Servers
 
   public func fetchMcpServersFromCore() async {
@@ -480,70 +315,6 @@ public final class PolicyAndVaultStore: ObservableObject {
       appendAudit("拉取 MCP Servers 失败：\(error.localizedDescription)")
     }
   }
-
-  @discardableResult
-  public func upsertMcpServer(
-    id: String,
-    transport transportKind: String,
-    enabled: Bool = true,
-    sensitivityCeiling: String = "normal",
-    replay: String = "unsafe",
-    requiresApproval: Bool = true,
-    command: String? = nil,
-    args: [String] = [],
-    cwd: String? = nil,
-    url: String? = nil,
-    bearerToken: String? = nil,
-    readOnly: Bool = true,
-    allowNetwork: Bool = false
-  ) async -> Bool {
-    let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty, self.transport.isCoreAPIConfigured else { return false }
-    var body: [String: Any] = [
-      "id": cleanId,
-      "transport": transportKind,
-      "enabled": enabled,
-      "sensitivityCeiling": sensitivityCeiling,
-      "replay": replay,
-      "requiresApproval": requiresApproval,
-      "readOnly": readOnly,
-      "allowNetwork": allowNetwork,
-    ]
-    if let command, !command.isEmpty { body["command"] = command }
-    if !args.isEmpty { body["args"] = args }
-    if let cwd, !cwd.isEmpty { body["cwd"] = cwd }
-    if let url, !url.isEmpty { body["url"] = url }
-    if let bearerToken, !bearerToken.isEmpty { body["bearerToken"] = bearerToken }
-    do {
-      _ = try await self.transport.performCoreRequest(method: "POST", segments: ["api", "mcp", "servers"], jsonBody: body)
-      await fetchMcpServersFromCore()
-      appendAudit("保存 MCP Server：\(cleanId)")
-      onToast?("已保存 MCP Server：\(cleanId)")
-      return true
-    } catch {
-      lastActionError = "保存 MCP Server 失败：\(error.localizedDescription)"
-      onToast?("保存 MCP Server 失败")
-      return false
-    }
-  }
-
-  @discardableResult
-  public func deleteMcpServer(id: String) async -> Bool {
-    let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleanId.isEmpty, transport.isCoreAPIConfigured else { return false }
-    do {
-      _ = try await transport.performCoreRequest(method: "DELETE", segments: ["api", "mcp", "servers", cleanId])
-      mcpServers.removeAll { $0.id == cleanId }
-      appendAudit("移除 MCP Server：\(cleanId)")
-      onToast?("已移除 MCP Server：\(cleanId)")
-      return true
-    } catch {
-      lastActionError = "移除 MCP Server 失败：\(error.localizedDescription)"
-      return false
-    }
-  }
-
-  // MARK: - White-Box Policy Simulator (POST /api/policy/simulate)
 
   private func seedDemoPolicyState() {
     connectors = [

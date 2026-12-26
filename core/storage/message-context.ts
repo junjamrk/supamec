@@ -1,4 +1,3 @@
-import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { SourceHooks } from '../connectors/source-hooks.ts'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -86,6 +85,18 @@ export class MessageArchive {
     this.db.prepare('INSERT INTO account_labels VALUES(?,?,?,?) ON CONFLICT(connector,session_owner,ref) DO UPDATE SET label=excluded.label')
       .run(grant.connector,grant.sessionOwner,ref,label)
   }
+  /** The newest receipt. Receipts are only added, so this tells whether any message arrived. */
+  lastReceipt(): number {
+    return Number(this.db.prepare('SELECT coalesce(max(rowid), 0) AS id FROM message_receipts').get()?.id)
+  }
+
+  /** Streams that received messages after one receipt, up to another, with the time of the earliest of them. */
+  receivedSince(after: number, upTo: number): Array<{ stream: Ref, first: string }> {
+    return this.db.prepare(`SELECT e.stream, min(e.occurred_at) AS first FROM message_receipts r
+      JOIN events e ON e.id=r.event WHERE r.rowid>? AND r.rowid<=? GROUP BY e.stream`).all(after, upTo)
+      .map(row => ({ stream: String(row.stream) as Ref, first: String(row.first) }))
+  }
+
   accountName(grant: ContextGrant, ref: Ref) {
     const row=this.db.prepare('SELECT label FROM account_labels WHERE connector=? AND session_owner=? AND ref=?').get(grant.connector,grant.sessionOwner,ref)
     return String(row?.label || parseRef(ref).nativeId)
@@ -183,13 +194,6 @@ export class MessageArchive {
     const receipt=this.db.prepare('SELECT own FROM message_receipts WHERE event=? AND connector=? AND session_owner=?')
       .get(ref,grant.connector,grant.sessionOwner)
     return receipt?{...event,isSelf:Boolean(receipt.own)}:legacy?event:null
-  }
-  related(event: Ref, owner: string) {
-    return this.db.prepare(`SELECT d.id FROM decision_evidence e JOIN decisions d ON d.id=e.decision JOIN watches w ON w.id=d.watch_id
-      WHERE e.ref=? AND w.owner=? ORDER BY d.id DESC`).all(event,owner).map(r=>Number(r.id))
-  }
-  obligations(event: Ref, stream: Ref, allowed: (id: string) => boolean) {
-    return UnifiedLoopLedger.obligationsForMessage(this.db, event, stream).filter(allowed)
   }
   window(stream: Ref, ref: Ref, grant: ContextGrant, mayRead: MayRead, radius: number, legacyAnchor = false) {
     const anchor=this.forAccount(ref,grant,legacyAnchor)

@@ -7,9 +7,13 @@ import { sessionAllowed } from '../sessions/authority.ts'
 import { sessionDirectory } from '../sessions/providers.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { OutboundGate } from '../outbound/gate.ts'
+import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
-import { PerceptionJudge } from '../perception/judge.ts'
 import { ReadingWork } from '../reading/work.ts'
+import { AgentJudge } from '../reading/agent-judge.ts'
+import { decodeChat } from '../reading/codecs.ts'
+import type { DecisionRequest } from '../reading/decision.ts'
+import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { SourceDelivery } from '../connectors/source-delivery.ts'
@@ -57,6 +61,19 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     store: store.outbound, clock, breaker: store.breaker, channelRouter,
     connector: { write: assert.fail, reconcile: assert.fail },
     sessionAllowed: (intent, mode) => sessionAllowed(deps, owner, intent, mode),
+    independentReviewer: new OutOfBandActionReviewer({
+      nowMs: now,
+      evaluator: req => ({
+        reviewerContextId: `clean-reviewer:${req.reviewId}`,
+        reviewerModelId: 'fixture-clean-reviewer',
+        approved: true,
+        redlines: [],
+        citedRuleIds: req.ownerRules.map(r => r.ruleId),
+        citedFactIds: req.scopedFacts.map(f => f.factId),
+        citations: req.scopedFacts.map(f => ({ itemId: f.factId, quote: f.content })),
+        explanation: 'Fixture clean-context review approved.',
+      }),
+    }),
   })
   const deps = { store, clock, sourceService, gate, policyGate: gate.getPolicyGate() } as unknown as
     Parameters<typeof sessionAllowed>[0] & Record<string, unknown>
@@ -77,8 +94,8 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
 
   /** `queuedMs` is how long the message waited in the reading queue before the twin read it.
    * `releasedMs` ties the reply to a predecessor that finished that long ago, `followUp` makes it a clock-driven nudge. */
-  async function arm(prepared?: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean
-    sleptMs?: number; historyLane?: boolean }) {
+  async function arm(prepared: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean
+    sleptMs?: number; historyLane?: boolean } = { queuedMs: 0, replyRisk: 'clear' }) {
     for (const [author, body] of [[member, '苏晴好'], [peer, '我是苏晴']] as const) {
       await clock.advanceBy(1000)
       archive(add(author, body))
@@ -91,24 +108,21 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     const row = add(peer, '说明书是哪一版？')
     archive(row)
     // `sleptMs` 是这条消息发出后、本机第一次轮询到它之前的那段时间。
-    if (prepared?.sleptMs) await clock.advanceBy(prepared.sleptMs)
+    if (prepared.sleptMs) await clock.advanceBy(prepared.sleptMs)
     const receivedAt = now()
     const lane = { key: 'lane-1', client: { archiveAccess: 'private' }, scope: { owner, project: 'demo', connector: 'slack',
       sessionOwner: member, stream: dm, aliases: [], sensitivity: 'unknown', session: record.id, direct: true, timeZone: 'UTC' } }
-    if (prepared?.followUp) store.context.services.readingLane = () => lane as never
+    if (prepared.followUp) store.context.services.readingLane = () => lane as never
     // 催办的那一条在阅读队列里有行。前件办结是不是补读来的，由 taskPermit 判在票据上。
-    if (prepared?.followUp) {
+    if (prepared.followUp) {
       new ReadingWork(store.rawDb).put(lane as never, 'fixture', row.id, '', row.occurredAt, receivedAt, true, true, 'direct')
     }
-    if (prepared) await clock.advanceBy(prepared.queuedMs)
+    await clock.advanceBy(prepared.queuedMs)
     route.confirmHead = confirmHead
     const key = await handleInbound({
       ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
-      judge: new PerceptionJudge(store.rawDb), verify: async () => true, changed() {},
-      model: { model: 'fixed', async generate() {
-        return { items: [], ambient: { engage: true, attention: 'needs', triggerEventId: row.id, reason: 'r', replyText: reply } }
-      } },
-    } as never, prepared && {
+      verify: async () => true, changed() {},
+    } as never, {
       owner, connector: 'slack', member, stream: dm, version: 'fixture', event: row.id, rev: undefined, receivedAt,
       replyText: reply, model: 'fixture-a', needsOwner: true, current: () => true, stillAllowed: () => true,
       replyRisk: prepared.replyRisk,
@@ -121,8 +135,67 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     return { key, record, row }
   }
 
-  return { store, clock, gate, sent, add, archive, arm, route, writer, now }
+  /** The owner answers in their own words, and `verdict` is what the agent makes of it next to the draft. */
+  async function answer(body: string, verdict: 'same' | 'different' | undefined) {
+    const asked: DecisionRequest[] = []
+    store.context.services.judge = new AgentJudge({ models: () => ({
+      describe: () => ({ available: true }),
+      async decide(request: DecisionRequest) {
+        asked.push(request)
+        return verdict ? { status: 'answered', judge: 'agent', call: 'c', usage: {}, answers: decodeChat(request, { items: [{ id: 'sent',
+          answers: { reply: verdict }, quotes: { reply: [{ from: 'sent', quote: body }] } }] }) } : { status: 'unavailable', reason: 'provider_error' }
+      },
+    }) as never })
+    await clock.advanceBy(1000)
+    const row = add(member, body)
+    archive(row)
+    await handleInbound({ ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
+      verify: async () => true, changed() {} } as never)
+    await new Promise(resolve => setImmediate(resolve))
+    return asked
+  }
+
+  return { store, clock, gate, sent, add, archive, arm, answer, route, writer, now }
 }
+
+describe('the owner answers instead of the draft', () => {
+  const level = (lab: ReturnType<typeof conversation>, id: string) => new SessionPreferences(lab.store.rawDb).list(owner).get(id)?.level
+
+  it('steps an automatic conversation down one level when the answer is a different one', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { key, record } = await lab.arm()
+    const [request] = await lab.answer('是绿色那版，蓝色的作废了', 'different')
+    assert.deepEqual(JSON.parse(request!.items[0]!.evidence), { text: '是绿色那版，蓝色的作废了', asked: '说明书是哪一版？', draft: '蓝色版本。' })
+    assert.equal(level(lab, record.id), 'ask')
+    await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await lab.gate.tryExecuteAutoUndo(owner, key).catch(() => undefined)
+    assert.deepEqual(lab.sent, [])
+  })
+
+  it('leaves the level alone when both say the same, or when the agent has no verdict', async t => {
+    for (const verdict of ['same', undefined] as const) {
+      const lab = conversation(t, '蓝色版本。')
+      const { record } = await lab.arm()
+      await lab.answer('蓝色的那版哈', verdict)
+      assert.equal(level(lab, record.id), 'auto_undo')
+    }
+  })
+
+  it('suggests a higher level once sampled drafts keep agreeing with the owner', async t => {
+    const lab = conversation(t, '蓝色版本。')
+    const { record } = await lab.arm()
+    new SessionPreferences(lab.store.rawDb).apply(record, { level: 'ask' }, lab.now())
+    const shadows = new ShadowAutonomyCalibrator(lab.store.rawDb)
+    for (let i = 0; i < 5; i++) {
+      await lab.clock.advanceBy(60_000)
+      const asked = lab.add(peer, '第' + i + '份呢？')
+      lab.archive(asked)
+      shadows.recordShadowDraft({ owner, sessionId: record.id, inboundEventId: asked.id, sessionLevel: 'ask', draftText: '也是蓝色。', nowMs: lab.now() })
+      await lab.answer('蓝色，同一版', 'same')
+    }
+    assert.deepEqual(shadows.listOpenSuggestions(owner, record.id).map(s => [s.currentLevel, s.recommendedLevel, s.shadowMatchRate]), [['ask', 'auto_undo', 1]])
+  })
+})
 
 describe('unattended session sends', () => {
   it('holds an auto_undo reply at ask when the source holds a newer message, and sends when the source confirms the head', async t => {
@@ -270,11 +343,14 @@ describe('overdue and backlogged automatic replies', () => {
 })
 
 describe('quick mutes stop a pending automatic reply', () => {
+  /** Only earlier releases made these. */
+  const quickMute = ({ store, now }: ReturnType<typeof conversation>, kind: string, target: string) =>
+    store.rawDb.prepare("INSERT INTO quick_mutes VALUES ('mute', ?, ?, ?, ?, 1, ?, NULL)").run(owner, kind, target, kind, now())
   for (const [label, target] of [['sender', peer], ['stream', dm]] as const) {
     it(`refuses the pending send after the owner quick-mutes the ${label}`, async t => {
       const lab = conversation(t, '蓝色版本。')
       const { key } = await lab.arm()
-      lab.store.funnel.addMute(owner, label, target, label, lab.now())
+      quickMute(lab, label, target)
       await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
       const held = await lab.gate.tryExecuteAutoUndo(owner, key)
       assert.deepEqual([held.executed, held.intent.autonomy], [false, 'ask'])
@@ -285,7 +361,7 @@ describe('quick mutes stop a pending automatic reply', () => {
   it('holds the pending send as soon as the settings recheck runs', async t => {
     const lab = conversation(t, '蓝色版本。')
     const { key } = await lab.arm()
-    lab.store.funnel.addMute(owner, 'sender', peer, 'sender', lab.now())
+    quickMute(lab, 'sender', peer)
     const recheck = await lab.gate.recheckAutoUndo(owner)
     assert.deepEqual([recheck.held, recheck.failed], [[key], []])
     assert.equal(lab.gate.getIntent(owner, key)?.autonomy, 'ask')

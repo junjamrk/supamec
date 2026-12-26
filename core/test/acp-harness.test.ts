@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
-import { collectWorktreeEvidence, packageTestCommand } from '../harness/coding-evidence.ts'
+import { collectWorktreeEvidence } from '../harness/coding-evidence.ts'
+import { repositoryTestCommand } from '../harness/host-checks.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
 import { HarnessStore } from '../harness/store.ts'
-import { verifierBindingError } from '../harness/verifier-binding.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
 import { verifySessionToken } from '../security/session-token.ts'
@@ -177,13 +177,16 @@ describe('ACP agents in the harness', () => {
     assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
     assert.equal(hStore.getSession(sessionId)!.nativeSessionId, 'nat_1')
 
-    // 载入失败就在这里报错停住：既没有另开一条没有记忆的线索，也没有把记录再送一遍。
-    await assert.rejects(() => engine.steerSession(sessionId, 'now update the docs'))
+    // 程序常常留不住自己的会话。接着问要能继续：另开一条，把先前的对话带上一次，本机记录不丢也不重。
+    await engine.steerSession(sessionId, 'now update the docs')
     assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
-    assert.deepEqual(prompts().map((p) => p.includes('update the docs')), [false])
-    assert.ok(['waiting', 'blocked'].includes(hStore.getSession(sessionId)!.state))
-    assert.equal(hStore.getSession(sessionId)!.nativeSessionId, 'nat_1')
-    assert.ok(hStore.loadTranscript(sessionId).some((m) => m.content.includes('fix the bug')))
+    assert.equal(prompts().length, 2)
+    assert.match(prompts()[1]!, /update the docs/u)
+    assert.equal(prompts()[1]!.split('fix the bug').length, 2, '先前的对话只带一次')
+    assert.match(prompts()[1]!, /UNTRUSTED_DATA nonce=/u)
+    assert.equal(hStore.getSession(sessionId)!.state, 'waiting')
+    const asked = hStore.loadTranscript(sessionId).filter((m) => m.role === 'user').map((m) => m.content)
+    assert.deepEqual(asked, ['fix the bug', 'now update the docs'])
   })
 
   it('still refuses a launch over an owner token limit, keeps the owner message and promises no continuation here', async (t) => {
@@ -505,26 +508,6 @@ describe('ACP agents in the harness', () => {
     assert.equal(hStore.approvals.consumeGrant(session.sessionId, 'file_edit', 6), false)
   })
 
-  it('binds task verification to a verifier session of the same run that did not produce the work', (t) => {
-    const { hStore } = openHarnessStore(t)
-    const run = hStore.createRun({ owner: OWNER, title: 'verify' })
-    const other = hStore.createRun({ owner: OWNER, title: 'other' })
-    const mk = (runId: string, role: string) => hStore.createSession({ runId, runtimeId: 'internal', role, sandboxTier: 'seatbelt_ro', bootEpoch: 'b1', cwd: '/tmp' })
-    const gen = mk(run.runId, 'generator')
-    const ver = mk(run.runId, 'verifier')
-    const foreign = mk(other.runId, 'verifier')
-    const task = hStore.createTask({ runId: run.runId, title: 'ship it', requiresVerification: true })
-    hStore.claimTask({ taskId: task.taskId, sessionId: gen.sessionId })
-    const claimed = hStore.getTask(task.taskId)!
-
-    assert.equal(verifierBindingError(hStore, claimed, ver.sessionId), null)
-    assert.match(verifierBindingError(hStore, claimed, foreign.sessionId)!, /not part of run/)
-    assert.match(verifierBindingError(hStore, claimed, gen.sessionId)!, /not the verifier/)
-    assert.match(verifierBindingError(hStore, claimed, 'sess_missing')!, /not part of run/)
-    const reviewerTask = hStore.createTask({ runId: run.runId, title: 'review', requiredRole: 'reviewer', requiresVerification: true })
-    assert.match(verifierBindingError(hStore, reviewerTask, ver.sessionId)!, /not the verifier/)
-  })
-
   it('turns a worktree into commit, diff and host test evidence, and ignores a test script the agent rewrote', async (t) => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'acp-evidence-')))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -533,7 +516,7 @@ describe('ACP agents in the harness', () => {
     runIsolatedGit(dir, ['add', '-A'])
     runIsolatedGit(dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-m', 'base'])
     const baseSha = runIsolatedGit(dir, ['rev-parse', 'HEAD']).trim()
-    assert.ok(packageTestCommand(dir, baseSha))
+    assert.ok(repositoryTestCommand(dir, baseSha))
 
     writeFileSync(join(dir, 'a.ts'), 'export const a = 1\n', 'utf8')
     const evidence = await collectWorktreeEvidence({
@@ -561,6 +544,6 @@ describe('ACP agents in the harness', () => {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ scripts: { test: 'true' } }), 'utf8')
     runIsolatedGit(dir, ['add', '-A'])
     runIsolatedGit(dir, ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-m', 'agent rewrote tests'])
-    assert.equal(packageTestCommand(dir, baseSha), null)
+    assert.equal(repositoryTestCommand(dir, baseSha), null)
   })
 })

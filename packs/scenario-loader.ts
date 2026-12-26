@@ -53,7 +53,8 @@ export class ScenarioLoader implements ScenarioLoaderPort {
       const entries = readdirSync(this.pluginsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
       for (const entry of entries) {
         const dir = join(this.pluginsDir, entry.name)
-        if (!entry.isDirectory() || entry.name.startsWith('.') || !existsSync(join(dir, SCENARIO_FILE))) continue
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+        if (!existsSync(join(dir, SCENARIO_FILE))) continue
         try {
           const status = await this.install(dir)
           if (status.loaded) loaded.push(status.id)
@@ -65,15 +66,11 @@ export class ScenarioLoader implements ScenarioLoaderPort {
     })
   }
 
-  loadPack(dir: string) {
-    return this.enqueue(() => this.install(resolve(dir)))
-  }
-
-  private async install(sourceDir: string, enableId?: string): Promise<ScenarioLoaderStatus> {
+  private async install(sourceDir: string): Promise<ScenarioLoaderStatus> {
     const scenario = readScenario(sourceDir)
     const { manifest } = scenario
     const { id, name, version } = manifest
-    if (realpathSync(sourceDir) !== join(realpathSync(this.pluginsDir), id) || (enableId && enableId !== id)) {
+    if (realpathSync(sourceDir) !== join(realpathSync(this.pluginsDir), id)) {
       throw new Error(`Scenario '${id}' host policy requires the matching installed directory`)
     }
     const previous = this.installed.get(id)
@@ -94,7 +91,7 @@ export class ScenarioLoader implements ScenarioLoaderPort {
     }
     const grants = this.options.pluginGrants
     const grant = grants && Object.hasOwn(grants, id) ? grants[id] : undefined
-    const enabled = (enableId === id || !this.disabled.has(id)) && manifest.enabled !== false
+    const enabled = !this.disabled.has(id) && manifest.enabled !== false
     const status: ScenarioLoaderStatus = {
       id, name, version, kind: worker?.kind ?? 'mcp', sourceDir, enabled, loaded: false,
       trust: manifest.trust, permissions: [],
@@ -128,16 +125,11 @@ export class ScenarioLoader implements ScenarioLoaderPort {
     }
   }
 
-  private async remove(id: string): Promise<boolean> {
+  private async remove(id: string): Promise<void> {
     const existing = this.installed.get(id)
-    if (!existing) return false
+    if (!existing) return
     this.installed.delete(id)
     await release(existing.cleanup)
-    return true
-  }
-
-  unloadPack(id: string) {
-    return this.enqueue(() => this.remove(id))
   }
 
   disablePack(id: string) {
@@ -150,20 +142,6 @@ export class ScenarioLoader implements ScenarioLoaderPort {
       await release(existing.cleanup)
       return structuredClone(existing.status)
     })
-  }
-
-  enablePack(id: string) {
-    return this.enqueue(async () => {
-      const existing = this.installed.get(id)
-      if (!existing) return null
-      const status = await this.install(existing.status.sourceDir, id)
-      if (status.loaded) this.disabled.delete(id)
-      return status
-    })
-  }
-
-  listPacks() {
-    return [...this.installed.values()].map(({ status }) => structuredClone(status)).sort((a, b) => a.id.localeCompare(b.id))
   }
 
   closeAll() {

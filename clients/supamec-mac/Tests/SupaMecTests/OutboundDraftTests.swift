@@ -3,86 +3,6 @@ import Testing
 @testable import SupaMecClient
 import SupaMecAPI
 
-private final class MockOutboundCore: URLProtocol, @unchecked Sendable {
-  struct RecordedCall {
-    let method: String
-    let path: String
-    let bodyJSON: [String: Any]?
-  }
-
-  private static let lock = NSLock()
-  private static var callsByPort: [Int: [RecordedCall]] = [:]
-  private static var handlers: [Int: (String, String, [String: Any]?) -> (Int, Any)] = [:]
-
-  static func install(port: Int, handler: @escaping (String, String, [String: Any]?) -> (Int, Any)) {
-    lock.withLock {
-      callsByPort[port] = []
-      handlers[port] = { method, path, body in
-        if method == "GET" && path == "/api/stop" {
-          return (200, ["owner": "fixture", "stopped": false, "on": false, "updatedAt": 1])
-        }
-        return handler(method, path, body)
-      }
-    }
-  }
-
-  static func calls(port: Int) -> [RecordedCall] {
-    lock.withLock { callsByPort[port] ?? [] }
-  }
-
-  override class func canInit(with request: URLRequest) -> Bool { true }
-  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-  override func stopLoading() {}
-
-  override func startLoading() {
-    guard let url = request.url, let port = url.port else {
-      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-      return
-    }
-    var rawBody = request.httpBody ?? Data()
-    if rawBody.isEmpty, let stream = request.httpBodyStream {
-      stream.open()
-      defer { stream.close() }
-      var buf = [UInt8](repeating: 0, count: 4096)
-      while true {
-        let n = stream.read(&buf, maxLength: buf.count)
-        if n <= 0 { break }
-        rawBody.append(contentsOf: buf.prefix(n))
-      }
-    }
-    let json = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any]
-    let method = request.httpMethod ?? "GET"
-    Self.lock.withLock {
-      Self.callsByPort[port, default: []].append(RecordedCall(method: method, path: url.path, bodyJSON: json))
-    }
-
-    let handler = Self.lock.withLock { Self.handlers[port] }
-    let (status, payload) = handler?(method, url.path, json) ?? (404, ["error": "not found"])
-    let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
-    let resp = HTTPURLResponse(
-      url: url,
-      statusCode: status,
-      httpVersion: "HTTP/1.1",
-      headerFields: ["Content-Type": "application/json"]
-    )!
-    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-    client?.urlProtocol(self, didLoad: data)
-    client?.urlProtocolDidFinishLoading(self)
-  }
-}
-
-@MainActor
-private func makeMockDeskStore(port: Int) throws -> DeskStore {
-  let cfg = URLSessionConfiguration.ephemeral
-  cfg.protocolClasses = [MockOutboundCore.self]
-  let client = try CoreClient(
-    baseURL: URL(string: "http://127.0.0.1:\(port)")!,
-    token: "synthetic-test-token",
-    configuration: cfg
-  )
-  return DeskStore(client: client, inbox: nil)
-}
-
 private struct ReplyFixture {
   let group: Bool
   var stream: String { "ref:feishu/t1/conversation/" + (group ? "oc_group_alpha" : "oc_dm_1") }
@@ -111,6 +31,7 @@ private struct ReplyFixture {
       "id": "room", "owner": "fixture", "scenario": "work", "kind": group ? "group" : "person",
       "title": group ? "Release group" : "Peer A", "surface": "builtin:conversation",
       "attention": "quiet", "attentionCount": 0, "muted": false, "pinned": false, "updatedAt": 1,
+      "avatar": ["kind": "monogram", "text": "R", "color": "#264673"],
       "canDeliver": true, "level": "ask", "streams": [stream], "episodeIds": ["obl-1"],
     ]
     let item: [String: Any] = [
@@ -123,20 +44,25 @@ private struct ReplyFixture {
     let last: [String: Any] = [
       "id": message, "stream": stream, "author": peerA, "name": "A", "text": "Ready?", "isSelf": false, "at": 1,
     ]
-    MockOutboundCore.install(port: port) { method, path, _ in
-      if method == "POST" { return post(path) }
+    MockCore.install(port: port) { method, path, _, _ in
+      if method == "POST" {
+        let (status, body) = post(path)
+        return MockCore.json(status, body)
+      }
       switch path {
+      case "/api/stop":
+        return MockCore.json(200, ["owner": "fixture", "stopped": false, "on": false, "updatedAt": 1])
       case "/api/sessions":
-        return (200, ["sessions": [SessionFixtures.chief, room]])
+        return MockCore.json(200, ["sessions": [SessionFixtures.chief, room]])
       case "/api/sessions/room":
-        return (200, ["session": room, "replyRevision": "reply-v4", "messages": [last], "related": [], "results": []])
+        return MockCore.json(200, ["session": room, "replyRevision": "reply-v4", "messages": [last], "related": [], "results": []])
       case "/api/ledger":
-        return (200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
+        return MockCore.json(200, ["pending_me": [item], "waiting_other": [], "done_today": [], "life": []])
       default:
-        return (404, ["error": "not found"])
+        return MockCore.json(404, ["error": "not found"])
       }
     }
-    let context = try SessionFixtures.context(port: port, using: MockOutboundCore.self)
+    let context = try SessionFixtures.context(port: port, using: MockCore.self)
     await context.refresh()
     context.navigation.showDesk()
     await context.desk.refreshFrozenState()
@@ -160,19 +86,16 @@ private struct ReplyFixture {
   let desk = context.desk
   #expect(desk.coreApiReady && !desk.frozen)
   let ep = try #require(desk.selectedEpisode)
-  let metadata = DeskProjection.outboundMetadata(for: ep, proposal: nil)
-  #expect(metadata.targetKind == "group" && metadata.targetRef == fixture.stream)
-  #expect(!metadata.ownerHasSentToTarget && !metadata.ownerHasPostedInTarget)
-  #expect(metadata.provenance == [["kind": "conversation", "ref": fixture.stream, "sensitivity": "unknown"]])
-  #expect(metadata.op["kind"] as? String == "reply" && metadata.op["target"] as? String == fixture.message)
-  #expect(metadata.audience == [fixture.peerA, fixture.peerB])
+  let preparedReply = try #require(desk.episodeReply(for: ep))
+  #expect(preparedReply.stream == fixture.stream)
+  #expect(preparedReply.session.kind == .group)
 
   desk.privacyMasked = true
   await desk.submitOutbound(for: ep)
-  #expect(!MockOutboundCore.calls(port: port).contains { $0.method == "POST" })
+  #expect(!MockCore.calls(port: port).contains { $0.method == "POST" })
   desk.privacyMasked = false
   await desk.submitOutbound(for: ep)
-  let calls = MockOutboundCore.calls(port: port)
+  let calls = MockCore.calls(port: port)
   #expect(!calls.contains { $0.path == "/api/funnel" })
   let posts = calls.filter { $0.method == "POST" }
   try #require(posts.map(\.path) == [fixture.prepare, fixture.decide])
@@ -191,7 +114,7 @@ private struct ReplyFixture {
   #expect(desk.errorMessage == sessionText("macDeskSubmitted"))
   #expect(desk.selectedEpisode?.staleReason == sessionText("macDeskSubmitted"))
   await desk.submitOutbound(for: ep)
-  #expect(MockOutboundCore.calls(port: port).filter { $0.method == "POST" }.count == 2)
+  #expect(MockCore.calls(port: port).filter { $0.method == "POST" }.count == 2)
 }
 
 @MainActor
@@ -207,10 +130,8 @@ private struct ReplyFixture {
   defer { context.reader.closeSessionWorkspace() }
   let desk = context.desk
   let ep = try #require(desk.selectedEpisode)
-  let metadata = DeskProjection.outboundMetadata(for: ep, proposal: nil)
-  #expect(metadata.targetKind == "dm" && metadata.audience == [fixture.peerA])
   await desk.submitOutbound(for: ep)
-  #expect(MockOutboundCore.calls(port: port).filter { $0.method == "POST" }.map(\.path) == [fixture.prepare])
+  #expect(MockCore.calls(port: port).filter { $0.method == "POST" }.map(\.path) == [fixture.prepare])
   #expect(desk.overlay.walReceipts.isEmpty)
   let pending = try #require(desk.currentRedLineApproval)
   #expect(pending.id == "delivery-1" && pending.draftRevision == 3)
@@ -218,7 +139,7 @@ private struct ReplyFixture {
   #expect(pending.text == fixture.text && pending.head.last?.id == fixture.message)
   #expect(pending.source.stream == fixture.stream && pending.source.session.kind == .person)
   await desk.confirmPendingRedLineApproval()
-  let calls = MockOutboundCore.calls(port: port)
+  let calls = MockCore.calls(port: port)
   #expect(calls.filter { $0.method == "POST" }.map(\.path) == [fixture.prepare, fixture.decide])
   let approve = try #require(calls.first { $0.path == fixture.decide }?.bodyJSON)
   #expect(approve["decision"] as? String == "approve" && approve["version"] as? Int == 3)
@@ -227,7 +148,7 @@ private struct ReplyFixture {
   #expect(desk.overlay.walReceipts.map(\.id) == ["ref:test/local/message/confirmed-approval"])
   #expect(desk.overlay.walReceipts.first?.members == ep.memberVersions)
   #expect(desk.selectedEpisode?.status == .pending)
-  #expect(desk.selectedEpisode?.draftSegments == nil)
+  #expect(desk.selectedEpisode?.canReply == false)
   let afterReply = try #require(desk.selectedEpisode)
   #expect(desk.episodeReply(for: afterReply) == nil)
 }
@@ -249,7 +170,7 @@ private struct ReplyFixture {
     let desk = context.desk
     let ep = try #require(desk.selectedEpisode)
     await desk.submitOutbound(for: ep)
-    let posts = MockOutboundCore.calls(port: port).filter { $0.method == "POST" }
+    let posts = MockCore.calls(port: port).filter { $0.method == "POST" }
     #expect(posts.map(\.path) == (status == 400 ? [fixture.prepare] : [fixture.prepare, fixture.decide]))
     #expect(desk.overlay.walReceipts.isEmpty)
     #expect(desk.errorMessage?.contains(String(status)) == true)
@@ -283,7 +204,7 @@ private struct ReplyFixture {
     await desk.confirmPendingRedLineApproval()
     if port == 29407 { #expect(desk.errorMessage == sessionText("mac_room_unknownRisk")) }
     #expect(desk.overlay.walReceipts.isEmpty)
-    #expect(MockOutboundCore.calls(port: port).filter { $0.method == "POST" }.map(\.path) == [fixture.prepare])
+    #expect(MockCore.calls(port: port).filter { $0.method == "POST" }.map(\.path) == [fixture.prepare])
   }
 }
 
@@ -308,7 +229,7 @@ private struct ReplyFixture {
     let desk = context.desk
     let episode = try #require(desk.selectedEpisode)
     await desk.submitOutbound(for: episode)
-    let posts = MockOutboundCore.calls(port: port).filter { $0.method == "POST" }
+    let posts = MockCore.calls(port: port).filter { $0.method == "POST" }
     #expect(posts.map(\.path) == (undoCard ? [fixture.prepare] : [fixture.prepare, fixture.decide]))
     #expect(desk.errorMessage == sessionText(undoCard ? "delivery_changed" : "macDeskAccepted"))
     #expect(desk.pendingUndo == nil && desk.overlay.walReceipts.isEmpty)
@@ -316,270 +237,129 @@ private struct ReplyFixture {
   }
 }
 
-@Test func outboundMetadataDerivesTopicDmGroupAndNonEmptyAudience() throws {
-  let page = try JSONDecoder().decode(
-    LedgerPage.self,
-    from: Data("""
-    {
-      "pending_me": [
-        {
-          "id": "obl_topic_1",
-          "project": "proj_topic",
-          "entityKey": "ref:feishu/t1/conversation/oc_topic_9",
-          "state": "pending_me",
-          "conclusion": "话题跟进",
-          "systemOfRecord": "chat",
-          "history": [{ "state": "pending_me", "occurredAt": "2026-12-04T09:00:00Z", "reason": "请跟进" }]
-        }
-      ],
-      "waiting_other": [],
-      "done_today": [],
-      "life": []
-    }
-    """.utf8)
-  )
-  let proposal = try JSONDecoder().decode(
-    RuleProposal.self,
-    from: Data("""
-    {
-      "origin": "obl_topic_1",
-      "project": "proj_topic",
-      "conditions": [
-        { "leaf": { "field": "counterparty", "op": "eq", "value": "ou_user_01" }, "label": "对方是「user_01」", "selected": true },
-        { "leaf": { "field": "conversation", "op": "eq", "value": "ref:feishu/t1/conversation/oc_topic_9" }, "label": "话题「发布跟进」", "selected": true }
+@MainActor
+@Test func autoUndoIsBoundToTheVisibleSessionCardAndDraftVersion() async throws {
+  let port = 29454
+  let stream = "ref:channel/local/conversation/room_auto"
+  let room: [String: Any] = [
+    "id": "room", "owner": "fixture", "scenario": "work", "kind": "person", "title": "Peer",
+    "surface": "builtin:conversation", "attention": "needs", "attentionCount": 1,
+    "canDeliver": true, "level": "auto_undo", "streams": [stream],
+    "pinned": false, "muted": false, "updatedAt": 1,
+    "avatar": ["kind": "monogram", "text": "P", "color": "#264673"],
+  ]
+  let card: [String: Any] = [
+    "id": "auto-1", "version": 2, "level": "auto_undo", "channel": "needs", "messageId": "msg-1",
+    "state": "draft", "text": "Release update", "redLines": [], "createdAt": 1,
+    "undo": ["phase": "waiting", "remainingMs": 60_000, "visibleMs": 0],
+  ]
+  let decisionPath = "/api/sessions/room/deliveries/auto-1/decision"
+  MockCore.install(port: port) { method, path, _, body in
+    switch (method, path) {
+    case ("GET", "/api/sessions"):
+      return MockCore.json(200, ["sessions": [SessionFixtures.chief, room]])
+    case ("GET", "/api/stop"):
+      return MockCore.json(200, ["owner": "fixture", "stopped": false, "on": false, "updatedAt": 1])
+    case ("GET", "/api/sessions/room"):
+      let message: [String: Any] = [
+        "id": "msg-1", "stream": stream, "author": "peer", "name": "Peer",
+        "text": "Ready?", "isSelf": false, "at": 1,
       ]
-    }
-    """.utf8)
-  )
-  let now = try #require(DeskProjection.parseISO("2026-12-04T10:00:00Z"))
-  let built = DeskProjection.build(
-    page: page,
-    details: [:],
-    proposals: ["obl_topic_1": proposal],
-    knowledgeById: [:],
-    noticeKnowledgeByObligation: [:],
-    noticeKnowledgeByPrefix: [],
-    overlay: DeskOverlay(),
-    now: now
-  )
-  let ep = try #require(built.episodes.first)
-  let meta = DeskProjection.outboundMetadata(for: ep, proposal: proposal)
-  #expect(meta.targetKind == "topic")
-  #expect(meta.targetRef == "ref:feishu/t1/conversation/oc_topic_9")
-  #expect((meta.op["kind"] as? String) == "send")
-  #expect(meta.audience == ["ref:feishu/t1/participant/ou_user_01"])
-  #expect(meta.ownerHasSentToTarget == false)
-  #expect(meta.ownerHasPostedInTarget == false)
-  #expect(meta.provenance.contains { $0["kind"] == "conversation" && $0["ref"] == "ref:feishu/t1/conversation/oc_topic_9" && $0["sensitivity"] == "unknown" })
-}
-
-@MainActor
-@Test func refreshSuperAgentPopulatesThreePlanesDreamAndSuppressedWithoutFunnel() async throws {
-  let port = 29405
-  let lock = NSLock()
-  var isReverted = false
-  MockOutboundCore.install(port: port) { method, path, _ in
-    let revertedSnapshot = lock.withLock { isReverted }
-    if method == "GET" && path == "/api/funnel" {
-      return (404, ["error": "funnel removed"])
-    }
-    if method == "GET" && path == "/api/desk" {
-      var briefItems: [[String: Any]] = []
-      if !revertedSnapshot {
-        briefItems.append([
-          "id": "dream_42",
-          "kind": "dream",
-          "title": "昨晚自动更新了 4 页，查看 diff / 一键撤销 (git revert)",
-          "project": "memory",
-          "category": "kb_dream",
-          "disposition": "brief",
-          "reason": "Consolidated 4 pages in work-brain",
-          "dueAt": NSNull(),
-        ])
+      var detail: [String: Any] = ["session": room, "messages": [message], "related": [], "results": []]
+      let rejected = MockCore.calls(port: port).contains {
+        $0.path == decisionPath && $0.bodyJSON?["decision"] as? String == "reject"
       }
-      briefItems.append([
-        "id": "cand_b1",
-        "kind": "candidate",
-        "title": "构建通知摘要",
-        "project": "proj_alpha",
-        "category": "recognized_card",
-        "disposition": "brief",
-        "reason": "常规广播自动折入简报",
-        "dueAt": NSNull(),
-      ])
-      return (200, [
-        "pending_me": [[
-          "id": "obl_p1",
-          "stream": "ref:feishu/t1/conversation/oc_p1",
-          "title": "确认灰度窗口",
-          "project": "proj_alpha",
-          "category": "chat",
-          "priority": "P1",
-          "disposition": "interrupt",
-          "state": "pending_me",
-          "dueAt": NSNull(),
-          "pendingSince": "2026-12-04T08:00:00Z",
-          "freshness": "UNVERIFIED",
-          "itemCount": 1,
-          "items": [[
-            "id": "obl_p1",
-            "title": "确认灰度窗口",
-            "category": "chat",
-            "priority": "P1",
-            "dueAt": NSNull(),
-          ]],
-        ]],
-        "waiting_other": [[
-          "id": "obl_w1",
-          "stream": "ref:feishu/t1/conversation/oc_w1",
-          "title": "等待 peer_a 确认日志",
-          "project": "proj_alpha",
-          "category": "chat",
-          "priority": "P2",
-          "disposition": "ledger",
-          "state": "answered_unverified",
-          "dueAt": NSNull(),
-          "pendingSince": "2026-12-04T07:00:00Z",
-          "freshness": "UNVERIFIED",
-          "itemCount": 1,
-          "items": [[
-            "id": "obl_w1",
-            "title": "等待 peer_a 确认日志",
-            "category": "chat",
-            "priority": "P2",
-            "dueAt": NSNull(),
-          ]],
-          "replyStatus": "answered_unverified",
-          "unverifiedReplyRef": "ref:feishu/t1/message/om_img_99",
-          "reason": "对方回复了图片/截图，待核验",
-        ]],
-        "brief": briefItems,
-        "suppressed_count": 7,
-      ])
+      if !rejected { detail["delivery"] = card }
+      return MockCore.json(200, detail)
+    case ("POST", decisionPath):
+      var updated = card
+      if body?["decision"] as? String == "visible" {
+        updated["undo"] = ["phase": "counting", "remainingMs": 58_200, "visibleMs": 1_800]
+      } else if body?["decision"] as? String == "reject" {
+        updated["state"] = "denied"
+        updated["undo"] = nil
+      } else {
+        return MockCore.json(400, ["error": "unexpected decision"])
+      }
+      return MockCore.json(200, updated)
+    default:
+      return MockCore.json(404, ["error": "unexpected"])
     }
-    if method == "GET" && path == "/api/mutes" {
-      return (200, ["items": [["id": "m1", "kind": "template", "target": "ci_bot", "label": "CI 推送", "active": true]]])
-    }
-    if method == "GET" && path == "/api/memory" {
-      return (200, ["items": [["id": "mem1", "section": "user", "project": "global", "key": "rhythm", "value": "morning_focus"]]])
-    }
-    if method == "GET" && path == "/api/memory/status" {
-      return (200, [
-        "paused": false,
-        "dreamRuns": [[
-          "dreamId": "dream_42",
-          "triggerKind": "nightly",
-          "status": revertedSnapshot ? "manual_reverted" : "committed",
-          "pagesUpdated": 4,
-          "diffSummary": "+4 pages",
-          "filesChanged": ["work-brain/MEMORY.md"],
-        ]],
-      ])
-    }
-    if method == "GET" && path == "/api/digest/latest" {
-      return (200, [
-        "slot": "morning",
-        "generatedAt": "2026-12-05T08:30:00Z",
-        "text": "【工作大脑早报】待你处理 1 · 等对方 1 · 简报 2 · 已替你挡下 7 条",
-      ])
-    }
-    if method == "GET" && path == "/api/memory/dream/dream_42/diff" {
-      return (200, ["diff": "--- a/MEMORY.md\n+++ b/MEMORY.md\n+Updated truth"])
-    }
-    if method == "POST" && path == "/api/memory/dream/dream_42/revert" {
-      lock.withLock { isReverted = true }
-      return (200, [
-        "ok": true,
-        "dreamRun": [
-          "dreamId": "dream_42",
-          "triggerKind": "nightly",
-          "status": "manual_reverted",
-          "pagesUpdated": 4,
-          "diffSummary": "+4 pages",
-          "revertedAt": 1700000008000,
-        ],
-      ])
-    }
-    return (404, ["error": "unexpected \(method) \(path)"])
   }
 
-  let desk = try makeMockDeskStore(port: port)
-  await desk.refreshSuperAgent()
+  let context = try SessionFixtures.context(port: port, using: MockCore.self)
+  await context.refresh()
+  context.navigation.open("room")
+  await context.desk.refreshFrozenState()
+  let row = try #require(context.navigation.current)
+  let model = NativeRoomModel(context: context, session: row)
+  _ = NSApplication.shared
+  let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 180),
+                        styleMask: .borderless, backing: .buffered, defer: true)
+  defer { model.suspend(); window.orderOut(nil) }
+  model.visibility.host = window.contentView
+  model.load()
+  await model.operation?.value
+  let draft = try #require(model.detail?.delivery)
+  #expect(draft.id == "auto-1" && draft.undo?.remainingMs == 60_000)
+  #expect(draft.undo?.phase == .waiting && model.canSend)
+  model.tickUndo()
+  #expect(model.undoPaused && model.pulse == nil)
+  #expect(!MockCore.calls(port: port).contains { $0.method == "POST" })
 
-  #expect(desk.deskPendingMe.count == 1)
-  #expect(desk.deskPendingMe[0].id == "obl_p1")
-  #expect(desk.deskWaitingOther.count == 1)
-  #expect(desk.deskWaitingOther[0].isAnsweredUnverified == true)
-  #expect(desk.deskWaitingOther[0].unverifiedReplyRef == "ref:feishu/t1/message/om_img_99")
-  #expect(desk.deskBriefItems.count == 2)
-  #expect(desk.suppressedCount == 7)
-  #expect(desk.quickMutes.count == 1)
-  #expect(desk.ownerMemory.count == 1)
-  #expect(desk.activeDreamBrief?.dreamId == "dream_42")
-  #expect(desk.activeDreamBrief?.pagesUpdated == 4)
+  let button = NativeRoomUndoButton.Coordinator(draft)
+  button.room = model
+  var changed = draft
+  changed.version += 1
+  #expect(!button.matches(changed))
+  changed = draft
+  changed.messageId = "later-message"
+  #expect(!button.matches(changed))
 
-  let diff = await desk.fetchDreamDiff(dreamId: "dream_42")
-  #expect(diff?.contains("+Updated truth") == true)
-
-  let reverted = await desk.revertDreamRun(dreamId: "dream_42")
-  #expect(reverted == true)
-  #expect(desk.dreamRuns.first?.status == "manual_reverted")
-
-  let calls = MockOutboundCore.calls(port: port)
-  #expect(!calls.contains { $0.path == "/api/funnel" })
-  #expect(calls.contains { $0.method == "GET" && $0.path == "/api/desk" })
-  #expect(calls.contains { $0.method == "GET" && $0.path == "/api/memory/dream/dream_42/diff" })
-  #expect(calls.contains { $0.method == "POST" && $0.path == "/api/memory/dream/dream_42/revert" })
+  let counting = try await context.client.send(CoreAPI.decideDelivery(
+    sessionId: row.id, deliveryId: draft.id, .init(decision: .visible, version: draft.version, continuousMs: 1800)
+  ))
+  #expect(counting.undo?.phase == .counting && counting.undo?.remainingMs == 58_200)
+  #expect(button.matches(counting))
+  model.updateCard(counting)
+  button.undo()
+  await model.operation?.value
+  try await SessionFixtures.waitUntil { !model.busy }
+  #expect(model.detail?.session.id == "room" && model.detail?.delivery == nil)
+  let posts = MockCore.calls(port: port).filter { $0.method == "POST" }
+  try #require(posts.map(\.path) == [decisionPath, decisionPath])
+  #expect(posts.compactMap { $0.bodyJSON?["decision"] as? String } == ["visible", "reject"])
+  #expect(posts.allSatisfy { $0.bodyJSON?["version"] as? Int == 2 })
+  #expect(posts[0].bodyJSON?["continuousMs"] as? Int == 1800 && posts[1].bodyJSON?["continuousMs"] == nil)
 }
 
 @MainActor
-@Test func setFrozenAndSendChiefMessageWorkViaCoreApiReadyWithoutFunnel() async throws {
-  let port = 29406
-  MockOutboundCore.install(port: port) { method, path, body in
-    if method == "GET" && path == "/api/sessions" {
-      return (200, ["sessions": [SessionFixtures.chief]])
-    }
-    if method == "GET" && path == "/api/sessions/chief" {
-      return (200, ["session": SessionFixtures.chief, "results": [], "related": [], "messages": []])
-    }
-    if method == "GET" && path == "/api/funnel" {
-      return (404, ["error": "funnel removed"])
-    }
-    if method == "GET" && path == "/api/health" {
-      return (200, ["ok": true])
-    }
-    if method == "POST" && path == "/api/stop" {
-      return (200, ["owner": "fixture", "stopped": true, "on": true, "updatedAt": 2])
-    }
-    if method == "POST" && path == "/api/chief/ask", let id = body?["requestId"] as? String {
-      return (200, SessionFixtures.chiefAnswer("当前有 1 项待处理事项，已按 Core 实查汇总。", requestID: id))
-    }
-    if method == "GET" && path == "/api/desk" {
-      return (200, ["pending_me": [], "waiting_other": [], "brief": [], "suppressed_count": 0])
-    }
-    return (404, ["error": "not found"])
+@Test func aMessageThatMayHaveBeenSentIsSettledInTheOwnersWords() async throws {
+  let port = 29411
+  let fixture = ReplyFixture(group: false)
+  let resolve = "/api/intents/k1/resolve"
+  let intent: [String: Any] = [
+    "owner": "fixture", "idempotencyKey": "k2", "project": "session/room", "sourceRef": "s", "draftRevision": 1, "resendIndex": 1,
+    "target": fixture.stream, "targetKind": "dm", "op": ["kind": "send", "text": "The blue one."], "knowledgeRevisions": [],
+    "audience": [fixture.peerA], "grantVersion": "source:fixture", "provenance": [], "redLines": [], "audienceWarnings": [],
+    "state": "draft", "createdAt": 1, "approvedAt": NSNull(), "submittedAt": NSNull(), "resolvedAt": NSNull(), "updatedAt": 1,
+  ]
+  let answers: [(UnconfirmedSendChoice, Int, [String: Any], SettledSend)] = [
+    (.sent, 200, ["action": "mark_sent", "intent": intent], SettledSend(key: "send_settled_sent")),
+    (.drop, 200, ["action": "abandon", "intent": intent], SettledSend(key: "send_settled_dropped")),
+    (.again, 200, ["action": "mark_sent", "intent": intent], SettledSend(key: "send_settled_arrived")),
+    (.again, 409, ["error": "x", "code": "conflict"], SettledSend(key: "send_refused_source", refused: true)),
+    (.drop, 409, ["error": "x", "code": "invalid_state"], SettledSend(key: "send_refused_settled", refused: true)),
+    // The conversation shows no draft to send, so the words go to the message box and the hidden draft is dropped.
+    (.again, 200, ["action": "resend", "intent": intent], SettledSend(key: "send_settled_box", putBack: "The blue one.")),
+  ]
+  let send = UnconfirmedSend(id: "k1", text: "The blue one. 〔AI分身〕", accepted: false)
+  for (choice, status, body, expected) in answers {
+    let context = try await fixture.open(port: port) { path in path == resolve ? (status, body) : (404, [:]) }
+    defer { context.reader.closeSessionWorkspace() }
+    #expect(await context.client.settle(send, choice, in: "room") == expected)
+    #expect(sessionText(expected.key) != expected.key)
+    #expect(MockCore.calls(port: port).filter { $0.method == "POST" }.map(\.path)
+      == [resolve] + (expected.putBack == nil ? [] : ["/api/sessions/room/deliveries/k2/decision"]))
   }
-
-  let context = try SessionFixtures.context(port: port, using: MockOutboundCore.self)
-  await context.refresh()
-  let chief = try #require(context.navigation.current)
-  let input = context.navigation.chiefDraft(context, session: chief)
-  let desk = context.desk
-  let stopped = await desk.syncFrozenState(true)
-  #expect(stopped == true)
-  #expect(desk.coreApiReady == true)
-  #expect(desk.frozen == true)
-
-  try #require(desk.sendChiefMessage("总结当前待办", input: input, in: context))
-  try await SessionFixtures.waitUntil { !input.thinking }
-  #expect(input.messages.map(\.own) == [true, false])
-  #expect(input.messages.last?.text == "当前有 1 项待处理事项，已按 Core 实查汇总。")
-  #expect(input.messages.last?.ref == "desk/summary")
-  #expect(input.loadFailure == nil && desk.chiefOfflineError == nil)
-  #expect(desk.frozen)
-
-  let calls = MockOutboundCore.calls(port: port)
-  #expect(calls.contains { $0.method == "POST" && $0.path == "/api/stop" && ($0.bodyJSON?["stopped"] as? Bool) == true })
-  #expect(calls.contains { $0.method == "POST" && $0.path == "/api/chief/ask" })
-  #expect(!calls.contains { $0.path == "/api/funnel" })
 }

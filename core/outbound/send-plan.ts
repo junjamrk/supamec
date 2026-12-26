@@ -12,8 +12,7 @@ export type { ExtensibleSendChannel, SendChannel }
  * owner (matrix cell or a scope override on the policy dials); everything here only lowers it.
  */
 export const DEFAULT_SEND_LEVEL: AutonomyLevel = 'ask'
-export const AI_CLONE_SUFFIX = '〔AI分身 · h1〕'
-export const LEGACY_AI_CLONE_SUFFIX = '〔AI分身〕'
+export const AI_CLONE_SUFFIX = '〔AI分身〕'
 export const DEFAULT_RISK_AUTO_MIN_JITTER_MS = 3_000
 export const DEFAULT_RISK_AUTO_BAN_WARNING =
   'Auto-sending via an unofficial risk channel carries account restriction risk; an official channel writer is recommended.'

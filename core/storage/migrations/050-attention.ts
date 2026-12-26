@@ -6,12 +6,6 @@ function proposalDedupeKey(situation: string | null, kind: string, refs: readonl
   return JSON.stringify([situation, kind, [...refs].sort(), boundary ? time : null])
 }
 
-export const attentionTriageBudgetSql = `
-  CREATE TABLE IF NOT EXISTS attention_triage_budget (
-    owner TEXT NOT NULL, day TEXT NOT NULL, used INTEGER NOT NULL, burst REAL NOT NULL, PRIMARY KEY(owner, day)
-  );
-`
-
 const attentionProposalSql = `
   CREATE TABLE IF NOT EXISTS attention_proposals (
     proposal_id TEXT PRIMARY KEY,

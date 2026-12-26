@@ -56,7 +56,6 @@ enum DeskProjection {
 
   struct Snapshot {
     let episodes: [DeskEpisode]
-    let edges: [DeskEdge]
     let mergedSaved: Int
   }
 
@@ -68,7 +67,6 @@ enum DeskProjection {
     runs: [HarnessRun],
     harnessSessions: [HarnessSession],
     rooms: [SessionRecord],
-    clues: [ClueSummary],
     now: Date = Date()
   ) -> Snapshot {
     let index = RoomIndex(rooms)
@@ -78,8 +76,7 @@ enum DeskProjection {
               runs: runs, harnessSessions: harnessSessions)
     }
     let pendingSet = episodes.filter { $0.coreBucket == .pendingMe }.count
-    return Snapshot(episodes: episodes, edges: edges(episodes, clues: clues),
-                    mergedSaved: max(0, page.pending_me.count - pendingSet))
+    return Snapshot(episodes: episodes, mergedSaved: max(0, page.pending_me.count - pendingSet))
   }
 
   // MARK: - Grouping
@@ -184,6 +181,13 @@ enum DeskProjection {
     parseISO(item.pendingSince ?? item.history.first?.occurredAt) ?? now
   }
 
+  static func waited(_ item: LedgerItem, _ now: Date) -> String {
+    let minutes = max(1, Int(now.timeIntervalSince(startedAt(item, now)) / 60))
+    if minutes < 60 { return sessionText("desk_waited_minutes", ["n": String(minutes)]) }
+    if minutes < 48 * 60 { return sessionText("desk_waited_hours", ["n": String(minutes / 60)]) }
+    return sessionText("desk_waited_days", ["n": String(minutes / 1440)])
+  }
+
   private static func ageHours(_ item: LedgerItem, _ now: Date) -> Int {
     max(1, Int((now.timeIntervalSince(startedAt(item, now)) / hour).rounded()))
   }
@@ -253,9 +257,9 @@ enum DeskProjection {
       tag = parseISO(primary.until?.time).map { sessionText("desk_tag_until", ["time": shortTime($0)]) }
         ?? sessionText("macDeskSnoozed")
     } else if merged > 1 {
-      tag = sessionText("desk_tag_grouped", ["n": String(merged), "hours": String(age)])
+      tag = sessionText("desk_tag_grouped", ["n": String(merged), "waited": waited(primary, now)])
     } else {
-      tag = "\(source(primary)) · \(age)h"
+      tag = "\(source(primary)) · " + waited(primary, now)
     }
     var badges = [primary.systemOfRecord == "chat" ? sessionText("desk_badge_chat", ["n": String(merged)]) : source(primary)]
     if let knowledge {
@@ -270,12 +274,12 @@ enum DeskProjection {
       var reason = latest?.reason ?? conclusion(item)
       while let last = reason.last, last == "。" || last == "." { reason.removeLast() }
       let text = item.systemOfRecord == "chat"
-        ? sessionText("desk_wiki_chat", ["person": person, "hours": String(ageHours(item, now)),
+        ? sessionText("desk_wiki_chat", ["person": person, "waited": waited(item, now),
                                          "title": conclusion(item), "reason": reason])
         : sessionText("desk_wiki_record", ["title": conclusion(item), "source": source(item),
                                            "at": shortTime(parseISO(latest?.occurredAt) ?? now), "reason": reason])
-      let label = ev.number.map { "observation #\($0)" } ?? ev.message?.components(separatedBy: "/").last
-        ?? primary.systemOfRecord
+      let label = ev.number.map { sessionText("macDeskEvidenceNumber", ["n": String($0)]) }
+        ?? ev.message.map { _ in sessionText("desk_ref_message") } ?? primary.systemOfRecord
       return DeskWikiLine(id: item.id, text: text, refLabel: label, item: item, entry: entry,
                           observationRef: ev.observation, messageRef: ev.message)
     }
@@ -286,7 +290,9 @@ enum DeskProjection {
         let kind = entry.state == "done" ? "desk_timeline_done" : ev.observation != nil ? "desk_timeline_verified"
           : "desk_timeline_message"
         return DeskTimelineRow(
-          id: "\(item.id)-\(index)", at: parseISO(entry.occurredAt) ?? now, actor: person, kind: sessionText(kind),
+          id: "\(item.id)-\(index)", at: parseISO(entry.occurredAt) ?? now,
+          // What the owner owed is finished by the owner, in their own words or by hand.
+          actor: entry.state == "done" && (item.direction == "owe_other" || item.reopening == .owner) ? sessionText("conv_you") : person, kind: sessionText(kind),
           text: merged > 1 ? "\(conclusion(item))：\(entry.reason)" : entry.reason,
           item: item, entry: entry, observationRef: ev.observation, messageRef: ev.message)
       }
@@ -298,10 +304,10 @@ enum DeskProjection {
       : min(0.98, max(0.35, Double(age) / (knowledge?.hours ?? 48) * 0.9))
     var episode = DeskEpisode(
       id: id, title: title, project: project, person: person, ownerLabel: ownerLabel, status: status,
-      coreBucket: group.bucket, stageLabel: stageLabel, tag: tag, ageHours: age, urgency: urgency, mergedCount: merged,
+      coreBucket: group.bucket, stageLabel: stageLabel, tag: tag, ageHours: age, waited: waited(primary, now), urgency: urgency, mergedCount: merged,
       primary: primary, members: items, systemOfRecord: primary.systemOfRecord,
       streams: Set(items.flatMap { $0.streams ?? [] }), subBadges: badges, knowledge: knowledge, wiki: wiki,
-      draftSegments: replyKey == nil && status == .pending ? draft(items, person: person, knowledge: knowledge) : nil,
+      canReply: replyKey == nil && status == .pending,
       customDraft: overlay.customDrafts[id], targetLabel: sessionText("macDeskTo", ["name": room?.title ?? person]),
       staleReason: overlay.staleReasons[id], contextRev: overlay.contextRevs[id] ?? 1,
       walReceipt: nil, feedback: overlay.feedback[id], timeline: timeline, job: job, room: room,
@@ -312,84 +318,11 @@ enum DeskProjection {
       // Only the ledger can close a task.
       if status == .pending {
         episode.tag = wal.provenanceBadge ?? sent
-        episode.draftSegments = nil
+        episode.canReply = false
       }
       episode.timeline.append(DeskTimelineRow(id: wal.id, at: wal.recordedAt, actor: wal.targetLabel, kind: sent,
         text: wal.text, item: nil, entry: nil, observationRef: nil, messageRef: nil))
     }
     return episode
-  }
-
-  /// web desk-model.js draftFor
-  private static func draft(_ items: [LedgerItem], person: String, knowledge: DeskKnowledgeSummary?) -> [DeskDraftSegment] {
-    let primary = items[0]
-    let first = evidence(primary.history.first)
-    let topics = items.map { sessionText("desk_draft_topic", ["text": conclusion($0)]) }
-      .joined(separator: sessionText("desk_draft_and"))
-    let cite = DeskCitation(
-      id: "msg-primary", kind: sessionText("desk_cite_message"), label: "\(person) · \(items.count)",
-      detail: items.map { $0.history.first?.reason ?? $0.conclusion }.joined(separator: " / "), knowledge: nil,
-      obligationItem: primary, historyEntry: primary.history.first, observationRef: first.observation,
-      messageRef: first.message)
-    var segments = [
-      DeskDraftSegment(id: "greeting", text: sessionText("desk_draft_greeting", ["person": person]), citation: nil),
-      DeskDraftSegment(id: "topics", text: topics, citation: cite),
-    ]
-    if let knowledge {
-      segments.append(.init(id: "per", text: sessionText("desk_draft_per"), citation: nil))
-      segments.append(.init(
-        id: "kw", text: sessionText("desk_draft_hours", ["hours": knowledge.hoursLabel]),
-        citation: DeskCitation(
-          id: "kw", kind: sessionText("desk_cite_knowledge"), label: "\(knowledge.id)@v\(knowledge.revision)",
-          detail: knowledge.excerpt?.text ?? "\(knowledge.hoursLabel)h", knowledge: knowledge, obligationItem: nil,
-          historyEntry: nil, observationRef: nil, messageRef: nil)))
-    }
-    segments.append(.init(id: "close", text: sessionText("desk_draft_close"), citation: nil))
-    return segments
-  }
-
-  // MARK: - Edges
-
-  /// Clues that join two tasks become solid edges; clue blocking relations become watch edges (web edgesFrom).
-  private static func edges(_ episodes: [DeskEpisode], clues: [ClueSummary]) -> [DeskEdge] {
-    var edges: [DeskEdge] = []
-    var seen: Set<Set<String>> = []
-    func push(_ edge: DeskEdge) {
-      guard edge.from != edge.to, seen.insert([edge.from, edge.to]).inserted else { return }
-      edges.append(edge)
-    }
-    func members(of clue: ClueSummary) -> [DeskEpisode] {
-      let loops = Set(clue.openLoops.map(\.loopId))
-      let streams = Set(clue.streams)
-      let anchors = Set(clue.anchors)
-      return episodes.filter { ep in
-        ep.members.contains { m in
-          loops.contains(m.id) || (m.streams ?? []).contains(where: streams.contains)
-            || m.entityKey.map(anchors.contains) == true
-        }
-      }
-    }
-    let byClue = Dictionary(uniqueKeysWithValues: clues.map { ($0.id, members(of: $0).map(\.id)) })
-    for clue in clues {
-      let ids = byClue[clue.id] ?? []
-      for (index, to) in ids.enumerated().dropFirst() {
-        push(DeskEdge(id: "clue-\(clue.id)-\(index)", from: ids[0], to: to, kind: .solid, label: clue.title))
-      }
-      for relation in clue.relations where relation.kind == .blocks {
-        guard let from = ids.first, let to = byClue[relation.clueId]?.first else { continue }
-        push(DeskEdge(id: "clue-rel-\(clue.id)-\(relation.clueId)", from: from, to: to, kind: .watch,
-                      label: sessionText("desk_edge_blocks", ["title": relation.title])))
-      }
-    }
-    // A clue already joins its tasks; same-project links only add what no clue says.
-    func shareClue(_ a: String, _ b: String) -> Bool { byClue.values.contains { $0.contains(a) && $0.contains(b) } }
-    for (i, a) in episodes.enumerated() {
-      for b in episodes[(i + 1)...] where a.project == b.project && a.status == .pending && b.status == .pending
-        && !shareClue(a.id, b.id) {
-        push(DeskEdge(id: "proj-\(a.id)-\(b.id)", from: a.id, to: b.id, kind: .dashed,
-                      label: sessionText("desk_edge_same_project", ["project": a.project])))
-      }
-    }
-    return edges
   }
 }

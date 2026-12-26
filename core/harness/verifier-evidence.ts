@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import {
   evidenceId,
   evidenceTier,
@@ -7,7 +8,7 @@ import {
   type Verdict,
 } from '../evidence/outcome.ts'
 import { diffWorktree, type WorktreeDiffResult } from '../workspace/worktree-manager.ts'
-import { isWorktreeDirty, runHostTests } from './coding-evidence.ts'
+import { branchStartSha, isWorktreeDirty, runHostTests, type HostTestResult } from './host-checks.ts'
 import type { HarnessCoreState } from './types.ts'
 
 const DIFF_EXCERPT_CHARS = 4_000
@@ -22,14 +23,39 @@ export interface ChildWorkReview {
   refs: string[]
   /** Verdict over the machine evidence, or null when no child changed a worktree. */
   verdict: Verdict['state'] | null
+  /** Why a repository's own check proved nothing, when it has one. */
+  unusableCheck?: string
+}
+
+function listAllRunEvents(core: HarnessCoreState, runId: string, kind?: string) {
+  const out: ReturnType<HarnessCoreState['store']['listEvents']> = []
+  let afterSeq = 0
+  for (;;) {
+    const page = core.store.listEvents(runId, { ...(kind ? { kind } : {}), afterSeq, limit: 500 })
+    if (page.length === 0) break
+    out.push(...page)
+    afterSeq = page[page.length - 1]!.seq
+    if (page.length < 500) break
+  }
+  return out
 }
 
 /** Host test runs already recorded for a run, keyed by the commit they ran against. */
 function recordedTestRuns(core: HarnessCoreState, runId: string): Map<string, TestRun> {
   const bySha = new Map<string, TestRun>()
-  for (const event of core.store.listEvents(runId, { kind: 'evidence.recorded' })) {
+  for (const event of listAllRunEvents(core, runId, 'evidence.recorded')) {
     const parsed = outcomeEvidenceSchema.safeParse((event.payload as { evidence?: unknown } | null)?.evidence)
     if (parsed.success && parsed.data.kind === 'test_run' && parsed.data.sha) bySha.set(parsed.data.sha, parsed.data)
+  }
+  return bySha
+}
+
+/** Checks already found to prove nothing, keyed by the commit they ran against. */
+function recordedUnusableChecks(core: HarnessCoreState, runId: string): Map<string, HostTestResult> {
+  const bySha = new Map<string, HostTestResult>()
+  for (const event of listAllRunEvents(core, runId, 'evidence.check_unusable')) {
+    const check = event.payload as HostTestResult
+    if (check.sha) bySha.set(check.sha, check)
   }
   return bySha
 }
@@ -44,22 +70,66 @@ export async function reviewChildWork(
   excludeSessionIds: readonly string[] = [],
 ): Promise<ChildWorkReview> {
   const recorded = recordedTestRuns(core, runId)
+  const unusable = recordedUnusableChecks(core, runId)
+  let unusableCheck: string | undefined
+  const sessionEvents = listAllRunEvents(core, runId, 'evidence.recorded')
   const evidence: OutcomeEvidence[] = []
   const lines: string[] = []
+  const hostRepoCwd = process.env.NODE_TEST_CONTEXT !== undefined ? resolve(process.cwd()) : null
   for (const session of core.store.listSessions({ runId })) {
-    const worktreePath = session.worktreePath
-    if (!worktreePath || excludeSessionIds.includes(session.sessionId)) continue
-    let diff: WorktreeDiffResult
-    let dirty: boolean
-    try {
-      diff = diffWorktree(worktreePath)
-      dirty = isWorktreeDirty(worktreePath)
-    } catch {
+    if (excludeSessionIds.includes(session.sessionId)) continue
+    const isDefaultHostInheritInTest =
+      !session.worktreePath
+      && session.workspaceMode === 'inherit'
+      && Boolean(session.cwd)
+      && hostRepoCwd !== null
+      && resolve(session.cwd!) === hostRepoCwd
+    const workspacePath = session.worktreePath
+      ?? (!isDefaultHostInheritInTest && session.workspaceMode === 'inherit' && session.cwd ? session.cwd : null)
+    if (!workspacePath) {
+      const directSessionEvidence: OutcomeEvidence[] = []
+      for (const ev of sessionEvents) {
+        if (ev.sessionId !== session.sessionId || ev.kind !== 'evidence.recorded') continue
+        const parsed = outcomeEvidenceSchema.safeParse((ev.payload as { evidence?: unknown } | null)?.evidence)
+        if (parsed.success) directSessionEvidence.push(parsed.data)
+      }
+      if (directSessionEvidence.length > 0) {
+        evidence.push(...directSessionEvidence)
+        lines.push(
+          `- session ${session.sessionId} (${session.role}), inherit workspace ${session.cwd ?? 'host'}: ${directSessionEvidence.length} recorded host evidence receipt(s)`,
+        )
+      }
       continue
     }
-    if (diff.files.length === 0) continue
     const subject = `harness:${runId}/${session.sessionId}`
     const now = core.nowMs()
+    let diff: WorktreeDiffResult | null = null
+    let dirty = false
+    try {
+      const startSha = session.worktreePath ? branchStartSha(session.worktreePath) : undefined
+      diff = diffWorktree(workspacePath, startSha ? { baseSha: startSha } : {})
+      dirty = isWorktreeDirty(workspacePath)
+    } catch {
+      diff = null
+    }
+
+    if (!diff || diff.files.length === 0) {
+      const directSessionEvidence: OutcomeEvidence[] = []
+      for (const ev of sessionEvents) {
+        if (ev.sessionId !== session.sessionId || ev.kind !== 'evidence.recorded') continue
+        const parsed = outcomeEvidenceSchema.safeParse((ev.payload as { evidence?: unknown } | null)?.evidence)
+        if (parsed.success) directSessionEvidence.push(parsed.data)
+      }
+      if (directSessionEvidence.length > 0) {
+        evidence.push(...directSessionEvidence)
+        lines.push(
+          `- session ${session.sessionId} (${session.role}), inherit workspace ${workspacePath}: ${directSessionEvidence.length} recorded host evidence receipt(s)`,
+        )
+      }
+      continue
+    }
+
+    const worktreePath = workspacePath
     const found: OutcomeEvidence[] = [{
       kind: 'diff', subject, observedAt: now, source: `diff:${diff.diffIdentity}`,
       diffIdentity: diff.diffIdentity, files: diff.files.map((f) => f.path),
@@ -72,10 +142,20 @@ export async function reviewChildWork(
       })
     }
     let test: TestRun | undefined = dirty ? undefined : recorded.get(diff.headSha)
+    let checkNote = 'no host test command for this repository'
     if (!test) {
       const command = core.codingExecutor.testCommand?.(worktreePath, diff.baseSha)
-      if (command) {
-        const res = await runHostTests(worktreePath, command)
+      const known = dirty ? undefined : unusable.get(diff.headSha)
+      const res = command ? known ?? await runHostTests(worktreePath, command, diff.baseSha) : undefined
+      if (res?.kind === 'unusable') {
+        unusableCheck = `${res.command}: ${res.reason}`
+        checkNote = `not usable (${unusableCheck})`
+        if (!known) {
+          core.emitAndRecordEvent({
+            runId, sessionId: session.sessionId, kind: 'evidence.check_unusable', payload: res, nowMs: core.nowMs(),
+          })
+        }
+      } else if (res) {
         test = {
           kind: 'test_run', subject, observedAt: core.nowMs(), source: `test:${res.command}${res.sha ? `@${res.sha}` : ''}`,
           command: res.command, exitCode: res.exitCode, rerunByHost: true, ...(res.sha ? { sha: res.sha } : {}),
@@ -92,10 +172,10 @@ export async function reviewChildWork(
 
     const files = diff.files.slice(0, MAX_LISTED_FILES).map((f) => `${f.status} ${f.path} (+${f.additions}/-${f.deletions})`)
     lines.push(
-      `- session ${session.sessionId} (${session.role}), worktree ${worktreePath}`,
+      `- session ${session.sessionId} (${session.role}), workspace ${worktreePath} (${session.worktreePath ? 'worktree' : 'inherit'})`,
       `  HEAD ${diff.headSha.slice(0, 12)}${dirty ? ' + uncommitted changes' : ''} vs base ${diff.baseSha.slice(0, 12)}, diff ${diff.diffIdentity.slice(0, 16)}`,
       `  files: ${files.join('; ')}${diff.files.length > MAX_LISTED_FILES ? `; ... ${diff.files.length - MAX_LISTED_FILES} more` : ''}`,
-      test ? `  host test re-run \`${test.command}\`${test.sha ? ` @${test.sha.slice(0, 12)}` : ''}: exit ${test.exitCode}` : '  host test re-run: no host test command for this repository',
+      test ? `  host test re-run \`${test.command}\`${test.sha ? ` @${test.sha.slice(0, 12)}` : ''}: exit ${test.exitCode}` : `  host test re-run: ${checkNote}`,
       '  diff excerpt:',
       diff.unifiedDiff.slice(0, DIFF_EXCERPT_CHARS),
     )
@@ -109,5 +189,6 @@ export async function reviewChildWork(
     evidence,
     refs: evidence.map((e) => e.source),
     verdict: judgeEvidence(evidence).state,
+    ...(unusableCheck ? { unusableCheck } : {}),
   }
 }

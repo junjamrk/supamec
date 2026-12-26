@@ -3,24 +3,9 @@ import type { ConfidenceLevel, FunnelCandidate, FunnelTier, UrgencyLevel } from 
 
 export type { ConfidenceLevel, FunnelTier, UrgencyLevel }
 
-/** 8 internal perception stages (`S0–S7`), mapped deterministically onto the 4 semantic dispositions. */
-export type FunnelStage = 'S0' | 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7'
+/** Internal perception stages, mapped deterministically onto the 4 semantic dispositions. */
+export type FunnelStage = 'S0' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7'
 export type FunnelDisposition = 'suppress' | 'brief' | 'ledger' | 'interrupt'
-
-export const STAGE_TO_DISPOSITION: Record<FunnelStage, FunnelDisposition> = {
-  S0: 'suppress',
-  S1: 'suppress',
-  S2: 'brief',
-  S3: 'brief',
-  S4: 'ledger',
-  S5: 'ledger',
-  S6: 'interrupt',
-  S7: 'interrupt',
-}
-
-export function stageToDisposition(stage: FunnelStage): FunnelDisposition {
-  return STAGE_TO_DISPOSITION[stage]
-}
 
 export function tierToDisposition(tier: FunnelTier): FunnelDisposition {
   switch (tier) {
@@ -50,22 +35,15 @@ export interface FunnelClassificationInput {
   isBroadcast?: boolean
   isAmbientMention?: boolean
   isUnknownCard?: boolean
-  hasConflict?: boolean
-  isSuppressed?: boolean
-  isDuplicate?: boolean
-  isEcho?: boolean
-  sensitivityBlocked?: boolean
   dueAt?: string | null
   nowMs?: number
-  sorActive?: boolean
 }
 
 const IMMEDIATE_DUE_WINDOW_MS = 2 * 3_600_000
 /**
- * Deterministic internal `S0–S7` perception funnel:
- * - `S0` -> `suppress`: terminal/closed/ignored/muted/inactive SoR
- * - `S1` -> `suppress`: duplicate, anti-ping-pong echo, explicit suppression, or sensitivity-blocked
- * - `S2` -> `brief`: low-confidence, unknown card, or conflict (digest/brief drawer, never pops up)
+ * Deterministic internal perception funnel:
+ * - `S0` -> `suppress`: terminal/closed/ignored/muted
+ * - `S2` -> `brief`: low-confidence or unknown card (digest/brief drawer, never pops up)
  * - `S3` -> `brief`: broadcast (`@all`) or ambient mention (digest/brief summary)
  * - `S4` -> `ledger`: waiting on other or snoozed (desk ledger, no popup)
  * - `S5` -> `ledger`: clear actionable obligation (`pending_me`, desk ledger, no popup)
@@ -73,19 +51,15 @@ const IMMEDIATE_DUE_WINDOW_MS = 2 * 3_600_000
  * - `S7` -> `interrupt`: critical `P0` or `immediate` urgency high-confidence item
  */
 export function classifyFunnelStage(input: FunnelClassificationInput): { stage: FunnelStage, disposition: FunnelDisposition } {
-  if (input.isSuppressed || input.isDuplicate || input.isEcho || input.sensitivityBlocked) {
-    return { stage: 'S1', disposition: 'suppress' }
-  }
   if (
     input.state === 'done'
     || input.state === 'ignored'
     || input.state === 'dismissed'
     || input.state === 'muted'
-    || input.sorActive === false
   ) {
     return { stage: 'S0', disposition: 'suppress' }
   }
-  if (input.hasConflict || input.isUnknownCard || input.confidence === 'low') {
+  if (input.isUnknownCard || input.confidence === 'low') {
     return { stage: 'S2', disposition: 'brief' }
   }
   if (input.isAmbientMention || (input.isBroadcast && input.urgency !== 'immediate' && input.priority !== 'P0')) {
@@ -114,10 +88,6 @@ export function classifyFunnelStage(input: FunnelClassificationInput): { stage: 
     return { stage: 'S4', disposition: 'ledger' }
   }
   return { stage: 'S5', disposition: 'ledger' }
-}
-
-export function classifyFunnelDisposition(input: FunnelClassificationInput): FunnelDisposition {
-  return classifyFunnelStage(input).disposition
 }
 
 /** Internal tier adapter preserved for existing internal callers (`L0`=`suppress`, `L1`=`interrupt`, `L2`=`ledger`, `L3`=`brief`). */

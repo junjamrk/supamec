@@ -48,7 +48,7 @@ export class BrainCsrGraphSlot {
     matchedPeople: readonly IndexedPersonEntry[]
     claimHits: readonly RetrievedClaimHit[]
     pprExpandedSeeds: Set<string>
-    ensurePageAcc: (rawSlug: string, opts?: { bypassAppliesTo?: boolean }) => PageCandidateAcc | null
+    ensurePageAcc: (rawSlug: string, opts?: { bypassAppliesTo?: boolean; viaPpr?: boolean }) => PageCandidateAcc | null
   }): number {
     const { owner, coreDb, adapterDb, pageEpoch, seeds, matchedPeople, claimHits, pprExpandedSeeds, ensurePageAcc } = params
     const hasSeedCandidates = seeds.length > 0
@@ -138,7 +138,7 @@ export class BrainCsrGraphSlot {
     for (const item of ranked) {
       const linkedSlug = item.nodeId.slice('page:'.length)
       if (seedSlugSet.has(linkedSlug) && !oneHopTargets.has(linkedSlug)) continue
-      const targetAcc = ensurePageAcc(linkedSlug)
+      const targetAcc = ensurePageAcc(linkedSlug, { viaPpr: true })
       if (!targetAcc) continue
       targetAcc.rrfScore += WRRF_WEIGHTS.wikilink_ppr / (WRRF_K + hopIdx + 1)
       targetAcc.stages.add('wikilink_ppr')

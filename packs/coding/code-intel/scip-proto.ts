@@ -3,8 +3,6 @@ import { resolve } from 'node:path'
 
 export const SCIP_ROLE_DEFINITION = 1
 export const SCIP_ROLE_IMPORT = 2
-export const SCIP_ROLE_WRITE_ACCESS = 4
-export const SCIP_ROLE_READ_ACCESS = 8
 
 export interface ScipRelationship {
   symbol: string
@@ -200,77 +198,6 @@ export function decodeScipProtobuf(bytes: Uint8Array): ScipIndex {
     else r.skip(wire)
   }
   return idx
-}
-
-function writeVarint(out: number[], value: number): void {
-  let v = value >>> 0
-  while (v >= 0x80) {
-    out.push((v & 0x7f) | 0x80)
-    v >>>= 7
-  }
-  out.push(v)
-}
-
-function writeLenField(out: number[], fieldNum: number, payload: Uint8Array): void {
-  writeVarint(out, (fieldNum << 3) | 2)
-  writeVarint(out, payload.length)
-  for (const b of payload) out.push(b)
-}
-
-function writeStringField(out: number[], fieldNum: number, str: string): void {
-  writeLenField(out, fieldNum, Buffer.from(str, 'utf8'))
-}
-
-/** Encodes a `ScipIndex` into valid binary SCIP protobuf bytes (useful for offline `.scip` fixtures). */
-export function encodeScipProtobuf(index: ScipIndex): Buffer {
-  const root: number[] = []
-  if (index.metadata) {
-    const metaBytes: number[] = []
-    if (index.metadata.toolInfo) {
-      const ti: number[] = []
-      if (index.metadata.toolInfo.name) writeStringField(ti, 1, index.metadata.toolInfo.name)
-      if (index.metadata.toolInfo.version) writeStringField(ti, 2, index.metadata.toolInfo.version)
-      writeLenField(metaBytes, 2, Uint8Array.from(ti))
-    }
-    if (index.metadata.projectRoot) writeStringField(metaBytes, 3, index.metadata.projectRoot)
-    writeLenField(root, 1, Uint8Array.from(metaBytes))
-  }
-  for (const doc of index.documents) {
-    const docBytes: number[] = []
-    writeStringField(docBytes, 1, doc.relativePath)
-    for (const occ of doc.occurrences) {
-      const occBytes: number[] = []
-      const packedRange: number[] = []
-      for (const n of occ.range) writeVarint(packedRange, n)
-      writeLenField(occBytes, 1, Uint8Array.from(packedRange))
-      writeStringField(occBytes, 2, occ.symbol)
-      if (occ.symbolRoles) {
-        writeVarint(occBytes, (3 << 3) | 0)
-        writeVarint(occBytes, occ.symbolRoles)
-      }
-      writeLenField(docBytes, 2, Uint8Array.from(occBytes))
-    }
-    for (const sym of doc.symbols) {
-      const symBytes: number[] = []
-      writeStringField(symBytes, 1, sym.symbol)
-      for (const d of sym.documentation ?? []) writeStringField(symBytes, 3, d)
-      for (const rel of sym.relationships ?? []) {
-        const relBytes: number[] = []
-        writeStringField(relBytes, 1, rel.symbol)
-        if (rel.isReference) { writeVarint(relBytes, (2 << 3) | 0); writeVarint(relBytes, 1) }
-        if (rel.isImplementation) { writeVarint(relBytes, (3 << 3) | 0); writeVarint(relBytes, 1) }
-        if (rel.isTypeDefinition) { writeVarint(relBytes, (4 << 3) | 0); writeVarint(relBytes, 1) }
-        if (rel.isDefinition) { writeVarint(relBytes, (5 << 3) | 0); writeVarint(relBytes, 1) }
-        writeLenField(symBytes, 4, Uint8Array.from(relBytes))
-      }
-      if (sym.displayName) writeStringField(symBytes, 6, sym.displayName)
-      if (sym.enclosingSymbol) writeStringField(symBytes, 8, sym.enclosingSymbol)
-      writeLenField(docBytes, 3, Uint8Array.from(symBytes))
-    }
-    if (doc.language) writeStringField(docBytes, 4, doc.language)
-    writeLenField(root, 2, Uint8Array.from(docBytes))
-  }
-  return Buffer.from(root)
 }
 
 function normalizeScipJson(raw: unknown): ScipIndex {

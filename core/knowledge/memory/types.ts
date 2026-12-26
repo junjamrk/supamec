@@ -1,9 +1,8 @@
 import type { BrainFocus } from '../scope.ts'
-import type { Obligation } from '../../domain.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import type { KbAnchorV2Record, VerifyAnchorResult } from '../anchors.ts'
-import type { ClaimStatus, ClaimsStore, KbClaimRecord } from '../claims-store.ts'
+import type { ClaimStatus, KbClaimRecord } from '../claims-store.ts'
 import type { BrainCallerKind, DualBrainKB, DualBrainOptions } from '../dual-brain.ts'
 import type { IndexedPersonEntry, PeopleDirectory } from '../../pack-ports.ts'
 import type { BrainKind, SensitivityLevel, TrustTag } from '../trust.ts'
@@ -18,7 +17,6 @@ export type RetrievalStage =
   | 'wikilink_1hop'
   | 'wikilink_ppr'
   | 'query_expansion'
-  | 'nl_rerank'
   | 'weknora'
 
 export interface PageCandidateAcc {
@@ -37,15 +35,6 @@ export interface PageCandidateAcc {
   backlinks?: number
   bestSectionScore: number
   stages: Set<RetrievalStage>
-}
-
-export interface SourcesInspectResult {
-  dirPath: string
-  included: string[]
-  excluded: Array<{ path: string, reason: string }>
-  unsupported: Array<{ path: string, reason: string }>
-  estimatedPages: number
-  detectedSecrets: Array<{ path: string, reason: string }>
 }
 
 export interface SupersededProvenance {
@@ -70,36 +59,6 @@ export interface MemoryConflictGroup {
   claims: RetrievedClaimHit[]
 }
 
-export interface NLEmbeddingRerankCandidate {
-  brain: BrainKind
-  slug: string
-  title: string
-  sectionContent: string
-  baseScore: number
-}
-
-export interface NLEmbeddingReranker {
-  readonly name?: string
-  isAvailable(): boolean
-  expandSynonyms?(
-    query: string,
-    opts?: { maxTerms?: number, timeoutMs?: number },
-  ): Promise<string[]> | string[]
-  rerank?(
-    query: string,
-    candidates: readonly NLEmbeddingRerankCandidate[],
-    opts?: { timeoutMs?: number },
-  ): Promise<ReadonlyMap<string, number> | Record<string, number>> | ReadonlyMap<string, number> | Record<string, number>
-}
-
-export interface CsrPprBrainStats {
-  brain: BrainKind
-  rebuilds: number
-  queries: number
-  lastPprMs: number
-  lastRebuildMs: number
-}
-
 export interface MemoryRouterOptions {
   people?: PeopleDirectory
   store: Store
@@ -108,8 +67,6 @@ export interface MemoryRouterOptions {
   scopedVectors?: ScopedVectors
   weknora?: WeKnoraSidecarPlugin
   triageModel?: ChatModelPort & { firstParty?: boolean }
-  nlEmbeddingReranker?: NLEmbeddingReranker
-  enableMacOsNlEmbedding?: boolean
   confidenceThreshold?: number
   minConfidence?: number
   nowMs?: () => number
@@ -194,6 +151,8 @@ export interface AssemblePromptContextInput {
   workspaceRoot?: string
   nowIso?: string
   sourceLastSyncedAt?: Record<string, string | number>
+  /** The caller attaches the open matters itself, so they are left out here. */
+  mattersAttached?: boolean
 }
 
 export interface SlotBudgetBreakdown {
@@ -207,14 +166,8 @@ export interface AssembledPromptContext {
   promptText: string
   dateFrame: string
   brainsQueried: BrainKind[]
-  obligations: {
-    pendingMe: Obligation[]
-    waitingOther: Obligation[]
-  }
   warnings: string[]
   conflicts: MemoryConflictGroup[]
   budget: SlotBudgetBreakdown
   retrieval: RetrieveMemoryResult
 }
-
-export type ClaimsStoreHandle = ClaimsStore

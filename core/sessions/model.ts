@@ -1,3 +1,5 @@
+import { askReason } from './ask-reasons.ts'
+import { readingNotice } from './reading-notices.ts'
 import { MAX_PULSE_GAP_MS } from '../outbound/undo.ts'
 import { outboundStates } from '../domain.ts'
 import { automationResult } from '../proactivity/automation-results.ts'
@@ -10,6 +12,8 @@ export const sessionKind = z.enum(['superagent', 'brain', 'assistant', 'person',
 export const attentionKind = z.enum(['needs', 'undoable', 'suggest', 'working', 'quiet'])
 export const sessionIdSchema = z.string().max(200).regex(/^[a-z0-9][a-z0-9._-]*:[a-z]+:[A-Za-z0-9_-]+$/)
 export const sourceSchema = z.object({ id: z.string(), label: z.string() })
+/** Why Core stopped an installed app. Clients say it in the owner's language. */
+export const appStopped = z.enum(['repeated_crash', 'integrity_mismatch'])
 const strings = z.array(z.string())
 export const obligationReplySchema = z.object({
   id: z.string(), status: z.enum(['submitted', 'unknown', 'confirmed']),
@@ -23,9 +27,13 @@ export const sessionRecordSchema = z.object({
   aiLabel: z.boolean().optional(), canDeliver: z.boolean().optional(), remote: z.boolean().optional(),
   obligationReplies: z.array(obligationReplySchema).optional(),
   muted: z.boolean(), pinned: z.boolean(), updatedAt: z.number().int(),
+  /** False for an assistant that waits behind "add". It can still be given work. */
+  listed: z.literal(false).optional(),
   avatar: sessionAvatarSchema,
   /** Members of a group conversation, as its source last reported them. */
   memberCount: z.number().int().nonnegative().optional(),
+  /** Set while a fault keeps an installed app from running. Absent for an app that can run. */
+  stopped: appStopped.optional(),
   specId: z.string().optional(), packId: z.string().optional(), foregroundSpecId: z.string().optional(),
   runIds: strings.optional(), streams: strings.optional(), authors: strings.optional(), episodeIds: strings.optional(),
 })
@@ -35,17 +43,25 @@ export const sessionPatchSchema = z.object({
   level: autonomyLevelSchema.nullable().optional(),
   muted: z.boolean().optional(),
   pinned: z.boolean().optional(),
+  listed: z.boolean().optional(),
   foregroundSpecId: z.string().min(1).max(256).nullable().optional(),
 }).strict()
 export type SessionPatch = z.infer<typeof sessionPatchSchema>
 /** A part of a message that is not text. Core sends the kind; clients say it in the owner's language. */
 export const messagePartKind = z.enum(['image', 'file', 'card', 'quote'])
+/** An app the message is about. `previewUrl` answers with its pages and what the owner still has to approve. */
+export const appPreviewSchema = z.object({
+  appId: z.string(), buildId: z.string().optional(), name: z.string(), description: z.string(),
+  tabs: z.array(z.object({ id: z.string(), title: z.string() })),
+  snapshotSha256: z.string(), previewUrl: z.string(), grantId: z.string().optional(),
+})
 export const messageSchema = z.object({
   id: z.string(), stream: z.string(), author: z.string(), name: z.string(),
   text: z.string(), isSelf: z.boolean(), at: z.number().int(),
   /** The kinds of the message's parts that are not text, in order. Absent when there are none. */
   parts: z.array(messagePartKind).optional(),
-  reference: z.string().optional(), verificationBadge: z.string().optional(), slowSourceLabel: z.string().optional(),
+  reference: z.string().optional(), verificationBadge: z.string().optional(),
+  appPreview: appPreviewSchema.optional(),
 })
 export type SessionMessage = z.infer<typeof messageSchema>
 export const deliveryDecisionSchema = z.object({
@@ -58,7 +74,9 @@ export type DeliveryDecision = z.infer<typeof deliveryDecisionSchema>
 
 export const sessionDeliverySchema = z.object({
   id: z.string(), state: z.enum(outboundStates), level: autonomyLevelSchema,
-  text: z.string(), redLines: z.array(z.string()), version: z.number().int(),
+  text: z.string(), redLines: z.array(z.string()),
+  reasons: z.array(askReason).optional().describe('Why this waits for the owner, when there is more to say than the level.'),
+  version: z.number().int(),
   createdAt: z.number().int(), receipt: z.string().optional(), evidence: z.string().optional(),
   channel: z.enum(['needs', 'suggest']).optional(), messageId: z.string().optional(),
   undo: z.object({
@@ -73,11 +91,18 @@ const sessionCard = z.object({
   evidence: z.array(z.object({ id: z.string(), at: z.number().int(), direction: z.enum(['inbound', 'outbound']) })),
 })
 
+/** `id` settles it (`resolveIntent`). `accepted` means the source took the message but could not be read back. */
+export const unconfirmedSendSchema = z.object({ id: z.string(), text: z.string(), accepted: z.boolean() })
+export type UnconfirmedSend = z.infer<typeof unconfirmedSendSchema>
+
 export const sessionDetailSchema = z.object({
   person: sessionCard.optional(),
   delivery: sessionDeliverySchema.optional(),
   replyRevision: z.string().optional(),
-  results: z.array(automationResult),
+  results: z.array(automationResult.extend({
+    unconfirmedSend: unconfirmedSendSchema.optional().describe('The message a notice about an unconfirmed send is about.'),
+  })),
+  reading: z.array(readingNotice).optional().describe('What reading could not do for the newest messages, and why.'),
   session: sessionRecordSchema, messages: z.array(messageSchema), related: z.array(sessionIdSchema),
   cwd: z.string().optional(),
 })
@@ -101,11 +126,15 @@ type Projection = {
   memberCount?: number
 }
 export type SessionSeed = Projection & (
-  | { kind: 'superagent' | 'assistant'; specId: string }
+  | { kind: 'superagent'; specId: string }
+  /** `supplied` marks an assistant that came with the product and that the owner has not changed. */
+  | { kind: 'assistant'; specId: string; supplied?: boolean }
   | { kind: 'brain' }
-  | { kind: 'person' | 'group' | 'connection'; streams: string[]; authors: string[]; readers?: string[]; source: z.infer<typeof sourceSchema> }
+  | { kind: 'person' | 'group' | 'connection'; streams: string[]; authors: string[]; readers?: string[]; source: z.infer<typeof sourceSchema>
+    /** An earlier release silenced it with a quick mute, which still applies. */
+    quickMuted?: boolean }
   | { kind: 'worktree'; cwd: string; runIds: string[]; foregroundSpecId?: string }
-  | { kind: 'app'; packId: string }
+  | { kind: 'app'; packId: string; stopped?: z.infer<typeof appStopped> }
 )
 export type StreamSeed = Extract<SessionSeed, { streams: string[] }>
 export type SessionAttribution = { stream?: string; author?: string; runId?: string; entityKey?: string }

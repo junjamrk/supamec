@@ -310,7 +310,7 @@ interface PeopleDirectory {
 ## 9. 客户端
 
 - **网页端先行。** 唯一的数据缝是 `createDeskApi`；新增 `/desk/sessions` 读取后，侧栏由会话列表驱动。
-- **原型怎么折叠进去**：`clients/supamec-web/prototype/sessions.js` 里的几块（侧栏重组、右侧应用、主动程度条、大脑、自动任务、同一张设定、设置与市场）在产品负责人修改定稿后，重写进 `public/app.js` 的 `renderSidebar` 与 `renderStage`，样式并入 `styles.css`；原型目录随后移到一个弃用分支，不留在 main。
+- **原型怎么折叠进去**：网页原型（已移除）里的几块（侧栏重组、右侧应用、主动程度条、大脑、自动任务、同一张设定、设置与市场）在产品负责人修改定稿后，重写进 `public/app.js` 的 `renderSidebar` 与 `renderStage`，样式并入 `styles.css`；原型目录随后移到一个弃用分支，不留在 main。
 - **随旧页面一起去掉，不迁移**：独立的"我"空间（`me-ui.js` 自带的侧栏）、记忆与技能抽屉（`app.js:334`）、报纸式简报弹层（`app.js:1838`）、`agent:` 页面、第 13.4 节列的写死与无效界面。
 - **界面渲染器**：按 `SurfaceRef` 分发到内置视图或 MCP Apps 宿主。
 - **Mac 端最后**：`SuperRoute`（`clients/supamec-mac/Sources/SupaMecClient/Stores/SuperAgentModels+Assets.swift:21`）换成会话列表 + 界面渲染器。
@@ -341,7 +341,7 @@ interface PeopleDirectory {
 
 - 开发在新会话里进行，充分使用本机的 pstack 技能（如 `architect`、`poteto-mode`、`blast-radius`、`interrogate`、`statechart`、`tdd`、`typescript-best-practices`）来细化架构和保证质量。
 - 不提交、不推送，除非产品负责人要求。过程中只做类型检查（`npm run typecheck`、`swift build`），不跑测试套件；由产品负责人在自己机器上实测。
-- 界面改动先在 `clients/supamec-web/prototype/` 里做，定稿后再动正式文件。
+- 界面改动先做在真实客户端之上的原型里，定稿后再动正式文件。
 - 每个能力先找成熟的现成实现来整合，再考虑自己写。
 - 冻结而不删除的既有决定仍然有效，见 [../FROZEN.md](../FROZEN.md)。
 

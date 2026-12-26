@@ -1,4 +1,6 @@
+import type { ModelRequest } from '../../ports.ts'
 import type { ProgramDirectory } from '../../runtime/programs.ts'
+import { validateProxyUrl, validateRegistryUrl } from '../../runtime/programs/install.ts'
 import { decisionApi, keyAgent, sourceSelection } from '../connection-types.ts'
 import { z } from 'zod'
 import type { UsageLedger } from '../usage.ts'
@@ -130,12 +132,17 @@ export const customProviderConfigSchema = z.object({
   firstParty: z.boolean().optional(),
   costPerMillionInputTokens: z.number().nonnegative().optional(),
   costPerMillionOutputTokens: z.number().nonnegative().optional(),
+  quotaFallback: z.string().optional(),
 }).strict()
 
 export const providersStoreSchema = z.object({
-  reading: sourceSelection.optional(),
+  /** Absent until a reader is first chosen. `null` means the owner turned reading off, or what they chose is gone. */
+  reading: sourceSelection.nullish(),
   shadow: sourceSelection.optional(),
   subscriptions: z.array(z.string()).optional(),
+  /** Optional HTTP/HTTPS proxy URL and npm registry mirror for installs & provider requests (A7). */
+  proxyUrl: z.string().refine(v => Boolean(validateProxyUrl(v)), 'Expected http or https proxy URL').optional(),
+  npmRegistry: z.string().refine(v => Boolean(validateRegistryUrl(v)), 'Expected https or loopback npm registry URL').optional(),
   version: z.number().int().positive().default(1),
   activeProviderId: z.string().min(1).optional(),
   activeModel: z.string().default(''),
@@ -196,6 +203,10 @@ export interface ModelRouterOptions extends BudgetLimits {
   /** Required for execution. Route inspection and discovery never open a ledger. */
   getUsage?: () => UsageLedger | undefined
   getPrograms?: () => ProgramDirectory | undefined
+  /** Asks the owner's own agent. Structured requests go there first; a provider is called directly only when it cannot run. */
+  askAgent?: <T>(request: ModelRequest<T> & { onResolvedModel?: (model: string) => void }) => Promise<{ value: T } | undefined>
+  /** Never use the provider's `quotaFallback`. */
+  disableAutoFailover?: boolean
   stateDir?: string
   providerId?: string
   model?: string
@@ -222,6 +233,7 @@ export interface ModelRouterOptions extends BudgetLimits {
 }
 
 export interface NormalizedProvider {
+  quotaFallback?: string
   grantVersion?: string
   cacheReportedModels?: Set<string>
   agent?: CustomProviderConfig['agent']
@@ -247,4 +259,6 @@ export interface ResolvedRouteCandidate {
   firstParty: boolean
   baseUrl?: string
   wireApi: 'responses' | 'chat' | 'anthropic'
+  /** Set on the owner's `quotaFallback`: used only once the provider before it is out of quota. */
+  failoverOnlyOnQuota?: boolean
 }

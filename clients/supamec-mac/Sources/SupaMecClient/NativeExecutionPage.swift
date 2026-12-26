@@ -141,13 +141,13 @@ struct NativeExecutionPage: View {
           HStack(spacing: 6) {
             Text(verbatim: shown.execution.title).font(Theme.font(18, .bold)).lineLimit(1)
               .accessibilityAddTraits(.isHeader)
-            NativeExecutionBadge(text: shown.status.rawValue, tint: tint(shown.status))
+            NativeExecutionBadge(text: shown.status.label, tint: tint(shown.status))
             if shown.session.parentSessionId != nil {
               NativeExecutionBadge(text: sessionText("rtui_helper"), tint: .purple)
             }
           }
           Text(verbatim: subline(shown.session))
-            .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
+            .font(Theme.font(11.5)).foregroundStyle(Theme.muted)
             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
         }
       }
@@ -183,8 +183,9 @@ struct NativeExecutionPage: View {
 
   private func subline(_ session: SupaMecAPI.HarnessSession) -> String {
     let tier = session.sandboxTier.rawValue
-    let sandbox = tier.contains("rw") || tier.contains("egress") ? "workspace_write" : "read_only"
-    return [session.agentSpecId ?? session.runtimeId, session.branch ?? session.cwd, sandbox, session.nativeSessionId ?? ""]
+    let writes = tier.contains("rw") || tier.contains("egress")
+    return [assistant(session)?.title ?? "", ((session.worktreePath ?? session.cwd) as NSString).abbreviatingWithTildeInPath,
+            sessionText(writes ? "rtui_edits_copy" : "rtui_read_only")]
       .filter { !$0.isEmpty }.joined(separator: " · ")
   }
 
@@ -313,7 +314,7 @@ struct NativeExecutionPage: View {
             navigation.showExecution(child.sessionId)
           }
           .buttonStyle(.link).fontWeight(.bold)
-          Text(verbatim: status.rawValue).foregroundStyle(Theme.muted)
+          Text(verbatim: status.label).foregroundStyle(Theme.muted)
         }
       }
     }
@@ -326,19 +327,12 @@ struct NativeExecutionPage: View {
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 6) {
         Text(sessionText("rtui_turn", ["n": String(turn.seq)])).font(.system(size: 12, weight: .bold, design: .monospaced))
-        NativeExecutionBadge(text: sessionText("rtui_approval"), tint: DeskColors.warning)
-          .help(sessionText("rtui_approval_hint"))
-        NativeExecutionBadge(text: turn.status.rawValue, tint: tint(turn.status))
+        NativeExecutionBadge(text: turn.status.label, tint: tint(turn.status))
         Spacer(minLength: 8)
         Text(verbatim: Self.clock.string(from: Date(timeIntervalSince1970: Double(turn.startedAt) / 1000)))
           .font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted)
       }
       Text(verbatim: turn.prompt).font(Theme.font(14, .semibold)).lineSpacing(3).textSelection(.enabled)
-      HStack(spacing: 5) {
-        Text(sessionText("rtui_knowledge")).foregroundStyle(Theme.muted)
-        NativeExecutionBadge(text: sessionText("rtui_empty_knowledge"))
-      }
-      .font(Theme.font(12))
       if !turn.steps.isEmpty {
         VStack(alignment: .leading, spacing: 4) {
           ForEach(turn.steps.indices, id: \.self) { index in
@@ -351,7 +345,14 @@ struct NativeExecutionPage: View {
         }
         .font(Theme.font(12))
       }
-      if turn.status == .running { ProgressView().progressViewStyle(.linear) }
+      if turn.status == .running {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.small)
+          Text(sessionText("rtui_elapsed"))
+          Text(Date(timeIntervalSince1970: Double(turn.startedAt) / 1000), style: .timer).monospacedDigit()
+        }
+        .font(Theme.font(12)).foregroundStyle(Theme.muted)
+      }
       if last, let approval = shown.approval {
         NativeToolApprovalCard(approval: approval, turn: turn.seq, resolve: { body in
           act(fallback: "mac_settings_approvalFailed") { try await $0.perform(.resolve(approval, body)) }
@@ -360,7 +361,7 @@ struct NativeExecutionPage: View {
         .disabled(operation != nil)
       }
       if !turn.response.isEmpty {
-        Text(verbatim: turn.response).font(Theme.font(13)).lineSpacing(3).textSelection(.enabled)
+        Text(chiefMarkdown(turn.response)).font(Theme.font(13)).lineSpacing(3).textSelection(.enabled)
       }
       if last, case let .loaded(value, _) = diff { artifact(ExecutionArtifact(value, stat: shown.session.diffStat)) }
     }

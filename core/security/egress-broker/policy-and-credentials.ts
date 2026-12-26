@@ -53,9 +53,11 @@ export async function evaluateBrokerDomainPolicy(
     return { allowed: false, reason: 'excluded_domain_blocked', normalizedHost }
   }
 
-  const isAllowlisted =
-    isPackAuthorized
-    || cfg.allowedDomains.some((p) => matchesAllowlistPattern(normalizedHost, p))
+  // The owner approved an app's domains for that app alone, so its token carries its own allowlist
+  // and neither needs nor gets the domains allowed for the rest of Core.
+  const isAllowlisted = claims?.appEgress !== undefined
+    ? (claims.allowedDomains ?? []).some((p) => matchesAllowlistPattern(normalizedHost, p))
+    : isPackAuthorized || cfg.allowedDomains.some((p) => matchesAllowlistPattern(normalizedHost, p))
 
   if (!isAllowlisted) {
     return { allowed: false, reason: 'domain_not_allowlisted', normalizedHost }
@@ -160,6 +162,9 @@ export async function resolveBrokerCredentialInjection(
   const injectedSecrets: string[] = []
   let credentialInjected = false
   let credentialRuleId: string | undefined
+
+  // Third-party code never gets one of the owner's stored keys attached to its requests.
+  if (claims?.appEgress) return { ok: true, extraStripHeaders, injectedHeaders, injectedSecrets, credentialInjected }
 
   normalizeMecHeaders(headers)
   const explicitPlaceholderHeader = headerAsString(headers['x-mec-credential-placeholder'])?.trim()

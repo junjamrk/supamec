@@ -11,8 +11,9 @@ import {
 } from '../derive/funnel.ts'
 import type { Obligation } from '../domain.ts'
 import type { UnifiedPolicyGate, ScopeKey } from '../policy/gate.ts'
-import type { Migration } from '../storage/migrations/runner.ts'
 import type { Store } from '../storage/store.ts'
+import { OwnerRulesStore } from '../policy/owner-rules.ts'
+import { waitOrInterrupt } from '../reading/rubric.ts'
 import type { FunnelTier } from '../storage/funnel.ts'
 import {
   AttentionEngine,
@@ -25,26 +26,16 @@ import {
   type PresenceSnapshot,
 } from './attention.ts'
 import {
-  DeferredAgency,
   DeferredAgencyCoordinator,
-  isReadOnlyPreResearchTool,
-  READ_ONLY_PRE_RESEARCH_TOOLS,
   stableCardId,
-  type BoundedResearchResult,
-  type BoundedResearchWorkerContext,
   type DeferredAgencyCard,
   type RunDeferredAgencyInput,
 } from './deferred-agency.ts'
 import { ensureRoutinesAndAttentionSchema } from './routines.ts'
 
 export {
-  DeferredAgency,
   DeferredAgencyCoordinator,
   isDeepCodingApp,
-  isReadOnlyPreResearchTool,
-  READ_ONLY_PRE_RESEARCH_TOOLS,
-  type BoundedResearchResult,
-  type BoundedResearchWorkerContext,
   type DeferredAgencyCard,
   type RunDeferredAgencyInput,
 }
@@ -60,65 +51,14 @@ export function ensureProactivitySchema(db: DatabaseSync): void {
   ensureProactivitySchemaMigration(db)
 }
 
-export interface TriageCheckpoint {
-  owner: string
-  stream: string
-  lastCursor: string
-  lastRunAt: number
-  modelUsed: string | null
-}
-
-export function getTriageCheckpoint(db: DatabaseSync, owner: string, stream: string): TriageCheckpoint | null {
-  ensureProactivitySchema(db)
-  const row = db
-    .prepare(`
-      SELECT owner, stream, last_cursor, last_run_at, model_used
-      FROM triage_checkpoints
-      WHERE owner = ? AND stream = ?
-    `)
-    .get(owner, stream)
-  if (!row) return null
-  return {
-    owner: String(row.owner),
-    stream: String(row.stream),
-    lastCursor: String(row.last_cursor),
-    lastRunAt: Number(row.last_run_at),
-    modelUsed: row.model_used == null ? null : String(row.model_used),
-  }
-}
-
-export function upsertTriageCheckpoint(
-  db: DatabaseSync,
-  input: { owner: string; stream: string; lastCursor: string; lastRunAt: number; modelUsed?: string | null },
-): TriageCheckpoint {
-  ensureProactivitySchema(db)
-  const modelUsed = input.modelUsed ?? null
-  db.prepare(`
-    INSERT INTO triage_checkpoints(owner, stream, last_cursor, last_run_at, model_used)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(owner, stream) DO UPDATE SET
-      last_cursor = excluded.last_cursor,
-      last_run_at = excluded.last_run_at,
-      model_used = excluded.model_used
-  `).run(input.owner, input.stream, input.lastCursor, input.lastRunAt, modelUsed)
-  return {
-    owner: input.owner,
-    stream: input.stream,
-    lastCursor: input.lastCursor,
-    lastRunAt: input.lastRunAt,
-    modelUsed,
-  }
-}
-
 /**
  * Initiative 0..4 (aligned with UnifiedPolicyGate / send-mode):
  * - 0: silent / archive only
  * - 1: passive ledger / drawer only
  * - 2: notify + pre-draft (never auto-sends)
  * - 3: requires owner approval via OutboundGate WAL
- * - 4: Deferred Agency — read-only pre-research helper + pre-draft attached to <=1 active card per conversation (never auto-sends without gate approval)
+ * - 4: Deferred Agency — pre-draft attached to <=1 active card per conversation (never auto-sends without gate approval)
  */
-export const AUTONOMY_MAX_LEVEL = 4 as const
 export type AutonomyLevel = 0 | 1 | 2 | 3 | 4
 export type ProactiveTriggerKind = 'event' | 'sla_time' | 'sor_drift' | 'routine'
 
@@ -168,6 +108,10 @@ export interface ProactiveCandidateInput {
   vipWeight?: number
   intent?: AttentionIntentKind
   ddlHours?: number
+  /** Someone cannot continue until the owner acts. */
+  someoneBlocked?: boolean
+  /** Typed judgement: does waiting for the next briefing make things worse? */
+  judgedWorse?: boolean
   confidence?: AttentionConfidence
   preDraftText?: string
   directAutoSendWithoutGate?: boolean
@@ -205,7 +149,6 @@ export type ProactiveDecision =
   | {
       action: 'deferred_agency'
       level: 4
-      preResearchDispatched: boolean
       preDraftAttached: boolean
       cardId: string
       activeCardCount: number
@@ -255,10 +198,32 @@ function resolveAttentionEngine(
   })
 }
 
+type JudgedInput = ProactiveCandidateInput & { evidence: string }
+
+/** True when dates and blocked people do not settle whether waiting is worse, so the owner's agent has to weigh it. */
+export function waitIsOpen(store: Store, input: JudgedInput, policy: ProactivityPolicy = {}): boolean {
+  if ((input.disposition ?? tierToDisposition(input.tier ?? 'L2')) !== 'interrupt' || input.isBot || !input.evidence.trim()) return false
+  return resolveAttentionEngine(store.rawDb, policy, store)?.assessWait(input, input.nowMs).basis === 'undecided'
+}
+
+/** The interrupt rule in full: facts first, then the agent. Without an answer the item waits for the briefing. */
+export async function judgeProactiveTrigger(store: Store, input: JudgedInput, policy: ProactivityPolicy = {}): Promise<ProactiveDecision> {
+  const { evidence, ...candidate } = input
+  const attention = resolveAttentionEngine(store.rawDb, policy, store)
+  if (attention && waitIsOpen(store, input, policy)) {
+    const briefingAt = input.nowMs + attention.hoursToNextBriefing(input.owner, input.nowMs) * 3_600_000
+    const rules = new OwnerRulesStore(store.rawDb).listRules(input.owner).filter(rule => rule.scope === 'global').map(rule => rule.text)
+    const answer = await store.context.services.judge?.one(
+      waitOrInterrupt('item', evidence.slice(0, 2_000), input.nowMs, briefingAt, rules), 'worse', { session: input.groupKey })
+    if (answer?.type === 'boolean') candidate.judgedWorse = answer.value
+  }
+  return evaluateProactiveTrigger(store, candidate, policy)
+}
+
 /**
  * Evaluates whether a proactive trigger should notify, coalesce, defer to digest,
  * stay in drawer, require owner approval (Level 3), or execute Deferred Agency (Level 4:
- * read-only pre-research + pre-draft attached to <=1 active card per conversation, NEVER auto-sending without gate approval).
+ * pre-draft attached to <=1 active card per conversation, NEVER auto-sending without gate approval).
  */
 export function evaluateProactiveTrigger(
   store: Store,
@@ -335,6 +300,9 @@ export function evaluateProactiveTrigger(
       intent: effectiveIntent,
       isP0: whitelistedP0,
       ddlHours: input.ddlHours,
+      weighWaiting: true,
+      someoneBlocked: input.someoneBlocked,
+      judgedWorse: input.judgedWorse,
       confidence: input.confidence,
       scopeKey: input.groupKey,
       ref: input.ref,
@@ -349,7 +317,7 @@ export function evaluateProactiveTrigger(
 
   if (requested >= 4) {
     // Level 4 Deferred Agency: NEVER auto-sends without OutboundGate approval.
-    // Collapses onto <= 1 active card per conversation and prepares read-only research + pre-draft.
+    // Collapses onto <= 1 active card per conversation with the pre-draft attached.
     const conversationKey = input.conversationKey ?? input.groupKey
     const cardId = stableCardId(input.owner, conversationKey)
     if (gateDials && gateDials.initiative.value === 0) {
@@ -358,12 +326,11 @@ export function evaluateProactiveTrigger(
     return {
       action: 'deferred_agency',
       level: 4,
-      preResearchDispatched: true,
       preDraftAttached: Boolean(input.preDraftText),
       cardId,
       activeCardCount: 1,
       autoSent: false,
-      reason: 'Deferred Agency (Level 4)：已派发只读预研并收敛至单会话单卡（<=1），等待 Gate 审批后方可外发',
+      reason: 'Deferred Agency (Level 4)：收敛至单会话单卡（<=1），等待 Gate 审批后方可外发',
       ...(input.preDraftText ? { preDraft: input.preDraftText } : {}),
       ...(attentionDecision ? { attention: attentionDecision } : {}),
     }
@@ -498,6 +465,12 @@ function scrubLegacyTierTokens(text: string): string {
     .trim()
 }
 
+export interface ClueBriefGroup {
+  readonly clueId: string | null
+  readonly clueTitle: string
+  readonly items: readonly { readonly id: string; readonly title: string; readonly section: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief' }[]
+}
+
 export interface GradedDigest {
   owner: string
   slot: DigestSlot
@@ -547,6 +520,8 @@ export interface GradedDigest {
     }
     brief: Array<{ id: string; title: string; category: string; disposition: 'brief'; reason: string }>
   }
+  /** C6: Briefing items grouped by Clue frame when matters belong to active clues. */
+  clueGroups?: ClueBriefGroup[]
   text: string
 }
 
@@ -632,6 +607,64 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
     lines.push(`告警：有 ${deadLetters} 个分类失败批次已进入死信队列`)
   }
 
+  // C6: Group briefing entries by Clue frame from unified `matters` / `situations`.
+  const clueGroups: ClueBriefGroup[] = []
+  const db = store?.rawDb
+  if (db) {
+    const hasMatters = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get())
+    const hasSituations = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='situations'").get())
+    if (hasMatters) {
+      const clueLookup = db.prepare(`
+        SELECT clue_frame_id FROM matters
+        WHERE owner = ? AND (matter_id = ? OR legacy_id = ?) AND clue_frame_id IS NOT NULL
+        LIMIT 1
+      `)
+      const titleLookup = hasSituations
+        ? db.prepare('SELECT title FROM situations WHERE owner = ? AND situation_id = ? LIMIT 1')
+        : null
+      const grouped = new Map<string, { clueId: string | null; clueTitle: string; items: Array<{ id: string; title: string; section: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief' }> }>()
+      const addToClue = (id: string, title: string, section: 'interrupt' | 'pending_me' | 'waiting_other' | 'brief') => {
+        const row = clueLookup.get(owner, id, id) as { clue_frame_id?: string } | undefined
+        const clueId = row?.clue_frame_id ?? null
+        const key = clueId ?? '__unclustered__'
+        let bucket = grouped.get(key)
+        if (!bucket) {
+          const sitTitle = clueId && titleLookup
+            ? (titleLookup.get(owner, clueId) as { title?: string } | undefined)?.title
+            : undefined
+          bucket = { clueId, clueTitle: sitTitle ?? (clueId ? `线索 ${clueId.slice(0, 12)}` : '独立事项'), items: [] }
+          grouped.set(key, bucket)
+        }
+        bucket.items.push({ id, title, section })
+      }
+      for (const i of interrupt) addToClue(i.id, i.title, 'interrupt')
+      for (const i of pendingMe) addToClue(i.id, i.title, 'pending_me')
+      for (const i of waitingOther) addToClue(i.id, i.title, 'waiting_other')
+      for (const i of brief) addToClue(i.id, i.title, 'brief')
+      // A clue with one item left in this briefing says nothing the item does not say itself.
+      for (const [key, group] of grouped) {
+        if (group.clueId === null || group.items.length > 1) continue
+        grouped.delete(key)
+        const loose = grouped.get('__unclustered__') ?? { clueId: null, clueTitle: '独立事项', items: [] }
+        loose.items.push(...group.items)
+        grouped.set('__unclustered__', loose)
+      }
+      const sorted = [...grouped.values()].sort((a, b) =>
+        Number(a.clueId === null) - Number(b.clueId === null) || b.items.length - a.items.length,
+      )
+      for (const g of sorted) {
+        if (g.items.length > 0) clueGroups.push(g)
+      }
+      const namedClues = clueGroups.filter(g => g.clueId !== null)
+      if (namedClues.length > 0) {
+        lines.push('按线索分组：')
+        for (const g of namedClues.slice(0, 8)) {
+          lines.push(`- 线索「${g.clueTitle}」(${g.items.length} 项)：${g.items.slice(0, 3).map(x => x.title).join('；')}`)
+        }
+      }
+    }
+  }
+
   return {
     owner,
     slot,
@@ -659,6 +692,7 @@ export function buildGradedDigest<T extends Obligation & { project?: string }>(
       },
       brief,
     },
+    ...(clueGroups.length > 0 ? { clueGroups } : {}),
     text: lines.join('\n'),
   }
 }

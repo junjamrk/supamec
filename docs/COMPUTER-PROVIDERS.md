@@ -58,4 +58,4 @@
 
 ## 离线验证
 
-运行 `node scripts/session-model/verify-computer-provider.mjs`，随后运行 `npm run typecheck` 和 `node_modules/.bin/tsc -p tsconfig.json`。[验证脚本](../scripts/session-model/verify-computer-provider.mjs)只启动自己生成的假标准输入输出进程，注入 MCP 回调和固定读取端数据。它验证协议和拒绝路径，不证明真实桌面、微信、企业微信或 Freefall 可以发送。
+协议和拒绝路径曾用假的标准输入输出进程、注入的 MCP 回调和固定读取端数据离线验证，脚本随该轮验收结束移除。目前没有自动测试覆盖桌面提供方，改动后至少运行 `npm run typecheck`，再在真机上核对。真实桌面、微信、企业微信或 Freefall 的发送未经验证。

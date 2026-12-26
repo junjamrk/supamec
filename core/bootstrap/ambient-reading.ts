@@ -103,7 +103,7 @@ export function wireAmbientReading(input: {
         const request = conversationDecision(active.map(m => ({
           id:m.eventId, evidence:JSON.stringify({text:m.text, mentionsOwner:m.mentions.includes(grant.member)}),
         })))
-        const sensitivity = () => client.archiveAccess === 'private' ? 'l4' : config?.chief?.streamSensitivity?.(stream.data) ?? 'unknown'
+        const sensitivity = () => config?.chief?.streamSensitivity?.(stream.data) ?? 'unknown'
         const initial = sensitivity()
         const stillAllowed = () => !!mounted() && host() && observed() && resolve() === session && !muted() &&
           sensitivity() === initial && evidence().length === batch.length &&

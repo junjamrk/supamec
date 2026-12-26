@@ -3,13 +3,10 @@ import { hostTimeZone } from '../clock.ts'
 export type AttentionIntentKind = 'chatter' | 'inform' | 'question' | 'decision'
 export type AttentionConfidence = number | 'high' | 'medium' | 'low'
 
-export const DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY = 5
 // 两小时是提前进入简报的窗口，临近截止才打断。
 export const DEADLINE_ALERT_MS = 15 * 60_000
 export const deadlineNear = (hours?: number) => hours !== undefined && hours <= DEADLINE_ALERT_MS / 3_600_000
 export const DEFAULT_CALIBRATION_DAYS = 7
-export const DEFAULT_CALIBRATION_MIN_SAMPLES = 10
-export const DEFAULT_CALIBRATION_MIN_POSITIVE_RATE = 0.8
 export const DEFAULT_MAC_IDLE_SECONDS = 300
 export const DEFAULT_HEARTBEAT_STALE_SECONDS = 20
 export const DEFAULT_MEETING_MUTE_GRACE_MS = 45_000
@@ -252,4 +249,66 @@ export function computeBayesianNetUtility(input: {
     netUtility <= 0 &&
     (input.rawChannel === 'interrupt' || input.rawChannel === 'decide')
   return { posteriorMean: pHat, expectedValue, interruptionCost, netUtility, negativeUtilityDemoted }
+}
+
+/** What makes waiting for the next briefing worse. `undecided` means the facts do not settle it. */
+export type WaitBasis = 'p0' | 'deadline' | 'blocked' | 'judged' | 'undecided'
+
+export interface WaitAssessment {
+  readonly waitingIsWorse: boolean
+  readonly basis: WaitBasis
+  /** Orders the items that got through when attention is scarce. It never decides whether they get through. */
+  readonly rank: number
+  readonly reason: string
+}
+
+export interface WaitFacts {
+  readonly isP0?: boolean
+  readonly ddlHours?: number
+  readonly hoursToNextBriefing: number
+  readonly blocksDownstreamCount?: number
+  /** Someone cannot continue until the owner acts. */
+  readonly someoneBlocked?: boolean
+  /** The typed judgement, asked only when the facts leave it open. */
+  readonly judgedWorse?: boolean
+}
+
+/** Would waiting until the next briefing make things worse? Facts first, then the judgement; no answer means wait. */
+export function assessWait(input: WaitFacts): WaitAssessment {
+  if (input.isP0) return { waitingIsWorse: true, basis: 'p0', rank: 100, reason: 'P0 紧急告警，不能等到下次简报' }
+  const due = input.ddlHours
+  if (due !== undefined && Number.isFinite(due) && due < input.hoursToNextBriefing) {
+    return { waitingIsWorse: true, basis: 'deadline', rank: 60 - Math.min(24, Math.max(0, due)),
+      reason: '截止早于下次简报' }
+  }
+  const blocked = Math.max(0, Math.trunc(input.blocksDownstreamCount ?? 0))
+  if (input.someoneBlocked || blocked > 0) {
+    return { waitingIsWorse: true, basis: 'blocked', rank: 30 + Math.min(5, blocked),
+      reason: blocked > 0 ? `阻塞下游 ${blocked} 项任务` : '有人正等着本人，做不下去' }
+  }
+  if (input.judgedWorse !== undefined) {
+    return input.judgedWorse
+      ? { waitingIsWorse: true, basis: 'judged', rank: 20, reason: '等到下次简报会更糟' }
+      : { waitingIsWorse: false, basis: 'judged', rank: 0, reason: '可以等到下次简报' }
+  }
+  return { waitingIsWorse: false, basis: 'undecided', rank: 0, reason: '没有必须现在处理的依据，等下次简报' }
+}
+
+/** Judged interruptions a day before the owner has reacted to enough of them to learn from. */
+export const STARTING_ATTENTION_BUDGET = 5
+
+/**
+ * The daily attention budget follows what the owner actually acts on, plus a little room to notice a change.
+ * It limits judged interruptions only: a deadline or a blocked person is not dropped because the day was busy.
+ */
+export function computeDailyBudget(input: {
+  readonly startingBudget?: number
+  readonly usefulPerDay?: number
+  readonly alertFrequency?: 'less' | 'more' | 'default'
+}): number {
+  const learned = input.usefulPerDay === undefined
+    ? input.startingBudget ?? STARTING_ATTENTION_BUDGET
+    : input.usefulPerDay + 1
+  const dial = input.alertFrequency === 'less' ? 0.5 : input.alertFrequency === 'more' ? 1.5 : 1
+  return Math.max(1, Math.min(20, Math.round(learned * dial)))
 }

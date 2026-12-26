@@ -13,23 +13,19 @@ import {
   resolveProviderSensitivityCeiling,
   sensitivityFromTaintTags,
   type AgentSpec,
-  type HardWriteGateKind,
-  type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
   type HarnessState,
-  type HarnessTrustTag,
   type ProviderCeiling,
   type SessionKind,
   type WorkspaceMode,
 } from '../schema.ts'
 import type { AgentSpecSyncService } from '../spec-sync.ts'
-import { sha256Hex, type HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store.ts'
 import { DEFAULT_SESSION_BUDGET_TOKENS } from '../store/sessions-and-tasks.ts'
 import {
   HarnessPolicyError,
   type HarnessCoreState,
-  type OutboundDispatchResult,
   type StartRunInput,
 } from '../types.ts'
 
@@ -47,7 +43,7 @@ export function startRunWithRootSession(
     originStream: input.originStream ?? null,
     originRef: input.originRef ?? null,
     maxDepth: input.maxDepth ?? 2,
-    maxChildren: input.maxChildren ?? 6,
+    maxChildren: input.maxChildren ?? 16,
     budgetTokens: input.budgetTokens ?? DEFAULT_SESSION_BUDGET_TOKENS,
     nowMs: now,
   })
@@ -65,15 +61,6 @@ export function startRunWithRootSession(
 
   if (!input.rootSession) {
     return { run, rootSession: null }
-  }
-
-  const activeGlobal = core.store.countActiveGlobalSessions()
-  if (activeGlobal >= core.maxConcurrentSessions) {
-    throw new HarnessPolicyError(
-      'concurrency_exceeded',
-      'I5',
-      `Global active session cap (${core.maxConcurrentSessions}) reached`,
-    )
   }
 
   const rs = input.rootSession
@@ -119,8 +106,9 @@ export function startRunWithRootSession(
         : role === 'helper'
           ? 'helper'
           : 'worker')
+  const atCapacity = core.store.countActiveGlobalSessions() + core.launchingSessions.size >= core.maxConcurrentSessions
   const initialRootState: HarnessState =
-    role === 'chief_coordinator' || kind === 'chief' ? 'waiting' : 'running'
+    role === 'chief_coordinator' || kind === 'chief' || atCapacity ? 'waiting' : 'running'
 
   const spec = rs.agentSpecId ? core.store.getAgentSpec(rs.agentSpecId) : null
   const cwd = core.resolveCwd({
@@ -381,154 +369,4 @@ export function defineAgentSpecWithSync(
     })
   }
   return synced
-}
-
-export async function executeExternalActionBoundary(
-  core: HarnessCoreState,
-  input: {
-    runId: string
-    sessionId: string
-    actionKey: string
-    payload: unknown
-    idempotencyKey?: string
-  },
-): Promise<OutboundDispatchResult> {
-  const now = core.nowMs()
-  const run = core.store.getRun(input.runId)
-  if (!run) {
-    throw new HarnessPolicyError('not_found', 'I2', `Run not found: ${input.runId}`)
-  }
-  if (run.outboxFrozen || run.state === 'stopped') {
-    throw new HarnessPolicyError(
-      'outbox_frozen',
-      'I2',
-      `Outbox is frozen for run '${run.runId}'; irreversible external actions are blocked`,
-    )
-  }
-  const session = core.store.getSession(input.sessionId)
-  if (!session || session.runId !== run.runId) {
-    throw new HarnessPolicyError('not_found', 'I2', `Session not found in run: ${input.sessionId}`)
-  }
-  if (session.state === 'stopped') {
-    throw new HarnessPolicyError('invalid_state', 'I2', 'Stopped session cannot dispatch external actions')
-  }
-  if (core.outboundGate && core.outboundGate.getStop(run.owner).stopped) {
-    throw new HarnessPolicyError('outbox_frozen', 'I2', `Global OutboundGate is stopped for owner '${run.owner}'`)
-  }
-
-  const idempotencyKey =
-    input.idempotencyKey?.trim() || `harness:${run.runId}:${session.sessionId}:${input.actionKey}`
-
-  if (!core.outboundExecutor) {
-    throw new HarnessPolicyError(
-      'outbox_frozen',
-      'I2',
-      'No OutboundGate / OutboundExecutor configured; failing closed for irreversible external action',
-    )
-  }
-
-  const result = await core.outboundExecutor(
-    {
-      runId: run.runId,
-      sessionId: session.sessionId,
-      actionKey: input.actionKey,
-      idempotencyKey,
-      payload: input.payload,
-    },
-    run,
-    session,
-  )
-
-  core.emitAndRecordEvent({
-    runId: run.runId,
-    sessionId: session.sessionId,
-    kind: 'outbound.dispatched',
-    taintTags: session.taintTags,
-    payload: {
-      actionKey: input.actionKey,
-      idempotencyKey: result.idempotencyKey,
-      dispatched: result.dispatched,
-      requiresHumanApproval: result.requiresHumanApproval ?? false,
-    },
-    artifactSha256: sha256Hex(input.payload),
-    nowMs: now,
-  })
-
-  return result
-}
-
-export function checkHardWriteGate(
-  core: HarnessCoreState,
-  input: {
-    runId: string
-    sessionId?: string
-    targetPath: string
-    gateKind?: HardWriteGateKind
-    sourceTrustTag?: HarnessTrustTag
-    ownerApproved?: boolean
-  },
-): void {
-  const now = core.nowMs()
-  let gateKind: HardWriteGateKind | undefined = input.gateKind
-
-  if (!gateKind) {
-    const lowerPath = input.targetPath.toLowerCase()
-    if (
-      lowerPath.includes('soul.md') ||
-      lowerPath.endsWith('/soul') ||
-      lowerPath.includes('send-policy') ||
-      lowerPath.includes('send_mode') ||
-      lowerPath.includes('autonomy')
-    ) {
-      gateKind = 'soul_or_send_policy'
-    } else if (input.sourceTrustTag === 'third_party_untrusted' && lowerPath.includes('rule')) {
-      gateKind = 'third_party_rule_instruction'
-    }
-  }
-
-  if (gateKind && !input.ownerApproved) {
-    core.emitAndRecordEvent({
-      runId: input.runId,
-      sessionId: input.sessionId ?? null,
-      kind: 'write_gate.blocked',
-      payload: { gateKind, targetPath: input.targetPath },
-      nowMs: now,
-    })
-    throw new HarnessPolicyError(
-      'write_gate_blocked',
-      'I6',
-      `Hard write gate '${gateKind}' requires explicit owner approval for '${input.targetPath}'`,
-    )
-  }
-}
-
-export function recordReversibleWriteEvent(
-  core: HarnessCoreState,
-  input: {
-    runId: string
-    sessionId?: string
-    targetPath: string
-    content: string
-    previousSha256?: string | null
-    gateKind?: HardWriteGateKind
-    sourceTrustTag?: HarnessTrustTag
-    ownerApproved?: boolean
-  },
-): HarnessEvent {
-  checkHardWriteGate(core, input)
-  const now = core.nowMs()
-  const artifactSha256 = sha256Hex(input.content)
-  return core.emitAndRecordEvent({
-    runId: input.runId,
-    sessionId: input.sessionId ?? null,
-    kind: 'workspace.reversible_write',
-    payload: {
-      targetPath: input.targetPath,
-      revertible: true,
-      previousSha256: input.previousSha256 ?? null,
-      artifactSha256,
-    },
-    artifactSha256,
-    nowMs: now,
-  })
 }

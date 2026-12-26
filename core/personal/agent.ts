@@ -5,22 +5,6 @@ import { ClaimsStore } from '../knowledge/claims-store.ts'
 import type { ProjectClaims } from '../knowledge/claims-store/project.ts'
 import { type Claim } from '../knowledge/select.ts'
 
-export interface LegacyMemoryWriterPort {
-  write?(input: {
-    owner: string
-    brain: 'private' | 'work'
-    subjectId: string
-    predicate: string
-    qualifier?: string
-    value: unknown
-    sourceRef: string
-    sourceQuote?: string
-    trustTag?: string
-    sensitivity?: string
-    at?: number
-  }): unknown
-  listCompatMemory?(owner: string, opts?: Record<string, unknown>): unknown[]
-}
 import { buildCorrection, CorrectionError, revisionRef, type OwnerEdit } from '../knowledge/correction.ts'
 import { DraftRepository } from '../intents/drafts.ts'
 import { OwnerInbox } from '../notifications/inbox.ts'
@@ -66,7 +50,6 @@ export class PersonalAgent {
   private listeners = new Set<() => void>()
   private conflictListener?: (event: KnowledgeConflictEvent) => void
   private db: DatabaseSync
-  private legacyKnowledgeWritesRetired = false
   /** `claims` is the Store's shared instance; the standalone default is for tools and tests. */
   constructor(db: DatabaseSync, claims: ClaimsStore = ClaimsStore.open(db)) {
     this.db = db
@@ -79,19 +62,6 @@ export class PersonalAgent {
   }
   private hasTable(name: string): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=? LIMIT 1").get(name))
-  }
-  attachMemoryRouter(router: LegacyMemoryWriterPort | null, options: { retireLegacyKnowledgeWrites?: boolean } = {}) {
-    if (options.retireLegacyKnowledgeWrites !== undefined) {
-      this.legacyKnowledgeWritesRetired = options.retireLegacyKnowledgeWrites
-    } else if (router) {
-      this.legacyKnowledgeWritesRetired = true
-    }
-  }
-  retireLegacyKnowledgeWrites(retired = true) {
-    this.legacyKnowledgeWritesRetired = retired
-  }
-  isLegacyKnowledgeWritesRetired(): boolean {
-    return this.legacyKnowledgeWritesRetired
   }
   setConflictListener(listener: ((event: KnowledgeConflictEvent) => void) | undefined) {
     this.conflictListener = listener
@@ -286,14 +256,23 @@ export class PersonalAgent {
     const hasRevokedDoc = claims.length === 0 && this.hasTable('project_documents') && Boolean(
       this.db.prepare('SELECT 1 FROM project_documents WHERE owner = ? AND readable = 0 LIMIT 1').get(watch.owner),
     )
-    return { asOf: at, observation, snooze:this.snoozes.decisionInput(watch,observation,at), ignored:this.ignoredInput(watch,observation),
+    return { asOf: at, observation: observation && this.matterClosed(watch, observation) ? { ...observation, closed: true } : observation, snooze:this.snoozes.decisionInput(watch,observation,at), ignored:this.ignoredInput(watch,observation),
       openLoop, ...(defaultSlaMs !== undefined ? { defaultSlaMs } : {}),
       policy: { ...settings, requireAgreement: !policy.knowledgeEnabled || hasRevokedDoc }, retryAfterMs: sourceRetryMs,
       claims: claims.map(c => ({ ...c, revisionRef: revisionRef(c), value: watch.predicate.kind === 'elapsed' && /^\d+$/.test(c.value) ? Number(c.value) : c.value })) }
   }
+  private itemOf(watch: Watch, observation: SourceSnapshot | null) {
+    return watch.chatBinding?.item ?? (observation ? this.snoozes.binding(watch, observation.ref)?.id : undefined)
+  }
+  /** A reminder belongs to a matter and ends with it, also when something other than its own source closed it. */
+  private matterClosed(watch: Watch, observation: SourceSnapshot) {
+    const item = this.itemOf(watch, observation)
+    return item != null && !!this.db.prepare(`SELECT 1 FROM matters WHERE owner=? AND matter_id=?
+      AND status IN ('resolved','cancelled')`).get(watch.owner, String(item))
+  }
   /** Reads only recorded rule effects. Items get their effect when they are created or first shown, never from a Watch. */
   private ignoredInput(watch: Watch, observation: SourceSnapshot | null) {
-    const item = watch.chatBinding?.item ?? (observation ? this.snoozes.binding(watch, observation.ref)?.id : undefined)
+    const item = this.itemOf(watch, observation)
     const effect = item == null ? undefined : this.rules.effect(watch.owner, String(item))
     return effect && { ref: 'rule/' + effect.ruleId + '@' + effect.ruleVersion, description: effect.description }
   }

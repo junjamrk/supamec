@@ -43,10 +43,6 @@ struct Message: Codable, Identifiable {
     }
     return text.isEmpty ? "[" + type + "]" : text
   }
-  var preview: String {
-    let summary = body.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
-    return (name.isEmpty ? "" : name + "：") + String(summary.prefix(160))
-  }
   var timeLabel: String {
     if let clock { return clock }
     return Self.formattedTime(time)

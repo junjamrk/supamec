@@ -1,9 +1,6 @@
-import { immutableSet } from '../../sdk/collections.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { BrainKind } from '../trust.ts'
-import { expandQueryLocally } from './signals.ts'
-import { buildBilingualSparseSketch, cosineDense256, projectSketchTo256 } from './sketch-and-cache.ts'
 
 export type MemoryAttributionSourceKind = 'claim' | 'page' | 'style_rule' | 'evolution_rule'
 export type MemoryAttributionOutcome = 'used_approved' | 'used_implicit' | 'edited' | 'rejected' | 'unused'
@@ -107,114 +104,6 @@ export function filterExplicitlyCitedTargets<T extends AttributionTargetRef>(
       cited = containsTokenRef(answer, t.sourceId)
     }
     if (cited) {
-      seen.add(key)
-      out.push(t)
-    }
-  }
-  return out
-}
-
-const ATTRIBUTION_STOPWORDS = immutableSet([
-  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'has', 'had', 'are', 'was', 'were', 'will',
-  'should', 'would', 'could', 'into', 'about', 'status', 'update', 'work', 'private', 'owner', 'page', 'claim',
-  '当前', '目前', '已经', '可以', '需要', '进行', '相关', '一个', '我们', '这个', '那个', '问题', '情况', '如下',
-])
-
-function extractGroundingTokens(text: string): string[] {
-  const out = new Set<string>()
-  for (const m of text.toLowerCase().matchAll(/[a-z0-9][a-z0-9_./:-]{2,}|[\u4e00-\u9fff]{2,8}/gu)) {
-    const tok = m[0]
-    if (ATTRIBUTION_STOPWORDS.has(tok)) continue
-    if (/^[\u4e00-\u9fff]{4,}$/u.test(tok)) {
-      // Emit 2-char CJK bigrams for natural paraphrasing resilience alongside full phrase
-      out.add(tok)
-      for (let i = 0; i <= tok.length - 2; i += 1) {
-        const bi = tok.slice(i, i + 2)
-        if (!ATTRIBUTION_STOPWORDS.has(bi)) out.add(bi)
-      }
-    } else {
-      out.add(tok)
-    }
-  }
-  return [...out]
-}
-
-/**
- * Tier-2 Retrospective Credit Assignment:
- * Identifies retrieved memory pages/claims injected into context that substantively grounded
- * a verified answer even when the model did not echo internal IDs/slugs in user-facing prose.
- */
-export function filterImplicitlyGroundedTargets<T extends AttributionTargetRef>(
-  targets: readonly T[],
-  opts: {
-    answerText?: string
-    explicitlyCited?: readonly AttributionTargetRef[]
-    minMatchedTokens?: number
-    minOverlapRatio?: number
-  },
-): T[] {
-  const answer = (opts.answerText ?? '').trim()
-  if (answer.length < 8) return []
-  const answerLower = answer.toLowerCase()
-  const answerTokenSet = new Set(extractGroundingTokens(answer))
-  if (answerTokenSet.size === 0) return []
-
-  const excluded = new Set(
-    (opts.explicitlyCited ?? []).map(t => `${t.brain}\0${t.sourceKind}\0${t.sourceId}`),
-  )
-  const minMatched = opts.minMatchedTokens ?? 2
-  const minRatio = opts.minOverlapRatio ?? 0.22
-  const answerExpansions = expandQueryLocally(answer)
-  for (const exp of answerExpansions) {
-    for (const tok of extractGroundingTokens(exp)) {
-      answerTokenSet.add(tok)
-    }
-  }
-  const answerSketch = buildBilingualSparseSketch(answer, answerExpansions)
-  const answerProj256 = projectSketchTo256(answerSketch)
-  const seen = new Set<string>()
-  const out: T[] = []
-
-  for (const t of targets) {
-    const key = `${t.brain}\0${t.sourceKind}\0${t.sourceId}`
-    if (excluded.has(key) || seen.has(key)) continue
-    const basis = t.evidenceSnippet?.trim()
-    if (!basis) continue
-    const targetExpansions = expandQueryLocally(basis)
-    const targetTokens = extractGroundingTokens(
-      targetExpansions.length > 0 ? `${basis} ${targetExpansions.join(' ')}` : basis,
-    )
-    if (targetTokens.length === 0) continue
-
-    let matched = 0
-    for (const tok of targetTokens) {
-      if (answerTokenSet.has(tok) || (tok.length >= 3 && answerLower.includes(tok))) {
-        matched += 1
-      }
-    }
-    const denom = Math.min(targetTokens.length, 12)
-    const ratio = denom > 0 ? matched / denom : 0
-    let grounded =
-      (matched >= minMatched && ratio >= minRatio) ||
-      (targetTokens.length === 1 && matched === 1 && targetTokens[0]!.length >= 4)
-
-    if (!grounded && answerSketch.size > 0) {
-      const targetSketch = buildBilingualSparseSketch(basis, targetExpansions)
-      let sharedSemanticFeatures = 0
-      for (const feat of targetSketch.keys()) {
-        if ((feat.startsWith('c:') || feat.startsWith('w:')) && answerSketch.has(feat)) {
-          sharedSemanticFeatures += 1
-        }
-      }
-      if (sharedSemanticFeatures >= 1) {
-        const sim = cosineDense256(answerProj256, projectSketchTo256(targetSketch))
-        if (sim >= 0.34 || (sharedSemanticFeatures >= 2 && sim >= 0.24)) {
-          grounded = true
-        }
-      }
-    }
-
-    if (grounded) {
       seen.add(key)
       out.push(t)
     }
@@ -388,14 +277,6 @@ export class MemoryAttributionLedger {
     return rec
   }
 
-  getReliability(
-    owner: string,
-    sourceKind: MemoryAttributionSourceKind,
-    sourceId: string,
-  ): MemoryReliabilitySummary {
-    return this.getReliabilities(owner, sourceKind, [sourceId]).get(sourceId) ?? summarizeReliability(sourceKind, [])
-  }
-
   getReliabilities(
     owner: string,
     sourceKind: MemoryAttributionSourceKind,
@@ -438,85 +319,5 @@ export class MemoryAttributionLedger {
     }
     for (const [id, rows] of bySource) summaries.set(id, summarizeReliability(sourceKind, rows))
     return summaries
-  }
-
-  getReliabilityMultiplier(
-    owner: string,
-    sourceKind: MemoryAttributionSourceKind,
-    sourceId: string,
-  ): number {
-    return this.getReliability(owner, sourceKind, sourceId).multiplier
-  }
-
-  recordCitedOutcomes(params: {
-    owner: string
-    targets: readonly AttributionTargetRef[]
-    answerText?: string
-    explicitCitations?: readonly string[]
-    conversationId?: string | null
-    outcome: MemoryAttributionOutcome
-    nowMs?: number
-  }): MemoryAttributionRecord[] {
-    const cited = filterExplicitlyCitedTargets(params.targets, {
-      answerText: params.answerText,
-      explicitCitations: params.explicitCitations,
-    })
-    return cited.map(t => this.recordOutcome({
-      owner: params.owner,
-      brain: t.brain,
-      sourceKind: t.sourceKind,
-      sourceId: t.sourceId,
-      conversationId: params.conversationId,
-      outcome: params.outcome,
-      nowMs: params.nowMs,
-    }))
-  }
-
-  listRecent(
-    owner: string,
-    opts: { sourceKind?: MemoryAttributionSourceKind; sourceId?: string; limit?: number } = {},
-  ): MemoryAttributionRecord[] {
-    const limit = Math.max(1, Math.min(500, Math.floor(opts.limit ?? 50)))
-    if (this.hasTable() && this.db) {
-      const hasW = this.hasWeightColumn()
-      const rows = (hasW
-        ? this.db.prepare(`
-            SELECT attribution_id, owner, brain, source_kind, source_id, conversation_id, outcome, COALESCE(weight, 1.0) AS weight, created_at
-            FROM memory_attributions
-            WHERE owner = ?
-              AND (? IS NULL OR source_kind = ?)
-              AND (? IS NULL OR source_id = ?)
-            ORDER BY created_at DESC, attribution_id DESC
-            LIMIT ?
-          `).all(owner, opts.sourceKind ?? null, opts.sourceKind ?? null, opts.sourceId ?? null, opts.sourceId ?? null, limit)
-        : this.db.prepare(`
-            SELECT attribution_id, owner, brain, source_kind, source_id, conversation_id, outcome, 1.0 AS weight, created_at
-            FROM memory_attributions
-            WHERE owner = ?
-              AND (? IS NULL OR source_kind = ?)
-              AND (? IS NULL OR source_id = ?)
-            ORDER BY created_at DESC, attribution_id DESC
-            LIMIT ?
-          `).all(owner, opts.sourceKind ?? null, opts.sourceKind ?? null, opts.sourceId ?? null, opts.sourceId ?? null, limit)) as Array<Record<string, unknown>>
-      return rows.map((r) => ({
-        attributionId: String(r.attribution_id),
-        owner: String(r.owner),
-        brain: String(r.brain) as BrainKind,
-        sourceKind: String(r.source_kind) as MemoryAttributionSourceKind,
-        sourceId: String(r.source_id),
-        conversationId: r.conversation_id == null ? null : String(r.conversation_id),
-        outcome: String(r.outcome) as MemoryAttributionOutcome,
-        weight: Number(r.weight ?? 1.0),
-        createdAt: Number(r.created_at),
-      }))
-    }
-    return this.fallbackRecords
-      .filter((r) =>
-        r.owner === owner
-        && (!opts.sourceKind || r.sourceKind === opts.sourceKind)
-        && (!opts.sourceId || r.sourceId === opts.sourceId),
-      )
-      .slice(-limit)
-      .reverse()
   }
 }

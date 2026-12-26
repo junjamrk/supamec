@@ -22,29 +22,6 @@ public enum DeskSortMode: String, CaseIterable, Identifiable {
 public enum DeskCanvasAxis: String, CaseIterable, Identifiable {
   case project, person, stage
   public var id: String { rawValue }
-  var label: String {
-    switch self {
-    case .project: return sessionText("desk_detail_by_project")
-    case .person: return sessionText("macDeskByPerson")
-    case .stage: return sessionText("desk_detail_by_status")
-    }
-  }
-  var zoneTitle: String {
-    switch self {
-    case .project: return sessionText("desk_detail_project")
-    case .person: return sessionText("desk_detail_person")
-    case .stage: return sessionText("desk_detail_stage")
-    }
-  }
-}
-
-public struct DeskEdge: Identifiable, Equatable {
-  public enum Kind: String, Equatable { case solid, dashed, watch }
-  public let id: String
-  public let from: String
-  public let to: String
-  public var kind: Kind
-  public var label: String
 }
 
 public struct DeskWalReceipt: Identifiable, Equatable {
@@ -100,7 +77,15 @@ public struct DeskChiefMessage: Identifiable, Equatable {
   public var ref: String?
   public let isOfflineError: Bool
   public var verificationBadge: String?
-  public var slowSourceLabel: String?
+  public var appPreview: SessionMessage.AppPreview?
+  /// The memory this message says was kept, while the owner can still undo it here.
+  var remembered: (id: String, fact: String)?
+
+  public static func == (a: Self, b: Self) -> Bool {
+    a.id == b.id && a.own == b.own && a.at == b.at && a.text == b.text && a.ref == b.ref
+      && a.isOfflineError == b.isOfflineError && a.verificationBadge == b.verificationBadge
+      && a.appPreview == b.appPreview && a.remembered?.id == b.remembered?.id
+  }
 
   public init(
     id: String,
@@ -110,7 +95,7 @@ public struct DeskChiefMessage: Identifiable, Equatable {
     ref: String?,
     isOfflineError: Bool = false,
     verificationBadge: String? = nil,
-    slowSourceLabel: String? = nil
+    appPreview: SessionMessage.AppPreview? = nil
   ) {
     self.id = id
     self.own = own
@@ -119,7 +104,7 @@ public struct DeskChiefMessage: Identifiable, Equatable {
     self.ref = ref
     self.isOfflineError = isOfflineError
     self.verificationBadge = verificationBadge
-    self.slowSourceLabel = slowSourceLabel
+    self.appPreview = appPreview
   }
 }
 
@@ -136,22 +121,10 @@ struct DeskKnowledgeSummary: Identifiable, Equatable {
   }
 }
 
-struct DeskCitation: Identifiable, Equatable {
-  let id: String
-  let kind: String
-  let label: String
-  let detail: String
-  let knowledge: DeskKnowledgeSummary?
-  let obligationItem: LedgerItem?
-  let historyEntry: LedgerItem.Entry?
-  let observationRef: String?
-  let messageRef: String?
-}
-
-struct DeskDraftSegment: Identifiable, Equatable {
-  let id: String
-  let text: String
-  let citation: DeskCitation?
+/// Revises the draft in front of the owner, or asks for a first one when there is none.
+func draftPrompt(_ instruction: String, draft: String, about: String) -> String {
+  draft.isEmpty ? sessionText("mac_room_compose", ["instruction": instruction, "about": about])
+    : sessionText("mac_room_rewrite", ["instruction": instruction, "draft": draft])
 }
 
 struct DeskWikiLine: Identifiable, Equatable {
@@ -220,6 +193,8 @@ struct DeskEpisode: Identifiable, Equatable {
   let stageLabel: String
   var tag: String
   let ageHours: Int
+  /// The same age as the owner reads it: minutes, hours or days.
+  let waited: String
   let urgency: Double
   let mergedCount: Int
   let primary: LedgerItem
@@ -230,7 +205,8 @@ struct DeskEpisode: Identifiable, Equatable {
   let subBadges: [String]
   let knowledge: DeskKnowledgeSummary?
   let wiki: [DeskWikiLine]
-  var draftSegments: [DeskDraftSegment]?
+  /// The owner can answer this from here. The text is theirs or the twin's; the client never makes one up.
+  var canReply: Bool
   var customDraft: String?
   let targetLabel: String
   let staleReason: String?
@@ -245,10 +221,7 @@ struct DeskEpisode: Identifiable, Equatable {
 
   var isAnsweredUnverified: Bool { primary.state == "answered_unverified" }
 
-  var plainDraftText: String {
-    if let customDraft { return customDraft }
-    return (draftSegments ?? []).map(\.text).joined()
-  }
+  var plainDraftText: String { customDraft ?? "" }
 }
 
 struct DeskPendingUndo: Equatable {
@@ -313,21 +286,14 @@ public struct DeskPendingRedLineApproval: Identifiable, Equatable, Sendable {
   var knownRedLines: Bool { draft.redLines.allSatisfy { NativeRoomRedLine(rawValue: $0) != nil } }
   public var id: String { draft.id }
   public var episodeId: String { source.episodeId }
-  public var idempotencyKey: String { draft.id }
   public var draftRevision: Int { draft.version }
-  public var knowledgeRevisions: [String] { source.knowledgeRevisions ?? [] }
   public var targetLabel: String { source.targetLabel }
   public var text: String { draft.text }
-  public var autonomy: String? { draft.level.rawValue }
   public var redLines: [DeskRedLineHit] {
     draft.redLines.map { code in
       DeskRedLineHit(code: code, reason: NativeRoomRedLine(rawValue: code)?.label ?? sessionText("mac_room_unknownRisk"))
     }
   }
-}
-
-struct DeskHealthResponse: Decodable {
-  let ok: Bool
 }
 
 struct DeskDraftResponse: Decodable {
@@ -360,17 +326,6 @@ struct DeskDraftResponse: Decodable {
   var resolvedDriftWarning: OutboundDriftWarning? {
     driftWarning ?? drift_warning
   }
-}
-
-struct DeskCancelIntentResponse: Decodable {
-  struct Intent: Decodable {
-    let idempotencyKey: String?
-    let state: String?
-  }
-  let intent: Intent?
-  let state: String?
-  let cancelled: Bool?
-  let ok: Bool?
 }
 
 struct DeskOverlay {

@@ -1,0 +1,162 @@
+{
+  "protocol": "supamec.app.v2",
+  "id": "stock-desk",
+  "name": "股票观察台（演示数据）",
+  "version": "1.2.0",
+  "author": "SupaMec",
+  "description": "演示应用：价格由程序生成，不是真实行情，请勿据此交易。含行情、模拟盘和止损预警三个标签页；跌破你设的止损线时会提醒你和幕僚。",
+  "provenance": "builtin_sample",
+  "zeroNpmInstall": true,
+  "tabs": [
+    {
+      "id": "watchlist",
+      "title": "行情（演示数据）",
+      "entryPath": "ui/watchlist.html",
+      "icon": "chart.line.uptrend.xyaxis",
+      "default": true
+    },
+    {
+      "id": "trading",
+      "title": "模拟交易",
+      "entryPath": "ui/trading.html",
+      "icon": "arrow.left.arrow.right"
+    },
+    {
+      "id": "alerts",
+      "title": "止损与AI简析",
+      "entryPath": "ui/alerts.html",
+      "icon": "bell.badge"
+    }
+  ],
+  "workerEntryPath": "worker/index.mjs",
+  "sources": [
+    {
+      "id": "stop_loss_watch",
+      "declaration": {
+        "id": "stop_loss_watch",
+        "platform": "stock-desk",
+        "name": "止损线检查",
+        "version": "1.0.0",
+        "origin": "app",
+        "transport": "cron_synthetic",
+        "itemSchema": { "idField": "id", "statusField": "status", "refField": "ref" },
+        "risk": { "level": "low", "readOnly": true, "allowedDomains": [], "identityMode": "anonymous", "note": "只在本机比较演示价格和你设的止损线，不联网。" },
+        "pollIntervalMs": 60000
+      }
+    }
+  ],
+  "actions": [
+    {
+      "id": "place_paper_order",
+      "title": "模拟盘下单",
+      "description": "在模拟盘账本中按限价或市价买入/卖出股票（不动真钱）。",
+      "kind": "financial_order",
+      "defaultAutonomy": "ask",
+      "monetary": {
+        "involvesMoney": false,
+        "tradingMode": "paper_simulation",
+        "currency": "USD",
+        "maxAmountPerAction": 50000,
+        "maxDailyAmount": 200000
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string", "title": "股票", "description": "Ticker symbol, e.g. AAPL, NVDA" },
+          "side": { "type": "string", "title": "方向", "enum": ["buy", "sell"], "enumNames": ["买入", "卖出"] },
+          "quantity": { "type": "integer", "title": "股数", "minimum": 1, "maximum": 100000 },
+          "limitPrice": { "type": "number", "title": "限价", "exclusiveMinimum": 0 }
+        },
+        "required": ["symbol", "side", "quantity", "limitPrice"]
+      },
+      "exposeToChief": true
+    },
+    {
+      "id": "close_position",
+      "title": "平掉模拟盘持仓",
+      "description": "按指定限价在模拟盘中卖出某只股票的全部或指定数量持仓（受模拟盘单笔与单日限额约束）。",
+      "kind": "financial_order",
+      "defaultAutonomy": "ask",
+      "monetary": {
+        "involvesMoney": false,
+        "tradingMode": "paper_simulation",
+        "currency": "USD",
+        "maxAmountPerAction": 50000,
+        "maxDailyAmount": 200000
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string", "title": "股票" },
+          "quantity": { "type": "integer", "title": "股数", "minimum": 1 },
+          "limitPrice": { "type": "number", "title": "限价", "exclusiveMinimum": 0 }
+        },
+        "required": ["symbol", "quantity", "limitPrice"]
+      },
+      "exposeToChief": true
+    },
+    {
+      "id": "place_live_order",
+      "title": "实盘下单（每次询问）",
+      "description": "涉及真实资金的下单请求：强制每次人工确认并受单笔 $5,000 / 单日 $10,000 限额约束。",
+      "kind": "financial_order",
+      "defaultAutonomy": "ask",
+      "monetary": {
+        "involvesMoney": true,
+        "tradingMode": "live_ask_every_time",
+        "currency": "USD",
+        "maxAmountPerAction": 5000,
+        "maxDailyAmount": 10000
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string", "title": "股票" },
+          "side": { "type": "string", "title": "方向", "enum": ["buy", "sell"], "enumNames": ["买入", "卖出"] },
+          "quantity": { "type": "integer", "title": "股数", "minimum": 1 },
+          "limitPrice": { "type": "number", "title": "限价", "exclusiveMinimum": 0 }
+        },
+        "required": ["symbol", "side", "quantity", "limitPrice"]
+      },
+      "exposeToChief": true
+    },
+    {
+      "id": "set_stop_loss",
+      "title": "设置止损预警线",
+      "description": "为指定股票设置止损价；跌破时自动触发应用状态变化写入收件箱通知幕僚。",
+      "kind": "local_state",
+      "defaultAutonomy": "auto_undo",
+      "monetary": {
+        "involvesMoney": false,
+        "tradingMode": "none"
+      },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "symbol": { "type": "string", "title": "股票" },
+          "stopPrice": { "type": "number", "title": "止损价", "exclusiveMinimum": 0 },
+          "note": { "type": "string" }
+        },
+        "required": ["symbol", "stopPrice"]
+      },
+      "exposeToChief": true
+    }
+  ],
+  "alerts": [
+    {
+      "eventName": "stop_loss_crossed",
+      "title": "跌破止损线",
+      "description": "某只股票的演示价格跌到你设的止损线以下。"
+    }
+  ],
+  "permissions": {
+    "egressDomains": [],
+    "sourceIdsReadOnly": [],
+    "agent": {
+      "enabled": true,
+      "maxTokensPerHour": 20000,
+      "maxCostUsdPerDay": 0.5
+    },
+    "notifications": true
+  }
+}

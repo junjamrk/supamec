@@ -1,7 +1,12 @@
 import { DatabaseSync } from 'node:sqlite'
 import { parseArgs } from 'node:util'
 import type { Change } from '../../domain.ts'
-import { plainText } from '../../domain.ts'
+import { formatRef, plainText } from '../../domain.ts'
+import type { ChatScope } from '../../derive/chat-intake.ts'
+import type { ModelPort } from '../../ports.ts'
+import { conversationRequest, embeddedDecision } from '../../reading/conversation.ts'
+import { resolveStateDir } from '../../storage/paths.ts'
+import { withEvaluationModel } from './usage.ts'
 import { migrate } from '../../storage/migrate.ts'
 import { MIGRATIONS } from '../../storage/migrations/index.ts'
 import { ClueLinker, episodeAnchors, type EpisodeAnchors } from '../../perception/clues/linker.ts'
@@ -10,9 +15,11 @@ import type { EpisodeRecord } from '../../perception/types.ts'
 
 /**
  * Label-free clue evaluation.
- *   synthetic: generated worlds with ground-truth clues → B-cubed P/R/F1, relation precision, anchor ablation
+ *   synthetic: generated worlds with ground-truth clues → B-cubed P/R/F1, anchor ablation
  *   replay:    the owner's own event log (--db) → clue statistics and nudge-detected misses
+ *   relations: wait, order and conflict judgements by a real model, asked the way Core asks them
  *
+ *   npm run core:relation-eval -- --model <provider/model> [--state <dir>]
  *   node core/tools/eval/clue-eval.ts [--seed 7] [--clues 60]
  *   node core/tools/eval/clue-eval.ts --db ~/.supamec/supamec.sqlite --owner <ref>
  */
@@ -176,29 +183,192 @@ export function replayLog(dbPath: string, owner: string) {
   }
 }
 
-function runEvaluation() {
+
+type RelationLabel = 'none' | `${'wait' | 'blocks' | 'after' | 'before' | 'conflict'}_A`
+type RelationKind = 'wait' | 'order' | 'conflict' | 'none'
+const kindOf = (label: string): RelationKind => label.startsWith('wait') || label.startsWith('blocks') ? 'wait'
+  : label.startsWith('after') || label.startsWith('before') ? 'order' : label.startsWith('conflict') ? 'conflict' : 'none'
+
+export interface RelationBenchCase {
+  id: string
+  crossSession: boolean
+  candidateTitle: string
+  messageText: string
+  /** The live answer: this message's task relative to candidate A. */
+  expected: RelationLabel
+  rationale: string
+}
+
+/**
+ * Plan-to-Nine C3 declarative evaluation set covering all three causal task line types
+ * (`wait`, `order`, `conflict`) plus `none`, including cross-session/cross-app pairs.
+ */
+export const RELATION_BENCH_CASES: readonly RelationBenchCase[] = [
+  {
+    id: 'wait-cross-app-contract-payment',
+    crossSession: true,
+    candidateTitle: '蓝桥合同签署（邮件）',
+    messageText: '法务确认蓝桥合同签完盖章后再安排给对方打首付款',
+    expected: 'wait_A',
+    rationale: 'Payment cannot start until the contract from email is signed.',
+  },
+  {
+    id: 'wait-pr-release',
+    crossSession: true,
+    candidateTitle: 'Merge acme/web#456 auth hotfix',
+    messageText: 'Hold off sending the customer release note until acme/web#456 is merged.',
+    expected: 'wait_A',
+    rationale: 'Hard dependency gating release note on PR merge.',
+  },
+  {
+    id: 'order-meeting-deck',
+    crossSession: true,
+    candidateTitle: '周四 Q3 复盘会（日历）',
+    messageText: 'Q3 复盘会前一天先把数据页发群里预读，会议改期的话顺延',
+    expected: 'before_A',
+    rationale: 'Scheduled sequence anchored on meeting date without hard block.',
+  },
+  {
+    id: 'order-design-impl',
+    crossSession: false,
+    candidateTitle: 'Finalize API schema doc',
+    messageText: 'After the API schema review we will kick off the mobile SDK refactor next week.',
+    expected: 'after_A',
+    rationale: 'Planned sequencing between two milestones.',
+  },
+  {
+    id: 'conflict-double-booked',
+    crossSession: true,
+    candidateTitle: '周三下午 3 点客户现场拜访（日历）',
+    messageText: '老板约周三下午 3 点在公司开季度评审会，必须本人到场',
+    expected: 'conflict_A',
+    rationale: 'Two mutually exclusive commitments at the same time slot.',
+  },
+  {
+    id: 'conflict-mutually-exclusive-deploy',
+    crossSession: true,
+    candidateTitle: 'Freeze production deploys during billing migration',
+    messageText: 'Can we push the checkout feature flag rollout during tonight’s billing migration window?',
+    expected: 'conflict_A',
+    rationale: 'Directly contradicts an active freeze constraint.',
+  },
+  {
+    id: 'blocks-access-first',
+    crossSession: true,
+    candidateTitle: 'Run the load test on staging',
+    messageText: 'I still need to hand over the staging credentials. The load test cannot begin before that.',
+    expected: 'blocks_A',
+    rationale: 'The candidate cannot start until this message’s task is done.',
+  },
+  {
+    id: 'blocks-seal-first',
+    crossSession: true,
+    candidateTitle: '寄出蓝桥合同原件',
+    messageText: '公章今天下午我去盖，没盖之前原件先别寄',
+    expected: 'blocks_A',
+    rationale: 'Mailing the original is held until this task is done.',
+  },
+  {
+    id: 'order-notes-after-review',
+    crossSession: false,
+    candidateTitle: '架构评审会',
+    messageText: '评审会结束后麻烦把纪要整理一下，周五前给我就行',
+    expected: 'after_A',
+    rationale: 'Scheduled after the meeting.',
+  },
+  {
+    id: 'conflict-two-versions',
+    crossSession: true,
+    candidateTitle: '首页改版沿用蓝色主视觉',
+    messageText: '首页这次统一换成橙色主视觉，蓝色那版不要再做了',
+    expected: 'conflict_A',
+    rationale: 'Only one of the two can be carried out.',
+  },
+  {
+    id: 'none-same-project-same-deadline',
+    crossSession: true,
+    candidateTitle: '周五前提交蓝桥项目周报',
+    messageText: '周五前把蓝桥项目的会议室订好',
+    expected: 'none',
+    rationale: 'A shared project and deadline are not a relation.',
+  },
+  {
+    id: 'none-unrelated-same-team',
+    crossSession: true,
+    candidateTitle: 'Order standing desks for Shanghai office',
+    messageText: 'Can you review the Q4 hiring plan by Friday?',
+    expected: 'none',
+    rationale: 'Unrelated matters with no causal link.',
+  },
+  {
+    id: 'none-same-matter-update',
+    crossSession: true,
+    candidateTitle: '蓝桥合同审批单',
+    messageText: '蓝桥合同审批单我刚更新了附件版本',
+    expected: 'none',
+    rationale: 'Same matter update rather than a relation between two separate tasks.',
+  },
+]
+
+/**
+ * Asks a model the questions Core asks while reading a message, built by the same function, once per
+ * case, and scores its `relation` answer. The direction counts: waiting on A is not blocking A.
+ */
+export async function evaluateRelationBench(model: ModelPort) {
+  const byKind = Object.fromEntries((['wait', 'order', 'conflict', 'none'] as const).map(kind => [kind, { total: 0, passed: 0 }])) as
+    Record<RelationKind, { total: number; passed: number }>
+  const missed: { id: string; expected: string; got: string }[] = []
+  const person = formatRef({ platform: 'eval', tenant: 'bench', kind: 'participant', nativeId: 'peer' })
+  const owner = formatRef({ platform: 'eval', tenant: 'bench', kind: 'participant', nativeId: 'owner' })
+  const stream = formatRef({ platform: 'eval', tenant: 'bench', kind: 'conversation', nativeId: 'room' })
+  const scope: ChatScope = { owner: 'bench', project: 'bench', connector: 'eval', sessionOwner: owner, stream, aliases: [], sensitivity: 'normal' }
+  for (const test of RELATION_BENCH_CASES) {
+    const id = formatRef({ platform: 'eval', tenant: 'bench', kind: 'message', nativeId: test.id })
+    const request = conversationRequest(scope, 'dm', [{
+      line: { id, at: '2026-12-24T02:00:00.000Z', author: person, own: false, mentions: [], text: test.messageText },
+      candidates: [test.candidateTitle], responsible: ['other'],
+    }])
+    const answers = await embeddedDecision(model, request, { source: 'eval', session: 'bench', lane: 'history', sensitivity: 'normal' })
+    const relation = answers[id]?.relation
+    const got = relation?.type === 'choice' ? relation.choice : 'none'
+    const row = byKind[kindOf(test.expected)]
+    row.total += 1
+    if (got === test.expected) row.passed += 1
+    else missed.push({ id: test.id, expected: test.expected, got })
+  }
+  return { total: RELATION_BENCH_CASES.length, passed: RELATION_BENCH_CASES.length - missed.length, byKind, missed }
+}
+
+async function runRelations(model: string | undefined, state: string | undefined) {
+  if (!model) throw new Error('Usage: npm run core:relation-eval -- --model <provider/model> [--state <dir>]')
+  const result = await withEvaluationModel({ role: 'triage', stateDir: resolveStateDir({ stateDir: state }), model }, evaluateRelationBench)
+  console.log(JSON.stringify({ model, ...result }, null, 2))
+}
+
+async function runEvaluation() {
   const { values } = parseArgs({ options: {
     db: { type: 'string' }, owner: { type: 'string', default: 'owner' },
-    seed: { type: 'string', default: '7' }, clues: { type: 'string', default: '60' },
+    seed: { type: 'string', default: '7' }, model: { type: 'string' }, state: { type: 'string' }, relations: { type: 'boolean' },
+    clues: { type: 'string', default: '60' },
   } })
-  if (values.db) {
+  if (values.relations) await runRelations(values.model, values.state)
+  else if (values.db) {
     console.log(JSON.stringify(replayLog(values.db, values.owner!), null, 2))
   } else {
     const world = syntheticWorld(Number(values.seed), Number(values.clues))
     const full = linkMessages(world.messages)
     const score = bcubed(world.messages, full.clusterOf)
-    const clueOfSituation = new Map<string, string>()
-    for (const m of world.messages) clueOfSituation.set(full.clusterOf(m.id), m.gold!)
-    const truePairs = new Set(world.blocks.map(([a, b]) => `${a}>${b}`))
-    const predicted = full.relations.filter(rel => rel.relation_kind === 'BLOCKS')
-      .map(rel => `${clueOfSituation.get(rel.src_node.slice(4))}>${clueOfSituation.get(rel.dst_node.slice(4))}`)
-    const relationPrecision = predicted.length ? predicted.filter(p => truePairs.has(p)).length / predicted.length : 1
     const ablation = Object.fromEntries((['gh', 'sha', 'ticket', 'url', 'thread'] as const).map(kind => {
       const run = linkMessages(world.messages, { drop: new Set([kind]) })
       return [kind, Number((score.f1 - bcubed(world.messages, run.clusterOf).f1).toFixed(4))]
     }))
-    console.log(JSON.stringify({ messages: world.messages.length, ...score, relationPrecision, hubs: full.hubs, f1DropWithout: ablation }, null, 2))
+    console.log(JSON.stringify({
+      messages: world.messages.length,
+      ...score,
+      hubs: full.hubs,
+      f1DropWithout: ablation,
+    }, null, 2))
   }
 }
 
-if (import.meta.main) runEvaluation()
+if (import.meta.main) await runEvaluation()

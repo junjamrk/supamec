@@ -6,10 +6,15 @@ const locale = () => isEn() ? 'en-US' : 'zh-CN'
 const number = n => n.toLocaleString(locale(), n > 0 && n < .01 ? { maximumSignificantDigits: 2 } : { maximumFractionDigits: 2 })
 const price = n => t('brief_read_cost', { n: n.toLocaleString(locale(), { maximumSignificantDigits: 6 }) })
 
+/** An agent reads its whole context again at every step. What it re-read is said apart from what was new. */
+export function usageText({ input, output, cached = 0 }, format = number) {
+  return t(cached ? 'usage_reread' : 'usage_new', { fresh: format(input - cached), output: format(output), reread: format(cached) })
+}
+
 function amount(role, usage) {
-  const { calls, measured, estimated, unreported, pending, input, output, costUsd } = usage
+  const { calls, measured, estimated, unreported, pending, costUsd } = usage
   const parts = [t('brief_read_' + role + (calls === 1 ? '_once' : ''), { n: number(calls) })]
-  if (measured + estimated) parts.push(t('reading_tokens', { n: number(input + output) }))
+  if (measured + estimated) parts.push(usageText(usage))
   if (estimated) parts.push(t('brief_read_estimated', { n: number(estimated) }))
   if (unreported > pending) parts.push(t('brief_read_unreported', { n: number(unreported - pending) }))
   if (pending) parts.push(t('brief_read_pending', { n: number(pending) }))
@@ -59,7 +64,7 @@ export function routineUsage(usage, detail = false) {
   if (runs) parts.push(t('auto_usage'))
   parts.push(t('reading_calls', { n: number(calls) }))
   if (input === null || output === null) parts.push(t('auto_usage_unreported'))
-  else parts.push(t('reading_tokens', { n: number(input + output) }))
+  else parts.push(usageText({ input, output, cached: usage.cached ?? 0 }))
   if (usage.estimated || usage.estimatedRuns) parts.push(t('auto_usage_estimated'))
   if (calls && costUsd !== null) parts.push(price(costUsd))
   if (detail && runs) parts.push(t(runs === 1 ? 'auto_usage_once' : 'auto_usage_count', { n: number(runs) }))

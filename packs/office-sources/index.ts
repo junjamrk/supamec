@@ -1,3 +1,5 @@
 export { createLarkAgentSource } from './lark-agent.ts'
 export { createLarkCliSource } from './lark-cli.ts'
 export { createDingTalkSource } from './dingtalk.ts'
+export { createCalendarSource, CalendarReadConnector, parseIcsFeed, CALENDAR_SOURCE_DECLARATION } from './calendar.ts'
+export { createMailSource, MailReadConnector, createJmapMailTransport, MAIL_SOURCE_DECLARATION } from './mail.ts'

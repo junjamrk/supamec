@@ -50,6 +50,7 @@ public enum SessionDestination: Equatable, Sendable {
   case session(String)
   case desk
   case settings
+  case market
   case briefings
   case execution(String)
 }
@@ -59,12 +60,14 @@ public enum SessionBrainTab: String, CaseIterable, Sendable {
 }
 
 public enum SessionSettingsTab: String, CaseIterable, Sendable {
-  case market, sources, assistants, models, eager, more
+  case models, sources, assistants, eager, more
 }
 
 public enum SessionSheet: Identifiable, Equatable, Sendable {
   case setup(String)
+  /// Picks an assistant that is already here; `customAssistant` sets up a new one.
   case newAssistant
+  case customAssistant
   case knowledge(String)
   case notes(String)
   case automation(String)
@@ -72,6 +75,7 @@ public enum SessionSheet: Identifiable, Equatable, Sendable {
     switch self {
     case let .setup(id): return "setup:" + id
     case .newAssistant: return "new-assistant"
+    case .customAssistant: return "custom-assistant"
     case let .knowledge(id): return "knowledge:" + id
     case let .notes(id): return "notes:" + id
     case let .automation(id): return "automation:" + id
@@ -86,10 +90,17 @@ final class ChiefDraft: ObservableObject {
   @Published var local: [DeskChiefMessage] = []
   @Published var thinking = false
   @Published var progress: (id: String, text: String)?
+  @Published var activeToolCalls: [ChiefStreamingToolCard] = []
+  @Published var heartbeatSeconds = 0
+  @Published var selfCheckAttempt = 0
+  @Published var liveAppPreviews: [ChiefInlineAppPreviewItem] = []
   @Published var loadFailure: CoreError?
   var accessDenied: Bool { loadFailure == .identityChanged }
   var historyRequest = UUID()
-  var messages: [DeskChiefMessage] { history + local }
+  /// What was said here but not to the agent, such as a kept preference, stays between the answers around it.
+  var messages: [DeskChiefMessage] {
+    (history + local).enumerated().sorted { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }.map(\.element)
+  }
   private let room: NativeRoomIdentity
   private let visibility: UUID
 
@@ -118,8 +129,10 @@ public final class SessionNavigation: ObservableObject {
   @Published public private(set) var rows: [SessionRecord] = []
   @Published public private(set) var selection: SessionDestination?
   @Published public var brainTab: SessionBrainTab = .you
-  @Published public var settingsTab: SessionSettingsTab = .market
+  @Published var marketOnSources = false
+  @Published public var settingsTab: SessionSettingsTab = .models
   @Published public var sheet: SessionSheet?
+  @Published public var chiefFocus: ChiefSurfaceFocusTarget?
   @Published public private(set) var failed = false
   @Published public private(set) var briefingAt: Int?
   @Published public private(set) var nextBriefingAt: Int?
@@ -127,8 +140,10 @@ public final class SessionNavigation: ObservableObject {
   @Published private(set) var defaults: GetAutonomyResponse.SessionDefaults?
   @Published private(set) var programs: [String: String] = [:]
   @Published private(set) var dockOrder: [String] = []
+  let agents = NativeAgentConnection()
   @Published private(set) var probed: NativeAssistantPrograms?
   private var probedAt: Date?
+  private var probedAgents: [String] = []
   @Published private(set) var invalidation = UUID()
   private var policyRequest = UUID()
   private var programRequest = UUID()
@@ -140,10 +155,18 @@ public final class SessionNavigation: ObservableObject {
   private var owner: String?
   private var chiefModel: String?
   fileprivate var draft: ChiefDraft?
+  var activeDraft: ChiefDraft? { draft }
   private var draftMask: AnyCancellable?
   var onClearChief: (() -> Void)?
 
   public init() {}
+
+  public func modifyWithChief(_ target: ChiefSurfaceFocusTarget) {
+    chiefFocus = target
+    if let chiefRow = chief {
+      open(chiefRow.id)
+    }
+  }
 
   func chiefDraft(_ context: SessionContext, session: SessionRecord) -> ChiefDraft {
     if let draft, draft.matches(context, session: session) { return draft }
@@ -153,7 +176,7 @@ public final class SessionNavigation: ObservableObject {
     return input
   }
 
-  /// The Dock's assistants in runtime order: Core's assistant list order (web data/runtime-model.js buildRuntimeView).
+  /// Every assistant work can go to, in runtime order: Core's assistant list order (web data/runtime-model.js buildRuntimeView).
   public var assistants: [SessionRecord] {
     let rank = Dictionary(dockOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
     return rows.filter { $0.kind == .assistant && $0.specId != nil }.enumerated().sorted { a, b in
@@ -161,13 +184,20 @@ public final class SessionNavigation: ObservableObject {
       return left == right ? a.offset < b.offset : left < right
     }.map(\.element)
   }
-  /// The assistant a pending to-do suggests ("让 工程师 先看"): the first Dock assistant whose program can run
-  /// (web data/bootstrap.js defaultAgent, data/desk-model.js suggestedAgent). The Mac Dock hides no assistant.
+  /// The assistants on the left: what the owner added, and any that is working or waiting on them.
+  public var railAssistants: [SessionRecord] { assistants.filter { $0.listed != false } }
+  /// The assistants that came with the product or with an agent on this Mac, and wait behind "add".
+  var offeredAssistants: [SessionRecord] { assistants.filter { $0.listed == false } }
+  /// The assistant a pending to-do suggests ("让 工程师 先看"): the first assistant whose program can run
+  /// (web data/bootstrap.js defaultAgent, data/desk-model.js suggestedAgent). It may be one that is not on the left.
   public var suggestedAssistant: SessionRecord? { assistants.first(where: isReady) }
   /// Whether the assistant's program can run (web runtime-model.js auth): the probe's answer for its program, else
-  /// an `acp:` program the probe does not list cannot run. Before the first probe answers, every program counts as ready.
+  /// an `acp:` program the probe does not list cannot run. The built-in loop calls a model with a saved key, so it cannot run
+  /// on a subscription alone. Before the first probe answers, every program counts as ready.
   func isReady(_ row: SessionRecord) -> Bool {
-    guard let spec = row.specId, let ready = probed, let program = programs[spec] else { return true }
+    guard let spec = row.specId, let program = programs[spec] else { return true }
+    if program == "internal" && !agents.hasKey { return false }
+    guard let ready = probed else { return true }
     return ready.available(program)
   }
   public var chief: SessionRecord? { rows.first { $0.kind == .superagent } }
@@ -201,7 +231,12 @@ public final class SessionNavigation: ObservableObject {
     brainTab = tab
     if let row = rows.first(where: { $0.kind == .brain }) { open(row.id) }
   }
-  public func showSettings(_ tab: SessionSettingsTab = .market) {
+  /// `sources` opens the market on what can be connected instead of on everything.
+  public func showMarket(sources: Bool = false) {
+    marketOnSources = sources
+    select(.market)
+  }
+  public func showSettings(_ tab: SessionSettingsTab = .models) {
     settingsTab = tab
     select(.settings)
   }
@@ -214,7 +249,7 @@ public final class SessionNavigation: ObservableObject {
   }
   /// Back from an execution goes where the web's header icon does: the chief's conversation for the chief's own
   /// executions, else the worktree room holding the run, else the assistant's page.
-  public func backFromExecution(runID: String?, specID: String?) {
+  public func backFromExecution(runID: String? = nil, specID: String? = nil) {
     let origin = previous
     previous = nil
     if let specID, specID == chief?.specId { return showChief() }
@@ -227,7 +262,18 @@ public final class SessionNavigation: ObservableObject {
     if case let .session(id) = origin, !rows.contains(where: { $0.id == id }) { return select(nil) }
     select(origin)
   }
+  /// The chief hears about the chat the owner comes from.
+  private func focusChief(on next: SessionDestination?) {
+    var room: SessionRecord?
+    if case let .session(id) = next { room = rows.first { $0.id == id } }
+    guard next != nil, room?.kind != .superagent, chiefFocus?.editAppRequested != true else { return }
+    chiefFocus = room.flatMap {
+      guard $0.kind == .person || $0.kind == .group else { return nil }
+      return ChiefSurfaceFocusTarget(kind: "session", targetId: $0.id, title: String($0.title.prefix(120)), editAppRequested: false)
+    }
+  }
   private func select(_ next: SessionDestination?) {
+    focusChief(on: next)
     if selection != next { sheet = nil; selection = next }
   }
 
@@ -275,10 +321,12 @@ public final class SessionNavigation: ObservableObject {
     if programs != available { programs = available }
     let order = reply.specs.filter { $0.owner == owner && $0.enabled == true && $0.specId != chief?.specId }.map(\.specId)
     if dockOrder != order { dockOrder = order }
-    guard probedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true,
+    let running = agents.ready
+    guard probedAgents != running || probedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true,
           let probe = try? await client.send(CoreAPI.probeRuntimes(), timeout: 45),
           programRequest == stamp, !Task.isCancelled else { return }
     probedAt = Date()
+    probedAgents = running
     let ready = NativeAssistantPrograms(probe: probe)
     if probed != ready { probed = ready }
   }
@@ -295,6 +343,8 @@ public final class SessionNavigation: ObservableObject {
   }
 
   public func clear() {
+    agents.clear()
+    chiefFocus = nil
     onClearChief?()
     draft = nil
     draftMask = nil
@@ -320,6 +370,9 @@ public final class SessionNavigation: ObservableObject {
   }
 
   public func reload(_ client: CoreClient) async {
+    if let prev = self.client, prev.baseURL != client.baseURL || prev.token != client.token {
+      clear()
+    }
     self.client = client
     let version = UUID()
     request = version
@@ -337,6 +390,8 @@ public final class SessionNavigation: ObservableObject {
       owner = next
       let nextChief = updated.first { $0.kind == .superagent }
       if let chief, chief.id != nextChief?.id || chief.specId != nextChief?.specId {
+        chiefFocus = nil
+        onClearChief?()
         draft = nil
         chiefModel = nil
       }

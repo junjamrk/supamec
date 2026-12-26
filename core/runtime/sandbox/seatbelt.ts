@@ -143,6 +143,11 @@ export function buildSeatbeltProfile(opts: {
   caCertPath?: string
   extraDenyRead?: readonly string[]
   extraAllowRead?: readonly string[]
+  /**
+   * One directory the child runs from that sits inside a blocked directory (an installed app under `~/.mec/apps`).
+   * It is re-allowed after the block, for reading only; vault, `.env`, database and private-brain denials still win.
+   */
+  ownProgramDir?: string
   readOnly?: boolean
   writableRoots?: readonly string[]
   sessionTmpDir?: string
@@ -246,6 +251,22 @@ export function buildSeatbeltProfile(opts: {
       continue
     }
     lines.push(`(deny file-read* (subpath "${escapeSeatbeltString(dir)}"))`)
+  }
+
+  if (opts.ownProgramDir) {
+    assertNotPrivateBrain(opts.ownProgramDir, 'seatbelt', tier)
+    // Re-allowing a blocked directory itself, or a parent of one, would undo the block instead of narrowing it.
+    const widens = blocklist.blockedDirs.some((dir) => isPathInside(dir, opts.ownProgramDir!))
+    if (widens) {
+      throw new RuntimeSandboxError('policy_violation', {
+        runtimeId: 'seatbelt',
+        tier,
+        detail: `Refusing to re-allow a directory that contains blocked data: ${opts.ownProgramDir}`,
+      })
+    }
+    for (const p of dedupePaths([opts.ownProgramDir])) {
+      lines.push(`(allow file-read* (subpath "${escapeSeatbeltString(p)}"))`)
+    }
   }
 
   if (opts.caCertPath) {

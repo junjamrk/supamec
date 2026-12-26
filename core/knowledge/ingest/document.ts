@@ -1,7 +1,9 @@
 import { immutableSet } from '../../sdk/collections.ts'
+import { isDocumentationPlaceholderValue } from '../memfs-guards.ts'
 import { chunkText, shortTitle, type DocumentChunk } from './chunks.ts'
 import { htmlText } from './markup.ts'
 import { officeText } from './office.ts'
+import { extractPdfDocument, isPdfDocument } from './pdf.ts'
 import { decodeText, fail, MAX_INPUT_BYTES, MAX_TEXT_CHARS, TextOutput } from './limits.ts'
 
 export { DocumentConversionError, type DocumentConversionErrorCode } from './limits.ts'
@@ -21,25 +23,34 @@ export interface ConvertedDocument {
 const ignored = immutableSet(['node_modules', '__pycache__', 'dist', 'target', 'coverage', 'vendor'])
 const credentials = /^(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts|netrc|kubeconfig|client[_-]?secret|api[_-]?keys?|credentials?|secrets?|passwords?|tokens?|service[-_]?account|private[-_]?key)(?:[._-]|$)/iu
 const keys = /\.(?:env|key|pem|p12|pfx|ppk|kdbx?|jks|keychain|keystore|gpg|asc|crt|der)(?:\.|$)/iu
-const binaryFile = /\.(?:svg|bin|exe|dylib|dll|so|class|o|wasm|pyc|jar|apk|dmg|gz|xz|bz2|zst|tgz|tar|zip|rar|7z|pdf|doc|ppt|xls|docm|pptm|xlsm|rtf|sqlite3?|db|png|jpe?g|gif|webp|avif|heic|ico|bmp|tiff?|mp[34]|mov|wav|webm|woff2?|ttf|otf)$/iu
+const binaryFile = /\.(?:svg|bin|exe|dylib|dll|so|class|o|wasm|pyc|jar|apk|dmg|gz|xz|bz2|zst|tgz|tar|zip|rar|7z|doc|ppt|xls|docm|pptm|xlsm|rtf|sqlite3?|db|png|jpe?g|gif|webp|avif|heic|ico|bmp|tiff?|mp[34]|mov|wav|webm|woff2?|ttf|otf)$/iu
 
 // Keep the high-confidence signatures from memfs-guards. Entropy alone also
 // matches hashes, package integrity fields and public repository fixtures.
 const signatures = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/u,
   /\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{24,}|github_pat_\w{24,}|glpat-[\w-]{20,}|xox[baprs]-[\w-]{16,}|AIza[\w-]{35}|(?:AKIA|ASIA)[0-9A-Z]{16})/u,
-  /\b(?:Bearer\s+[\w.+/=-]{16,}|eyJ[\w-]{12,256}\.[\w-]{8,4096}\.[\w-]{8,})/iu,
-  /:\/\/[^\s/:@]+:[^\s/@]+@/u,
+  /\beyJ[\w-]{12,256}\.[\w-]{8,4096}\.[\w-]{8,}/u,
+  /:\/\/[^\s/:@]+:(?!(?:password|passwd|secret|token|<[^>]+>|\$\{[^}]+\}|\.+|\*+)@)[^\s/@]{4,}@/iu,
 ]
 
-const assignments = /\b(?:[\w-]{1,40}[_-])?(?:password|passwd|secret|secret[_-]?(?:access[_-]?)?key|api[_-]?(?:key|secret)|private[_-]?key|(?:access|auth|private|refresh|core)[_-]?token|token)["']?[ \t]*([:=])[ \t]*(?:"[^"\n]{6,}"|'[^'\n]{6,}'|([^\s"'(),;}\[\]]{6,}))/giu
-const typeName = /^(?:string|number|boolean|unknown|undefined|Promise<\w+>)$/u
-const envReference = /^(?:(?:process|import\.meta)\.env(?:\.\w+)?|os\.environ|\$\{?[\w.]+)$/u
+const bearerTokens = /\bBearer\s+(<[A-Za-z0-9_.:/\s-]+>|\{\{[A-Za-z0-9_.:/\s-]+\}\}|\$\{[A-Za-z_][\w.:-]*\}|\$[A-Z][A-Z0-9_]{2,}|[\w.+/=-]{20,})/giu
+const assignments = /\b(?:[\w-]{1,40}[_-])?(?:password|passwd|secret|secret[_-]?(?:access[_-]?)?key|api[_-]?(?:key|secret)|private[_-]?key|(?:access|auth|private|refresh|core)[_-]?token|token)["']?[ \t]*([:=])[ \t]*(?:"([^"\n]{6,})"|'([^'\n]{6,})'|([^\s"'(),;}\[\]]{6,}))/giu
+const typeName = /^(?:string|number|boolean|unknown|undefined|null|Promise<\w+>)$/u
 
 export function containsSecret(text: string): boolean {
   if (signatures.some(pattern => pattern.test(text))) return true
-  for (const [, separator, bare] of text.matchAll(assignments)) {
-    if (bare && (envReference.test(bare) || (separator === ':' && typeName.test(bare)))) continue
+  for (const m of text.matchAll(bearerTokens)) {
+    if (!isDocumentationPlaceholderValue(m[1] ?? '')) return true
+  }
+  for (const match of text.matchAll(assignments)) {
+    const separator = match[1] ?? ''
+    const quotedDouble = match[2]
+    const quotedSingle = match[3]
+    const bare = match[4]
+    if (bare && separator === ':' && typeName.test(bare)) continue
+    const val = quotedDouble ?? quotedSingle ?? bare ?? ''
+    if (isDocumentationPlaceholderValue(val)) continue
     return true
   }
   return false
@@ -94,11 +105,12 @@ function delimited(text: string, delimiter: string): string {
 }
 
 function decode(path: string, bytes: Uint8Array, mime: string, mediaType: string): { text: string, title?: string } {
+  if (isPdfDocument(path, mime, bytes)) return extractPdfDocument(bytes)
   const office = officeText(path, mime, bytes)
   if (office !== undefined) return { text: office }
   const charset = /;\s*charset\s*=\s*["']?([\w-]+)/iu.exec(mediaType)?.[1]?.toLowerCase()
   const source = decodeText(bytes, charset)
-  if (/^(?:%PDF-|GIF8[79]a|RIFF|PK[\x03\x05\x07]|Rar!|SQLite format 3|OggS)/u.test(source)) fail('binary')
+  if (/^(?:GIF8[79]a|RIFF|PK[\x03\x05\x07]|Rar!|SQLite format 3|OggS)/u.test(source)) fail('binary')
   if (source.length > MAX_TEXT_CHARS) fail('too_large')
   if (/\.html?$/iu.test(path) || mime === 'text/html' || mime === 'application/xhtml+xml' ||
       /^\s*(?:<!doctype\s+html\b|<html\b)/iu.test(source)) return htmlText(source)
@@ -115,7 +127,7 @@ export function convertDocument(input: DocumentInput): ConvertedDocument {
   if (!bytes.byteLength) fail('empty')
   if (bytes.byteLength > MAX_INPUT_BYTES || mediaType.length > 512) fail('too_large')
   const mime = mediaType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  if (binaryFile.test(path) || /^(?:image|audio|video|font|multipart)\/|^application\/(?:pdf|zip|gzip|msword|x-7z-compressed)$/u.test(mime)) {
+  if (binaryFile.test(path) || /^(?:image|audio|video|font|multipart)\/|^application\/(?:zip|gzip|msword|x-7z-compressed)$/u.test(mime)) {
     fail('unsupported')
   }
   const { text, title: metadata } = decode(path, bytes, mime, mediaType)

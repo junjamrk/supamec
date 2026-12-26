@@ -97,7 +97,3 @@ export function readingEstimator(db: DatabaseSync, owner: string, now: number, t
     return own ? average(own, 'source', size) : fallback
   }
 }
-
-export function estimateReading(db: DatabaseSync, owner: string, source: string, now: number, timeZone?: string): Estimate {
-  return readingEstimator(db, owner, now, timeZone)(source)
-}

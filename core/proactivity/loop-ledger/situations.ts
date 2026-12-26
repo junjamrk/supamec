@@ -81,11 +81,6 @@ export class SituationLoops {
     return attached
   }
 
-  idsForStream(owner: string, stream: string): string[] {
-    return this.db.prepare(`SELECT DISTINCT json_extract(metadata_json,'$.situationId') AS id FROM open_loops
-      WHERE owner=? AND stream=? AND json_extract(metadata_json,'$.situationId') IS NOT NULL`).all(owner, stream).map(row => String(row.id))
-  }
-
   apply(candidates: readonly LoopCandidate[]): LoopMutationSummary {
     const result: LoopMutationSummary = { upsertedLoops: [], resolvedLoops: [], flippedToWaitingLoops: [], peerClaimedLoops: [] }
     if (!candidates.length) return result

@@ -9,7 +9,6 @@ import type {
 } from '../perception/types.ts'
 import { plainText, type Change, type Ref } from '../domain.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
-import type { TrustTag as KbTrustTag } from '../knowledge/trust.ts'
 import type { AttentionEngine } from './attention.ts'
 import type { DeferredAgencyCoordinator } from './deferred-agency.ts'
 import type { UnifiedLoopLedger } from './unified-loops.ts'
@@ -28,7 +27,6 @@ export interface PerceptionStatsSnapshot {
 
 export interface PerceptionBridgeDeps {
   people?: import('../pack-ports.ts').PeopleDirectory
-  authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   vocabulary?: import('../pack-ports.ts').PerceptionVocabulary
   clock?: import('../clock.ts').Clock
   microBatchDelayMs?: number
@@ -106,16 +104,6 @@ export interface OwnerVerifiedRegistrationInput {
   sourceRef?: string
   audienceScope?: AudienceScope
   nowMs?: number
-}
-
-export function mapTrustTagToKb(tag: SituationClaimRecord['trustTag']): KbTrustTag {
-  switch (tag) {
-    case 'owner_verified': return 'owner_verified'
-    case 'sor_authoritative':
-    case 'repo_declared': return 'repo_declared'
-    case 'agent_inferred': return 'agent_dreamed'
-    case 'third_party_untrusted': return 'third_party_untrusted'
-  }
 }
 
 export function chatAudienceScope(row: Pick<Change, 'conversationKind' | 'stream'>): AudienceScope {

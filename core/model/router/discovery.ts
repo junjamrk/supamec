@@ -2,6 +2,7 @@ import { constants, lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { immutableSet } from '../../sdk/collections.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
+import { isPrivateLanOrTailscaleHost } from '../provider-catalog.ts'
 import {
   type CustomProviderConfig,
   type LogicalRole,
@@ -46,13 +47,16 @@ export function isLoopbackUrl(raw: string): boolean {
   }
 }
 
-/** Plain HTTP is allowed only on loopback; credentials and query strings never ride in the URL. */
+/** Plain HTTP is allowed on loopback and private LAN/Tailscale hosts (Ollama/vLLM); credentials and query strings never ride in the URL. */
 export function isSafeLoopbackOrHttps(raw: string): boolean {
   try {
+    const rawHost = /^https?:\/\/(\[[\da-f:.]+\]|[^\/:@%]+)(?::\d{1,5})?(?:\/|$)/iu.exec(raw.trim())?.[1]?.toLowerCase()
+    if (!rawHost) return false
     const u = new URL(raw)
     if (u.username || u.password || /[?#\\\x00-\x20]/u.test(raw)) return false
     if (u.protocol === 'https:') return true
-    return u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname)
+    if (u.protocol !== 'http:') return false
+    return LOOPBACK_HOSTS.has(u.hostname) || (isPrivateLanOrTailscaleHost(rawHost) && u.hostname === rawHost)
   } catch {
     return false
   }

@@ -12,7 +12,6 @@ import type { CardRouterOptions } from '../derive/card-router.ts'
 import type { Ref } from '../domain.ts'
 import type { EngineOptions } from './types.ts'
 import type { HarnessEngineOptions } from '../harness/engine.ts'
-import type { ProjectDocument } from '../knowledge/project-document.ts'
 import type { Claim } from '../knowledge/select.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { ModelFailure } from '../model/structured.ts'
@@ -25,7 +24,6 @@ import type { AcpAgentConfig } from '../runtime/acp-adapter.ts'
 import { acpLaunchSchema } from '../runtime/acp-launch.ts'
 import type { CredentialRule } from '../security/egress-broker.ts'
 import { expandHome as expandMecHome, resolveMecPaths } from '../storage/paths.ts'
-import type { CardWatchBinding, DiscoveryWatchBinding } from '../watch/card-source.ts'
 import type { SavedDecision } from '../watch/repository.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 
@@ -57,7 +55,8 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
   dbPath: z.string().trim().min(1).optional(),
   apiPort: z.number().int().min(0).max(65535).default(8766),
   timeZone: z.string().trim().min(1).default(DEFAULT_TIME_ZONE),
-  observeOnly: z.boolean().default(false),
+  observeOnly: z.boolean().default(false).describe('Never send from this process, whatever mode was saved.'),
+  observeByDefault: z.boolean().default(false).describe('Observe until the owner turns sending on.'),
   selfIds: z.array(z.string().trim().min(1)).default([]),
   packs: z.object({
     enabled: z.array(z.string().trim().min(1)).default(() => [...enabledPackIds]),
@@ -137,10 +136,6 @@ export const createMainConfigSchema = (enabledPackIds: readonly string[]) => z.o
     port: z.number().int().min(1).max(65535).default(8767),
     allowedOrigins: z.array(z.string().trim().regex(/^https?:\/\/[^/\s]+$/u, 'Expected an origin like https://app.example.com')).default([]),
   }).strict().default({}),
-  cardBindings: z.array(z.custom<CardWatchBinding>()).optional(),
-  discoveryBindings: z.array(z.custom<DiscoveryWatchBinding>()).optional(),
-  discoveryIntervalMs: z.number().int().positive().optional(),
-  documents: z.array(z.custom<ProjectDocument>()).optional(),
 }).passthrough()
 
 export type CoreMainConfig = z.infer<ReturnType<typeof createMainConfigSchema>>
@@ -191,6 +186,7 @@ export interface CoreCliOverrides {
   profile?: CoreProfile
   configPath?: string
   observeOnly?: boolean
+  observeByDefault?: boolean
   apiPort?: number
   dbPath?: string
   stateDir?: string
@@ -218,6 +214,8 @@ export function parseCoreCliArgs(argv: readonly string[]): CoreCliOverrides {
       out.configPath = arg.slice('--config='.length)
     } else if (arg === '--observe-only') {
       out.observeOnly = true
+    } else if (arg === '--observe-default') {
+      out.observeByDefault = true
     } else if (arg === '--no-observe-only' || arg === '--live') {
       out.observeOnly = false
     } else if (arg === '--port' && argv[i + 1]) {
@@ -313,21 +311,6 @@ export function createSensitivityPolicy(
   }
 }
 
-export function wrapGracefulTriageModel(
-  base: ModelPort,
-  hasToken: () => boolean,
-): ModelPort {
-  return {
-    model: base.model,
-    async generate<T>(request: ModelRequest<T>): Promise<T> {
-      if (!hasToken()) {
-        throw new ModelFailure('transport')
-      }
-      return base.generate(request)
-    },
-  }
-}
-
 export function wrapGracefulChiefModel(
   base: ChatModelPort,
   hasToken: () => boolean,
@@ -388,7 +371,6 @@ export interface BootCoreOptions {
   temporaryKeychain?: import('../model/provider-keychain.ts').TemporaryKeychain
   computerFactory?: EngineOptions['computerFactory']
   sourceAdapters?: readonly import('../connectors/source-adapter.ts').SourceAdapter[]
-  authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
   profile?: CoreProfile
   config?: Partial<z.input<ReturnType<typeof createMainConfigSchema>>>
   configPath?: string

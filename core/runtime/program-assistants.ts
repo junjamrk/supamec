@@ -1,11 +1,15 @@
 import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
+import { chiefSpecId, PROGRAM_ASSISTANT_READONLY_TOOLS } from '../harness/chief-spec.ts'
 import type { AgentSpec } from '../harness/schema.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
 import type { Store } from '../storage/store.ts'
 import { AcpRuntimeAdapter } from './acp-adapter.ts'
 import type { AcpAgentConfig } from './acp-adapter/types.ts'
+import { KeyInjectedAgentAdapter } from './key-agent-adapter.ts'
+import { preferredKeyAgentForWire } from './programs/key.ts'
+import { defaultWarmAcpPool } from './warm-acp-pool.ts'
 import {
   RuntimeSandboxError,
   type RuntimeAdapter,
@@ -100,7 +104,39 @@ class ProgramRuntime implements RuntimeAdapter {
   }
 
   async steer(handle: RuntimeSessionHandle, input: RuntimeSteerInput) {
-    await this.session(handle).steer(handle, input)
+    const adapter = this.session(handle)
+    try {
+      await adapter.steer(handle, input)
+    } catch (error) {
+      if (!adapter.hasSession(handle.sessionId)) this.release(handle.sessionId)
+      throw error
+    }
+  }
+
+  isSessionWarm(sessionId: string): boolean {
+    return this.active.get(sessionId)?.isSessionWarm(sessionId) === true
+  }
+
+  parkWarm(handle: RuntimeSessionHandle): boolean {
+    return this.active.get(handle.sessionId)?.parkWarm(handle) === true
+  }
+
+  async continueTurn(
+    handle: RuntimeSessionHandle,
+    input: Parameters<AcpRuntimeAdapter['continueTurn']>[1],
+  ): Promise<void> {
+    const adapter = this.session(handle)
+    try {
+      await adapter.continueTurn(handle, input)
+    } catch (error) {
+      if (!adapter.hasSession(handle.sessionId)) {
+        await adapter.dispose(handle).catch(err => {
+          process.stderr.write(`[supamec][program-runtime] dispose after failed continueTurn: ${err instanceof Error ? err.message : String(err)}\n`)
+        })
+        this.release(handle.sessionId)
+      }
+      throw error
+    }
   }
 
   async switchModel(handle: RuntimeSessionHandle, model: string) {
@@ -159,6 +195,64 @@ export class ProgramAssistants {
     })
     this.statuses = statuses
     this.available = available
+    this.syncKeyProviders()
+  }
+
+  /**
+   * Registers/refreshes `acp:provider:<id>` Mode (a) `KeyInjectedAgentAdapter` instances in
+   * `RuntimeRegistry` for all enabled API-key connections so Chief and worktree helpers
+   * route cleanly through ACP dispatch with JIT Keychain injection (A5).
+   */
+  syncKeyProviders(): void {
+    const { runtime, store, owner, now } = this.options
+    const connections = store.context.services.connections
+    const programs = store.context.services.programs
+    if (!connections || !programs) return
+    let providerIds = new Set<string>()
+    try {
+      const providers = connections.state().providers
+      providerIds = new Set(providers.map(p => `acp:provider:${p.id}`))
+      for (const p of providers) {
+        const adapterId = `acp:provider:${p.id}`
+        const existing = runtime.get(adapterId)
+        if (existing && !(existing instanceof KeyInjectedAgentAdapter)) continue
+        if (!existing) {
+          runtime.register(new KeyInjectedAgentAdapter({
+            id: adapterId,
+            resolveTarget: () => connections.target(p.id),
+            resolveExecutable: (preferred, pinned) => programs.keyAgentExecutable(preferred, pinned),
+            getInstallOptions: () => programs.getInstallOptions(),
+            getUsage: () => store.context.services.usage,
+          }))
+        }
+      }
+      // Major #9 & Blocker #5 (#90): Upgrade Chief from legacy `provider:<id>` to `acp:provider:<id>`
+      // once ACP binary is ready, EXCEPT when `maxSensitivity === 'l4'` (dispatch.ts treats `acp:*` as
+      // non-firstParty, so local L4 Chief stays on `provider:<local>` until dispatch.ts supports local ACP).
+      const chiefSpec = store.harness.getAgentSpec(chiefSpecId(owner))
+      if (chiefSpec && chiefSpec.owner === owner && chiefSpec.maxSensitivity !== 'l4' && chiefSpec.runtimeId.startsWith('provider:')) {
+        const pid = chiefSpec.runtimeId.slice('provider:'.length)
+        const target = providers.find(p => p.id === pid)
+        if (target && programs.keyAgentExecutable(preferredKeyAgentForWire(target.wireApi), target.agent)) {
+          store.harness.upsertAgentSpec({
+            ...chiefSpec,
+            runtimeId: `acp:provider:${pid}`,
+            nowMs: now(),
+          })
+        }
+      }
+    } catch (err) {
+      process.stderr.write(
+        `[supamec][program-assistants] syncKeyProviders skipped: ${err instanceof Error ? err.message : String(err)}\n`,
+      )
+      return
+    }
+    for (const adapter of runtime.list()) {
+      if (adapter instanceof KeyInjectedAgentAdapter && !providerIds.has(adapter.id)) {
+        runtime.unregister(adapter.id)
+        void defaultWarmAcpPool.evictRuntime(adapter.id)
+      }
+    }
   }
 
   visibility(id: string, hidden: boolean): boolean {
@@ -170,7 +264,8 @@ export class ProgramAssistants {
 
   view(): ProgramView[] {
     const links = this.links()
-    return this.statuses.map(status => {
+    return this.statuses.map(scanned => {
+      const status = { ...scanned, ...this.options.store.context.services.programs?.progress(scanned.id) }
       const link = links.get(status.id)
       const spec = link && this.options.store.harness.getAgentSpec(link.spec_id)
       if (!link || !spec) return { ...status, hidden: !!link, edited: false }
@@ -195,9 +290,11 @@ export class ProgramAssistants {
     while (store.harness.getAgentSpec(specId, { includeDeleted: true })) specId = `${prefix}-${suffix++}`
     const spec = store.harness.upsertAgentSpec({
       owner, specId, name: status.label, role: 'assistant', runtimeId: `acp:${status.id}`,
+      description: `用这台 Mac 上的 ${status.label} 做事，只读文件，能查消息、待办和工作资料。`,
       avatar: status.id === 'claude-code' ? 'claude' : status.id,
       sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', maxSensitivity: 'normal',
-      memoryScope: 'work', autonomy: 'observe', tools: [], toolsDeny: ['*'], nowMs: now(),
+      memoryScope: 'work', autonomy: 'observe',
+      tools: [...PROGRAM_ASSISTANT_READONLY_TOOLS], toolsDeny: [], nowMs: now(),
     })
     store.rawDb.prepare('INSERT INTO program_assistants(owner, program_id, spec_id, original_hash) VALUES(?,?,?,?)')
       .run(owner, status.id, specId, fingerprint(spec))

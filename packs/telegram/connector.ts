@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   type Change, type Conversation, type Link, matchesSourceMessage, type Op, type Page, parseRef,
-  type Participant, type Probe, type Ref, sha256Hex, type UserSessionConnector, WatchCursorExpired, type WriteResult,
+  type Participant, type Probe, type Ref, type SentRecord, sha256Hex, type UserSessionConnector, WatchCursorExpired, type WriteResult,
 } from '../../core/sdk/index.ts'
 import {
   reduceTelegramError, type TelegramApi, TelegramApiError, type TelegramMessage, type TelegramPeer, telegramRevokedCodes, type TelegramUpdate,
@@ -13,6 +13,8 @@ const day = 86_400_000
 const pageSize = 100
 const indexLimit = 50_000
 const sendIntervalMs = 5_000
+/** A claimed message is sent within seconds, unless the Mac slept in between. */
+const sendWindowMs = 3_600_000
 const noAccess: Probe = { live: 'none', history: 'none', actions: {} }
 const validId = (id: number) => Number.isSafeInteger(id) && id > 0 && id <= 2_147_483_647
 const parseCursor = (page: string) => {
@@ -55,6 +57,8 @@ export class TelegramUserConnector implements UserSessionConnector {
   private readonly writable: boolean
   get ownerDeliveryEnabled() { return this.writable }
   private readonly peers = new Map<string, TelegramPeer>()
+  /** Complete lists Telegram returned. People seen speaking are not a member list. */
+  private readonly groupRoster = new Map<string, Set<Ref>>()
   private readonly directoryPages = new Map<string, { refs: Ref[], start: number }>()
   private readonly origin = new Map<string, { peer: string, sender: string }>()
   private readonly authors = new Map<Ref, Participant>()
@@ -180,7 +184,10 @@ export class TelegramUserConnector implements UserSessionConnector {
     const peer = id ? this.peers.get(id) : undefined
     if (!id || !peer) return null
     const title = id === this.ctx.selfId ? 'Saved Messages' : peer.title
-    if (peer.kind !== 'user') return { ref, kind: 'group', title }
+    if (peer.kind !== 'user') {
+      const known = this.groupRoster.get(id)
+      return { ref, kind: 'group', title, ...(known && known.size >= 2 ? { members: [...known].sort() } : {}) }
+    }
     const members = id === this.ctx.selfId ? [this.owner] : [this.owner, telegramRef(this.ctx, 'participant', id)]
     return { ref, kind: 'dm', title, members }
   }
@@ -197,10 +204,34 @@ export class TelegramUserConnector implements UserSessionConnector {
     } catch { return null }
   }
 
-  async probe(ref: Ref): Promise<Probe> {
+  async probe(ref: Ref, options?: { audience: boolean }): Promise<Probe> {
     const id = this.peer(ref)
     if (!id) return noAccess
-    return { live: 'push', history: 'range', actions: this.canSend(id) ? { send: 'user' } : {} }
+    const send = this.canSend(id)
+    const peer = this.peers.get(id)
+    let groupMembers: Ref[] | undefined
+    if (options?.audience && peer?.kind === 'group' && this.#api.members) {
+      try {
+        // E5 Safety: fail closed (omit groupMembers) whenever live roster API fails or truncates!
+        const fetchedRaw = await this.call(() => this.#api.members!(id))
+        const complete = 'members' in fetchedRaw ? fetchedRaw.complete : true
+        const fetched = 'members' in fetchedRaw ? fetchedRaw.members : fetchedRaw
+        if (complete && fetched.length > 0) {
+          const roster = new Set<Ref>([this.owner])
+          for (const m of fetched) {
+            if (!m.bot) roster.add(telegramRef(this.ctx, 'participant', m.id))
+          }
+          if (roster.size >= 2) {
+            groupMembers = [...roster].sort()
+            this.groupRoster.set(id, new Set(groupMembers))
+          }
+        }
+      } catch { /* Fail closed: never return partial observed speakers as full groupMembers. */ }
+    }
+    return {
+      live: 'push', history: 'range', actions: send ? { send: 'user' } : {},
+      ...(groupMembers ? { groupMembers } : {}),
+    }
   }
 
   private remember(m: TelegramMessage) {
@@ -421,8 +452,33 @@ export class TelegramUserConnector implements UserSessionConnector {
     }
   }
 
-  async reconcile(idempotencyKey: string): Promise<WriteResult> {
+  /** Telegram keeps no sender id for a message, so the owner's own message with the exact words since the claim counts. */
+  private async lookUp({ target, op, at }: SentRecord): Promise<WriteResult> {
+    const peer = this.peer(target)
+    if (!peer || !this.canSend(peer) || op.kind !== 'send') throw new TelegramApiError('REQUEST_FAILED')
+    const entry: Delivery = { peer, hash: sha256Hex(op.text) }
+    const from = Math.floor((at - 5000) / 1000), to = Math.ceil((at + sendWindowMs) / 1000)
+    let offsetId: number | undefined
+    await this.me(true)
+    for (let i = 0; i < 20; i++) {
+      const batch = await this.call(() => this.#api.history(peer, offsetId === undefined
+        ? { limit: pageSize, offsetDate: to + 1 } : { limit: pageSize, offsetId }))
+      const found = batch.findLast(row => row.date >= from && row.date <= to && this.matchesDelivery(entry, row))
+      if (found) {
+        await this.me(true)
+        const receipt = telegramMessageRef(this.ctx, peer, found.id)
+        return { state: 'confirmed', receipt, evidence: { kind: 'read_back', reference: receipt, version: String(found.id) } }
+      }
+      const oldest = batch.at(-1)
+      if (batch.length < pageSize || !oldest || oldest.date < from || (offsetId !== undefined && oldest.id >= offsetId)) break
+      offsetId = oldest.id
+    }
+    return { state: 'unknown' }
+  }
+
+  async reconcile(idempotencyKey: string, sent?: SentRecord): Promise<WriteResult> {
     const entry = this.deliveries.get(sha256Hex(idempotencyKey))
+    if (sent && !entry?.pending && !entry?.id) return this.lookUp(sent)
     if (!entry || !this.canSend(entry.peer)) return { state: 'unknown' }
     return entry.pending ?? this.inspect(entry)
   }
@@ -434,6 +490,7 @@ export class TelegramUserConnector implements UserSessionConnector {
     this.revoked = true
     this.listening?.abort()
     this.peers.clear()
+    this.groupRoster.clear()
     this.origin.clear()
     this.authors.clear()
     this.deliveries.clear()

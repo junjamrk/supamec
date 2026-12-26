@@ -19,43 +19,45 @@ import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DelegationCoordinator } from '../proactivity/delegation-coordinator.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { type RoutineScheduler } from '../proactivity/routines.ts'
+import { bindInboxArrivals } from './inbox-arrivals.ts'
 import { SensorBus } from '../connectors/sensor-bus.ts'
 import { SourceRunner, type SourceRunnerOptions } from '../connectors/source-runner.ts'
+import { extractConnectorMeta } from '../connectors/source-runner-helpers.ts'
+import type { OutboundRuntimeDefaults } from '../outbound/intent-store-channels.ts'
 import type { Store } from '../storage/store.ts'
-import type { CardSource } from '../watch/card-source.ts'
 import { runIsolatedGit } from '../workspace/isolated-git.ts'
 import type { EngineOptions, PersonalWorkerOptions } from './types.ts'
 
 export interface EngineAutoSendConnectorDeps {
   owner: string
-  store: { getAllowRiskAutoSend?(owner: string): boolean }
+  store: {
+    getAllowRiskAutoSend?(owner: string): boolean
+    getRuntimeMode?(owner: string, opts?: OutboundRuntimeDefaults): { liveWrites: boolean }
+  }
   observeOnly?: boolean
+  observeByDefault?: boolean
   manualConnector: OutboundConnector
   autoSendConnector?: OutboundConnector
   channelRouter?: OutboundChannelRouter
   connectors?: Record<string, UserSessionConnector>
 }
 
-/**
- * Channel-agnostic auto-send (`auto_undo` / `silent_auto`) outbound connector router:
- * - Fail-closed dry-run when `observeOnly: true`.
- * - Explicit `autoSendConnector` override if provided.
- * - Delegates through `OutboundChannelRouter` default auto / risk-auto writers when registered.
- * - Falls back to `manualConnector`.
- */
 export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps): OutboundConnector {
-  if (deps.observeOnly === true) {
-    return {
-      async write() {
-        return { state: 'unsupported' }
-      },
-      async reconcile() {
-        return { state: 'unknown' }
-      },
-    }
+  const isObserveModeActive = () =>
+    typeof deps.store.getRuntimeMode === 'function'
+      ? !deps.store.getRuntimeMode(deps.owner, {
+          defaultLiveWrites: !deps.observeOnly && !deps.observeByDefault, observeLocked: deps.observeOnly === true,
+        }).liveWrites
+      : deps.observeOnly === true
+  if (typeof deps.store.getRuntimeMode !== 'function' && deps.observeOnly === true) {
+    return { write: async () => ({ state: 'unsupported' }), reconcile: async () => ({ state: 'unknown' }) }
   }
   if (deps.autoSendConnector) {
-    return deps.autoSendConnector
+    const explicit = deps.autoSendConnector
+    return {
+      write: async (target, op, key, grant) => isObserveModeActive() ? { state: 'unsupported' } : explicit.write(target, op, key, grant),
+      reconcile: async (key) => isObserveModeActive() ? { state: 'unknown' } : explicit.reconcile(key),
+    }
   }
   const allowRisk = (owner: string) =>
     deps.store.getAllowRiskAutoSend?.(owner)
@@ -63,6 +65,7 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
   const router = deps.channelRouter
   return {
     async write(target, op, idempotencyKey, grant) {
+      if (isObserveModeActive()) return { state: 'unsupported' }
       if (router) {
         const defaults = router.getDefaults()
         const useRisk = allowRisk(deps.owner)
@@ -85,6 +88,7 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
       return deps.manualConnector.write(target, op, idempotencyKey, grant)
     },
     async reconcile(idempotencyKey) {
+      if (isObserveModeActive()) return { state: 'unknown' }
       if (router) {
         const defaults = router.getDefaults()
         const useRisk = allowRisk(deps.owner)
@@ -105,12 +109,9 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
   }
 }
 
-export function normalizePersonalCapability(
-  cap: Capability,
-  discoveryManaged: ReadonlySet<string>,
-): Capability {
+export function normalizePersonalCapability(cap: Capability): Capability {
   const aclScope = cap.descriptor.aclScope ?? 'owner'
-  const schedulable = cap.descriptor.schedulable ?? !discoveryManaged.has(cap.descriptor.name)
+  const schedulable = cap.descriptor.schedulable ?? true
   if (cap.descriptor.aclScope === aclScope && cap.descriptor.schedulable === schedulable) {
     return cap
   }
@@ -262,10 +263,9 @@ export function buildPersonalCapabilities(
       }
     }
   }
-  const discoveryManaged = new Set((config?.discoveryBindings ?? []).map(b => b.capability))
   const combinedPersonalCaps = [...(config?.capabilities ?? []), ...packCapabilities]
   return combinedPersonalCaps.length > 0
-    ? combinedPersonalCaps.map(cap => normalizePersonalCapability(cap, discoveryManaged))
+    ? combinedPersonalCaps.map(normalizePersonalCapability)
     : undefined
 }
 
@@ -331,38 +331,34 @@ export async function wireOutboundChannelRouterAndGate(params: {
       ?? false
     const defaults = channelRouter.getDefaults()
     for (const connector of Object.values(runtimeConnectors)) {
-      if (connector.manualDelivery) channelRouter.registerManualDelivery(connector.manualDelivery, !observeOnly)
+      if (connector.manualDelivery) channelRouter.registerManualDelivery(connector.manualDelivery, true)
     }
     const explicitAutoConnector = config.outbound.autoSendConnector ?? config.outbound.sendConnector
-    if (!observeOnly && !channelRouter.hasWriter(defaults.manualChannel)) {
+    if (!channelRouter.hasWriter(defaults.manualChannel)) {
       const manualConn = config.outbound.connector
       channelRouter.registerWriter({
         channelId: defaults.manualChannel,
-        write: (intent, grant) =>
-          manualConn.write(
-            (intent.targetRef ?? intent.target) as Ref,
-            (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
-            intent.idempotencyKey ?? `manual_${options.clock.now().getTime()}`,
-            grant ?? 'local-v1',
-          ),
+        write: (intent, grant) => manualConn.write(
+          (intent.targetRef ?? intent.target) as Ref,
+          (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
+          intent.idempotencyKey ?? `manual_${options.clock.now().getTime()}`, grant ?? 'local-v1',
+        ),
         reconcile: (key) => manualConn.reconcile(key),
       })
     }
-    if (!observeOnly && explicitAutoConnector && !channelRouter.hasWriter(defaults.autoChannel)) {
+    if (explicitAutoConnector && !channelRouter.hasWriter(defaults.autoChannel)) {
       const autoConn = explicitAutoConnector
       channelRouter.registerWriter({
         channelId: defaults.autoChannel,
-        write: (intent, grant) =>
-          autoConn.write(
-            (intent.targetRef ?? intent.target) as Ref,
-            (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
-            intent.idempotencyKey ?? `auto_${options.clock.now().getTime()}`,
-            grant ?? 'local-v1',
-          ),
+        write: (intent, grant) => autoConn.write(
+          (intent.targetRef ?? intent.target) as Ref,
+          (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
+          intent.idempotencyKey ?? `auto_${options.clock.now().getTime()}`, grant ?? 'local-v1',
+        ),
         reconcile: (key) => autoConn.reconcile(key),
       })
     }
-    if (!observeOnly && !explicitAutoConnector) {
+    if (!explicitAutoConnector) {
       const writableConnectors = Object.entries(runtimeConnectors)
         .filter(([, conn]) => typeof conn.write === 'function')
       if (writableConnectors.length > 0) {
@@ -408,6 +404,7 @@ export async function wireOutboundChannelRouterAndGate(params: {
       owner: config.owner,
       store: store.outbound,
       observeOnly,
+      observeByDefault: config.outbound.observeByDefault,
       manualConnector: config.outbound.connector,
       autoSendConnector: explicitAutoConnector,
       channelRouter,
@@ -422,7 +419,9 @@ export async function wireOutboundChannelRouterAndGate(params: {
       hookBus,
       openLoops,
       clock: options.clock,
-      breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: !observeOnly }),
+      observeOnly,
+      observeByDefault: config.outbound.observeByDefault,
+      breaker: new AutoSendBreaker(store.outbound.rawDb, { autoSendEnabled: true }),
       drafts: store.personal.drafts,
       approvalTtlMs: config.outbound.approvalTtlMs,
       sleep: config.outbound.sleep,
@@ -593,7 +592,6 @@ export function createSourcesAndWorkspaceWatcher(params: {
   runtimeConnectors: Record<string, UserSessionConnector>
   store: Store
   publish: (event: ApiEvent) => void
-  cards: CardSource | undefined
   chats: ChatWorker | undefined
   sensorBus: SensorBus
   hookBus: HookBus
@@ -603,8 +601,12 @@ export function createSourcesAndWorkspaceWatcher(params: {
 }) {
   const {
     options, config, ownerForKnowledge, runtimeConnectors, store, publish,
-    cards, chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
+    chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
   } = params
+  const mounting = new Set<string>()
+  const inboxRuntime = bindInboxArrivals({ options, config, owner: ownerForKnowledge, store, runtimeConnectors, chats,
+    mounting: name => mounting.has(name) })
+  const unifiedInbox = inboxRuntime.inbox
 
   // The archive receipt and queue entry share SourceRunner's input/cursor transaction.
   // Only replay a receipt after the connector has re-established the same grant.
@@ -651,6 +653,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
   }
   const createRunner = (name: string, connector: UserSessionConnector, grant?: SourceRunnerOptions['expectedGrant']) => {
     let waiting = grant ? new Set<Ref>() : undefined
+    if (grant) mounting.add(name)
     // Chat triage scopes a conversation by its installed source, which counts as installed once mounted.
     const registeredEarly: [member: Ref, stream: Ref, version: string][] = []
     const deferLive = (stream: Ref) => {
@@ -665,11 +668,11 @@ export function createSourcesAndWorkspaceWatcher(params: {
         store.archive.finishProjection(name, member, item.id)
       }
     }
+    const meta = extractConnectorMeta(connector, name)
     const runner = new SourceRunner(name, connector, options.clock, store, publish,
       (source, member, row, at, version, live) => {
-        // Persist watch receipts and chat work before advancing this account's cursor.
-        if (!connector.projectPerception) cards?.ingest(source, member, row, at)
-        chats?.ingest(source, member, row, at, version, live)
+        // Persist chat work before advancing this account's cursor.
+        chats?.received(source, member, row, at, version)
         store.archive.queueProjection(source, member, version, row, at, live)
         scheduleProjection(source, member, version, row, live, deferLive)
       },
@@ -681,7 +684,11 @@ export function createSourcesAndWorkspaceWatcher(params: {
         withdrawn: (...args) => chats?.withdrawn(...args),
         ready: (...args) => chats?.ready(...args),
       }, hookBus, {
-        mailbox: store.mailbox, accountId: grant?.owner, expectedGrant: grant,
+        mailbox: store.mailbox, unifiedInbox, inboxRuntime,
+        canonicalSourceId: meta.sourceId,
+        ...(meta.trusted !== undefined ? { trustedSource: meta.trusted } : {}),
+        ...(meta.localOnly !== undefined ? { localOnlySource: meta.localOnly } : {}),
+        accountId: grant?.owner, expectedGrant: grant,
         owner: ownerForKnowledge,
         initialSyncMode: config?.proactivity?.initialSyncMode ?? options.runtime?.initialSyncMode ?? 'backfill',
       })
@@ -691,6 +698,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
         if (!waiting || !grant) return
         const streams = waiting
         waiting = undefined
+        mounting.delete(name)
         for (const [member, stream, version] of registeredEarly.splice(0)) chats?.registered(name, member, stream, version)
         chats?.ready(name, grant.owner, grant.grantVersion)
         for (const stream of streams) resume(grant.owner, stream, grant.grantVersion)

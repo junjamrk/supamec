@@ -1,0 +1,46 @@
+{
+  "protocol": "supamec.app.v2",
+  "id": "ci-repair",
+  "name": "CI 沙箱修复",
+  "version": "2.0.0",
+  "author": "SupaMec",
+  "description": "跟踪单模块 CI 用例失败与独立复核补丁，按证据展示修复状态，不会直接修改原仓库。",
+  "provenance": "builtin_sample",
+  "zeroNpmInstall": true,
+  "tabs": [
+    {
+      "id": "repairs",
+      "title": "修复队列",
+      "entryPath": "ui/index.html",
+      "default": true
+    }
+  ],
+  "workerEntryPath": "worker/index.mjs",
+  "sources": [],
+  "actions": [
+    {
+      "id": "record_candidate",
+      "title": "记录修复候选",
+      "description": "保存一条复核通过或待复核的补丁提案。",
+      "kind": "local_state",
+      "defaultAutonomy": "auto_undo",
+      "monetary": { "involvesMoney": false, "tradingMode": "none" },
+      "inputJsonSchema": {
+        "type": "object",
+        "properties": {
+          "caseId": { "type": "string" },
+          "patch": { "type": "string" },
+          "verified": { "type": "boolean" }
+        },
+        "required": ["caseId", "patch"]
+      },
+      "exposeToChief": true
+    }
+  ],
+  "permissions": {
+    "egressDomains": [],
+    "sourceIdsReadOnly": [],
+    "agent": { "enabled": true, "maxTokensPerHour": 15000, "maxCostUsdPerDay": 0.4 },
+    "notifications": false
+  }
+}

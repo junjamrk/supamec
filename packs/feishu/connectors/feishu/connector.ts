@@ -24,7 +24,10 @@ export const feedConfig = z.object({
   userId: id, roomIds: z.union([z.literal('all'),z.array(id).nonempty().refine(ids => new Set(ids).size === ids.length)]),
 })
 type Settings = z.infer<typeof feedConfig>
-export type FeedClient = Pick<Lark, 'me' | 'chats' | 'history' | 'messages' | 'listen'> & { close?(): void }
+export type FeedClient = Pick<Lark, 'me' | 'chats' | 'history' | 'messages' | 'listen'> & {
+  members?(chatId: string): Promise<readonly string[]>
+  close?(): void
+}
 export type FeedLease = (identity: string) => () => void
 const noAccess: Probe = { live:'none', history:'none', actions:{} }
 
@@ -39,6 +42,7 @@ export class FeishuReadConnector implements UserSessionConnector {
   private generation = 0
   private verified = false
   private people = new Map<Ref,Participant>()
+  private groupRoster = new Map<string, Set<Ref>>()
   private directory = new Map<string,Conversation>()
   private directoryPages = new Map<string,{refs:Ref[],start:number,grant:string}>()
   private pageSize:number
@@ -139,6 +143,14 @@ export class FeishuReadConnector implements UserSessionConnector {
     return this.directoryPage(refs,0,member.grantVersion)
   }
   private rememberAuthor(change: Change) {
+    if (change.authorKind === 'human') {
+      const roomId = this.room(change.stream)
+      if (roomId) {
+        let roster = this.groupRoster.get(roomId)
+        if (!roster) { roster = new Set(); this.groupRoster.set(roomId, roster) }
+        roster.add(change.author)
+      }
+    }
     const raw=change.raw
     if (!raw || typeof raw!=='object' || !('sender_name' in raw) || typeof raw.sender_name!=='string') return
     const displayName=raw.sender_name.trim()
@@ -150,7 +162,7 @@ export class FeishuReadConnector implements UserSessionConnector {
     return room ? this.directory.get(room) ?? null : null
   }
   async resolve(ref:Ref) { return this.room(ref) ? ref : null }
-  async probe(ref:Ref): Promise<Probe> {
+  async probe(ref:Ref, options?: { audience: boolean }): Promise<Probe> {
     const room = this.room(ref)
     if (!room) return noAccess
     try {
@@ -158,7 +170,22 @@ export class FeishuReadConnector implements UserSessionConnector {
       const tail = await this.client.history(room,{count:1})
       if (!tail.length || tail.length !== 1 || tail[0]!.chat_id !== room) return noAccess
       if ((await this.me()).grantVersion !== member.grantVersion) return noAccess
-      return { live:'push', history:'range', actions:{} }
+      const conv = this.directory.get(room)
+      let groupMembers: Ref[] | undefined
+      if (options?.audience && conv?.kind === 'group' && this.client.members) {
+        try {
+          // E5 Safety: fail closed (omit groupMembers) if live roster API fails or returns empty.
+          const fetched = await this.client.members(room)
+          if (fetched.length > 0) {
+            const roster = new Set<Ref>([member.owner, ...fetched.map(uid => feishuRef(this.context, 'participant', uid))])
+            if (roster.size >= 2) {
+              groupMembers = [...roster].sort()
+              this.directory.set(room, { ...conv, members: groupMembers })
+            }
+          }
+        } catch { /* Fail closed: never expose partial observed speakers as full groupMembers. */ }
+      }
+      return { live:'push', history:'range', actions:{}, ...(groupMembers ? { groupMembers } : {}) }
     } catch { return noAccess }
   }
   async backfill(ref:Ref, from:string, to:string, page?:string) {

@@ -22,19 +22,6 @@ export interface DevicePresenceSummaryRow {
   updatedAt: number
 }
 
-export interface AmbientPolicyRow {
-  stream: string
-  groupPolicy: string
-  botPolicy: string
-  updatedAt: number
-}
-
-export interface AgentSpecOwnershipRow {
-  specId: string
-  owner: string
-  deletedAt: number | null
-}
-
 /**
  * Typed repository encapsulating cross-cutting operational SQLite queries so
  * `core/api/**`, `core/bootstrap/**`, and `core/chief/**` never execute raw SQL.
@@ -165,58 +152,6 @@ export class OpsQueriesRepository {
       opts.scopeKey ?? null,
     ) as Array<Record<string, unknown>>
     return rows.map(r => this.mapProposalRow(r))
-  }
-
-  insertLearningProposal(input: {
-    proposalId: string
-    owner: string
-    kind: ProposalRecord['kind']
-    scopeKey: string
-    payload: Record<string, unknown>
-    createdAt: number
-  }): ProposalRecord | null {
-    if (!this.hasTable('learning_proposals')) return null
-    this.db.prepare(`
-      INSERT INTO learning_proposals (proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
-      VALUES (?, ?, ?, ?, ?, 'open', ?, NULL)
-    `).run(
-      input.proposalId,
-      input.owner,
-      input.kind,
-      input.scopeKey,
-      JSON.stringify(input.payload),
-      input.createdAt,
-    )
-    return this.getLearningProposal(input.proposalId)
-  }
-
-  listAmbientPolicies(owner: string, stream?: string): AmbientPolicyRow[] {
-    if (!this.hasTable('ambient_policies')) return []
-    const rows = this.db.prepare(`
-      SELECT stream, group_policy, bot_policy, updated_at
-      FROM ambient_policies
-      WHERE owner = ? AND (? IS NULL OR stream = ?)
-      ORDER BY stream ASC
-    `).all(owner, stream ?? null, stream ?? null) as Array<Record<string, unknown>>
-    return rows.map(r => ({
-      stream: String(r.stream),
-      groupPolicy: String(r.group_policy),
-      botPolicy: String(r.bot_policy),
-      updatedAt: Number(r.updated_at),
-    }))
-  }
-
-  getAgentSpecOwnership(specId: string): AgentSpecOwnershipRow | null {
-    if (!this.hasTable('agent_specs')) return null
-    const row = this.db
-      .prepare('SELECT spec_id, owner, deleted_at FROM agent_specs WHERE spec_id = ?')
-      .get(specId) as { spec_id: string; owner: string; deleted_at: number | null } | undefined
-    if (!row) return null
-    return {
-      specId: row.spec_id,
-      owner: row.owner,
-      deletedAt: row.deleted_at ?? null,
-    }
   }
 
   readAgentSpecV4Fields(specId: string): { effort?: AgentEffort; egress?: AgentSpecEgress } {

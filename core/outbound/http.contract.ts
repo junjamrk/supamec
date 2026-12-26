@@ -2,8 +2,8 @@ import { autonomyLevelSchema } from '../policy/autonomy.ts'
 import { z } from 'zod'
 import { defineRoute } from '../api/contract.ts'
 import {
-  actionIntentSchema, actionReversibilities, domainActionIntentSchema, entityRefSchema, initiativeLevelSchema, initiativeSchema, opSchema,
-  outboundOpSchema, outboundStates, participantRefSchema, redLineCodeSchema, refSchema, sendChannelSchema, streamSchema,
+  actionReversibilities, domainActionIntentSchema, initiativeLevelSchema, initiativeSchema, opSchema,
+  outboundOpSchema, outboundStates, redLineCodeSchema, refSchema, sendChannelSchema,
 } from '../domain.ts'
 import { outcomeEvidenceSchema } from '../ports.ts'
 
@@ -58,21 +58,6 @@ export const outboundIntentRecordSchema = z.object({
   domainIntent: domainActionIntentSchema.optional(), appliedRules: z.array(appliedRule).optional(),
 })
 
-export const outboundDriftWarningSchema = z.object({
-  oldValue: z.string(), newValue: z.string(), newSourceRef: z.string(), decidedAt: z.string(), topicKey: z.string(),
-})
-
-export const channelWriterPreviewSchema = z.object({
-  summary: z.string(), diff: z.string().optional(), target: z.string().optional(), metadata: z.record(z.unknown()).optional(),
-  driftWarning: outboundDriftWarningSchema.optional(),
-})
-
-export const sendTransportPlanSchema = z.object({
-  level: autonomyLevelSchema, requiresHumanApproval: z.boolean(), channel: sendChannelSchema, command: z.string(),
-  cliArgs: z.array(z.string()).optional(), appendAiCloneSuffix: z.boolean(), suffix: z.string(), undoWindowMs: z.number().int().optional(),
-  jitterMs: z.number().int(), banRiskWarning: z.string().optional(), downgradedFrom: autonomyLevelSchema.optional(), downgradedReason: z.string().optional(),
-})
-
 export const streamBreakerSchema = z.object({
   owner: z.string(), stream: z.string(), consecutiveAutoSends: z.number().int(), windowStartedAt: timestamp,
   consecutiveFailures: z.number().int(), lockedUntil: timestamp.nullable(),
@@ -81,6 +66,36 @@ export const streamBreakerSchema = z.object({
 export const outboundSettingsSchema = z.object({
   owner: z.string(), allowRiskAutoSend: z.boolean(), updatedAt: timestamp.optional().describe('Present after a change.'),
   warning: z.string().optional().describe('Present while risk channels may auto-send.'),
+})
+
+export const outboundModeSchema = z.object({
+  owner: z.string(),
+  mode: z.enum(['observe', 'live']),
+  liveWrites: z.boolean(),
+  allowRiskAutoSend: z.boolean(),
+  maxConsecutiveAutoSends: z.number().int().min(1),
+  maxConsecutiveFailures: z.number().int().min(1),
+  breakerCooldownMs: z.number().int().min(1_000),
+  updatedAt: timestamp,
+  warning: z.string().optional(),
+})
+
+export const getOutboundMode = defineRoute({
+  method: 'GET', path: '/api/outbound/mode', summary: 'Runtime Observe vs Live writes mode, risk auto-send, and breaker thresholds.',
+  response: outboundModeSchema,
+})
+
+export const updateOutboundMode = defineRoute({
+  method: 'POST', path: '/api/outbound/mode', summary: 'Toggles Observe vs Live writes mode, risk auto-send, and circuit-breaker thresholds.',
+  body: z.object({
+    mode: z.enum(['observe', 'live']).optional(),
+    liveWrites: z.boolean().optional(),
+    allowRiskAutoSend: z.boolean().optional(),
+    maxConsecutiveAutoSends: z.number().int().min(1).max(100).optional(),
+    maxConsecutiveFailures: z.number().int().min(1).max(100).optional(),
+    breakerCooldownMs: z.number().int().min(1_000).max(86_400_000).optional(),
+  }).strict(),
+  response: outboundModeSchema,
 })
 
 export const stopStateSchema = z.object({
@@ -111,69 +126,6 @@ export const policyDialSetRequest = z.object({
   field: z.string().min(1),
   value: z.unknown(),
 }).strict()
-
-const appliedRuleRequest = z.object({
-  ruleId: z.string().min(1),
-  ruleText: z.string().default(''),
-  scopeKey: z.string().min(1).optional(),
-  sourceKind: z.string().min(1).optional(),
-  statusAtGeneration: z.string().min(1).optional(),
-  ruleRevision: z.number().int().nonnegative().optional(),
-  provenance: z.enum(['explicit_generation', 'scope_at_creation']).optional(),
-}).strict()
-
-export const createDraft = defineRoute({
-  method: 'POST', path: '/api/drafts', summary: 'Creates an outbound draft and evaluates its red lines and send plan.',
-  status: 201,
-  body: z.object({
-    initiatedBy: z.string().min(1).optional(),
-    project: z.string().min(1),
-    sourceRef: z.string().min(1),
-    draftId: z.string().min(1).optional(),
-    draftRevision: z.number().int().min(1).safe().optional(),
-    target: z.union([streamSchema, entityRefSchema]),
-    targetKind: z.enum(['dm', 'group', 'topic', 'agent', 'entity']).optional(),
-    op: opSchema.optional(),
-    knowledgeRevisions: z.array(z.string().min(1)),
-    audience: z.array(participantRefSchema),
-    grantVersion: z.string().min(1),
-    provenance: z.array(intentProvenanceSchema).optional(),
-    actionKind: z.enum(['message', 'business_write', 'git_push_or_mr']).optional(),
-    contextScopeKey: z.string().min(1).optional(),
-    contextRev: z.number().int().min(0).safe().optional(),
-    ownerHasSentToTarget: z.boolean().optional(),
-    ownerHasPostedInTarget: z.boolean().optional(),
-    sourceMembers: z.array(participantRefSchema).optional(),
-    ownerTenant: z.string().min(1).optional(),
-    externalMembers: z.array(participantRefSchema).optional(),
-    contactRef: z.string().min(1).optional(),
-    category: z.string().min(1).optional(),
-    isChildSession: z.boolean().optional(),
-    requestedLevel: autonomyLevelSchema.optional(),
-    memoryTrustTags: z.array(z.string().min(1)).optional(),
-    hasMentionAll: z.boolean().optional(),
-    requestedJitterMs: z.number().int().min(0).safe().optional(),
-    runId: z.string().min(1).optional(),
-    kbPageShas: z.record(z.string(), z.string()).optional(),
-    claimRevisions: z.record(z.string(), z.string()).optional(),
-    actionIntent: actionIntentSchema.optional(),
-    sendChannel: sendChannelSchema.optional(),
-    scopeChain: z.array(z.string().min(1)).optional(),
-    situationId: z.string().min(1).optional(),
-    appliedRules: z.array(appliedRuleRequest).optional(),
-  }).strict(),
-  response: z.object({
-    intent: outboundIntentRecordSchema.extend({
-      driftWarning: outboundDriftWarningSchema.optional(), previewDiff: channelWriterPreviewSchema.optional(),
-    }),
-    driftWarning: outboundDriftWarningSchema.optional(),
-    redLines: z.array(redLineHitSchema),
-    audienceWarnings: z.array(audienceWarningSchema),
-    autonomy: autonomyLevelSchema,
-    transportPlan: sendTransportPlanSchema,
-    breaker: streamBreakerSchema,
-  }),
-})
 
 export const getOutboundSettings = defineRoute({
   method: 'GET', path: '/api/outbound/settings', summary: 'Whether risk channels may auto-send.',
@@ -212,18 +164,6 @@ export const setPolicyDial = defineRoute({
   response: z.object({ dial: policyDialSchema }),
 })
 
-export const savePolicyDial = defineRoute({
-  method: 'POST', path: '/api/policy/dials', summary: 'Sets a policy dial on a scope. Same as PUT.',
-  body: policyDialSetRequest,
-  response: z.object({ dial: policyDialSchema }),
-})
-
-export const resetPolicyDial = defineRoute({
-  method: 'DELETE', path: '/api/policy/dials', summary: 'Removes a policy dial from a scope.',
-  query: z.object({ field: z.string().min(1), scopeKey: z.string().optional().describe('Defaults to owner.') }),
-  response: z.object({ deleted: z.boolean() }),
-})
-
 export const getOutboundStop = defineRoute({
   method: 'GET', path: '/api/stop', summary: 'Whether all outbound sending is stopped.',
   response: stopStateSchema,
@@ -238,59 +178,8 @@ export const setOutboundStop = defineRoute({
   response: stopStateSchema,
 })
 
-export const getIntent = defineRoute({
-  method: 'GET', path: '/api/intents/{intentKey}', summary: 'An outbound intent with its red lines and breaker state.',
-  response: z.object({
-    intent: outboundIntentRecordSchema,
-    draftRevision: z.number().int(),
-    state: z.enum(outboundStates),
-    receipt: refSchema.optional(),
-    deeplink: z.string().optional(),
-    redLines: z.array(redLineHitSchema),
-    audienceWarnings: z.array(audienceWarningSchema),
-    autonomy: autonomyLevelSchema,
-    breaker: streamBreakerSchema,
-  }),
-})
-
-export const approveIntent = defineRoute({
-  method: 'POST', path: '/api/intents/{intentKey}/approve', summary: 'Approves a draft revision and submits it.',
-  body: z.object({
-    draftRevision: z.number().int().min(1).safe(),
-    knowledgeRevisions: z.array(z.string().min(1)),
-    audience: z.array(participantRefSchema),
-    grantVersion: z.string().min(1),
-    expectedContextRev: z.number().int().min(0).safe().optional(),
-    acknowledgedRedLines: z.boolean().optional(),
-    edited: z.boolean().optional(),
-    disclosureCorrected: z.boolean().optional(),
-  }).strict(),
-  response: z.object({
-    intent: outboundIntentRecordSchema,
-    state: z.enum(outboundStates),
-    receipt: refSchema.optional(),
-    deeplink: z.string().optional(),
-    breaker: streamBreakerSchema,
-  }),
-})
-
-export const previewIntent = defineRoute({
-  method: 'POST', path: '/api/intents/{intentKey}/preview', summary: 'Previews what the channel writer would send. The body is optional.',
-  body: z.object({
-    text: z.string().optional(),
-    op: opSchema.optional(),
-    situationId: z.string().min(1).optional(),
-    channel: sendChannelSchema.optional(),
-  }).strict(),
-  response: z.object({
-    intent: outboundIntentRecordSchema,
-    preview: channelWriterPreviewSchema.nullable(),
-    driftWarning: outboundDriftWarningSchema.optional(),
-  }),
-})
-
 export const resolveIntent = defineRoute({
-  method: 'POST', path: '/api/intents/{intentKey}/resolve', summary: 'Resolves an intent whose delivery is unknown.',
+  method: 'POST', path: '/api/intents/{intentKey}/resolve', summary: 'Resolves an intent whose delivery is unknown. Resend asks the channel first and answers mark_sent if the message arrived.',
   body: z.object({
     action: z.enum(['mark_sent', 'abandon', 'resend']),
     note: z.string().max(500).optional(),

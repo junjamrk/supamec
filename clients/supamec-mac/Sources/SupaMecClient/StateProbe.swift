@@ -58,8 +58,6 @@ public final class StateProbe {
   private var observers: [NSObjectProtocol] = []
   private var distObservers: [NSObjectProtocol] = []
 
-  public var latestSnapshot: PresenceSnapshot { lastSnapshot ?? collectSnapshot() }
-
   public convenience init(
     client: CoreClient,
     meetingApps: [String] = StateProbe.defaultMeetingApps,
@@ -143,18 +141,6 @@ public final class StateProbe {
     loopTask?.cancel()
     loopTask = nil
     branchWatcher.stopWatching()
-  }
-
-  public func reportNow() async {
-    await prewarmWorkspaceContextIfNeeded()
-    let snap = collectSnapshot()
-    let now = clock()
-    _ = evaluateSample(snap, at: now, gitChanged: branchWatcher.checkDidChange(forRepoPath: snap.activeRepoPath))
-    lastSnapshot = snap
-    lastReportDate = now
-    coalescerState.lastReportedSnapshot = snap
-    coalescerState.lastReportDate = now
-    try? await reporter(snap)
   }
 
   @discardableResult
@@ -278,21 +264,6 @@ public final class StateProbe {
       debounced: debounced,
       heartbeatCoalesced: heartbeatCoalesced
     )
-  }
-
-  public nonisolated static func coalesceWindow(
-    _ samples: [(snapshot: PresenceSnapshot, at: Date, gitChanged: Bool)],
-    config: PresenceCoalescerConfig = .init()
-  ) -> [PresenceEvaluationResult] {
-    var state = PresenceCoalescerState()
-    return samples.map { evaluateSample($0.snapshot, state: &state, at: $0.at, gitChanged: $0.gitChanged, config: config) }
-  }
-
-  public nonisolated static func coalesceWindow(
-    _ snapshots: [PresenceSnapshot],
-    config: PresenceCoalescerConfig = .init()
-  ) -> [PresenceEvaluationResult] {
-    coalesceWindow(snapshots.map { ($0, Date(timeIntervalSince1970: Double($0.updatedAt) / 1000.0), false) }, config: config)
   }
 
   private nonisolated static func carryFrontApp(from prev: PresenceSnapshot, onto cur: PresenceSnapshot) -> PresenceSnapshot {
@@ -444,11 +415,6 @@ public final class StateProbe {
       source: "headless-state-probe",
       updatedAt: nowMs
     )
-  }
-
-  public func hasMeaningfulChange(from prev: PresenceSnapshot?, to next: PresenceSnapshot) -> Bool {
-    guard let prev else { return true }
-    return prev.frontApp != next.frontApp || Self.hasNonWindowMeaningfulChange(from: prev, to: next, idleThreshold: macIdleThresholdS)
   }
 
   private func registerLockObservers() {

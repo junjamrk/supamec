@@ -194,7 +194,7 @@ async function programFixture(t: TestContext, as: 'foreground' | 'helper') {
 
   const api = createApi(
     fx.store, [], new Capabilities([], new SystemClock(), fx.store, () => {}), new SystemClock(),
-    { owner, token: ownerToken, canView: () => true }, undefined, undefined, undefined,
+    { owner, token: ownerToken, canView: () => true }, undefined, undefined,
     { owner, authToken: ownerToken, sessionTokenSecret: secret, harness: fx.harness, policyGate: fx.policyGate, toolRegistry: fx.plane },
   )
   const apiBase = await api.listen(0)
@@ -298,6 +298,8 @@ const DISPATCH_ROUTES: ReadonlyArray<{ name: string; says?: boolean; run(fx: Pro
   { name: 'run_workflow tool step spawn off the roster', run: fx => fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 's', tool: 'spawn', args: { mode: 'single', runtimeId: 'acp:rogue', role: 'x', cwd: fx.otherCwd, prompt: 'ORDER', autoStart: true } }] }) },
   { name: 'run_workflow tool step harness_spawn off the roster', run: fx => fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 's', tool: 'harness_spawn', args: { mode: 'single', runtimeId: 'acp:rogue', role: 'x', cwd: fx.otherCwd, prompt: 'ORDER', autoStart: true } }] }) },
   { name: 'run_workflow tool step harness_control resume', run: fx => fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 's', tool: 'harness_control', args: { action: 'resume', sessionId: fx.idle.sessionId, message: 'ORDER' } }] }) },
+  { name: 'run_workflow agent step off the roster', run: fx => fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 's', agent: { handle: 'h', runtimeId: 'acp:rogue', role: 'x', prompt: 'ORDER', timeoutMs: 2_000 } }] }) },
+  { name: 'spawn off the roster', run: fx => fx.mcp('spawn', { mode: 'single', runtimeId: 'acp:rogue', role: 'x', prompt: 'ORDER' }) },
   { name: 'REST add agent off the roster', run: fx => fx.rest(`harness/runs/${fx.run.runId}/agents`, 'POST', { runtimeId: 'acp:rogue', role: 'x', cwd: fx.otherCwd, prompt: 'ORDER', autoStart: true }) },
   { name: 'REST resume on another run', run: fx => fx.rest(`harness/sessions/${fx.idle.sessionId}/resume`, 'POST', {}) },
   { name: 'handoff_to_agent into another run', run: fx => fx.mcp('handoff_to_agent', { runId: fx.other.runId, fromSessionId: fx.otherRoot.sessionId, target: fx.idle.sessionId, reason: 'ORDER', autoStart: true }) },
@@ -330,6 +332,12 @@ for (const as of ['foreground', 'helper'] as const) {
     }
   })
 }
+
+it('a connected foreground may put an assistant of the roster to work in its own run', async (t) => {
+  const fx = await programFixture(t, 'foreground')
+  await fx.mcp('run_workflow', { mode: 'pipeline', steps: [{ id: 's', agent: { handle: 'h', agentSpecId: 'other', prompt: 'ORDER', timeoutMs: 2_000 } }] })
+  assert.equal(fx.received.filter(r => r.text.includes('ORDER')).length, 1)
+})
 
 describe('Waiting for a private helper', () => {
   it('matches when it finishes and withholds its words', async (t) => {

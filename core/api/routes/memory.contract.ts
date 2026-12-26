@@ -5,13 +5,8 @@ import { document } from './brain.contract.ts'
 import {
   apiDreamTriggerKindSchema,
   apiSensitivitySchema,
-  memoryClaimPostRequest,
-  memoryDreamDiffResponse,
   memoryDreamRequest,
-  memoryDreamRevertRequest,
-  memoryDreamRevertResponse,
   memoryMorningBriefSchema,
-  memoryPagePutRequest,
   memoryPauseRequest,
   memoryPauseResponse,
 } from '../schemas.ts'
@@ -189,7 +184,7 @@ const memorySearchResponse = z.object({
     updatedAtIso: z.string(),
     score: z.number(),
     stages: z.array(z.enum([
-      'entity_anchor', 'page_index', 'cjk_fts', 'sparse_sketch', 'wikilink_1hop', 'wikilink_ppr', 'query_expansion', 'nl_rerank', 'weknora',
+      'entity_anchor', 'page_index', 'cjk_fts', 'sparse_sketch', 'wikilink_1hop', 'wikilink_ppr', 'query_expansion', 'weknora',
     ])),
     wikilinks: z.array(z.string()),
   })),
@@ -241,17 +236,6 @@ export const memoryWriteAppliedSchema = z.object({ applied: z.literal(true), rec
  */
 export const memoryWriteQueuedSchema = z.object({ applied: z.literal(false), note: document.extend({ specId: z.string() }) })
 
-export const claimReconcileResultSchema = z.object({
-  action: z.enum(['ADD', 'SUPERSEDE', 'REINFORCE', 'END', 'CONTEST', 'NOOP']),
-  claim: kbClaimSchema.nullable(),
-  supersededIds: z.array(z.string()),
-  contestedIds: z.array(z.string()),
-  cascadedClosedIds: z.array(z.string()),
-  reason: z.string(),
-  provenance: claimProvenance.optional(),
-})
-export const claimRetractionSchema = z.object({ claim: kbClaimSchema })
-
 const memoryWriteRequest = z.object({
   section: memorySectionSchema,
   project: z.string().trim().min(1).max(120).optional(),
@@ -259,6 +243,7 @@ const memoryWriteRequest = z.object({
   value: z.string().trim().min(1).max(2000),
   reason: z.string().trim().max(300).optional(),
   sourceRef: z.string().trim().max(256).optional(),
+  brain: brainKindSchema.optional().describe('Who may read it: `work` is given to every assistant, `private` stays with the owner. Without it the entry is private. The profile sections are always private.'),
   provenance: provenanceSchema.optional(),
 }).strict()
 
@@ -266,9 +251,6 @@ const pageParams = z.object({
   brain: brainKindSchema,
   slug: z.string().describe('Page slug. Percent-encode `/` in nested slugs.'),
 })
-
-const dreamKeepResponse = z.object({ dream_id: z.string(), decision: z.literal('keep'), status: dreamStatusSchema })
-const dreamRevertResponse = memoryDreamRevertResponse.extend({ dream_run: dreamRunSchema }).strip()
 
 export const listMemory = defineRoute({
   method: 'GET', path: '/api/memory', summary: 'Memory entries. Non-owner callers never see L4 or private-brain entries.',
@@ -302,42 +284,10 @@ export const searchMemory = defineRoute({
   response: memorySearchResponse,
 })
 
-export const listMemoryClaims = defineRoute({
-  method: 'GET', path: '/api/memory/claims', summary: 'Up to 100 active claims the caller may read.',
-  query: z.object({ brain: brainKindSchema.optional() }),
-  response: z.object({ items: z.array(kbClaimSchema.extend({ effectiveRankWeight: z.number() })) }),
-})
-
-export const reconcileMemoryClaim = defineRoute({
-  method: 'POST', path: '/api/memory/claims', summary: 'Reconciles a claim into the KB, or retracts one with `action: "retract"`.',
-  body: memoryClaimPostRequest,
-  response: z.union([claimReconcileResultSchema, claimRetractionSchema]),
-})
-
 export const getMemoryPage = defineRoute({
   method: 'GET', path: '/api/memory/pages/{brain}/{slug}', summary: 'A KB page.',
   params: pageParams,
   response: z.object({ page: kbPageSchema }),
-})
-
-export const putMemoryPage = defineRoute({
-  method: 'PUT', path: '/api/memory/pages/{brain}/{slug}', summary: 'Creates or updates a KB page and commits it.',
-  params: pageParams,
-  body: memoryPagePutRequest,
-  response: z.object({
-    page: z.object({
-      brain: brainKindSchema,
-      slug: z.string(),
-      filePath: z.string(),
-      relativePath: z.string(),
-      commitSha: z.string(),
-      compiledTruth: z.string(),
-      timeline: z.string(),
-      wikilinks: z.array(z.string()),
-      trustTag: trustTagSchema,
-      sensitivity: apiSensitivitySchema,
-    }),
-  }),
 })
 
 export const deleteMemoryPage = defineRoute({
@@ -370,36 +320,4 @@ export const runDream = defineRoute({
     reason: z.enum(['memory_paused', 'no_changes', 'not_idle_or_charging', 'device_not_ready', 'min_interval_not_elapsed']).optional(),
     brief_line: z.string().optional(),
   }),
-})
-
-export const getDreamDiff = defineRoute({
-  method: 'GET', path: '/api/memory/dream/{dreamId}/diff', summary: 'The git diff a dream run committed.',
-  response: memoryDreamDiffResponse,
-})
-
-export const keepDream = defineRoute({
-  method: 'POST', path: '/api/memory/dream/{dreamId}/keep', summary: 'Records that the owner keeps a dream run.',
-  response: dreamKeepResponse,
-})
-
-export const revertDream = defineRoute({
-  method: 'POST', path: '/api/memory/dream/{dreamId}/revert', summary: 'Reverts the commit of a dream run.',
-  body: memoryDreamRevertRequest,
-  response: dreamRevertResponse,
-})
-
-export const getKbDreamDiff = defineRoute({
-  method: 'GET', path: '/api/kb/dream/{dreamId}/diff', summary: 'The git diff a dream run committed.',
-  response: memoryDreamDiffResponse,
-})
-
-export const keepKbDream = defineRoute({
-  method: 'POST', path: '/api/kb/dream/{dreamId}/keep', summary: 'Records that the owner keeps a dream run.',
-  response: dreamKeepResponse,
-})
-
-export const revertKbDream = defineRoute({
-  method: 'POST', path: '/api/kb/dream/{dreamId}/revert', summary: 'Reverts the commit of a dream run.',
-  body: memoryDreamRevertRequest,
-  response: dreamRevertResponse,
 })

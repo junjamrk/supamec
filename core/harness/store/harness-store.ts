@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { LcmForkAnchorPayload } from '../lcm-fork.ts'
 import { isProcessAlive } from '../../runtime/adapter.ts'
 import type {
-  AgentSpec, BoardMessage, BoardMessageAck, DiffNote, DiffNoteStatus,
+  AgentSpec, BoardMessage, DiffNote, DiffNoteStatus,
   DurableRequestRecord, DurableRequestScope, DurableRequestStatus, DurableToolCheckpoint, DurableToolStatus,
   DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessRun, HarnessSession,
   HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
@@ -31,7 +31,6 @@ import {
   type StartupRecoveryOptions,
   type StartupRecoveryReport,
   type SummaryNodeRecord,
-  type UpdateTaskResult,
   type UpsertAgentSpecInput,
   type WakeupQueueItem,
 } from './types.ts'
@@ -192,10 +191,6 @@ export class HarnessStore {
     }
     if (sess.parentSessionId === null) return 'none'
     return this.getSessionBudgetSliceSource(sess.parentSessionId, visited) !== 'none' ? 'parent' : 'run'
-  }
-
-  isSessionBudgetSliced(sessionId: string): boolean {
-    return this.getSessionBudgetSliceSource(sessionId) !== 'none'
   }
 
   getNetReturnedBudgetTokens(sessionId: string): number {
@@ -387,10 +382,6 @@ export class HarnessStore {
     return this.sessionsAndTasks.countRunChildren(runId)
   }
 
-  countDirectChildren(parentSessionId: string): number {
-    return this.sessionsAndTasks.countDirectChildren(parentSessionId)
-  }
-
   countActiveGlobalSessions(): number {
     return this.sessionsAndTasks.countActiveGlobalSessions()
   }
@@ -411,10 +402,6 @@ export class HarnessStore {
     return this.sessionsAndTasks.addSessionTaint(sessionId, incomingTags, nowMs)
   }
 
-  addSessionTokens(sessionId: string, deltaTokens: number, nowMs = Date.now()): HarnessSession | null {
-    return this.sessionsAndTasks.addSessionTokens(sessionId, deltaTokens, nowMs)
-  }
-
   recordSessionTurnUsage(
     sessionId: string,
     usage: Parameters<SessionsAndTasksStore['recordSessionTurnUsage']>[1],
@@ -433,6 +420,16 @@ export class HarnessStore {
     return this.transcriptsAndEvents.getEvent(seq)
   }
 
+  /** How the last turn of a session ended. `end` is null while it runs, and after a crash cut it off. */
+  lastTurn(session: HarnessSession): { started: boolean; end: HarnessEvent | null } {
+    const last = (kinds: readonly string[]) => kinds
+      .map(kind => this.latestSessionEvent(session.runId, session.sessionId, kind))
+      .reduce((a, b) => (b && (!a || b.seq > a.seq) ? b : a), null)
+    const start = last(['runtime.launched', 'loop.launched', 'loop.resumed'])
+    const end = last(['runtime.completed', 'runtime.interrupted', 'runtime.aborted', 'runtime.error', 'runtime.failed', 'loop.finished'])
+    return { started: start !== null, end: end && (!start || end.seq > start.seq) ? end : null }
+  }
+
   listEvents(
     runId: string,
     opts: { sessionId?: string; afterSeq?: number; kind?: string; limit?: number } = {},
@@ -442,10 +439,6 @@ export class HarnessStore {
 
   latestSessionEvent(runId: string, sessionId: string, kind: string): HarnessEvent | null {
     return this.transcriptsAndEvents.latestSessionEvent(runId, sessionId, kind)
-  }
-
-  getLatestEventSeq(runId: string): number {
-    return this.transcriptsAndEvents.getLatestEventSeq(runId)
   }
 
   // ---- Board Messages ----
@@ -473,10 +466,6 @@ export class HarnessStore {
 
   ackBoardMessage(msgId: string, sessionIdOrNowMs?: string | number, nowMs?: number): BoardMessage | null {
     return this.boardAndWakeups.ackBoardMessage(msgId, sessionIdOrNowMs, nowMs)
-  }
-
-  listBoardMessageAcks(msgId: string): BoardMessageAck[] {
-    return this.boardAndWakeups.listBoardMessageAcks(msgId)
   }
 
   // ---- Shared Tasks ----
@@ -590,7 +579,8 @@ export class HarnessStore {
       opts.canResumeNativeSession ??
       ((s: HarnessSession) =>
         Boolean(s.nativeSessionId && s.nativeSessionId.trim().length > 0)
-        || this.hasResumableTranscript(s.sessionId))
+        || this.hasResumableTranscript(s.sessionId)
+        || this.orchestration.hasPendingLaunch(s.sessionId))
 
     return this.runInTransaction(() => {
       this.workspaceCheckpoints.recover()
@@ -628,11 +618,15 @@ export class HarnessStore {
             continue
           }
 
-          if (canResume(sess)) {
+          const told = sess.abortIntent
+          if (told !== 'kill' && told !== 'stop_run' && canResume(sess)) {
+            const helper = sess.kind !== 'chief' && sess.kind !== 'coordinator' && sess.role !== 'chief_coordinator'
+            const failed = helper && sess.state === 'blocked' && sess.blockedReason !== null
+            if (helper && !failed && this.wasCutOff(sess)) this.orchestration.queueContinuation(sess, now)
             this.updateSession(
               sess.sessionId,
               {
-                state: 'waiting',
+                state: failed ? 'blocked' : 'waiting',
                 bootEpoch: opts.currentBootEpoch,
                 pid: null,
                 pgid: null,
@@ -649,6 +643,7 @@ export class HarnessStore {
               payload: {
                 previousBootEpoch: sess.bootEpoch,
                 currentBootEpoch: opts.currentBootEpoch,
+                state: failed ? 'blocked' : 'waiting',
                 nativeSessionId: sess.nativeSessionId,
                 replayedSideEffects: false,
               },
@@ -708,6 +703,15 @@ export class HarnessStore {
     })
   }
 
+  /** It worked on a task when Core died. One the owner had just interrupted waits, unless a pause did that. */
+  private wasCutOff(session: HarnessSession): boolean {
+    if (!this.listTasks(session.runId, { status: 'claimed' }).some(task => task.claimedBySessionId === session.sessionId)) return false
+    if (this.orchestration.hasPendingLaunch(session.sessionId)) return false
+    if (session.abortIntent === 'interrupt' && !this.orchestration.isPaused(session.runId)) return false
+    const { started, end } = this.lastTurn(session)
+    return end === null && (started || session.state === 'running')
+  }
+
   // ---- Fork Transcript Cloning & Outbound Freeze ----
 
   cloneTranscriptForFork(
@@ -734,14 +738,6 @@ export class HarnessStore {
 
   listDiffNotes(sessionId: string, opts: { status?: DiffNoteStatus } = {}): DiffNote[] {
     return this.diffNotes.listDiffNotes(sessionId, opts)
-  }
-
-  markDiffNotesSent(noteIds: readonly string[], nowMs = Date.now()): number {
-    return this.diffNotes.markDiffNotesSent(noteIds, nowMs)
-  }
-
-  resolveDiffNote(noteId: string): DiffNote | null {
-    return this.diffNotes.resolveDiffNote(noteId)
   }
 
   // ---- LCM Summary Nodes & Transcript Slice/Search ----
@@ -781,19 +777,11 @@ export class HarnessStore {
   }
 
   // ---- Durable Wakeup Queue ----
-
+  hasConfiguredAgentSkills(specId: string): boolean { return this.runsAndSpecs.hasConfiguredAgentSkills(specId) }
+  deleteUnclaimedTasks(taskIds: readonly string[], activeClaimers: ReadonlySet<string>): number { return this.sessionsAndTasks.deleteUnclaimedTasks(taskIds, activeClaimers) }
   pendingWakeupTargets() { return this.boardAndWakeups.pendingWakeupTargets() }
   claimWakeupBatch(...args: Parameters<BoardAndWakeupsStore['claimWakeupBatch']>) { return this.boardAndWakeups.claimWakeupBatch(...args) }
-
-  enqueueWakeup(input: Parameters<BoardAndWakeupsStore['enqueueWakeup']>[0]): WakeupQueueItem {
-    return this.boardAndWakeups.enqueueWakeup(input)
-  }
-
-  listPendingWakeups(targetSessionId?: string, opts: { limit?: number } = {}): WakeupQueueItem[] {
-    return this.boardAndWakeups.listPendingWakeups(targetSessionId, opts)
-  }
-
-  markWakeupsDelivered(ids: readonly string[], nowMs = Date.now()): number {
-    return this.boardAndWakeups.markWakeupsDelivered(ids, nowMs)
-  }
+  enqueueWakeup(input: Parameters<BoardAndWakeupsStore['enqueueWakeup']>[0]): WakeupQueueItem { return this.boardAndWakeups.enqueueWakeup(input) }
+  listPendingWakeups(targetSessionId?: string, opts: { limit?: number } = {}): WakeupQueueItem[] { return this.boardAndWakeups.listPendingWakeups(targetSessionId, opts) }
+  markWakeupsDelivered(ids: readonly string[], nowMs = Date.now()): number { return this.boardAndWakeups.markWakeupsDelivered(ids, nowMs) }
 }

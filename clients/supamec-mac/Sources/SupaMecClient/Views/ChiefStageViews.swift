@@ -15,9 +15,11 @@ struct PersonalAgentChatView: View {
   @ObservedObject private var chief: ChiefSessionStore
   @ObservedObject private var navigation: SessionNavigation
   @ObservedObject private var input: ChiefDraft
+  @ObservedObject private var agents: NativeAgentConnection
   @State private var intake: NativeIntakeSummary?
   @State private var reviewing: EpisodeReply?
   @State private var expanded: String?
+  @State private var showingCockpit = false
   @FocusState private var composing: Bool
 
   private struct HistoryKey: Equatable {
@@ -31,6 +33,7 @@ struct PersonalAgentChatView: View {
     self.session = session
     inbox = context.reader
     navigation = context.navigation
+    agents = context.navigation.agents
     input = context.navigation.chiefDraft(context, session: session)
     desk = context.desk
     superAgent = context.store
@@ -43,7 +46,7 @@ struct PersonalAgentChatView: View {
     ZStack(alignment: .trailing) {
       VStack(spacing: 0) {
         header
-        hud
+        if !starting { hud }
         Divider()
         if let pending = desk.currentRedLineApproval, pending.source == reviewing {
           DeskRedLineApprovalBanner(desk: desk, pending: pending)
@@ -55,8 +58,14 @@ struct PersonalAgentChatView: View {
             reviewing = nil
           }.padding(10)
         }
-        conversation
-        composer
+        if starting {
+          ScrollView {
+            NativeFirstRunCard(context: context, session: session, agents: agents).padding(.horizontal, 22).padding(.vertical, 40)
+          }
+        } else {
+          conversation
+          composer
+        }
       }
       if let decision = inbox.decision {
         BriefingReason(decision: decision, api: desk.api, english: L10n.isEnglish) { inbox.closeDetail() }
@@ -64,6 +73,28 @@ struct PersonalAgentChatView: View {
       }
     }
     .onAppear { desk.chiefUnread = false }
+    .onChange(of: session.owner) { _ in desk.cancelActiveChiefTurn(for: input) }
+    .onChange(of: navigation.invalidation) { _ in
+      if !input.isCurrent(context) { desk.cancelActiveChiefTurn(for: input) }
+    }
+    .sheet(isPresented: $showingCockpit) {
+      VStack(spacing: 0) {
+        HStack {
+          Text(sessionText("cockpit_title")).font(Theme.font(15, .bold))
+          Spacer()
+          Button(sessionText("settings_close")) { showingCockpit = false }
+            .keyboardShortcut(.cancelAction)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        Divider()
+        ScrollView {
+          SuperAgentHarnessCockpitView(store: superAgent, desk: desk)
+            .padding(16)
+        }
+      }
+      .frame(minWidth: 720, minHeight: 520)
+    }
     .task(id: HistoryKey(input: ObjectIdentifier(input), invalidation: navigation.invalidation, updatedAt: session.updatedAt)) {
       await desk.reloadChiefMessages(input, in: context)
     }
@@ -78,6 +109,9 @@ struct PersonalAgentChatView: View {
       await memory.fetchMemoryFromCore()
     }
   }
+
+  /// Nothing is connected and nothing has been said, so the card stands in for the whole conversation.
+  private var starting: Bool { NativeFirstRunCard.shows(agents) && input.messages.isEmpty }
 
   // MARK: Header
 
@@ -140,6 +174,11 @@ struct PersonalAgentChatView: View {
         .padding(.horizontal, 11).frame(height: 30).background(Theme.purple, in: Capsule())
     }
     .buttonStyle(.plain).accessibilityIdentifier("briefing.past")
+    Button { showingCockpit = true } label: {
+      Label(sessionText("cockpit_open_btn"), systemImage: "gauge.with.needle").modifier(DeskPillStyle())
+    }
+    .buttonStyle(.plain).accessibilityIdentifier("cockpit.open")
+    NativeOutboundModePill(client: context.client)
     DeskStopButton(desk: desk)
     DeskPrivacyButton(desk: desk)
   }
@@ -151,7 +190,11 @@ struct PersonalAgentChatView: View {
     return HStack(alignment: .center, spacing: 10) {
       DeskFlowLayout(spacing: 8, lineSpacing: 6) {
         hudPill("hud_filter", n: desk.mergedSaved, dot: Theme.green)
-        hudPill("hud_sandbox", n: harness.activeExecutions.count, dot: Theme.agent)
+        Button { showingCockpit = true } label: {
+          hudPill("hud_sandbox", n: harness.activeExecutions.count, dot: Theme.agent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("hud.cockpit.open")
         hudPill("hud_memory", n: memory.memorySentences.count, dot: nil)
         VStack(spacing: 0) {
           NativeSessionControls(context: context, title: sessionText("level_title"))
@@ -199,7 +242,9 @@ struct PersonalAgentChatView: View {
     ScrollViewReader { reader in
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
-          if let intake, intake.connection == SessionConnection(context, owner: session.owner) {
+          if NativeFirstRunCard.shows(agents) {
+            NativeFirstRunCard(context: context, session: session, agents: agents)
+          } else if let intake, intake.connection == SessionConnection(context, owner: session.owner) {
             NativeFirstConnection(summary: intake, navigation: navigation)
           }
           NativeChiefBrief(context: context)
@@ -219,8 +264,23 @@ struct PersonalAgentChatView: View {
             }
             ForEach(input.messages) { msg in
               chatBubble(msg).id(msg.id)
+              if let preview = msg.appPreview, input.messages.last(where: { $0.appPreview?.appId == preview.appId })?.id == msg.id {
+                ChiefBuiltAppCard(preview: preview, session: session, context: context)
+              }
               if let progress = input.progress, progress.id == msg.id {
                 Text(verbatim: progress.text).font(.caption).foregroundStyle(.secondary)
+              }
+            }
+            if input.thinking {
+              ChiefLiveToolStreamView(
+                toolCards: input.activeToolCalls,
+                heartbeatSeconds: input.heartbeatSeconds,
+                selfCheckAttempt: input.selfCheckAttempt
+              )
+            }
+            ForEach(input.liveAppPreviews) { preview in
+              ChiefInlineAppPreviewCardView(preview: preview, sessions: navigation.rows) { targetID in
+                navigation.open(targetID)
               }
             }
             if !input.accessDenied {
@@ -240,6 +300,7 @@ struct PersonalAgentChatView: View {
         .frame(maxWidth: .infinity)
       }
       .onChange(of: input.messages.last?.id) { _ in reader.scrollTo("composer", anchor: .bottom) }
+      .onChange(of: input.thinking ? (input.local.last?.text.count ?? 0) / 80 : 0) { _ in reader.scrollTo("composer", anchor: .bottom) }
       .onChange(of: input.thinking) { thinking in
         if !thinking { reader.scrollTo("composer", anchor: .bottom) }
       }
@@ -349,7 +410,7 @@ struct PersonalAgentChatView: View {
           .padding(.horizontal, 11).frame(height: 29).background(Theme.purple, in: Capsule())
           .accessibilityIdentifier("priority.assign." + item.id)
         }
-        if item.draftSegments != nil {
+        if item.canReply {
           Button(sessionText("btn_softer_tone")) {
             desk.rewriteDraftViaChief(episode: item, instruction: sessionText("session_request"))
           }
@@ -470,6 +531,11 @@ struct PersonalAgentChatView: View {
 
   private var composer: some View {
     VStack(alignment: .leading, spacing: 8) {
+      if let focus = navigation.chiefFocus {
+        ChiefFocusBannerView(focus: focus) {
+          navigation.chiefFocus = nil
+        }
+      }
       DeskFlowLayout(spacing: 6, lineSpacing: 6) {
         ForEach(Array(chips.enumerated()), id: \.offset) { index, chip in
           Button(chip.label, action: chip.run)
@@ -500,15 +566,18 @@ struct PersonalAgentChatView: View {
         if question.utf16.count > 4000 {
           Text(sessionText("mac_assistant_tooLong", ["n": "4,000"])).font(.caption).foregroundStyle(.red)
         }
-        Button { submit(input.text) } label: {
-          Image(systemName: input.thinking ? "ellipsis" : "arrow.up").font(.system(size: 13, weight: .bold))
-            .foregroundStyle(sendEnabled ? Theme.surface : .white).frame(width: 31, height: 31)
-            .background(sendEnabled ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
+        let stoppable = input.thinking && desk.chiefAnswering
+        Button { if stoppable { desk.stopChiefAnswer(input) } else { submit(input.text) } } label: {
+          Image(systemName: stoppable ? "stop.fill" : input.thinking ? "ellipsis" : "arrow.up")
+            .font(.system(size: stoppable ? 11 : 13, weight: .bold))
+            .foregroundStyle(sendEnabled || stoppable ? Theme.surface : .white).frame(width: 31, height: 31)
+            .background(sendEnabled || stoppable ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
         }
         .buttonStyle(.plain)
-        .disabled(!sendEnabled)
-        .accessibilityLabel(sessionText("session_send"))
-        .accessibilityIdentifier("chief.send")
+        .disabled(!sendEnabled && !stoppable)
+        .help(stoppable ? sessionText("chief_stop") : "")
+        .accessibilityLabel(sessionText(stoppable ? "chief_stop" : "session_send"))
+        .accessibilityIdentifier(stoppable ? "chief.stop" : "chief.send")
       }
       .padding(.horizontal, 14).padding(.vertical, 10)
       .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1.2))
@@ -597,8 +666,14 @@ struct PersonalAgentChatView: View {
       let fact = String(text[range.upperBound...])
       guard !fact.isEmpty else { composing = true; return }
       run {
-        try await remember(fact)
+        let kept = try await remember(fact)
         clear()
+        let id = UUID().uuidString
+        input.local.append(DeskChiefMessage(id: id + ":fact", own: true, at: Date(), text: text, ref: nil))
+        var reply = DeskChiefMessage(id: id + ":kept", own: false, at: Date(),
+                                     text: sessionText(kept.map { $0.brain == .private ? "remembered_private" : "remembered" } ?? "remember_queued", ["fact": fact]), ref: nil)
+        reply.remembered = kept.map { ($0.id, fact) }
+        input.local.append(reply)
         await memory.fetchMemoryFromCore()
       }
     } else if desk.sendChiefMessage(text, input: input, in: context) {
@@ -607,12 +682,27 @@ struct PersonalAgentChatView: View {
   }
 
   /// A preference the owner states in the composer, written to the Brain as the web writes it (data/actions.js memoryAction).
-  private func remember(_ fact: String) async throws {
+  /// Every assistant may read it. Returns the memory, or nil when it waits for the owner's confirmation in the Brain.
+  private func remember(_ fact: String) async throws -> MemoryRecord? {
     let slug = fact.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "-" }.joined()
       .split(separator: "-").joined(separator: "-").prefix(48)
     let key = "mac." + (slug.isEmpty ? "note" : String(slug)) + "." + String(Int(Date().timeIntervalSince1970 * 1000), radix: 36)
-    _ = try await context.client.send(CoreAPI.writeMemory(WriteMemoryBody(
-      section: .memory, project: "global", key: key, value: String(fact.prefix(2000)), reason: "owner_mac")))
+    switch try await context.client.send(CoreAPI.writeMemory(WriteMemoryBody(
+      section: .memory, project: "global", key: key, value: String(fact.prefix(2000)), reason: "owner_mac", brain: .work))) {
+    case .memoryWriteApplied(let response): return response.record
+    case .memoryWriteQueued: return nil
+    }
+  }
+
+  private func forget(_ kept: (id: String, fact: String), from messageID: String) {
+    run {
+      _ = try await context.client.send(CoreAPI.undoMemory(memoryId: kept.id), serverMessages: true)
+      if let index = input.local.firstIndex(where: { $0.id == messageID }) {
+        input.local[index].remembered = nil
+        input.local[index].text = sessionText("remember_undone", ["fact": kept.fact])
+      }
+      await memory.fetchMemoryFromCore()
+    }
   }
 
   private func run(_ action: @escaping @MainActor () async throws -> Void) {
@@ -633,10 +723,7 @@ struct PersonalAgentChatView: View {
         HStack(spacing: 6) {
           Text(verbatim: msg.own ? (memory.profile.name.isEmpty ? sessionText("me_short") : memory.profile.name) : memory.profile.assistantName).font(Theme.font(12.5, .semibold))
           if let badgeLabel = DeskSurfaceBadgeFormatter.verificationLabel(msg.verificationBadge) {
-            Badge(text: badgeLabel, foreground: msg.verificationBadge == "unverified" || msg.verificationBadge == "slow_tail_converged" ? Color(rgb: 0x9a5b13) : Theme.green, background: msg.verificationBadge == "unverified" || msg.verificationBadge == "slow_tail_converged" ? Color(rgb: 0xfef5e1) : Color(rgb: 0xe6f7f4))
-          }
-          if let slowLabel = DeskSurfaceBadgeFormatter.slowSourceBadge(msg.slowSourceLabel) {
-            Badge(text: slowLabel, foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef5e1))
+            Badge(text: badgeLabel, foreground: msg.verificationBadge == "unverified" ? Color(rgb: 0x9a5b13) : Theme.green, background: msg.verificationBadge == "unverified" ? Color(rgb: 0xfef5e1) : Color(rgb: 0xe6f7f4))
           }
           if msg.isOfflineError {
             Badge(text: sessionText("macOffline"), foreground: Color(rgb: 0xc0352b), background: Color(rgb: 0xfdeeed))
@@ -644,11 +731,18 @@ struct PersonalAgentChatView: View {
           Text(verbatim: DeskProjection.shortTime(msg.at)).font(Theme.font(11)).foregroundStyle(Theme.muted)
         }
         VStack(alignment: .leading, spacing: 4) {
-          Text(verbatim: msg.text.isEmpty && input.thinking ? sessionText("macThinking") : msg.text)
+          Text(msg.own ? AttributedString(msg.text)
+            : chiefMarkdown(msg.text.isEmpty && input.thinking ? sessionText("macThinking") : msg.text))
             .font(Theme.font(14))
             .foregroundStyle(msg.isOfflineError ? Color(rgb: 0x7f1d1d) : Theme.ink)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
+          if let kept = msg.remembered {
+            Button(sessionText("remember_undo")) { forget(kept, from: msg.id) }
+              .buttonStyle(.link).font(Theme.font(12, .semibold))
+              .disabled(input.thinking)
+              .accessibilityIdentifier("chief.remember.undo")
+          }
           if let ref = msg.ref, !msg.isOfflineError {
             Text(sessionText("ref_short", ["ref": ref])).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.agent)
           }

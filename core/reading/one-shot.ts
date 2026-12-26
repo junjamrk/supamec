@@ -14,6 +14,8 @@ import { usageCostUsd } from '../model/router/pricing.ts'
 import type { BudgetLimits, ModelPricing } from '../model/router/types.ts'
 import { piResult } from './pi-result.ts'
 import { ConnectionError } from '../model/connection-types.ts'
+import { extractJsonText } from '../model/structured.ts'
+import type { ReadingPrompt, ResidentReaders } from './resident-reader.ts'
 
 const count = z.number().int().nonnegative().safe()
 const receipt = z.object({
@@ -77,6 +79,8 @@ interface SingleCall<T> extends AgentPrompt {
   ledger: UsageLedger
   decode: (data: unknown) => T
   started?: (id: string) => void
+  /** Asks an agent that is already running. Without it, or when it cannot answer, the program runs once. */
+  resident?: (prompt: ReadingPrompt, signal: AbortSignal) => ReturnType<ResidentReaders['ask']>
 }
 
 function invalid(): never { throw new ConnectionError('provider_invalid', 502) }
@@ -141,17 +145,45 @@ export async function oneShot<T>(request: SingleCall<T>): Promise<T> {
     if (key?.secret) {
       checkProviderOutput(key.secret, [args, prompt])
     }
-    if (key) {
-      const attempt = {
-        provider: key.id, model, program, context, bound: agentBound(request, request.outputBound),
-        sourceKind: key.local ? 'local' as const : 'metered' as const,
+    const begin = () => {
+      if (key) {
+        const attempt = {
+          provider: key.id, model, program, context, bound: agentBound(request, request.outputBound),
+          sourceKind: key.local ? 'local' as const : 'metered' as const,
+        }
+        ticket = key.budget ? beginRoutedAttempt(request.ledger, key.budget.limits, key.budget.runId, attempt)
+          : request.ledger.begin(attempt)
+      } else {
+        ticket = request.ledger.begin({ provider: 'cli', program, model: billedAs, sourceKind: 'subscription', context })
       }
-      ticket = key.budget ? beginRoutedAttempt(request.ledger, key.budget.limits, key.budget.runId, attempt)
-        : request.ledger.begin(attempt)
-    } else {
-      ticket = request.ledger.begin({ provider: 'cli', program, model: billedAs, sourceKind: 'subscription', context })
+      request.started?.(ticket.id)
     }
-    request.started?.(ticket.id)
+    begin()
+    if (request.resident) {
+      const answered = await request.resident(request, signal).catch(error => {
+        if (signal.aborted) throw error
+        return undefined
+      })
+      if (answered) {
+        usage = answered.usage
+        output = answered.text
+        completed = true
+        try {
+          if (answered.toolUsed) invalid()
+          if (key?.secret) checkProviderOutput(key.secret, output)
+          const validated = request.decode(request.schema ? JSON.parse(extractJsonText(output)) : output)
+          settle('ok')
+          return validated
+        } catch {
+          // The answer was paid for but does not fit. A single run can hold the program to the schema.
+          settle('invalid')
+          usage = { kind: 'unreported' }
+          output = undefined
+          completed = false
+          begin()
+        }
+      }
+    }
     // Codex 自带沙盒，外套会被 macOS 拒绝；订阅直接用它自己的登录目录。
     const launch = subscribedCodex ? { command: reader.command, args } : programLaunch(reader.command, args, HOME)
     const child = spawn(launch.command, launch.args, {

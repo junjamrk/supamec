@@ -8,17 +8,31 @@ export function cachedText(text: string) {
   return [{ type: 'text', text, ...breakpoint() }]
 }
 
+function hostOf(url: string): string | undefined {
+  return URL.parse(url)?.hostname.toLowerCase()
+}
+
 function openRouter(url: string) {
-  return URL.parse(url)?.hostname === 'openrouter.ai'
+  return hostOf(url) === 'openrouter.ai'
+}
+
+function bailian(url: string) {
+  const host = hostOf(url)
+  return host === 'dashscope.aliyuncs.com' || host === 'dashscope-intl.aliyuncs.com' || host === 'coding.dashscope.aliyuncs.com'
 }
 
 export function explicitChat(url: string, model: string) {
-  if (!openRouter(url)) return false
-  const id = model.split(':')[0] ?? model
-  return id.startsWith('anthropic/') || [
-    'deepseek/deepseek-v3.2', 'qwen/qwen3-max', 'qwen/qwen-plus',
-    'qwen/qwen3.6-plus', 'qwen/qwen3-coder-plus', 'qwen/qwen3-coder-flash',
-  ].includes(id)
+  const id = (model.split(':')[0] ?? model).toLowerCase()
+  if (openRouter(url)) {
+    return id.startsWith('anthropic/') || [
+      'deepseek/deepseek-v3.2', 'qwen/qwen3-max', 'qwen/qwen-plus',
+      'qwen/qwen3.6-plus', 'qwen/qwen3-coder-plus', 'qwen/qwen3-coder-flash',
+    ].includes(id)
+  }
+  if (bailian(url)) {
+    return id.startsWith('qwen')
+  }
+  return false
 }
 
 export function responsesCache(url: string, model: string) {

@@ -30,33 +30,34 @@ function fingerprint({ bundle, existingPages }: Evidence, processed = new Set<st
 }
 
 export async function prepareNightly(host: Host, brain: BrainKind, input: RunDreamInput, now: number) {
-  const { store, dualBrain, nightlyReading } = host
+  const { store, dualBrain } = host
+  const nightlyReading = input.reader ?? host.nightlyReading
+  const reader = () => input.reader?.models ?? store.context.services.readingModels
   const { owner } = input
-  const scope = nightlyScope(store, owner, brain, nightlyReading?.streamSensitivity)
+  const scope = nightlyScope(store, owner, brain, nightlyReading?.streamSensitivity, now)
   const details = { store, dualBrain, owner, scope, streamSensitivity: nightlyReading?.streamSensitivity }
   const evidence = await dreamEvidence(details, brain)
   const report = maintenanceReceipt(store, owner, 'nightly:' + brain)
   const key = fingerprint(evidence)
   const skip = () => ({ evidence, scope, model: null, allowed: () => false, finish: async (_processed: readonly string[] = []) => {} })
-  if (!evidence.hasSignalData) {
-    if (report.reason) report.save(key, null, now)
-    return skip()
-  }
-  if (!report.reason && report.matches(key)) return skip()
+  if (!evidence.hasSignalData && report.reason) report.save(key, null, now)
+  const nothingNew = !evidence.hasSignalData || (!report.reason && report.matches(key))
 
   // The product uses the designated reader. An embedded caller may supply its own isolated port.
-  const models = store.context.services.readingModels
+  const models = reader()
   const target = nightlyReading && models?.describe()
-  const attempt = maintenanceKey([key, target?.judge, target?.available])
+  const fallbackAgentPort = input.modelPort
+    ?? ((store.context.services as { modelRouter?: NightlyPort }).modelRouter)
+  const attempt = maintenanceKey([key, target?.judge, target?.available, fallbackAgentPort?.model ?? null])
   if (report.blocked(attempt)) return skip()
   let blocked = false
   const defer = (reason: UnavailableReason) => {
     blocked = true
-    report.save(attempt, reason, now)
+    if (!nothingNew) report.save(attempt, reason, now)
     return skip()
   }
   const allowed = () => !blocked && scope.current() && !store.knowledgeJournal.isMemoryPaused(owner).paused &&
-    input.stillAllowed?.() !== false && (!nightlyReading || (store.context.services.readingModels === models &&
+    input.stillAllowed?.() !== false && (!nightlyReading || (reader() === models &&
       models?.describe()?.judge === target?.judge && (brain === 'private' || evidence.bundle.recentEvents.every(row => {
         const ref = streamSchema.safeParse(row.stream)
         return !ref.success || nightlyReading.streamSensitivity?.(ref.data) !== 'l4'
@@ -68,8 +69,21 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
     const after = await dreamEvidence(details, brain)
     report.save(fingerprint({ ...evidence, existingPages: after.existingPages }, new Set(processed)), null, now)
   }
-  if (!nightlyReading) return { evidence, scope, model: input.modelPort, allowed, finish }
-  if (!models || !target) return defer('no_reading_source')
+  // Pages may have nothing new to learn while recorded work still does: each session's end already files its own
+  // lessons. The skill step therefore keeps the reader and its own permission.
+  const forSkills = (model: NightlyPort | null | undefined) => ({ ...skip(), skills: { model, allowed } })
+  const ready = (model: NightlyPort | null | undefined) => nothingNew ? forSkills(model)
+    : { evidence, scope, model, allowed, finish, skills: { model, allowed } }
+  if (!nightlyReading) return ready(input.modelPort)
+  if (!models || !target || !target.available) {
+    if (fallbackAgentPort && allowed()) {
+      if (brain === 'private' && (!fallbackAgentPort.firstParty || !isFirstPartyDreamModel(fallbackAgentPort, store.context.packRegistry.allFirstPartyModelPrefixes()))) {
+        return defer('privacy')
+      }
+      return ready(fallbackAgentPort)
+    }
+    return defer('no_reading_source')
+  }
   if (!allowed()) return defer('permission')
   const model: NightlyPort = {
     model: target.choice.model, firstParty: target.local,
@@ -106,5 +120,5 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
   if (brain === 'private' && (!target.local || !isFirstPartyDreamModel(model, store.context.packRegistry.allFirstPartyModelPrefixes()))) {
     return defer('privacy')
   }
-  return { evidence, scope, model, allowed, finish }
+  return ready(model)
 }

@@ -22,7 +22,7 @@ import type {
 } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
-import type { ProjectDocument, ProjectDocuments } from '../knowledge/project-document.ts'
+import type { ProjectDocuments } from '../knowledge/project-document.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort } from '../ports.ts'
 import type { LogicalRole, ModelRouter } from '../model/router.ts'
@@ -55,7 +55,6 @@ import type { MecPaths } from '../storage/paths.ts'
 import type { CodeIntelStore } from '../storage/code-intel-store.ts'
 import type { FunnelTier } from '../storage/funnel.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import type { CardSource, CardWatchBinding, DiscoveryWatchBinding } from '../watch/card-source.ts'
 import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 
 export interface PersonalWorkerOptions {
@@ -65,11 +64,6 @@ export interface PersonalWorkerOptions {
   /** Chat triage runs on every conversation of the sources installed from the market; nothing is configured per room. */
   reading?: import('../reading/policy.ts').ReadingPolicy
   chatIntake?: Omit<ChatIntakeConfig, 'scopeFor'>
-  cardBindings?: readonly CardWatchBinding[]
-  discoveryBindings?: readonly DiscoveryWatchBinding[]
-  discoveryIntervalMs?: number
-  documents?: readonly ProjectDocument[]
-  documentRefreshMs?: number
   /** Routed reads available only to this personal worker. */
   capabilities?: Capability[]
   /** Tier-0 deterministic bot card router (plus L3 fallback for unknown cards). */
@@ -81,7 +75,10 @@ export interface PersonalWorkerOptions {
     sendConnector?: OutboundConnector
     channelWriters?: readonly ChannelWriter[]
     channelDefaults?: Partial<ChannelPolicyDefaults>
+    /** Locks this process to observing. */
     observeOnly?: boolean
+    /** Observes until the owner turns sending on. */
+    observeByDefault?: boolean
     sleep?: (ms: number) => Promise<void>
     approvalTtlMs?: number
     grantVersion?: string
@@ -107,7 +104,7 @@ export interface PersonalWorkerOptions {
   frontAppTracker?: FrontAppTracker
   onProactiveDecision?: (
     decision: ProactiveDecision,
-    context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier, alert?: 'waiting' | 'deadline' },
+    context: { kind: 'candidate' | 'receipt', ref: string, title: string, tier: FunnelTier, alert?: 'waiting' | 'deadline' | 'app' },
   ) => void
   onError?: (error: unknown) => void
 }
@@ -116,10 +113,9 @@ export interface EngineOptions {
   computerFactory?: () => import('../computer/provider.ts').ComputerProvider
   desktopSourceAdapters?: (access: NonNullable<ReturnType<import('../computer/service.ts').ComputerService['desktop']>>,
     db: DatabaseSync) => readonly import('../connectors/source-adapter.ts').SourceAdapter[]
-  sourceCatalog?: import('../connectors/source-service.ts').SourceCatalog
-  authorizeSharedMatter?: import('../perception/shared-matter.ts').AuthorizeSharedMatter
-  appMarket?: import('../extensions/app-market.ts').AppMarket
-  localWorkflow?: import('../extensions/host-workflow.ts').PrepareLocalWorkflow
+  sourceCatalog?: import('../connectors/source-service.ts').SourceCatalog & {
+    writeCapable?: boolean
+  }
   context?: CoreContext
   connectors: Record<string, UserSessionConnector>
   connectorFactories?: Readonly<Record<string, (ctx: { db: DatabaseSync; clock: Clock }) => UserSessionConnector>>
@@ -168,7 +164,6 @@ export interface EngineOptions {
     caCertPath?: string
     isolatedDomainExclusions?: readonly string[]
     coreMcpServerUrl?: string
-    enableStdioMcpMount?: boolean
     webhookSecrets?: Readonly<Record<string, string>>
   }
   skills?: {
@@ -215,7 +210,6 @@ export interface MutableBootRefs {
   verifyBriefing: ((id: number) => ReturnType<PersonalAgent['checkDigest']>) | undefined
   chats: ChatWorker | undefined
   documents: ProjectDocuments | undefined
-  discovery: ReturnType<CardSource['scheduleDiscovery']> | undefined
   dualBrain: DualBrainKB | undefined
   tempBrainsDir: string | undefined
   tempAgentsDir: string | undefined
@@ -245,8 +239,6 @@ export interface MutableBootRefs {
 
 export interface EngineActiveRefs {
   activePersonal: PersonalAgent | undefined
-  activeDocuments: ProjectDocuments | undefined
-  activeDiscovery: ReturnType<CardSource['scheduleDiscovery']> | undefined
   activeOutboundGate: OutboundGate | undefined
   activeCardRouter: CardRouter | undefined
   activeHarness: HarnessEngine | undefined

@@ -14,6 +14,7 @@ import {
   type UserSessionConnector,
   type WriteResult,
 } from '../../core/sdk/index.ts'
+import { buildGitHubSourceDeclaration, unifiedGitHubEntityKey } from './declarative.ts'
 import { GitHubAuthError, GitHubRateLimited, type GitHubRest } from './rest.ts'
 import { GitHubSearch } from './search.ts'
 
@@ -61,6 +62,8 @@ export interface GitHubReadConnectorOptions {
   clock: Clock
   /** Optional `owner/repo` allowlist. Empty means everything the owner is involved in. */
   repositories?: readonly string[]
+  /** Per-source local-only privacy switch (F7): defaults to false instead of blanket L4 lock. */
+  localOnly?: boolean
 }
 
 const ref = (kind: 'conversation' | 'message' | 'participant', nativeId: string) =>
@@ -82,6 +85,9 @@ interface SearchScan {
 export class GitHubReadConnector implements UserSessionConnector {
   readonly readsConversation = true as const
   readonly archiveAccess = 'private' as const
+  readonly canonicalSourceId = 'github.user' as const
+  readonly declaration: ReturnType<typeof buildGitHubSourceDeclaration>
+  readonly localOnly: boolean
   readonly deliveryMode = 'poll' as const
   readonly pollIntervalMs = 60_000
   readonly initialHistoryMs = GITHUB_INITIAL_HISTORY_MS
@@ -92,6 +98,8 @@ export class GitHubReadConnector implements UserSessionConnector {
   private member?: { login: string, owner: Ref, grantVersion: string, at: number }
   private items = new Map<Ref, Item>()
   private since?: number
+  private liveBaselineMs?: number
+  private historyLookbackOverrideMs?: number
   private archived = false
   private pending?: { since: number, archive: boolean }
   private scan?: SearchScan
@@ -101,10 +109,23 @@ export class GitHubReadConnector implements UserSessionConnector {
     this.login = opts.login
     this.rest = opts.rest
     this.clock = opts.clock
+    this.localOnly = Boolean(opts.localOnly)
+    this.declaration = buildGitHubSourceDeclaration({ localOnly: this.localOnly })
     this.repositories = [...new Set(opts.repositories ?? [])].sort()
     for (const repo of this.repositories) {
       if (!this.permits(repo)) throw new Error('Invalid GitHub repository')
     }
+  }
+
+  /** B6 (#1/#8): Bound live-only stream discovery to baseline instead of scanning 90d/1970 without consent. */
+  setLiveBaseline(atMs: number) {
+    this.liveBaselineMs = this.liveBaselineMs === undefined ? atMs : Math.min(this.liveBaselineMs, atMs)
+  }
+
+  /** B6 (#1/#8): Bound approved historical discovery to owner-approved lookback window (clearing any prior decline baseline). */
+  setHistoryLookbackMs(ms: number | undefined) {
+    this.historyLookbackOverrideMs = ms
+    if (ms !== undefined) this.liveBaselineMs = undefined
   }
 
   private permits(repo: string) {
@@ -151,9 +172,23 @@ export class GitHubReadConnector implements UserSessionConnector {
     const { grantVersion } = await this.me()
     if (page === undefined) {
       const until = this.clock.now().getTime()
-      const from = allHistory && !this.archived ? 0 : this.since ?? until - this.initialHistoryMs
+      let from: number
+      if (allHistory && !this.archived) {
+        from = this.historyLookbackOverrideMs !== undefined ? Math.max(0, until - this.historyLookbackOverrideMs) : 0
+      } else if (this.since !== undefined) {
+        from = this.liveBaselineMs !== undefined ? Math.max(this.liveBaselineMs, this.since) : this.since
+      } else if (this.liveBaselineMs !== undefined) {
+        from = this.liveBaselineMs
+      } else {
+        from = until - this.initialHistoryMs
+      }
       if (!this.member) throw new GitHubAuthError('GitHub account unavailable')
       this.pending = undefined
+      if (from >= until) {
+        // Initial live-only baseline established at `until` — skip historical GitHub search API call (#1)!
+        this.pending = { since: until, archive: false }
+        return { items: [], gaps: [] }
+      }
       this.scan = {
         search: new GitHubSearch({ login: this.member.login, repositories: this.repositories, from, until }),
         grant: grantVersion, next: '', until, archive: allHistory, seen: new Set(),
@@ -249,8 +284,11 @@ export class GitHubReadConnector implements UserSessionConnector {
       authorId: change.author,
       explicitRefs: [...new Set([payload.url, key, messageRef(payload, 'opened'), ...payload.refs])],
       projectHint: payload.repo,
+      sensitivity: 'normal',
       attributes: {
         forge: 'github', repo: payload.repo, number: payload.number, event: payload.event,
+        entityKey: unifiedGitHubEntityKey(payload.repo, payload.isPr ? 'pr' : 'issue', payload.number),
+        ...this.ownerAction(payload.event, change.isSelf),
         ...(payload.headSha ? { headSha: payload.headSha } : {}),
         ...(payload.headBranch ? { headBranch: payload.headBranch } : {}),
         ...(payload.mergeCommitSha ? { mergeCommitSha: payload.mergeCommitSha } : {}),
@@ -258,6 +296,15 @@ export class GitHubReadConnector implements UserSessionConnector {
           payload.refs[0] ? { closingCommitSha: payload.refs[0] } : {}),
       },
     }
+  }
+
+  /** The timeline names who was asked, so only requests aimed at this account become the owner's to-do. */
+  private ownerAction(event: string, isSelf: boolean | undefined): { ownerAction?: 'review_requested' | 'assigned' | 'reviewed' | 'released' } {
+    if (isSelf && event.startsWith('review_') && !event.includes(':')) return { ownerAction: 'reviewed' }
+    const [kind, subject] = event.split(':')
+    if (!subject || subject !== this.member?.login.toLowerCase()) return {}
+    if (kind === 'review_requested' || kind === 'assigned') return { ownerAction: kind }
+    return kind === 'review_request_removed' || kind === 'unassigned' ? { ownerAction: 'released' } : {}
   }
 
   async write(): Promise<WriteResult> { return { state: 'unsupported' } }
@@ -349,7 +396,7 @@ export class GitHubReadConnector implements UserSessionConnector {
           : issue.pull_request?.merged_at ? 'merged' : 'closed'
         return this.state(item, `event/${e.id}`, actor, e.created_at, e.event, state, e.commit_id ? [e.commit_id] : [], pull)
       }
-      case 'review_requested': case 'assigned': case 'ready_for_review': case 'convert_to_draft': case 'head_ref_force_pushed': {
+      case 'review_requested': case 'review_request_removed': case 'assigned': case 'unassigned': case 'ready_for_review': case 'convert_to_draft': case 'head_ref_force_pushed': {
         if (!e.id) return []
         const subject = e.requested_reviewer?.login ?? e.assignee?.login
         return this.state(item, `event/${e.id}`, actor, e.created_at, subject ? `${e.event}:${subject.toLowerCase()}` : e.event, 'updated', [], pull)

@@ -1,8 +1,8 @@
 import type { HarnessSession } from '../schema.ts'
-import type { SpawnInput, SpawnResult } from '../types.ts'
+import type { LaunchSessionInput, SpawnInput, SpawnResult } from '../types.ts'
 
 export interface MailboxRunnerBridge {
-  launchSession(sessionId: string, input: { prompt: string; systemPrompt?: string; postResultToBoard?: boolean }): Promise<HarnessSession>
+  launchSession(sessionId: string, input: LaunchSessionInput): Promise<HarnessSession>
   waitForSessionIdle?(sessionId: string, timeoutMs?: number): Promise<boolean>
   interruptSession?(sessionId: string, reason?: string): Promise<HarnessSession>
   steerSession(

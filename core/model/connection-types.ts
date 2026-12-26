@@ -28,6 +28,7 @@ export const providerDetails = z.object({
   models: z.array(modelId).max(4096), defaultModel: modelId.optional(),
   costPerMillionInputTokens: z.number().nonnegative().finite().optional(),
   costPerMillionOutputTokens: z.number().nonnegative().finite().optional(),
+  quotaFallback: providerId.optional().describe('The saved provider that takes over while this one is out of quota. Unset means none does.'),
 }).strict()
 
 // This field only crosses the owner-only write boundary. It is never part of a saved provider.
@@ -38,21 +39,27 @@ export const inspectConnectionBody = z.object({
   revision: revision.optional(), inferOnly: z.boolean().optional(),
 }).strict()
 export const testConnectionBody = z.object({ id: providerId, revision, model: modelId }).strict()
-export const connectWithKeyBody = z.object({ name, baseUrl: url, wireApi, secret, model: modelId.optional() }).strict()
+export const connectWithKeyBody = z.object({ name, baseUrl: url, wireApi, secret, model: modelId.optional(),
+  agent: keyAgent.optional().describe('The agent that carries the key. Unset picks the one that fits the protocol.') }).strict()
 export const connectionView = providerDetails.extend({
   agent: keyAgent.optional(),
   id: providerId, revision, keyStored: z.boolean(), local: z.boolean(),
 })
 export type ConnectionView = z.infer<typeof connectionView>
+/** Which of the owner's agents can carry a key, and where that agent sends it. The first one is the usual choice. */
+export const keyCarrier = z.object({ agent: keyAgent, baseUrl: url, wireApi })
+export type KeyCarrier = z.infer<typeof keyCarrier>
 export const localService = z.object({ name, baseUrl: url, wireApi })
 export const modelInspection = z.object({
   baseUrl: url, wireApi, models: z.array(modelId), decision: decisionApi.optional(),
+  carriers: z.array(keyCarrier).optional(),
 })
 
 export const connectionState = z.object({
   providers: z.array(connectionView), thinking: sourceSelection.nullable(),
   reading: sourceSelection.nullable(), shadow: sourceSelection.nullable(),
   subscriptions: z.array(providerId),
+  readingAnswered: z.boolean().describe('Whether the owner has said yes or no to background reading.'),
 })
 export type ConnectionState = z.infer<typeof connectionState>
 

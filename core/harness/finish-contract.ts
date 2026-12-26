@@ -376,40 +376,63 @@ export function createFinishContractLoopTool(opts: {
 
       let advancedTaskStatus: string | undefined
       if (targetTask && targetTask.status === 'claimed' && targetTask.claimedBySessionId === session.sessionId) {
-        const nextStatus = targetTask.requiresVerification ? 'ready_for_verification' : 'done'
-        const updated = core.store.updateTask({
-          runId: session.runId,
-          sessionId: session.sessionId,
-          taskId: targetTask.taskId,
-          expectedVersion: targetTask.version,
-          status: nextStatus,
-          resultSummary: serialized.slice(0, 4_000),
-          nowMs: now,
-        })
-        if (updated.updated && updated.task) {
-          advancedTaskStatus = updated.task.status
-          core.emitAndRecordEvent({
+        const isReadOnly =
+          latestSess.sandboxTier === 'seatbelt_ro'
+          || latestSess.desiredPermission === 'read_only'
+          || Boolean(core.sessionToolsDeny.get(latestSess.sessionId)?.has('__READ_ONLY__'))
+        const deferWritableToHostFacts =
+          !targetTask.requiresVerification
+          && !isReadOnly
+          && (latestSess.workspaceMode === 'worktree' || latestSess.sandboxTier === 'seatbelt_rw' || latestSess.sandboxTier === 'srt')
+        if (deferWritableToHostFacts) {
+          // Persist validated summary while keeping status='claimed' so settleClaimedSessionTasksOnSuccess
+          // runs the affirmative HOST_FACTS gate before marking 'done' or unlocking downstream tasks.
+          core.store.updateTask({
             runId: session.runId,
             sessionId: session.sessionId,
-            kind: 'task.updated',
-            taintTags: latestSess.taintTags,
-            payload: {
-              taskId: updated.task.taskId,
-              status: updated.task.status,
-              version: updated.task.version,
-              viaFinishContract: true,
-            },
+            taskId: targetTask.taskId,
+            expectedVersion: targetTask.version,
+            status: 'claimed',
+            resultSummary: serialized.slice(0, 4_000),
             nowMs: now,
-            canonicalSse: {
-              event: 'task.updated',
+          })
+          advancedTaskStatus = 'claimed'
+        } else {
+          const nextStatus = targetTask.requiresVerification ? 'ready_for_verification' : 'done'
+          const updated = core.store.updateTask({
+            runId: session.runId,
+            sessionId: session.sessionId,
+            taskId: targetTask.taskId,
+            expectedVersion: targetTask.version,
+            status: nextStatus,
+            resultSummary: serialized.slice(0, 4_000),
+            nowMs: now,
+          })
+          if (updated.updated && updated.task) {
+            advancedTaskStatus = updated.task.status
+            core.emitAndRecordEvent({
+              runId: session.runId,
+              sessionId: session.sessionId,
+              kind: 'task.updated',
+              taintTags: latestSess.taintTags,
               payload: {
                 taskId: updated.task.taskId,
                 status: updated.task.status,
                 version: updated.task.version,
+                viaFinishContract: true,
               },
-            },
-          })
-          if (updated.task.status === 'done') core.onTaskCompleted?.(updated.task, session.sessionId, now)
+              nowMs: now,
+              canonicalSse: {
+                event: 'task.updated',
+                payload: {
+                  taskId: updated.task.taskId,
+                  status: updated.task.status,
+                  version: updated.task.version,
+                },
+              },
+            })
+            if (updated.task.status === 'done') core.onTaskCompleted?.(updated.task, session.sessionId, now)
+          }
         }
       }
 

@@ -1,9 +1,7 @@
-import { existsSync } from 'node:fs'
-import { dirname, join } from 'node:path'
 import type { OutcomeEvidence } from '../evidence/outcome.ts'
 import { createVerifierRegistry } from '../learning/verifiers.ts'
-import { runSandboxedCommand } from '../runtime/sandbox.ts'
-import { commitWorktree, diffWorktree, runIsolatedGit } from '../workspace/worktree-manager.ts'
+import { commitWorktree, diffWorktree } from '../workspace/worktree-manager.ts'
+import { branchStartSha, isWorktreeDirty, runHostTests, type HostTestCommand, type HostTestResult } from './host-checks.ts'
 
 export interface CodingTask {
   runId: string
@@ -13,72 +11,16 @@ export interface CodingTask {
   prompt: string
 }
 
-export interface HostTestCommand {
-  command: string
-  args: readonly string[]
-}
-
 /** Host hooks around coding agents that run in a session worktree. */
 export interface CodingExecutorHooks {
   /** Runs before an agent session opens in the worktree, e.g. to compile a context pack into it. */
   prepareWorkspace?(worktreePath: string, task: CodingTask): Promise<void> | void
+  /** Runs when the turn is over and before its change is recorded, to take the host's own files out again. */
+  cleanWorkspace?(worktreePath: string, owner: string): void
   /** Host-owned test command for the worktree; `baseSha` is the revision the turn started from. */
   testCommand?(worktreePath: string, baseSha: string): HostTestCommand | null
   /** Receives the host-observed evidence of a finished agent turn, e.g. for the learning ledger. */
   onTurnEvidence?(task: Pick<CodingTask, 'runId' | 'sessionId' | 'owner'>, evidence: readonly OutcomeEvidence[]): void
-}
-
-const HOST_TEST_TIMEOUT_MS = 600_000
-
-export function worktreeHead(worktreePath: string): string | undefined {
-  try {
-    return runIsolatedGit(worktreePath, ['rev-parse', 'HEAD']).trim() || undefined
-  } catch {
-    return undefined
-  }
-}
-
-function packageTestScript(worktreePath: string, revision: string): string | null {
-  try {
-    const raw = runIsolatedGit(worktreePath, ['show', `${revision}:package.json`])
-    const script = (JSON.parse(raw) as { scripts?: { test?: unknown } }).scripts?.test
-    return typeof script === 'string' && script.trim() ? script.trim() : null
-  } catch {
-    return null
-  }
-}
-
-/**
- * `npm test`, but only when the turn left the base revision's test script untouched: a test
- * definition the agent rewrote is not the host's test anymore.
- */
-export function packageTestCommand(worktreePath: string, baseSha: string): HostTestCommand | null {
-  const base = packageTestScript(worktreePath, baseSha)
-  if (!base || packageTestScript(worktreePath, 'HEAD') !== base) return null
-  const siblingNpm = join(dirname(process.execPath), 'npm')
-  return { command: existsSync(siblingNpm) ? siblingNpm : 'npm', args: ['test'] }
-}
-
-export function isWorktreeDirty(worktreePath: string): boolean {
-  return runIsolatedGit(worktreePath, ['status', '--porcelain']).trim().length > 0
-}
-
-/** Runs the host test command in the worktree, sandboxed and offline; `sha` only when the tree is clean. */
-export async function runHostTests(
-  worktreePath: string,
-  test: HostTestCommand,
-): Promise<{ command: string; exitCode: number; sha?: string }> {
-  const res = await runSandboxedCommand({
-    cwd: worktreePath,
-    command: test.command,
-    args: test.args,
-    timeoutMs: HOST_TEST_TIMEOUT_MS,
-    writableRoots: [worktreePath],
-    allowNetwork: false,
-    runtimeId: 'host-test-rerun',
-  })
-  const sha = isWorktreeDirty(worktreePath) ? undefined : worktreeHead(worktreePath)
-  return { command: [test.command, ...test.args].join(' '), exitCode: res.exitCode ?? -1, ...(sha ? { sha } : {}) }
 }
 
 /**
@@ -94,6 +36,8 @@ export async function collectWorktreeEvidence(input: {
   testCommand: () => HostTestCommand | null
   nowMs: () => number
   onProbeError?: (probe: string, error: unknown) => void
+  /** The repository's command ran but proves nothing about the change. No test evidence is recorded. */
+  onUnusableCheck?: (check: Extract<HostTestResult, { kind: 'unusable' }>) => void
 }): Promise<OutcomeEvidence[]> {
   const { worktreePath, baseSha, testCommand } = input
   const diffFromBase = () => diffWorktree(worktreePath, { baseSha })
@@ -113,7 +57,9 @@ export async function collectWorktreeEvidence(input: {
       },
       async rerunTests() {
         const test = testCommand()
-        return test ? runHostTests(worktreePath, test) : null
+        const result = test && await runHostTests(worktreePath, test, branchStartSha(worktreePath) ?? baseSha)
+        if (result?.kind === 'unusable') input.onUnusableCheck?.(result)
+        return result?.kind === 'ran' ? result : null
       },
     },
   })

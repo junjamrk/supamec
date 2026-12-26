@@ -4,7 +4,7 @@ export type SandboxTier = (typeof SANDBOX_TIERS)[number]
 /** Tiers are bookkeeping here: the agent's own sandbox and the session worktree are the boundary. */
 export const ACP_TIERS: readonly SandboxTier[] = Object.freeze(['seatbelt_ro', 'seatbelt_egress', 'seatbelt_rw'])
 
-// 旧规格中的程序名也可能经 RuntimeRegistry 解析到已安装的 ACP 程序。
+// 旧规格中的程序名及 API-key 注入代理（acp:provider:<id>）均经 RuntimeRegistry 解析为原生 ACP 运行时。
 export function isAcpAdapterId(id: string): boolean {
   return id === 'acp' || id.startsWith('acp:')
 }
@@ -99,6 +99,10 @@ export interface RuntimeStartInput {
   workBrainDir?: string
   model?: string
   prompt: string
+  /** Bounded prior transcript prepended ONLY when the adapter falls back to `session/new` instead of resuming/loading. */
+  fallbackHistoryPrefix?: string
+  /** When true, falls back cleanly to `session/new` + `fallbackHistoryPrefix` if `session/load`/`resume` rejects a stale ID. */
+  fallbackToNewOnLoadFailure?: boolean
   systemPrompt?: string
   sandboxTier: SandboxTier
   maxSensitivity?: RuntimeSensitivity
@@ -121,6 +125,11 @@ export interface RuntimeStartInput {
   egressSessionToken?: string
   isolatedHomeDir?: string
   sessionTmpDir?: string
+  /**
+   * The agent may write only inside its workspace and `sessionTmpDir`, and cannot read Core's state folder
+   * outside them. macOS enforces it on the process. Codex enforces it with its own read-only sandbox.
+   */
+  confineToWorkspace?: boolean
   cpus?: number
   memoryMb?: number
   workspacePermission?: WorkspacePermissionInput
@@ -128,20 +137,6 @@ export interface RuntimeStartInput {
   budget?: RuntimeBudgetPolicy
   /** Answers the agent's permission prompts; without it every prompt is rejected. */
   permissionBridge?: RuntimePermissionBridge
-}
-
-export interface SandboxBuildOptions {
-  homeDir?: string
-  workBrainDir?: string
-  readOnly?: boolean
-  writableRoots?: readonly string[]
-  extraReadAllowlist?: readonly string[]
-  isolatedDomainExclusions?: readonly string[]
-  allowedDomains?: readonly string[]
-  udsProxySocketPath?: string
-  loopbackProxyPort?: number
-  caCertPath?: string
-  allowLoopback?: boolean
-  allowNetwork?: boolean
-  workspacePermission?: WorkspacePermission
+  /** Asked when the program is ready, right before it gets the prompt. On false it is closed and `start` throws. */
+  mayBegin?: () => boolean
 }

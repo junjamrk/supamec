@@ -12,3 +12,10 @@ export function exactHistoryParams(raw:string) {
     return params.safeParse(value).success && JSON.stringify(value)===raw
   }catch{return false}
 }
+const memberParams=z.object({page_size:z.number().int().min(1).max(100),page_token:pageToken.optional()}).strict()
+export function chatMembersParams(raw:string) {
+  try{
+    const value:unknown=JSON.parse(raw)
+    return memberParams.safeParse(value).success && JSON.stringify(value)===raw
+  }catch{return false}
+}

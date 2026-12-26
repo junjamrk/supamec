@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { DiffNote, DiffNoteStatus } from '../schema.ts'
-import { withSavepoint, type CreateDiffNoteInput } from './types.ts'
+import type { CreateDiffNoteInput } from './types.ts'
 
 export class DiffNoteStore {
   private readonly db: DatabaseSync
@@ -44,27 +44,6 @@ export class DiffNoteStore {
       ORDER BY created_at ASC, note_id ASC
     `).all(sessionId, opts.status ?? null, opts.status ?? null)
     return rows.map((r) => this.mapDiffNote(r))
-  }
-
-  markDiffNotesSent(noteIds: readonly string[], nowMs = Date.now()): number {
-    if (noteIds.length === 0) return 0
-    return withSavepoint(this.db, () => {
-      const stmt = this.db.prepare(`
-        UPDATE diff_notes
-        SET status = 'sent', sent_at = ?
-        WHERE note_id = ? AND status = 'pending'
-      `)
-      let count = 0
-      for (const id of noteIds) {
-        count += Number(stmt.run(nowMs, id).changes)
-      }
-      return count
-    })
-  }
-
-  resolveDiffNote(noteId: string): DiffNote | null {
-    this.db.prepare("UPDATE diff_notes SET status = 'resolved' WHERE note_id = ?").run(noteId)
-    return this.getDiffNote(noteId)
   }
 
   private mapDiffNote(row: Record<string, unknown>): DiffNote {

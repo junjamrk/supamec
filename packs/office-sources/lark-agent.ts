@@ -13,6 +13,42 @@ type AgentClient = FeedClient & Pick<Lark, 'send'>
 type Settings = Parameters<typeof loadAccountClient>[0]
 type AgentFactory = (settings: Settings) => AgentClient | Promise<AgentClient>
 
+export const LARK_AGENT_SOURCE_DECLARATION: NonNullable<SourceAdapter['declaration']> = {
+  id: 'feishu.larkagentx',
+  platform: 'feishu',
+  name: 'LarkAgentX',
+  version: '1.0.0',
+  origin: 'builtin',
+  transport: 'builtin_connector',
+  configFields: [
+    { key: 'account', label: 'LarkAgentX account', kind: 'text', required: true, secret: false, defaultValue: 'default', placeholder: 'default' },
+    { key: 'tenant', label: 'Tenant label', kind: 'text', required: false, secret: false, defaultValue: 'local' },
+  ],
+  itemSchema: {
+    idField: 'id',
+    statusField: 'status',
+    refField: 'ref',
+    titleField: 'title',
+    bodyField: 'text',
+    occurredAtField: 'occurredAt',
+  },
+  risk: {
+    level: 'high',
+    readOnly: false,
+    allowedDomains: [],
+    identityMode: 'owner',
+    note: 'Unofficial web protocol. LarkAgentX has no license file. Use may violate service terms and lead to account suspension.',
+  },
+  trusted: true,
+  localOnly: false,
+  sessionProjection: {
+    unit: 'per-stream',
+    surface: 'builtin:conversation',
+    supportsOutboundReply: true,
+    supportedActions: ['send', 'reply'],
+  },
+}
+
 export function createLarkAgentSource(factory?: AgentFactory, local: Partial<Omit<Settings, 'account'>> = {}): SourceAdapter {
   const connectorId = 'feishu-read'
   const settings = (account: string) => ({
@@ -20,9 +56,9 @@ export function createLarkAgentSource(factory?: AgentFactory, local: Partial<Omi
   })
   const read = factory ?? readTransport
   const login = localLogin({
-    connectorId, field: 'account', label: 'LarkAgentX account', placeholder: 'default',
+    connectorId, field: 'account', label: 'LarkAgentX 的账号名', placeholder: 'default',
     selector: feedConfig.shape.account,
-    hint: 'Use your own LarkAgentX installation and sign in with lark auth qr. The unofficial client can put your account at risk.',
+    hint: '先在终端装好你自己的 LarkAgentX，用 lark auth qr 扫码登录，再填账号名。它不是飞书官方的客户端，账号有被限制的风险。',
     async identify(account) {
       const client = await read(settings(account))
       try {
@@ -37,6 +73,9 @@ export function createLarkAgentSource(factory?: AgentFactory, local: Partial<Omi
     id: 'feishu.larkagentx', connectorId, platform: 'feishu', name: 'LarkAgentX', identity: 'owner',
     capabilities: { history: true, realtime: true, send: true, media: false },
     risk: { level: 'high', note: 'Unofficial web protocol. LarkAgentX has no license file. Use may violate service terms and lead to account suspension.' },
+    trusted: true,
+    localOnly: false,
+    declaration: LARK_AGENT_SOURCE_DECLARATION,
     setup: login.setup,
     async connect(ctx) {
       if (!ctx.live && !factory) throw new Error('Live LarkAgentX access disabled')

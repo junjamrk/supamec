@@ -33,6 +33,32 @@ export interface DualBrainSearchHost {
   ): KbSessionCommitRecord[]
   anchors?: AnchorIndex
   people?: PeopleDirectory
+  /** While the owner keeps memory paused, no page can be found or read through this directory. */
+  paused?(): boolean
+}
+
+const LEGACY_PID_PERSON_SLUG_RE = /^people\/pid_[a-f0-9]{32}(?:-evidence-\d+)?$/u
+
+function isAllowedPersonPage(params: {
+  host: DualBrainSearchHost
+  slug: string
+  trustTag: string
+  isExternal: boolean
+  owner?: string
+  appliesTo?: readonly string[]
+  frontmatterAppliesTo?: unknown
+  checkAppliesTo?: boolean
+}): boolean {
+  if (!params.slug.startsWith('people/')) return true
+  if (params.isExternal) return false
+  if (LEGACY_PID_PERSON_SLUG_RE.test(params.slug)) {
+    if (!params.host.people?.ownsPage(params.slug, params.owner)) return false
+    if (params.checkAppliesTo) {
+      return Boolean(params.appliesTo?.some(scope => params.host.people?.pageScope(scope) === params.frontmatterAppliesTo))
+    }
+    return true
+  }
+  return params.trustTag !== 'third_party_untrusted'
 }
 
 async function searchDualBrainFlow(
@@ -42,6 +68,7 @@ async function searchDualBrainFlow(
   brainsQueried: BrainKind[]
   hits: KBSearchHit[]
 }> {
+  if (host.paused?.()) return { brainsQueried: [], hits: [] }
   await host.init()
   await host.flushBrainWrites()
   const caller: BrainCallerKind = input.caller ?? 'external'
@@ -116,9 +143,15 @@ async function searchDualBrainFlow(
     }),
   )
 
-  const merged = perBrainHits.flat().filter(hit => !hit.slug.startsWith('people/') || (
-    !isExternal && host.people?.ownsPage(hit.slug) && input.appliesTo?.some(scope =>
-      host.people?.pageScope(scope) === hit.frontmatter?.applies_to)))
+  const merged = perBrainHits.flat().filter(hit => isAllowedPersonPage({
+    host,
+    slug: hit.slug,
+    trustTag: hit.trustTag,
+    isExternal,
+    appliesTo: input.appliesTo,
+    frontmatterAppliesTo: hit.frontmatter?.applies_to,
+    checkAppliesTo: true,
+  }))
   merged.sort((a, b) =>
     b.score - a.score
     || b.updatedAt - a.updatedAt
@@ -167,7 +200,7 @@ async function briefDualBrainFlow(
   const matchedPeople: Array<{ openId: string, canonicalName: string, vipWeight: number }> = []
 
   for (const hit of hits) {
-    if (hit.slug.startsWith('people/') && !host.people?.ownsPage(hit.slug, opts.owner)) continue
+    if (!isAllowedPersonPage({ host, slug: hit.slug, trustTag: hit.trustTag, isExternal: caller === 'external', owner: opts.owner })) continue
     const fullPage = host.readPage(hit.brain, hit.slug, caller)
     const sectionContent = fullPage?.compiledTruth || hit.compiledTruth
     const citation: TaskBriefCitation = {
@@ -269,6 +302,10 @@ export class MemoryDirectory {
 
   constructor(host: DualBrainSearchHost) { this.host = host }
 
+  private canRead(brain: BrainKind, scope: PageReadScope) {
+    return !this.host.paused?.() && allowedBrainsForCaller(scope.maxSensitivity, scope.caller === 'external').includes(brain)
+  }
+
   search(input: DualBrainSearchInput) { return searchDualBrainFlow(this.host, input) }
   brief(task: string, options?: Parameters<typeof briefDualBrainFlow>[2]) { return briefDualBrainFlow(this.host, task, options) }
 
@@ -279,14 +316,14 @@ export class MemoryDirectory {
 
   readPage(brain: BrainKind, slug: string, scope: PageReadScope) {
     const external = scope.caller === 'external'
-    if (!allowedBrainsForCaller(scope.maxSensitivity, external).includes(brain)) return null
+    if (!this.canRead(brain, scope)) return null
     const page = this.host.readPage(brain, slug, scope.caller)
-    if (page?.slug.startsWith('people/') && (external || !this.host.people?.ownsPage(page.slug))) return null
+    if (page && !isAllowedPersonPage({ host: this.host, slug: page.slug, trustTag: page.trustTag, isExternal: external })) return null
     return page && canAccessBrainSensitivity(page.sensitivity, scope.maxSensitivity, external) ? page : null
   }
 
   listPages(brain: BrainKind, scope: PageReadScope) {
-    if (!allowedBrainsForCaller(scope.maxSensitivity, scope.caller === 'external').includes(brain)) return []
+    if (!this.canRead(brain, scope)) return []
     return collectMarkdownSlugs(this.host.pageIndexFor(brain).repoDir).filter(slug => this.readPage(brain, slug, scope))
   }
 
@@ -296,12 +333,12 @@ export class MemoryDirectory {
   }
 
   signposts(brain: BrainKind, scope: PageReadScope) {
-    if (!allowedBrainsForCaller(scope.maxSensitivity, scope.caller === 'external').includes(brain)) return []
+    if (!this.canRead(brain, scope)) return []
     return this.host.pageIndexFor(brain).readSignposts().filter(entry => this.readPage(brain, entry.slug, scope))
   }
 
   navigate(brain: BrainKind, query: string, scope: PageReadScope, opts: { limit?: number; appliesTo?: readonly string[] } = {}) {
-    if (!allowedBrainsForCaller(scope.maxSensitivity, scope.caller === 'external').includes(brain)) return []
+    if (!this.canRead(brain, scope)) return []
     return this.host.pageIndexFor(brain).navigate(query, opts).flatMap(hit => {
       const page = this.readPage(brain, hit.slug, scope)
       return page ? [{ hit, page }] : []
@@ -309,7 +346,7 @@ export class MemoryDirectory {
   }
 
   grep(brain: BrainKind, pattern: string, scope: PageReadScope, opts: { limit?: number; caseSensitive?: boolean } = {}) {
-    if (!allowedBrainsForCaller(scope.maxSensitivity, scope.caller === 'external').includes(brain)) return []
+    if (!this.canRead(brain, scope)) return []
     return this.host.pageIndexFor(brain).grep(pattern, opts).flatMap<{ hit: PageIndexGrepHit; page: ParsedDualZonePage | null }>(hit => {
       // Index summaries can contain titles of pages outside a constrained caller's scope.
       if (hit.slug === 'MEMORY' || hit.slug.endsWith('/INDEX')) {

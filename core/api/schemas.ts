@@ -1,7 +1,7 @@
 // Browser-safe response contracts. This module and its imports have no Node runtime dependencies.
 import { z } from 'zod'
 import {
-  conversationSchema, fieldsSchema, initiativeSchema, instantSchema, messageRefSchema, participantRefSchema, obligationSchema, observationErrorSchema,
+  initiativeSchema, instantSchema, messageRefSchema, participantRefSchema, obligationSchema, observationErrorSchema,
   observationSchema, publicChangeSchema, streamSchema,
 } from '../domain.ts'
 import {
@@ -13,24 +13,13 @@ import { gapSchema, linkSchema } from '../ports.ts'
 import { autonomyLevelSchema } from '../policy/autonomy.ts'
 import { automationPlanSchema } from '../proactivity/automation-plan.ts'
 import { eventTriggerFields } from '../proactivity/scheduler/events.ts'
-import { apiErrorSchema, sseEvents } from './contract.ts'
+import { sseEvents } from './contract.ts'
 
 export const personalFeedStatusResponse = z.object({sources:z.array(z.object({
   name:z.string().min(1),link:linkSchema,ready:z.boolean(),openGaps:z.number().int().nonnegative(),localVerification:z.boolean(),
 }))})
 export const healthResponse = z.object({ ok: z.literal(true) })
-export const conversationsResponse = z.object({ items: z.array(conversationSchema.extend({
-  lastMessage: z.object({ id: publicChangeSchema.shape.id, occurredAt: instantSchema, summary: z.string() }).nullable(),
-})) })
-export const messagesResponse = z.object({ items: z.array(publicChangeSchema), next: z.string().optional() })
-export const freshnessState = z.enum(['FRESH', 'SWR', 'EXPIRED'])
-export const entityResponse = z.object({
-  entityKey: z.string(), entityType: z.string(), fields: fieldsSchema, freshness: freshnessState,
-  last_confirmed_at: instantSchema, last_changed_at: instantSchema, usable: z.boolean(),
-  error: observationErrorSchema.optional(),
-})
 export const recordedObservation = observationSchema.and(z.object({ id: z.number().int(), recorded_at: instantSchema }))
-export const observationsResponse = z.object({ items: z.array(recordedObservation) })
 export const ledgerResponse = z.object({
   pending_me: z.array(obligationSchema), waiting_other: z.array(obligationSchema),
   done_today: z.array(obligationSchema), life: z.array(obligationSchema), verificationIncomplete:z.boolean().optional(),
@@ -65,7 +54,6 @@ export const mecPathsSchema = z.object({
   vmDir: z.string().min(1),
   filesDir: z.string().min(1),
 })
-export type ApiMecPaths = z.infer<typeof mecPathsSchema>
 
 export const statusResponse = z.object({
   connectors: z.array(connectorStatus),
@@ -75,8 +63,10 @@ export const statusResponse = z.object({
 export const apiEventSchema = sseEvents({
   'session.updated': z.object({ id: z.string() }),
   'session.alert': z.object({
-    id: z.string().regex(/^[a-f0-9]{64}$/u), kind: z.enum(['waiting', 'deadline']),
+    id: z.string().regex(/^[a-f0-9]{64}$/u), kind: z.enum(['waiting', 'deadline', 'app']),
     at: z.number().int(), sessionId: z.string().optional(),
+    // Only an app's own notice carries words; the other kinds never quote a message.
+    text: z.string().max(240).optional(),
   }).strict(),
   'session.removed': z.object({ id: z.string() }),
   'change.ingested': publicChangeSchema,
@@ -85,7 +75,7 @@ export const apiEventSchema = sseEvents({
   cancelled_oob: z.object({
     owner: z.string(), stream: z.string(),
     clearedLoopIds: z.array(z.string()),
-    abortedPreResearchCount: z.number().int().nonnegative(), timestampMs: z.number(),
+    timestampMs: z.number(),
   }),
 })
 export type ApiEvent = z.infer<typeof apiEventSchema>
@@ -120,11 +110,6 @@ export const personalInboxResponse = z.object({
     scope:z.string().optional(),openGaps:z.number().int().positive().optional(),
   })).optional(),
 })
-export const responseSchemas = {
-  health: healthResponse, conversations: conversationsResponse, messages: messagesResponse, entity: entityResponse,
-  observations: observationsResponse, ledger: ledgerResponse, status: statusResponse, events: apiEventSchema, error: apiErrorSchema,
-}
-
 export const knowledgeVersionResponse = z.object({
   id: z.string(), revision: z.number().int().positive().safe(), project: z.string(), subject: z.string(),
   value: z.string(), validFrom: tick, validTo: tick.nullable(), recordedAt: tick,
@@ -142,7 +127,6 @@ export const personalCorrectionResponse = z.object({
   version: knowledgeVersionResponse, impact: z.object({ watches:refs, decisions:z.array(z.number().int().positive()), drafts:refs }),
 })
 
-export const deskDispositionSchema = z.enum(['interrupt', 'ledger', 'brief'])
 export const deskReplyStatusSchema = z.enum(['pending', 'verified', 'answered_unverified'])
 
 export const deskSubItemSchema = z.object({
@@ -172,8 +156,7 @@ export const deskCardSchema = z.object({
   reason: z.string().optional(),
   replyStatus: deskReplyStatusSchema.optional(),
   unverifiedReplyRef: z.string().nullable().optional(),
-  verificationBadge: z.enum(['verifier_independent', 'slow_tail_converged', 'verified', 'unverified', 'self_healed']).optional(),
-  slowSourceLabel: z.string().optional(),
+  verificationBadge: z.enum(['verifier_independent', 'verified', 'unverified', 'self_healed']).optional(),
   cancelledOob: z.boolean().optional(),
 }).strict()
 
@@ -218,7 +201,6 @@ export type DeskResponse = z.infer<typeof deskResponse>
 export const apiSandboxTierSchema = z.enum(['seatbelt_ro', 'seatbelt_rw', 'seatbelt_egress', 'srt', 'microvm', 'ssh_remote'])
 export const apiSensitivitySchema = z.enum(['normal', 'l4', 'unknown'])
 export const apiWorkspaceModeSchema = z.enum(WORKSPACE_MODES)
-export const apiHarnessStateSchema = z.enum(['running', 'waiting', 'blocked', 'stopped'])
 export const apiDreamTriggerKindSchema = z.enum(['idle', 'session_end', 'nightly', 'manual'])
 
 export const harnessCreateRunRequest = z.object({
@@ -280,18 +262,6 @@ export const harnessSteerRequest = z.object({
   action: z.enum(['steer', 'conclude_now', 'rethink', 'interrupt']).optional(),
 }).strict()
 
-export const harnessSwitchModelRequest = z.object({
-  model: z.string().trim().min(1).max(160).optional(),
-  targetModel: z.string().trim().min(1).max(160).optional(),
-  target_model: z.string().trim().min(1).max(160).optional(),
-  provider_ceiling: apiSensitivitySchema.optional(),
-  providerCeiling: apiSensitivitySchema.optional(),
-  targetProviderCeiling: apiSensitivitySchema.optional(),
-}).strict().refine(
-  v => Boolean(v.model ?? v.targetModel ?? v.target_model),
-  { message: 'model is required' },
-)
-
 export const verificationReceiptSchema = z.object({
   receiptId: z.string().trim().min(1),
   verifierSessionId: z.string().trim().min(1),
@@ -339,10 +309,6 @@ export const memoryDreamRequest = z.object({
   pages: z.array(dreamPageConsolidationRequest).max(100).optional(),
 }).strict()
 
-export const memoryDreamRevertRequest = z.object({
-  reason: z.string().trim().max(500).optional(),
-}).strict()
-
 export const memoryMorningBriefSchema = z.object({
   dream_id: z.string(),
   pages_updated: z.number().int().nonnegative(),
@@ -358,26 +324,6 @@ export const memoryPauseResponse = z.object({
   updated_at: z.number().int(),
 }).strict()
 
-export const memoryDreamDiffResponse = z.object({
-  dream_id: z.string(),
-  brain: z.enum(['private', 'work']).optional(),
-  status: z.string().optional(),
-  pages_updated: z.number().int().nonnegative().optional(),
-  base_sha: z.string().optional(),
-  head_sha: z.string().nullable().optional(),
-  diff_summary: z.string().optional(),
-  diff: z.string(),
-  files_changed: z.array(z.string()),
-}).strict()
-
-export const memoryDreamRevertResponse = z.object({
-  dream_id: z.string(),
-  status: z.string(),
-  regression_sample_path: z.string(),
-  revert_commit_sha: z.string().optional(),
-  dream_run: z.unknown().optional(),
-}).strict()
-
 export const harnessRunsResponse = z.object({
   runs: z.array(z.unknown()),
   sessions: z.array(z.unknown()),
@@ -385,23 +331,6 @@ export const harnessRunsResponse = z.object({
   shared_tasks: z.array(z.unknown()),
   tasks: z.array(z.unknown()).optional(),
   specs: z.array(z.unknown()),
-}).strict()
-
-export const harnessStopRunResponse = z.object({
-  run: z.unknown(),
-  stopped_sessions: z.array(z.unknown()).optional(),
-  outbox_frozen: z.literal(true),
-}).strict()
-
-export const harnessBoardPostRequest = z.object({
-  from_session_id: z.string().trim().min(1).optional(),
-  fromSessionId: z.string().trim().min(1).optional(),
-  to_session_id: z.string().trim().min(1).nullable().optional(),
-  toSessionId: z.string().trim().min(1).nullable().optional(),
-  topic: z.enum(['status', 'result', 'handoff', 'question', 'decision', 'alert']).default('status'),
-  body: z.string().trim().min(1).max(16_000),
-  trust_tag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
-  trustTag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
 }).strict()
 
 export const harnessKillSessionRequest = z.object({
@@ -420,74 +349,6 @@ export const harnessDiffNoteCreateRequest = z.object({
   body: z.string().trim().min(1).max(4000),
   diff_identity: z.string().trim().min(1).max(200).optional(),
   diffIdentity: z.string().trim().min(1).max(200).optional(),
-}).strict()
-
-export const harnessDiffNoteSendRequest = z.object({
-  note_ids: z.array(z.string().trim().min(1)).max(100).optional(),
-  noteIds: z.array(z.string().trim().min(1)).max(100).optional(),
-}).strict()
-
-export const learningSignalPostRequest = z.object({
-  proposal_id: z.string().trim().min(1).optional(),
-  proposalId: z.string().trim().min(1).optional(),
-  action: z.enum(['confirm', 'dismiss']).optional(),
-  kind: z.enum([
-    'draft_approved_unmodified',
-    'draft_edited',
-    'draft_rejected_explicit',
-    'draft_expired_unattended',
-    'funnel_feedback',
-    'claim_corrected',
-    'dream_reverted',
-    'harness_trajectory',
-    'verdict_violation',
-    'disclosure_corrected',
-    'code_review_feedback',
-    'tool_policy_rejected',
-    'verbal_correction',
-  ]).optional(),
-  scope_key: z.string().trim().max(240).optional(),
-  scopeKey: z.string().trim().max(240).optional(),
-  brain: z.enum(['private', 'work']).optional(),
-  sensitivity: apiSensitivitySchema.optional(),
-  payload: z.record(z.unknown()).optional(),
-}).strict()
-
-export const memoryPagePutRequest = z.object({
-  title: z.string().trim().max(240).optional(),
-  compiled_truth: z.string().max(64_000).optional(),
-  compiledTruth: z.string().max(64_000).optional(),
-  timeline_entry: z.string().max(8000).optional(),
-  timelineEntry: z.string().max(8000).optional(),
-  append_timeline: z.boolean().optional(),
-  appendTimeline: z.boolean().optional(),
-  wikilinks: z.array(z.string().trim().min(1)).optional(),
-  sensitivity: apiSensitivitySchema.optional(),
-  trust_tag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
-  trustTag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
-  source_ref: z.string().trim().max(256).optional(),
-  sourceRef: z.string().trim().max(256).optional(),
-  commit_message: z.string().trim().max(300).optional(),
-  commitMessage: z.string().trim().max(300).optional(),
-}).strict()
-
-export const memoryClaimPostRequest = z.object({
-  action: z.enum(['reconcile', 'retract']).default('reconcile'),
-  claim_id: z.string().trim().min(1).optional(),
-  claimId: z.string().trim().min(1).optional(),
-  brain: z.enum(['private', 'work']).default('work'),
-  subject_id: z.string().trim().min(1).max(240).optional(),
-  subjectId: z.string().trim().min(1).max(240).optional(),
-  predicate: z.string().trim().min(1).max(160).optional(),
-  qualifier: z.string().trim().max(160).optional(),
-  value: z.unknown().optional(),
-  effect: z.enum(['repeats', 'changes', 'ends', 'unrelated']).optional(),
-  trust_tag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
-  trustTag: z.enum(['owner_verified', 'repo_declared', 'agent_dreamed', 'third_party_untrusted']).optional(),
-  sensitivity: apiSensitivitySchema.optional(),
-  source_ref: z.string().trim().max(256).optional(),
-  sourceRef: z.string().trim().max(256).optional(),
-  reason: z.string().trim().max(500).optional(),
 }).strict()
 
 const routineMatch = z.object({
@@ -643,103 +504,12 @@ export const windowCaptureRequest = z.object({
   v => Boolean(v.requestId ?? v.request_id),
   { message: 'requestId is required' },
 )
-export type WindowCapturePayload = z.infer<typeof windowCaptureRequest>
-
-export const policySimulateToolRequest = z.object({
-  mode: z.literal('tool'),
-  toolName: z.string().trim().min(1).optional(),
-  tool_name: z.string().trim().min(1).optional(),
-  args: z.record(z.unknown()).optional(),
-  caller: z.string().trim().min(1).optional(),
-  agentSpecId: z.string().trim().min(1).optional(),
-  agent_spec_id: z.string().trim().min(1).optional(),
-  sensitivity: apiSensitivitySchema.optional(),
-  approvalGranted: z.boolean().optional(),
-  approval_granted: z.boolean().optional(),
-}).strict()
-
-export const policySimulateOutboundRequest = z.object({
-  mode: z.literal('outbound'),
-  owner: z.string().trim().min(1).optional(),
-  scopeKey: z.string().trim().min(1).optional(),
-  scope_key: z.string().trim().min(1).optional(),
-  stream: z.string().trim().min(1).optional(),
-  text: z.string().max(32_000).optional(),
-  op: z.string().trim().min(1).optional(),
-  audience: z.string().trim().min(1).optional(),
-  trustTags: z.array(z.string().trim().min(1)).optional(),
-  trust_tags: z.array(z.string().trim().min(1)).optional(),
-  targetKind: z.string().trim().min(1).optional(),
-  target_kind: z.string().trim().min(1).optional(),
-  initiativeOverride: z.union([z.number().int().min(0).max(4), initiativeSchema]).optional(),
-  initiative_override: z.union([z.number().int().min(0).max(4), initiativeSchema]).optional(),
-  levelOverride: autonomyLevelSchema.optional(),
-  level_override: autonomyLevelSchema.optional(),
-}).strict()
-
-export const policySimulateRequest = z.discriminatedUnion('mode', [
-  policySimulateToolRequest,
-  policySimulateOutboundRequest,
-]).superRefine((val, ctx) => {
-  if (val.mode === 'tool' && !(val.toolName ?? val.tool_name)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'toolName is required',
-      path: ['toolName'],
-    })
-  }
-})
-export type PolicySimulateRequest = z.infer<typeof policySimulateRequest>
-
-export const policySimulateToolResponse = z.object({
-  mode: z.literal('tool'),
-  decision: z.enum(['allow', 'require_approval', 'deny']),
-  reason: z.string(),
-  matchedRules: z.array(z.string()),
-  taintRisk: z.boolean(),
-  effectiveSensitivity: apiSensitivitySchema,
-  egressAllowed: z.boolean(),
-}).strict()
-
-export const policySimulateOutboundResponse = z.object({
-  mode: z.literal('outbound'),
-  initiativeLevel: z.union([z.number().int().min(0).max(4), initiativeSchema]),
-  configuredLevel: autonomyLevelSchema,
-  effectiveLevel: autonomyLevelSchema,
-  redlineHits: z.array(z.string()),
-  loophole5TrustDowngrade: z.boolean(),
-  circuitBreakerRemainingQuota: z.number().int().nonnegative(),
-  allowedWithoutApproval: z.boolean(),
-  reason: z.string(),
-}).strict()
-
-export const policySimulateResponse = z.discriminatedUnion('mode', [
-  policySimulateToolResponse,
-  policySimulateOutboundResponse,
-])
-export type PolicySimulateResponse = z.infer<typeof policySimulateResponse>
 
 export const unifiedPolicyDialSetRequest = z.object({
   scope_key: z.string().trim().min(1).optional(),
   scopeKey: z.string().trim().min(1).optional(),
   field: z.enum(['autonomyLevel', 'initiative']),
   value: z.union([initiativeSchema, autonomyLevelSchema]),
-}).strict()
-
-export const proposalActionRequest = z.object({
-  action: z.enum(['confirm', 'dismiss', 'undo']),
-  reason: z.string().trim().max(500).optional(),
-}).strict()
-
-export const openLoopActionRequest = z.object({
-  action: z.enum(['done', 'snooze', 'ignore', 'reopen']),
-  until: z.string().optional(),
-  reason: z.string().trim().max(500).optional(),
-}).strict()
-
-export const pluginActionRequest = z.object({
-  id: z.string().trim().min(1).optional(),
-  enabled: z.boolean().optional(),
 }).strict()
 
 export const mcpServerUpsertRequest = z.object({
@@ -766,13 +536,6 @@ export const mcpServerUpsertRequest = z.object({
 export const harnessApprovalResolveRequest = z.object({
   decision: z.enum(['approve_once', 'always_allow_rule', 'deny']),
   reason: z.string().trim().max(500).optional(),
-}).strict()
-
-export const workspaceActiveUpdateRequest = z.object({
-  workspaceRoot: z.string().trim().min(1).nullable().optional(),
-  workspace_root: z.string().trim().min(1).nullable().optional(),
-  path: z.string().trim().min(1).nullable().optional(),
-  reason: z.string().trim().max(240).optional(),
 }).strict()
 
 export const policyElevationGrantRequest = z.object({

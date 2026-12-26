@@ -3,11 +3,12 @@ import SupaMecAPI
 
 private typealias UsageNote = NativeAutomationResult.ReadingLine.Note.Usage
 
-// Both roles carry the same usage fields. Ignore cached input when combining token counts.
+// Both roles carry the same usage fields.
 private protocol BriefAmount {
   var calls: Int { get }
   var input: Int { get }
   var output: Int { get }
+  var cached: Int { get }
   var measured: Int { get }
   var estimated: Int { get }
   var unreported: Int { get }
@@ -25,6 +26,12 @@ private func number(_ n: Double) -> String {
   return n.formatted(.number.locale(readingLocale).precision(precision))
 }
 
+/// An agent reads its whole context again at every step. What it re-read is said apart from what was new.
+func nativeUsageText(input: Double, output: Double, cached: Double, format: (Double) -> String) -> String {
+  sessionText(cached > 0 ? "usage_reread" : "usage_new",
+              ["fresh": format(input - cached), "output": format(output), "reread": format(cached)])
+}
+
 private func price(_ cost: Double) -> String {
   let amount = cost.formatted(.number.locale(readingLocale).precision(.significantDigits(1...6)))
   return sessionText("brief_read_cost", ["n": amount])
@@ -34,7 +41,7 @@ private func amount(_ role: String, _ value: some BriefAmount) -> String {
   let key = "brief_read_" + role + (value.calls == 1 ? "_once" : "")
   var parts = [sessionText(key, ["n": number(Double(value.calls))])]
   if value.measured > 0 || value.estimated > 0 {
-    parts.append(sessionText("reading_tokens", ["n": number(Double(value.input) + Double(value.output))]))
+    parts.append(nativeUsageText(input: Double(value.input), output: Double(value.output), cached: Double(value.cached), format: number))
   }
   if value.estimated > 0 {
     parts.append(sessionText("brief_read_estimated", ["n": number(Double(value.estimated))]))
@@ -113,10 +120,10 @@ func nativeRoutineWait(_ reason: String) -> String {
   return sessionText("auto_history_waiting") + " · " + sessionText(key)
 }
 
-private func routineVolume(calls: Double, input: Double?, output: Double?, estimated: Int, cost: Double?) -> String {
+private func routineVolume(calls: Double, input: Double?, output: Double?, cached: Double?, estimated: Int, cost: Double?) -> String {
   var parts = [sessionText("reading_calls", ["n": number(calls)])]
   if let input, let output {
-    parts.append(sessionText("reading_tokens", ["n": number(input + output)]))
+    parts.append(nativeUsageText(input: input, output: output, cached: cached ?? 0, format: number))
   } else {
     parts.append(sessionText("auto_usage_unreported"))
   }
@@ -126,7 +133,7 @@ private func routineVolume(calls: Double, input: Double?, output: Double?, estim
 }
 
 func nativeRoutineAverage(_ usage: Routine.AverageUsage, detail: Bool = false) -> String {
-  let volume = routineVolume(calls: usage.calls, input: usage.input, output: usage.output,
+  let volume = routineVolume(calls: usage.calls, input: usage.input, output: usage.output, cached: usage.cached,
                              estimated: usage.estimatedRuns, cost: usage.costUsd)
   var parts = [sessionText("auto_usage"), volume]
   if detail {
@@ -137,6 +144,6 @@ func nativeRoutineAverage(_ usage: Routine.AverageUsage, detail: Bool = false) -
 }
 
 func nativeRunUsage(_ usage: AutomationRun.Option1.Usage) -> String {
-  routineVolume(calls: Double(usage.calls), input: usage.input, output: usage.output,
+  routineVolume(calls: Double(usage.calls), input: usage.input, output: usage.output, cached: usage.cached,
                 estimated: usage.estimated, cost: usage.costUsd)
 }

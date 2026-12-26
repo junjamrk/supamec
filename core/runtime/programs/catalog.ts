@@ -19,7 +19,19 @@ type ReaderFlags = { args: readonly string[]; modelFlag: string } & (
   | { kind: 'pi' }
   | { kind: 'claude' | 'codex'; schemaFlag: string }
 )
-export type ProgramReader = ReaderFlags & { command: string; searchPath: string }
+export type ProgramReader = ReaderFlags & {
+  command: string
+  searchPath: string
+  /** Underlying CLI binary path when `command` is an in-repo Node bridge (e.g. ACP reader). */
+  targetCommand?: string
+}
+
+export type LoginStatusParser = 'claude-json' | 'exit-code' | 'pi-models' | 'agy-status' | 'opencode-auth'
+
+export interface LoginStatusCheck {
+  readonly args: readonly string[]
+  readonly parse: LoginStatusParser
+}
 
 interface Program {
   id: string
@@ -30,11 +42,17 @@ interface Program {
 }
 
 export type ProgramEntry = Program & (
-  | { acp: Launch & { kind: 'native' } }
+  | {
+      acp: Launch & { kind: 'native' }
+      loginStatus?: LoginStatusCheck
+      loginCommand?: string
+      /** Native ACP binary supports read-only structured reading via the bundled ACP reader bridge. */
+      acpReader?: true
+    }
   | {
       acp: AdapterLaunch
       oneShot: ReaderFlags
-      loginStatus: { args: readonly string[], parse: 'claude-json' | 'exit-code' | 'pi-models' }
+      loginStatus: LoginStatusCheck
       loginCommand: string
       minimum?: { version: string, upgrade: string }
     }
@@ -44,10 +62,15 @@ const versionArgs = ['--version']
 const openCodeEnv = { OPENCODE_CLIENT: 'acp', OPENCODE_ENABLE_QUESTION_TOOL: 'false' }
 
 function native(
-  id: string, label: string, detect: Program['detect'], homepage: string, args: readonly string[],
+  id: string,
+  label: string,
+  detect: Program['detect'],
+  homepage: string,
+  args: readonly string[],
   env?: Launch['env'],
+  extra?: { loginStatus?: LoginStatusCheck; loginCommand?: string; acpReader?: true },
 ): ProgramEntry {
-  return { id, label, detect, homepage, versionArgs, acp: { kind: 'native', args, env } }
+  return { id, label, detect, homepage, versionArgs, acp: { kind: 'native', args, env }, ...extra }
 }
 
 // 只做问答。版本探测、单次阅读和 ACP 子进程都不加载工作区内的扩展和工具。
@@ -97,10 +120,22 @@ export const programTable: readonly ProgramEntry[] = [
     loginCommand: 'pi', oneShot: { kind: 'pi', modelFlag: '--model', args: [...piReadOnly, '--print', '--mode', 'json'] },
   },
   native('grok', 'Grok', ['grok'], 'https://x.ai/', ['agent', 'stdio']),
-  native('opencode', 'OpenCode', ['opencode'], 'https://opencode.ai/docs/', ['acp'], openCodeEnv),
-  native('opencode2', 'OpenCode 2', ['opencode2'], 'https://opencode.ai/docs/', ['acp'], openCodeEnv),
+  native('opencode', 'OpenCode', ['opencode'], 'https://opencode.ai/docs/', ['acp'], openCodeEnv, {
+    loginStatus: { args: ['auth', 'list'], parse: 'opencode-auth' },
+    loginCommand: 'opencode auth login',
+    acpReader: true,
+  }),
+  native('opencode2', 'OpenCode 2', ['opencode2'], 'https://opencode.ai/docs/', ['acp'], openCodeEnv, {
+    loginStatus: { args: ['auth', 'list'], parse: 'opencode-auth' },
+    loginCommand: 'opencode2 auth login',
+    acpReader: true,
+  }),
   native('omp', 'oh-my-pi', ['omp'], 'https://github.com/can1357/oh-my-pi', ['acp'], { PI_NO_PTY: '1' }),
-  native('antigravity', 'Antigravity', ['agy'], 'https://antigravity.google/', ['acp'], { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }),
+  native('antigravity', 'Antigravity', ['agy'], 'https://antigravity.google/', ['acp'], { AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }, {
+    loginStatus: { args: ['login', '--status'], parse: 'agy-status' },
+    loginCommand: 'agy login',
+    acpReader: true,
+  }),
   native('copilot', 'GitHub Copilot', ['copilot'], 'https://github.com/features/copilot/cli/', ['--acp']),
   native('kimi', 'Kimi Code', ['kimi', 'kimi-code'], 'https://github.com/MoonshotAI/kimi-cli', ['acp'], { KIMI_CODE_NO_AUTO_UPDATE: '1' }),
   native('cursor', 'Cursor', ['cursor-agent'], 'https://cursor.com/cli', ['--disable-auto-update', 'acp']),

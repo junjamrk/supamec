@@ -3,7 +3,7 @@ import type { AgentSpecElevationCheck } from './facade/lifecycle.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { migrateWorktreesRoot } from '../workspace/worktree-migration.ts'
+import { resolveDefaultWorktreeTarget } from '../workspace/worktree-migration.ts'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
@@ -19,20 +19,19 @@ import type { SkillLoader } from '../skills/loader.ts'
 import type { Store } from '../storage/store.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { HarnessAgentLoop, HarnessLoopTool } from './agent-loop.ts'
-import type { AgentEffort, AgentSpecEgress, WorkspaceMode as WorkspaceModeV4 } from './agent-spec.ts'
+import type { WorkspaceMode as WorkspaceModeV4 } from './agent-spec.ts'
 import type { CodingExecutorHooks } from './coding-evidence.ts'
 import type { SessionFinishContractState } from './finish-contract.ts'
 import type { SessionStylePlaybookState } from './runner/shared.ts'
+import type { LaunchQueue } from './launch-queue.ts'
 import type { LcmContextManager } from './lcm.ts'
 import {
   type AgentSpec,
   type ForkMode,
-  type HardWriteGateKind,
   type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
   type HarnessState,
-  type HarnessTrustTag,
   type ProviderCeiling,
   type SessionKind,
   type SharedTask,
@@ -154,7 +153,6 @@ export interface EngineToolInvocationContext {
 export interface HarnessEngineLike {
   readonly store: HarnessStore
   spawn(input: SpawnInput): Promise<SpawnResult>
-  forkSession?(input: ForkSessionInput): Promise<ForkSessionResult>
   getFinishedOutput?<T = unknown>(sessionId: string): T | undefined
   postBoard(input: PostBoardInput): ReturnType<HarnessStore['postBoardMessage']>
   readBoard(input: {
@@ -218,50 +216,13 @@ export interface HarnessEngineLike {
   markWorkflowStep?(sessionId: string): void
   /** The same holds while this caller has a workflow open. Returns the call that closes it. */
   openWorkflow?(callerId: string): () => void
+  /** Aborts when the turn this session is in now is stopped, or ends without finishing. */
+  turnSignal?(sessionId: string): AbortSignal | undefined
   wait(input: WaitConditionInput): Promise<WaitResult>
   runWorkflow(input: RunWorkflowInput): Promise<RunWorkflowResult>
   handoffToAgent(input: HandoffInput): Promise<HandoffResult>
   defineAgent(input: Parameters<HarnessStore['upsertAgentSpec']>[0] & { runId?: string; sessionId?: string }, elevation?: AgentSpecElevationCheck): AgentSpec
-  executeExternalAction(input: {
-    runId: string
-    sessionId: string
-    actionKey: string
-    payload: unknown
-    idempotencyKey?: string
-  }): Promise<OutboundDispatchResult>
-  recordReversibleWrite(input: {
-    runId: string
-    sessionId?: string
-    targetPath: string
-    content: string
-    previousSha256?: string | null
-    gateKind?: HardWriteGateKind
-    sourceTrustTag?: HarnessTrustTag
-    ownerApproved?: boolean
-  }): HarnessEvent
 }
-
-export interface OutboundDispatchRequest {
-  runId: string
-  sessionId: string
-  actionKey: string
-  idempotencyKey: string
-  payload: unknown
-}
-
-export interface OutboundDispatchResult {
-  dispatched: boolean
-  idempotencyKey: string
-  receipt?: string
-  requiresHumanApproval?: boolean
-  detail?: string
-}
-
-export type OutboundExecutor = (
-  request: OutboundDispatchRequest,
-  run: HarnessRun,
-  session: HarnessSession,
-) => Promise<OutboundDispatchResult> | OutboundDispatchResult
 
 export interface WorktreePreparationInput {
   repoCwd: string
@@ -294,7 +255,6 @@ export interface HarnessEngineOptions {
   workBrainDir?: string
   defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
   outboundGate?: OutboundGate
-  outboundExecutor?: OutboundExecutor
   freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
   workspace?: { owner: string; root: () => string | undefined; stateDir?: string }
@@ -318,7 +278,8 @@ export interface HarnessEngineOptions {
   caCertPath?: string
   sessionTokenSecret?: string
   coreMcpServerUrl?: string
-  enableStdioMcpMount?: boolean
+  /** What a connected agent may be given. Without it, nothing above `normal`. */
+  agentReadCeiling?: (runtimeId: string) => ProviderCeiling
   mcpDbPath?: string
   mcpBrainsDir?: string
   onLearningSignal?: (signal: LearningSignal) => void | Promise<void>
@@ -415,53 +376,14 @@ export interface SpawnInput {
   timeoutMs?: number
   skipCanaryProbe?: boolean
   requestId?: string
+  /** Called with the ids right before the helpers are stored, with no wait in between. If it throws, nothing is handed out. */
+  beforeHandOut?: (sessionIds: readonly string[]) => void
 }
 
 export interface SpawnResult {
   sessions: HarnessSession[]
   tasks: SharedTask[]
   deduplicated?: boolean
-}
-
-export interface ForkBranchSpec {
-  role?: string
-  prompt?: string
-  systemPrompt?: string
-  summary?: string
-  model?: string
-  outputSchema?: Record<string, unknown>
-  strictOutputSchema?: boolean
-  budgetTokens?: number
-}
-
-export interface ForkSessionInput {
-  runId?: string
-  parentSessionId: string
-  source?: SpawnSource
-  forkUpToSeq?: number
-  zeroCopyLcm?: boolean
-  readOnly?: boolean
-  workspaceMode?: WorkspaceMode | WorkspaceModeV4
-  role?: string
-  prompt?: string
-  systemPrompt?: string
-  summary?: string
-  model?: string
-  outputSchema?: Record<string, unknown>
-  strictOutputSchema?: boolean
-  budgetTokens?: number
-  autoStart?: boolean
-  maxTurns?: number
-  postResultToBoard?: boolean
-  timeoutMs?: number
-  branches?: readonly ForkBranchSpec[]
-}
-
-export interface ForkSessionResult {
-  parentSessionId: string
-  forkUpToSeq: number
-  zeroCopyLcm: boolean
-  sessions: HarnessSession[]
 }
 
 export interface AddressingResolution {
@@ -580,12 +502,16 @@ export interface RunWorkflowResult {
 export interface StallDetectionReport {
   checked: number
   blockedSessions: HarnessSession[]
+  /** Live sessions newly reported as silent. They keep running. */
+  quietSessions: HarnessSession[]
 }
 
 export interface SessionProgressTracker {
   lastProgressAt: number
   lastSignature: string
   noProgressPolls: number
+  /** When the current silence began, once the owner has been told about it. */
+  quietSince?: number
 }
 
 export function isolatedGitEnv(): NodeJS.ProcessEnv {
@@ -598,10 +524,10 @@ export function isolatedGitEnv(): NodeJS.ProcessEnv {
 }
 
 export function defaultWorktreePreparer(input: WorktreePreparationInput): WorktreePreparationResult {
-  const baseCwd = resolve(input.repoCwd)
-  const worktreesRoot = join(migrateWorktreesRoot(baseCwd), input.runId)
+  const target = resolveDefaultWorktreeTarget(input.repoCwd)
+  const baseCwd = target.baseCwd
+  const worktreesRoot = join(target.worktreesRoot, input.runId)
   const worktreePath = join(worktreesRoot, input.sessionId)
-  mkdirSync(worktreesRoot, { recursive: true })
   const gitEnv = isolatedGitEnv()
 
   let isGitRepo = false
@@ -616,39 +542,49 @@ export function defaultWorktreePreparer(input: WorktreePreparationInput): Worktr
     isGitRepo = false
   }
 
-  if (isGitRepo) {
-    const branchName = input.branchName ?? `harness/${input.runId}/${input.sessionId}`.replace(/[^a-zA-Z0-9/_-]/g, '-')
-    if (!existsSync(worktreePath)) {
-      try {
-        execFileSync(
-          'git',
-          ['-C', baseCwd, 'worktree', 'add', '-b', branchName, worktreePath, input.baseRef ?? 'HEAD'],
-          { stdio: ['ignore', 'pipe', 'pipe'], env: gitEnv },
-        )
-        return { worktreePath, usedGitWorktree: true, branchName }
-      } catch {
-        // Fall back to clean directory if HEAD is unborn or worktree creation fails
-      }
-    }
+  if (!isGitRepo) {
+    return { worktreePath, usedGitWorktree: false }
   }
 
-  mkdirSync(worktreePath, { recursive: true })
-  return { worktreePath, usedGitWorktree: false }
+  mkdirSync(worktreesRoot, { recursive: true })
+  const branchName = input.branchName ?? `harness/${input.runId}/${input.sessionId}`.replace(/[^a-zA-Z0-9/_-]/g, '-')
+  if (existsSync(worktreePath)) {
+    try {
+      const existingOut = execFileSync('git', ['-C', worktreePath, 'rev-parse', '--is-inside-work-tree'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        env: gitEnv,
+      }).trim()
+      if (existingOut === 'true') {
+        return { worktreePath, usedGitWorktree: true, branchName }
+      }
+    } catch {
+      return { worktreePath, usedGitWorktree: false }
+    }
+    return { worktreePath, usedGitWorktree: false }
+  }
+
+  try {
+    execFileSync(
+      'git',
+      ['-C', baseCwd, 'worktree', 'add', '-b', branchName, worktreePath, input.baseRef ?? 'HEAD'],
+      { stdio: ['ignore', 'pipe', 'pipe'], env: gitEnv },
+    )
+    return { worktreePath, usedGitWorktree: true, branchName }
+  } catch {
+    return { worktreePath, usedGitWorktree: false }
+  }
 }
 
-export interface SpecEnforcementOverrides {
-  effort?: AgentEffort
-  egress?: AgentSpecEgress | null
-  command?: string | null
-  args?: string[]
-  workspacePermission?: string
-  memoryScope?: string
-  budget?: {
-    maxTokens?: number
-    maxTurns?: number
-    timeoutMs?: number
-    maxCostUsd?: number
-  } | null
+export interface QueuedSessionLaunch {
+  runId: string
+  sessionId: string
+  op: 'launch' | 'resume'
+  launch: LaunchSessionInput
+  /** What was said to the helper since. Its program gets this after `launch.prompt`. */
+  messages: readonly string[]
+  enqueuedAt: number
+  reason: string
 }
 
 export interface HarnessCoreState {
@@ -666,7 +602,6 @@ export interface HarnessCoreState {
   readonly workBrainDir?: string
   readonly defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
   readonly outboundGate?: OutboundGate
-  readonly outboundExecutor?: OutboundExecutor
   readonly freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   readonly cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
   readonly resolveCwd: (input: {
@@ -696,7 +631,7 @@ export interface HarnessCoreState {
   readonly caCertPath?: string
   readonly sessionTokenSecret?: string
   readonly coreMcpServerUrl?: string
-  readonly enableStdioMcpMount: boolean
+  readonly agentReadCeiling?: (runtimeId: string) => ProviderCeiling
   readonly mcpDbPath?: string
   readonly mcpBrainsDir?: string
   readonly onLearningSignal?: (signal: LearningSignal) => void | Promise<void>
@@ -721,7 +656,14 @@ export interface HarnessCoreState {
   readonly sessionToolsDeny: Map<string, Set<string>>
   readonly inflightSpawns: Map<string, Promise<SpawnResult>>
   readonly inflightHandoffs: Map<string, Promise<HandoffResult>>
+  readonly launchQueue: LaunchQueue
+  readonly sessionRetryCounts: Map<string, number>
+  readonly activeToolCalls: Map<string, number>
+  onSessionTurnSettled?: (sessionId: string, summaryText: string, stoppedReason?: string) => Promise<void> | void
+  onSessionSlotFreed?: () => void
 
+  /** Core is about to close: what a cut-off turn started is left for the restart. */
+  closing?: boolean
   closed: boolean
 
   emitAndRecordEvent(input: {

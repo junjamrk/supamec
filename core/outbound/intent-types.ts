@@ -50,6 +50,8 @@ export type OutboundErrorCode =
   | 'not_found'
   | 'conflict'
   | 'stale_approval'
+  /** The matter this answers waits for another one, or conflicts with it. */
+  | 'held_by_task'
   | 'invalid_state'
   | 'p1_manual_only'
 
@@ -165,10 +167,17 @@ export interface SourceAutoContext {
 export type SourceReply = {
   head: string
   task?: import('../reading/task-gate.ts').TaskTicket
+  /** The drafting agent said that sending this leaves the owner owing nothing more on `task`. */
+  settles?: boolean
+  /** What kept a reply on an automatic level from going out by itself. */
+  askedBecause?: readonly import('../sessions/ask-reasons.ts').AskReason[]
   followUp?: import('../reading/follow-up.ts').FollowUp
   obligations?: ReadonlyArray<{ id: string; actionVersion: string }>
   replaces?: { id: string; version: number }
 }
+
+/** How long the source is still asked, and the owner still told, about a message whose arrival nobody confirmed. */
+export const UNCONFIRMED_SEND_MS = 7 * 86_400_000
 
 export interface OutboundIntentRecord {
   owner: string
@@ -228,6 +237,10 @@ export interface OutboundIntentRecord {
   actionIntent?: ActionIntent
   domainIntent?: DomainActionIntent
   appliedRules?: AppliedRuleSnapshot[]
+  matterId?: string
+  drafterContextId?: string
+  scopedFacts?: readonly import('../contracts/plan-to-nine.ts').ScopedAutoAuthorityFact[]
+  reviewEvidence?: readonly import('../contracts/plan-to-nine.ts').DecisionEvidenceItem[]
 }
 
 export interface SaveDraftIntentInput {
@@ -271,6 +284,10 @@ export interface SaveDraftIntentInput {
   actionIntent?: ActionIntent
   domainIntent?: DomainActionIntent
   appliedRules?: readonly AppliedRuleSnapshot[]
+  matterId?: string
+  drafterContextId?: string
+  scopedFacts?: readonly import('../contracts/plan-to-nine.ts').ScopedAutoAuthorityFact[]
+  reviewEvidence?: readonly import('../contracts/plan-to-nine.ts').DecisionEvidenceItem[]
 }
 
 export interface IntentFilter {

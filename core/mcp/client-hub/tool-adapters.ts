@@ -1,13 +1,9 @@
 import type { ChiefToolContext, McpShapeTool } from '../../chief/tools.ts'
 import type { HarnessLoopTool } from '../../harness/agent-loop.ts'
-import type { AgentSpec } from '../../harness/schema.ts'
-import type { HarnessTool, HarnessToolContext, HarnessToolset } from '../../harness/tools.ts'
 import type { PolicyGatePort } from '../../ports.ts'
-import type { RegisteredTool, SensitivityLevel, ToolExecutionContext } from '../../tools/registry.ts'
 import type {
   McpToolExecuteContext,
   McpToolLoopOptions,
-  McpToolRegistry,
   RegisteredMcpTool,
 } from './types.ts'
 
@@ -21,28 +17,6 @@ export function mapMcpToChiefTools(tools: readonly RegisteredMcpTool[]): McpShap
         policyGate: rec.policyGate, owner: rec.owner, approved: rec.approved, enforceApproval: tool.requiresApproval,
       })
     },
-  }))
-}
-
-export function mapMcpToHarnessTools(tools: readonly RegisteredMcpTool[]): HarnessTool[] {
-  return tools.map(tool => ({
-    name: tool.name, description: tool.description, inputSchema: tool.inputSchema, readOnly: tool.readOnly, replay: tool.replay,
-    execute: (input: unknown, ctx: HarnessToolContext) => {
-      const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as { maxSensitivity?: SensitivityLevel; taintTags?: readonly string[]; policyGate?: PolicyGatePort; owner?: string; approved?: boolean }
-      return tool.execute((input ?? {}) as Record<string, unknown>, {
-        maxSensitivity: rec.maxSensitivity, taintTags: rec.taintTags, policyGate: rec.policyGate, owner: rec.owner, approved: rec.approved, enforceApproval: tool.requiresApproval,
-      })
-    },
-  }))
-}
-
-export function mapMcpToRegisteredTools(tools: readonly RegisteredMcpTool[]): RegisteredTool[] {
-  return tools.map(tool => ({
-    name: tool.name, description: tool.description, inputSchema: tool.inputSchema, readOnly: tool.readOnly, replay: tool.replay,
-    toolKind: tool.readOnly ? 'read' : 'write', connector: tool.serverId, source: 'mcp',
-    execute: (input: unknown, ctx: ToolExecutionContext) => tool.execute((input ?? {}) as Record<string, unknown>, {
-      maxSensitivity: ctx.maxSensitivity, taintTags: ctx.taintTags, policyGate: ctx.policyGate, owner: ctx.owner, enforceApproval: tool.requiresApproval,
-    }),
   }))
 }
 
@@ -109,27 +83,4 @@ export function mapMcpToLoopTools(
       })
     },
   }))
-}
-
-export function registerMcpToolsIntoToolset(
-  hub: McpToolRegistry,
-  existingTools: readonly HarnessTool[],
-  spec?: Pick<AgentSpec, 'mcpServers' | 'toolsDeny' | 'maxSensitivity'>,
-): HarnessToolset {
-  const selected = spec ? hub.forAgentSpec(spec) : hub.list()
-  const merged: HarnessTool[] = [...existingTools, ...hub.toHarnessTools(selected)]
-  const byName = new Map<string, HarnessTool>(merged.map(t => [t.name, t]))
-  return {
-    tools: merged,
-    byName,
-    async invoke(name, rawArgs, ctx) {
-      const found = byName.get(name)
-      if (!found) throw new Error(`Unknown tool: ${name}`)
-      return found.execute(found.inputSchema.parse(rawArgs ?? {}), ctx)
-    },
-    toLoopTools(ctx) {
-      const rec = (ctx && typeof ctx === 'object' ? ctx : {}) as { maxSensitivity?: SensitivityLevel; taintTags?: readonly string[]; policyGate?: PolicyGatePort; owner?: string }
-      return hub.toLoopTools(selected, { maxSensitivity: rec.maxSensitivity ?? spec?.maxSensitivity, taintTags: rec.taintTags, policyGate: rec.policyGate, owner: rec.owner })
-    },
-  }
 }

@@ -146,7 +146,6 @@ export const obligationHistorySchema = z.object({
   state: z.enum([...obligationStates, 'released']), occurredAt: instantSchema, reason: z.string(), reasonEn:z.string().optional(), evidence: z.array(evidenceSchema),
 })
 export const BUILTIN_CATEGORIES = ['approval', 'security', 'incident', 'build', 'mr', 'request', 'commitment', 'waiting', 'life'] as const
-export const categories = BUILTIN_CATEGORIES
 export type BuiltinCategory = typeof BUILTIN_CATEGORIES[number]
 export type Category = BuiltinCategory | (string & {})
 export const categorySchema: z.ZodType<Category> = z.string().trim().regex(/^[a-z][a-z0-9_.:-]{0,63}$/u)
@@ -205,8 +204,6 @@ export type RedLineCode = z.infer<typeof redLineCodeSchema>
 export const initiativeLevels = [0, 1, 2, 3, 4] as const
 export type InitiativeLevel = typeof initiativeLevels[number]
 export const legacyInitiatives = ['strict', 'normal', 'proactive'] as const
-export type LegacyInitiative = typeof legacyInitiatives[number]
-export const initiatives = legacyInitiatives
 export const initiativeLevelSchema = z.union([
   z.literal(0),
   z.literal(1),
@@ -226,14 +223,6 @@ export function normalizeInitiative(value: Initiative | number | string): Initia
   throw new RangeError(`Invalid initiative value: ${String(value)}`)
 }
 
-export function legacyInitiativeFromLevel(level: InitiativeLevel): LegacyInitiative {
-  if (level <= 0) return 'strict'
-  if (level === 1) return 'normal'
-  return 'proactive'
-}
-
-export const BUILTIN_SEND_CHANNELS: readonly string[] = []
-export const sendChannels = BUILTIN_SEND_CHANNELS
 export type BuiltinSendChannel = string
 export type SendChannel = BuiltinSendChannel
 export type ExtensibleSendChannel = BuiltinSendChannel | (string & {})
@@ -242,15 +231,6 @@ export const sendChannelSchema: z.ZodType<ExtensibleSendChannel> = z.string().tr
 export const actionReversibilities = ['reversible', 'irreversible'] as const
 export type ActionReversibility = typeof actionReversibilities[number]
 
-export const DOMAIN_ACTION_INTENT_KINDS = [
-  'im.message',
-  'calendar.event',
-  'doc.patch',
-  'forge.pr',
-  'ticket.transition',
-  'mail.send',
-] as const
-export type DomainActionIntentKind = typeof DOMAIN_ACTION_INTENT_KINDS[number]
 
 export const imMessageDomainIntentSchema = z.object({
   kind: z.literal('im.message'),
@@ -470,12 +450,4 @@ export const actionIntentSchema: z.ZodType<ActionIntent, z.ZodTypeDef, unknown> 
   baseActionIntentSchema,
   domainActionIntentSchema.transform(domainActionIntentToActionIntent),
 ])
-export const replyWaitStatuses = ['waiting', 'answered', 'answered_unverified', 'expired'] as const
-export const replyWaitStatusSchema = z.enum(replyWaitStatuses)
-export type ReplyWaitStatus = z.infer<typeof replyWaitStatusSchema>
-export const outboundIntentSchema = z.object({
-  idempotencyKey: z.string().min(1), target: streamSchema, op: opSchema, grant: z.string(), state: z.enum(outboundStates),
-  occurredAt: instantSchema, receipt: refSchema.optional(), deeplink: z.string().optional(),
-})
-export type OutboundIntent = z.infer<typeof outboundIntentSchema>
 export type { Verdict } from './contract/verdict.ts'

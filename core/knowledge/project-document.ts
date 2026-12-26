@@ -1,9 +1,7 @@
-import { createHash } from 'node:crypto'
 import type { Clock } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
-import type { PersonalAgent } from '../personal/agent.ts'
 import type { Claim } from './select.ts'
-import { readAgreement, type Agreement, type DocumentChoice, type DocumentExcerpt } from './markdown-agreement.ts'
+import type { DocumentChoice } from './markdown-agreement.ts'
 
 export type DocumentAuthority = 'project_decider' | 'inferred' | 'assistant_delegated'
 export interface DocumentPosition { version: string, authority: DocumentAuthority }
@@ -29,9 +27,6 @@ export { documentMigration }
 function scope(doc:ProjectDocument) {
   return JSON.stringify([doc.project,doc.subject,doc.ref,doc.sourceKey ?? doc.ref,doc.heading,doc.field,doc.choices?.map(c=>[c.label,c.value]).sort() ?? null])
 }
-function candidateId(id:string) {
-  return 'document-candidate/'+createHash('sha256').update(id).digest('hex')
-}
 
 export class ProjectDocuments {
   private documents = new Map<string,ProjectDocument>()
@@ -42,10 +37,9 @@ export class ProjectDocuments {
   private owner:string
   private clock:Clock
   private interval:number
-  private onError:(error:unknown)=>void
-  constructor(store:Store,owner:string,clock:Clock,docs:readonly ProjectDocument[],interval:number,onError:(error:unknown)=>void) {
+  constructor(store:Store,owner:string,clock:Clock,docs:readonly ProjectDocument[],interval:number) {
     if (!Number.isSafeInteger(interval) || interval<=0 || interval>2_147_483_647) throw Error('Invalid document refresh interval')
-    this.store=store; this.owner=owner; this.clock=clock; this.interval=interval; this.onError=onError
+    this.store=store; this.owner=owner; this.clock=clock; this.interval=interval
     for (const doc of docs) {
       if (doc.claimId.startsWith('document-candidate/') || [doc.claimId,doc.project,doc.subject,doc.ref,doc.heading,doc.field].some(k=>!k.trim()) ||
           this.documents.has(doc.claimId)) throw Error('Invalid or duplicate project document binding')
@@ -66,66 +60,11 @@ export class ProjectDocuments {
         doc.isDecisionVersion(claim.source.version)
     } catch { return false }
   }
-  private async update(doc:ProjectDocument) {
-    const agent=this.store.personal, repo=agent.knowledge
-    if (!doc.canRead()) return
-    const registered=repo.document(doc.claimId), docScope=scope(doc)
-    if (registered && (registered.owner!==this.owner || registered.scope!==docScope)) throw Error('Project document binding changed scope')
-    const editions:{snapshot:Omit<DocumentSnapshot,'markdown'>,parsed:Agreement}[]=[]
-    for await (const edition of doc.read(registered?.position ?? null)) {
-      if (this.stopped || !doc.canRead()) return
-      const {markdown,...snapshot}=edition
-      if (!snapshot.version.trim() || !Number.isSafeInteger(snapshot.validFrom) ||
-          !['project_decider','inferred','assistant_delegated'].includes(snapshot.authority)) throw Error('Invalid project document receipt')
-      editions.push({snapshot,parsed:readAgreement(markdown ?? '',doc.heading,doc.field,doc.choices)})
-    }
-    if (!editions.length || this.stopped || !doc.canRead()) return
-    const at=this.clock.now().getTime()
-    this.store.transaction(()=>{
-      const current=repo.document(doc.claimId)
-      if (current?.position.version!==registered?.position.version || current?.position.authority!==registered?.position.authority) return
-      const pending=candidateId(doc.claimId)
-      if (!current && (repo.has(doc.claimId) || repo.has(pending))) throw Error('Project document would overwrite an existing knowledge source')
-      let previous=current?.position
-      for (const {snapshot,parsed} of editions) {
-        if (previous?.version===snapshot.version && previous.authority===snapshot.authority) continue
-        if (snapshot.authority==='project_decider' && doc.isDecisionVersion && !doc.isDecisionVersion(snapshot.version))
-          throw Error('Project decision attestation changed during receipt')
-        repo.acceptDocumentPosition(doc.claimId,pending,this.owner,docScope,snapshot)
-        this.apply(doc,snapshot,parsed,pending,at)
-        previous=snapshot
-      }
-    })
-  }
-  private apply(doc:ProjectDocument,snapshot:Omit<DocumentSnapshot,'markdown'>,parsed:Agreement,pending:string,at:number) {
-    const agent=this.store.personal, head=agent.knowledge.revision(this.owner,doc.claimId,at)
-    const authoritative=snapshot.authority==='project_decider' && head?.authority!=='owner'
-    let claim:Claim|undefined
-    const outcome=parsed.kind==='agreement'?(authoritative?'accepted':'candidate'):parsed.kind
-    if (parsed.kind==='agreement') {
-      claim=this.record(agent,doc,authoritative?doc.claimId:pending,snapshot,at,authoritative?'accepted':'candidate',parsed.value,parsed.excerpt)
-    } else if (authoritative && head?.status==='accepted') {
-      claim=this.record(agent,doc,doc.claimId,snapshot,at,'withdrawn','')
-    }
-    agent.knowledge.recordDocumentEdition(doc.claimId,snapshot,at,outcome,claim,parsed.kind==='agreement'?parsed.excerpt:undefined)
-  }
-  private record(agent:PersonalAgent,doc:ProjectDocument,id:string,s:Omit<DocumentSnapshot,'markdown'>,at:number,
-    status:Claim['status'],value:string,excerpt?:DocumentExcerpt) {
-    const head=agent.knowledge.revision(this.owner,id,at)
-    const revision=(head?.revision ?? 0)+1
-    return agent.remember({id,owner:this.owner,project:doc.project,subject:doc.subject,readers:[this.owner],revision,
-      supersedes:head?.revision ?? null,status,value,authority:s.authority,validFrom:s.validFrom,validTo:null,
-      source:{kind:'document',ref:doc.ref,version:s.version,anchor:excerpt?'L'+excerpt.startLine+'-L'+excerpt.endLine:'document'}},at).claim
-  }
   refresh() {
     this.running??=this.scan().finally(()=>{ this.running=undefined })
     return this.running
   }
   private async scan() {
-    for (const doc of this.documents.values()) {
-      if (this.stopped) break
-      try { await this.update(doc) } catch (error) { this.onError(error) }
-    }
     if (this.stopped) return
     const now=this.clock.now().getTime(), agent=this.store.personal
     this.store.transaction(()=>{

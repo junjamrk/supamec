@@ -52,7 +52,6 @@ import type { WorkspaceContextManager } from '../workspace/context-manager.ts'
 export const MAX_BODY_BYTES = 64 * 1024
 
 export interface SuperAgentApiDeps {
-  readonly appMarket?: import('../extensions/app-market.ts').AppMarket
   readonly computer?: import('../computer/service.ts').ComputerService
   readonly sourceService?: import('../connectors/source-service.ts').SourceService
   /** Credential vault for connectors and host services. */
@@ -420,33 +419,24 @@ export const OWNED_RESOURCES = immutableSet([
   'desk',
   'sessions',
   'computer',
-  'funnel',
-  'mutes',
-  'observe',
   'chief',
   'memory',
   'brain',
   'skills',
-  'learnings',
   'digest',
   'harness',
   'runtimes',
   'routines',
   'presence',
   'webhooks',
-  'kb',
   'packs',
-  'plugins',
   'apps',
   'sources',
   'mcp',
   'proposals',
-  'ambient',
-  'open-loops',
   'voice',
   'policy',
   'models',
-  'workspace',
   'clues',
   'canvas',
   'learning',

@@ -1,4 +1,5 @@
 import { isEn, t } from './i18n.js'
+import { usageText } from './reading-notes.js'
 
 const path = '/core/models/reading/'
 const label = key => t('reading_' + key)
@@ -34,10 +35,11 @@ function price(row) {
   return row.estimated ? t('reading_cost_estimate', { price: value }) : value
 }
 
-// A missing report is not a zero-token response. Cached input is already included in input.
+// A missing report is not a zero-token response.
 function volume(row) {
   if (row.unreported === row.calls) return count('unreported', row.calls)
-  return count(row.unreported ? 'known_tokens' : 'tokens', row.input + row.output)
+  const usage = usageText(row)
+  return row.unreported ? t('usage_known', { usage }) : usage
 }
 
 function quota(row) {
@@ -151,12 +153,10 @@ function receiptItem(ctx, row, history) {
   const track = progress?.total ? t('reading_history_done', { n: number(progress.complete), total: number(progress.total) }) : ''
   const result = row.source ? join(count('messages', row.messages), parts(row, discoveries) ||
     (row.messages ? label('no_findings') : '')) : row.origin === 'reading' ? label('other_hint') : ''
-  const tokens = row.calls > row.unreported ? join(count('input', row.input), count('output', row.output),
-    row.cached && count('cached', row.cached)) : ''
   return ctx.item({
     title: '<span data-reading-row="' + ctx.esc(row.source ?? row.origin) + '">' + ctx.esc(source(row)) + '</span>',
     desc: (result ? '<div>' + result + '</div>' : '') + join(count('calls', row.calls), volume(row), price(row)),
-    meta: (tokens ? '<div>' + tokens + '</div>' : '') + parts(row, tokens ? reporting : ['pending', 'failed']) +
+    meta: parts(row, row.calls > row.unreported ? reporting : ['pending', 'failed']) +
       (track || progress?.gaps ? '<div>' + join(track, progress.gaps && count('gaps', progress.gaps)) + '</div>' : ''),
   })
 }

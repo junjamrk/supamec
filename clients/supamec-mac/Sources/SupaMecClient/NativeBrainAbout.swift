@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 struct NativeBrainAbout: View {
   @ObservedObject var model: NativeBrainModel
+  @State private var showImportSheet = false
+  @State private var showCascadeForgetSheet = false
 
   var body: some View {
     let data = model.data
@@ -18,6 +20,42 @@ struct NativeBrainAbout: View {
       NativeBrainMessage(text: NativeBrainPart.memory.failure, retry: { model.start(.reload) })
       if anyLearned { learned(preferences, styles, failed: preferenceFailed) }
     } else if data.memory != nil {
+      HStack(spacing: 8) {
+        Spacer()
+        Button(role: .destructive) {
+          showCascadeForgetSheet = true
+        } label: {
+          Label(sessionText("brain_cascade_forget_btn"), systemImage: "trash.slash")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(model.busy)
+        .accessibilityIdentifier("native.brain.cascadeForgetBtn")
+
+        Button {
+          showImportSheet = true
+        } label: {
+          Label(sessionText("brain_import_btn"), systemImage: "square.and.arrow.down")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(model.busy)
+        .accessibilityIdentifier("native.brain.importBtn")
+      }
+      .sheet(isPresented: $showImportSheet) {
+        NativeBrainImportSheet(
+          client: model.context.client,
+          onImported: { model.start(.reload) },
+          onClose: { showImportSheet = false }
+        )
+      }
+      .sheet(isPresented: $showCascadeForgetSheet) {
+        NativeCascadingForgetSheet(
+          client: model.context.client,
+          onPurged: { model.start(.reload) },
+          onClose: { showCascadeForgetSheet = false }
+        )
+      }
       NativeBrainCard(tint: .accentColor) {
         HStack(spacing: 8) {
           NativeBrainTag(text: sessionText("brain_identity"), tint: .accentColor)
@@ -95,7 +133,6 @@ private struct NativeBrainMemoryCard: View {
     }
   }
 }
-
 
 @MainActor
 struct NativeBrainEditor: View {

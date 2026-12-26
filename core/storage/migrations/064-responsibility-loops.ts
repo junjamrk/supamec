@@ -9,7 +9,7 @@ import type { Migration } from './runner.ts'
  * `responsibility_loops` view, which has the old table's columns. Migration 040 had copied them once
  * as `pob:` loops that never updated; those stale copies are replaced.
  */
-export const RESPONSIBILITY_ORIGIN = 'responsibility'
+
 /** Responsibility loops surface only through the personal ledger (evidence visibility, snoozes, owner rules). */
 export const NOT_RESPONSIBILITY_SQL = "origin_source <> 'responsibility'"
 

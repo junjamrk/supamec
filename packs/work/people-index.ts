@@ -122,6 +122,7 @@ export class PeopleIndex implements PeopleDirectory {
       if (this.stopped) return
       try { await this.projectSession(session) } catch (error) { failures.push(error) }
     }
+    if (!failures.length) this.host.settled?.()
     if (failures.length === 1) throw failures[0]
     if (failures.length) throw new AggregateError(failures, 'People projection failed')
   }
@@ -280,19 +281,6 @@ export class PeopleIndex implements PeopleDirectory {
     if (!person) throw new Error('Missing person')
     await publishPerson(this.host, person, this.card(person), undefined, input.wikilinks)
     return person
-  }
-
-  findByNameOrAlias(owner: string, query: string, accountId?: string) {
-    return this.scanQuery(owner, query, accountId)
-  }
-
-  resolveByOpenId(owner: string, id: string) {
-    if (owner !== this.owner || this.stopped || !/^ou_[\w-]+$/u.test(id)) return null
-    const row = readKnownPerson(this.db, owner, id)
-    if (!row) return null
-    const person = this.entry(row)
-    if (!this.ownsPage(person.pageSlug, owner)) return null
-    return { ...person, page: this.host.dualBrain.readPage('work', person.pageSlug, 'owner') }
   }
 
   resolveByIdentity(owner: string, network: string, externalId: string, accountId?: string) {

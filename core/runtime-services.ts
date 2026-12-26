@@ -1,7 +1,8 @@
 import type { PersonCard, PersonHandle } from './people-ports.ts'
 import type { DepthLevel, DepthState } from './reading/depth.ts'
 import type { ReadingModels } from './reading/models.ts'
-import type { ReadingDraft } from './reading/draft.ts'
+import type { AgentJudge } from './reading/agent-judge.ts'
+import type { ReadingDraft, StagedReply } from './reading/draft.ts'
 import type { ProviderConnections } from './model/provider-connections.ts'
 import type { ProgramDirectory } from './runtime/programs.ts'
 import type { ProgramAssistants } from './runtime/program-assistants.ts'
@@ -20,6 +21,12 @@ export class RuntimeServices {
   workspaceSensor?: ActiveWorkspaceSensor
   modelRouter?: ModelRouter
   readingModels?: ReadingModels
+  /** Typed questions to the owner's agent. Always present in a running engine. */
+  judge?: AgentJudge
+  /** The owner's inbox, its worker, and what hangs off them. One per store. */
+  inboxSourceRuntime?: import('./connectors/inbox-runtime.ts').InboxSourceRuntime
+  /** The owner's installed apps and their processes. */
+  directoryAppRuntime?: import('./extensions/directory-app-runtime.ts').DirectoryAppRuntime
   briefGroup?: (owner: string, title: string) => Promise<string>
   readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
   readingDepth?: {
@@ -30,10 +37,20 @@ export class RuntimeServices {
   onDepthChange?: (owner: string, session: string) => Promise<void>
   twinDirectory?: {
     person(owner: string, handle: PersonHandle): PersonCard | null
-    style(owner: string): string
+    /** The page that collects what is known about this participant, once the directory has met them. */
+    pageSlug(owner: string, handle: PersonHandle): string | undefined
+    /** Adds everyone met since the last look, so their facts have a page to go to. */
+    refresh(): Promise<void>
+    /** Pages of everyone the name could mean. */
+    findByName(owner: string, name: string): string[]
+    style(owner: string, conversation: import('./knowledge/conversation-style.ts').StyleConversation): string
+    /** Passages from the files attached to this conversation that bear on a message. */
+    documents(owner: string, sessionId: string, message: string): import('./knowledge/conversation-documents.ts').ConversationDocument[]
+    /** What the owner wrote about themselves for assistants to read. */
+    identity(owner: string): string
   }
   taskLedger?: () => import('./personal/ledger.ts').PersonalLedger | undefined
-  readingDraft?: (draft: ReadingDraft) => Promise<string | undefined>
+  readingDraft?: (draft: ReadingDraft) => Promise<StagedReply>
   connections?: ProviderConnections
   programs?: ProgramDirectory
   programAssistants?: ProgramAssistants
@@ -56,6 +73,8 @@ export class RuntimeServices {
     this.workspaceSensor = undefined
     this.modelRouter = undefined
     this.readingModels = undefined
+    this.judge = undefined
+    this.directoryAppRuntime = undefined
     this.briefGroup = undefined
     this.readingLane = undefined
     this.readingDepth = undefined

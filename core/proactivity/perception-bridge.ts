@@ -1,14 +1,13 @@
 import type { SourceFrame } from '../perception/pipeline.ts'
 import { SystemClock, type Clock } from '../clock.ts'
 import type { MatterEvidence } from '../perception/graph/situation-graph.ts'
-import { chatEpisodeId, type ChatEvidence } from '../perception/ingest/disentangler.ts'
+import { chatEpisodeId, type ChatEvidence } from '../perception/episode-ids.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { VoiceMeetingTranscript } from '../pack-ports.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { PerceptionEngine, type IngestResult } from '../perception/engine.ts'
 import type {
   AudienceScope,
-  FeedbackSignal,
   SituationClaimRecord,
   WorkflowStateKind,
 } from '../perception/types.ts'
@@ -92,7 +91,7 @@ export class PerceptionBridge {
     this.deferredAgency = deps.deferredAgency
     this.clockMs = deps.clockMs ?? (() => Date.now())
     this.onSseEvent = deps.onSseEvent
-    this.engine = new PerceptionEngine({ people: deps.people, authorizeSharedMatter: deps.authorizeSharedMatter, vocabulary: deps.vocabulary,
+    this.engine = new PerceptionEngine({ people: deps.people, vocabulary: deps.vocabulary,
       claimsStore: deps.claimsStore, loopLedger: this.openLoops, db: this.db,
       defaultOwner: this.owner })
   }
@@ -219,11 +218,6 @@ export class PerceptionBridge {
     }
   }
 
-  /** Explicit flush: closes every open sub-thread (shutdown, tests, owner-triggered refresh). */
-  flushMicroBatch(owner = this.owner): Promise<BridgeIngestResult> {
-    return this.runFlush(owner)
-  }
-
   private runFlush(owner: string): Promise<BridgeIngestResult> {
     this.pendingTimers.get(owner)?.()
     this.pendingTimers.delete(owner)
@@ -292,17 +286,17 @@ export class PerceptionBridge {
     messageId?: string
     text?: string
     nowMs?: number
-  }): Promise<{ clearedLoopIds: string[]; abortedPreResearchCount: number; elapsedMs: number }> {
+  }): Promise<{ clearedLoopIds: string[]; elapsedMs: number }> {
     const t0 = Date.now()
     const owner = input.owner ?? this.owner
     const now = input.nowMs ?? input.msgTs ?? this.clockMs()
     const convId = input.conversationId ?? input.stream
-    const deferredCancel = this.deferredAgency?.cancelOnOwnerReplyWithDetails({
+    this.deferredAgency?.cancelOnOwnerReply({
       owner,
       conversationId: convId,
       stream: input.stream,
       nowMs: now,
-    }) ?? { cancelled: false, abortedCount: 0, cancelledCardIds: [] }
+    })
 
     // Sending or seeing a reply cancels work in progress. It does not prove that the request was answered.
     if (input.text?.trim()) {
@@ -342,10 +336,9 @@ export class PerceptionBridge {
       owner,
       stream: input.stream,
       clearedLoopIds: cleared,
-      abortedPreResearchCount: deferredCancel.abortedCount,
       timestampMs: now,
     })
-    return { clearedLoopIds: cleared, abortedPreResearchCount: deferredCancel.abortedCount, elapsedMs: Date.now() - t0 }
+    return { clearedLoopIds: cleared, elapsedMs: Date.now() - t0 }
   }
 
   async recordPresence(input: BridgePresenceInput): Promise<{ workflowState: WorkflowStateKind; triggeredBoundary: ReleaseBoundaryKind | null }> {
@@ -401,10 +394,6 @@ export class PerceptionBridge {
   /** A natural break in the owner's work (commit, agent done, focus change); shown in the perception stats. */
   onReleaseBoundary(boundary: ReleaseBoundaryKind): void {
     this.lastReleaseBoundary = boundary
-  }
-
-  recordFeedback(signal: FeedbackSignal): void {
-    this.engine.recordFeedback(signal)
   }
 
   getPerceptionStats(owner = this.owner): PerceptionStatsSnapshot {

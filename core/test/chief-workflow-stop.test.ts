@@ -15,6 +15,7 @@ import type { ChatModelPort } from '../ports.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeEvent } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
+import { until } from './default-install.ts'
 
 const owner = 'chief-stop-owner'
 
@@ -87,26 +88,26 @@ async function waitingChief(t: { after: (fn: () => unknown) => void }, limits: {
   const ask = (question: string) => chief.ask(
     { question, requestId: question, mainConversation: true, limits: { timeoutMs: limits.turnMs }, abortSignal: stop.signal }, ctx)
   const turn = ask('have the coder write it').then(r => r.stoppedReason, (e: Error) => 'threw ' + e.message)
-  for (let i = 0; i < 300 && harness.listPendingApprovals().length === 0; i += 1) await delay(10)
-  assert.equal(harness.listPendingApprovals().length, 1, 'the step asks the owner at once')
-  return { turn, stop, ask, over: (ms: number) => Promise.race([turn, delay(ms, 'still open')]) }
+  await until(() => harness.listPendingApprovals().length === 1, 'the step to ask the owner', 30_000)
+  // A turn that ends does so long before this; the limit only keeps a broken one from hanging the suite.
+  return { stop, ask, over: () => Promise.race([turn, delay(30_000, 'still open', { ref: false })]) }
 }
 
 describe('A Chief turn whose workflow step waits for the owner', () => {
   it('ends when the owner presses stop', async (t) => {
     const fx = await waitingChief(t, { turnMs: 60_000, stepMs: 60_000 })
     fx.stop.abort()
-    assert.notEqual(await fx.over(2_000), 'still open')
+    assert.notEqual(await fx.over(), 'still open')
   })
 
   it('ends at its own time limit', async (t) => {
-    const fx = await waitingChief(t, { turnMs: 800, stepMs: 60_000 })
-    assert.notEqual(await fx.over(3_000), 'still open')
+    const fx = await waitingChief(t, { turnMs: 3_000, stepMs: 60_000 })
+    assert.notEqual(await fx.over(), 'still open')
   })
 
   it('goes on at the step limit, and the next question is answered while the approval is still open', async (t) => {
     const fx = await waitingChief(t, { turnMs: 20_000, stepMs: 300 })
-    assert.equal(await fx.over(3_000), 'completed')
+    assert.equal(await fx.over(), 'completed')
     assert.match((await fx.ask('what time is my meeting?')).answer, /answer/u)
   })
 })

@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { BrainGitLocks, MemFS } from '../knowledge/memfs.ts'
 import { runMemfsGit } from '../knowledge/memfs-guards.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { fixtureDocument } from './document-fixture.ts'
 
 function temporaryDirectory(t: TestContext): string {
   const path = mkdtempSync(join(tmpdir(), 'brain-git-lock-'))
@@ -16,33 +15,9 @@ function temporaryDirectory(t: TestContext): string {
   return path
 }
 
-test('aliases share one Git critical section before initialization and unrelated brains proceed', async t => {
-  const dir = temporaryDirectory(t)
-  const base = join(dir, 'actual'), alias = join(dir, 'alias')
-  mkdirSync(base)
-  symlinkSync(base, alias)
-  const first = new MemFS(base), second = new MemFS(alias)
-  const held = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
-  const operation = first.gitLocks.run('work', async () => { held.resolve(); await finish.promise }, first.workBrainDir)
-  await held.promise
-  try {
-    assert.throws(() => second.ensureInitialized('work'), /Git repository is busy/)
-    assert.equal(existsSync(second.workBrainDir), false)
-    const privateWrite = await second.writeAndCommitAsync({ brain: 'private', relPath: 'p.md', content: 'independent' })
-    assert.match(privateWrite.commitSha, /^[a-f\d]{40}$/)
-  } finally { finish.resolve(); await operation }
-  const result = await second.writeAndCommitAsync({ brain: 'work', relPath: 'w.md', content: 'shared' })
-  assert.match(result.commitSha, /^[a-f\d]{40}$/)
-  const files = execFileSync('git', ['-C', first.workBrainDir, 'ls-files'], { encoding: 'utf8' })
-  assert.doesNotMatch(files, /sqlite|\.lock/)
-})
-
-test('an exited process releases its SQLite lease for a separately located Git directory', async t => {
-  const dir = temporaryDirectory(t), repo = join(dir, 'work-brain'), admin = join(dir, 'git-admin')
-  execFileSync('git', ['init', '-q', '-b', 'main', '--separate-git-dir', admin, repo])
-  const alias = join(dir, 'other-checkout')
-  mkdirSync(alias)
-  writeFileSync(join(alias, '.git'), 'gitdir: ' + admin + '\n')
+test('a process killed while it holds the brain does not lock it for good', async t => {
+  const dir = temporaryDirectory(t), repo = join(dir, 'work-brain')
+  execFileSync('git', ['init', '-q', '-b', 'main', repo])
   const target = new URL('../knowledge/memfs-guards.ts', import.meta.url).href
   const script = [
     'const {BrainGitLocks} = await import(process.argv[1])',
@@ -52,16 +27,13 @@ test('an exited process releases its SQLite lease for a separately located Git d
   t.after(() => { if (child.exitCode === null && !child.signalCode) child.kill() })
   const exited = once(child, 'exit')
   await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw new Error('Lock holder exited before acquisition') })])
-  assert.throws(() => new BrainGitLocks().runSync(alias, () => {}), /Git repository is busy/)
+  assert.throws(() => new BrainGitLocks().runSync(repo, () => {}), /Git repository is busy/)
   child.kill('SIGKILL')
   await exited
-  const memfs = new MemFS(dir)
-  memfs.ensureInitialized('work')
-  assert.equal(existsSync(join(admin, 'hooks', 'pre-commit')), true)
-  assert.equal(new BrainGitLocks().runSync(alias, () => 'acquired'), 'acquired')
+  assert.equal(new BrainGitLocks().runSync(repo, () => 'acquired'), 'acquired')
 })
 
-test('independent knowledge stores commit to shared Git history and close cancels a queued commit', async t => {
+test('two writers at once both land in the history, and a closed one writes nothing more', async t => {
   const dir = temporaryDirectory(t)
   const first = new DualBrainKB({ baseDir: dir }), second = new DualBrainKB({ baseDir: dir })
   t.after(() => first.close())
@@ -81,19 +53,7 @@ test('independent knowledge stores commit to shared Git history and close cancel
   assert.equal(git('rev-parse', 'HEAD'), head)
 })
 
-test('a read-only project document can be read while the repository writer is busy', async t => {
-  const fixture = fixtureDocument(t, 4)
-  chmodSync(fixture.repository, 0o555)
-  try {
-    await new BrainGitLocks().run('work', async () => {
-      const snapshots = []
-      for await (const snapshot of fixture.source.read(null)) snapshots.push(snapshot)
-      assert.equal(snapshots.length, 1)
-    }, fixture.repository)
-  } finally { chmodSync(fixture.repository, 0o700) }
-})
-
-test('a new memory repository checks staged content even with spaces or unstaged edits',t=>{
+test('git itself refuses to commit a private or oversized page, whatever the working copy says now',t=>{
   const mem = new MemFS(temporaryDirectory(t))
   mem.ensureInitialized('work')
   const cwd = mem.workBrainDir

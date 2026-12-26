@@ -9,13 +9,13 @@
   },
   "main": "core/main.ts",
   "scripts": {
-    "showcase:bitcoin": "node scripts/bitcoin-paper/run.mjs",
     "core:typecheck": "tsc -p core/tsconfig.json",
     "core:personal-fixture": "node core/tools/personal-fixture.ts",
     "core:start": "node core/main.ts",
     "core:init": "node core/tools/init.ts",
+    "memory:benchmark": "node core/tools/eval/memory-benchmark.ts",
     "core:eval": "node core/tools/eval/funnel-eval.ts",
-    "core:test": "node --test 'core/test/**/*.test.ts'",
+    "core:test": "bash scripts/core-test.sh",
     "app:swift-build": "cd clients/supamec-mac && . ./scripts/select-sdk.sh && swift build",
     "app:build": "bash clients/supamec-mac/scripts/build-app.sh --debug",
     "app:build:release": "bash clients/supamec-mac/scripts/build-app.sh --release",
@@ -23,16 +23,20 @@
     "app:test": "bash clients/supamec-mac/test-native.sh",
     "dev:desktop": "bash scripts/dev-desktop.sh",
     "web:dev": "node clients/supamec-web/server.ts",
+    "web:test": "node --test clients/supamec-web/web-contracts.test.mjs",
     "web:typecheck": "tsc -p clients/supamec-web",
     "api:contract": "node scripts/api-contract/main.ts",
     "api:check": "node scripts/api-contract/main.ts --check && tsc -p clients/web-sdk",
-    "session:resources": "node scripts/session-model/mac-resources.mjs",
-    "typecheck": "npm run core:typecheck && npm run web:typecheck && npm run api:check && npm run session:resources -- --check",
+    "session:resources": "node clients/supamec-mac/scripts/mac-resources.mjs",
+    "check:boundaries": "node scripts/check-boundaries.ts",
+    "typecheck": "npm run core:typecheck && npm run check:boundaries && npm run web:typecheck && npm run api:check && npm run session:resources -- --check",
     "start": "npm run core:start",
     "test": "npm run test:all",
-    "test:all": "npm run typecheck && npm run core:test && npm run app:test",
+    "test:all": "npm run typecheck && npm run core:test && npm run web:test && npm run app:test",
     "core:model-compat": "node core/tools/eval/model-compat.ts",
-    "core:clue-eval": "node core/tools/eval/clue-eval.ts"
+    "core:clue-eval": "node core/tools/eval/clue-eval.ts",
+    "core:relation-eval": "node core/tools/eval/clue-eval.ts --relations",
+    "eval:judgement": "node core/tools/eval/rubric-eval.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.15.0",
@@ -44,6 +48,7 @@
     "@earendil-works/pi-agent-core": "^1.8.0",
     "@larksuiteoapi/node-sdk": "^1.59.0",
     "@modelcontextprotocol/sdk": "1.32.2",
+    "@mtcute/node": "^0.32.9",
     "@slack/socket-mode": "^3.2.0",
     "@slack/web-api": "^8.8.0",
     "ai": "^7.0.186",
@@ -56,13 +61,5 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^5.8.2"
-  },
-  "peerDependencies": {
-    "@mtcute/node": "^0.32.9"
-  },
-  "peerDependenciesMeta": {
-    "@mtcute/node": {
-      "optional": true
-    }
   }
 }

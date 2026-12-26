@@ -24,7 +24,12 @@ function escapeIconName(name) {
 }
 
 export function cliIconHtml(preset, name = '', size = 26, extraClass = '') {
-  const shortName = (name || 'C').slice(0, 2).toUpperCase()
+  const chars = Array.from((name || 'C').trim() || 'C')
+  const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/u.test(chars.slice(0, 2).join(''))
+  const shortName = (size <= 18 && hasCjk ? chars[0] : chars.slice(0, 2).join('')).toUpperCase()
+  const fontSize = size <= 18 && hasCjk
+    ? Math.max(9, Math.round(size * 0.62))
+    : Math.max(9, Math.round(size * 0.36))
   name = escapeIconName(name)
   if (preset === 'codex') {
     return `<img src="/sprites/codex-cut.png" alt="${name || 'Codex'}" class="cli-cut-img ${extraClass}" style="width:${size}px;height:${size}px;" draggable="false" />`
@@ -36,7 +41,7 @@ export function cliIconHtml(preset, name = '', size = 26, extraClass = '') {
     return `<img src="/sprites/opencode-cut.svg" alt="${name || 'OpenCode'}" class="cli-cut-img ${extraClass}" style="width:${size}px;height:${size}px;" draggable="false" />`
   }
   const ch = escapeIconName(shortName)
-  return `<span class="cli-custom-glyph ${extraClass}" style="width:${size}px;height:${size}px;font-size:${Math.max(9, Math.round(size * 0.36))}px;">${ch}</span>`
+  return `<span class="cli-custom-glyph ${extraClass}" style="width:${size}px;height:${size}px;font-size:${fontSize}px;">${ch}</span>`
 }
 
 export const icon = (key, size) => svg(Object.hasOwn(GLYPH, key) ? GLYPH[key] : GLYPH.gear, size)
@@ -139,9 +144,44 @@ export function sessionHeader({ text, avatar }, s, sub, right = '') {
   <div class="row-wrap sx-head-right">${right}</div>`
 }
 
+export function coalesceWorktreeRows(worktrees = [], currentRoute = '') {
+  const byKey = new Map()
+  for (const s of worktrees) {
+    const sortedRuns = Array.isArray(s.runIds) && s.runIds.length
+      ? [...new Set(s.runIds)].sort().join('\0')
+      : ''
+    const key = sortedRuns
+      ? `runs:${Boolean(s.remote)}:${s.repository ?? ''}:${sortedRuns}`
+      : `id:${s.id}`
+    const prev = byKey.get(key)
+    if (!prev) {
+      byKey.set(key, s)
+      continue
+    }
+    const sIsRoute = currentRoute === 'view:' + s.id
+    const prevIsRoute = currentRoute === 'view:' + prev.id
+    const preferS = sIsRoute || (!prevIsRoute && (
+      (!s.muted && s.attention === 'needs' && !(!prev.muted && prev.attention === 'needs')) ||
+      ((s.updatedAt ?? 0) > (prev.updatedAt ?? 0))
+    ))
+    const winner = preferS ? s : prev
+    const other = preferS ? prev : s
+    const execById = new Map()
+    for (const ex of [...(winner.executions ?? []), ...(other.executions ?? [])]) {
+      if (ex?.id && !execById.has(ex.id)) execById.set(ex.id, ex)
+    }
+    byKey.set(key, {
+      ...winner,
+      executions: execById.size ? [...execById.values()] : (winner.executions ?? []),
+    })
+  }
+  return [...byKey.values()]
+}
+
 /** `assistantIcon(specId)` draws the CLI icon of the assistant working in a code session. */
 export function scenarioList(ctx, worktrees, assistantIcon) {
   const { ui, ws, state, esc, text, avatar } = ctx
+  const dedupedWorktrees = coalesceWorktreeRows(worktrees, ui.route)
   const row = s => {
     const active = ui.route === 'view:' + s.id
     return `<button class="side-row sx-row ${active ? 'active' : ''}" data-sx-session="${esc(s.id)}">
@@ -177,15 +217,16 @@ export function scenarioList(ctx, worktrees, assistantIcon) {
   }
 
   const repo = s => s.repository ?? t('session_workspace')
-  const treeList = () => worktrees.length ? '<div class="sx-repositories">' + [...Map.groupBy(worktrees, repo)].map(([name, entries]) => `
+  const treeList = () => dedupedWorktrees.length ? '<div class="sx-repositories">' + [...Map.groupBy(dedupedWorktrees, repo)].map(([name, entries]) => `
     <div class="sx-codebase">${icon('code', 13)}<span>${esc(name)}</span></div>
     <div class="sx-nest">${entries.map(treeRow).join('')}</div>`).join('') + '</div>' : ''
   const section = id => {
     const closed = state.collapsed.has(id)
     const rows = ws.sessions.filter(s => sectionOf(s) === id && !['superagent', 'assistant', 'brain'].includes(s.kind))
+    const countedRows = id === 'code' ? [...rows.filter(s => s.kind !== 'worktree'), ...dedupedWorktrees] : rows
     const forKind = kind => rows.filter(s => s.kind === kind).map(row).join('')
-    const counter = rows.reduce((n, s) => n + (!s.muted && s.attention === 'needs' ? (Number(s.count) || 1) : 0), 0)
-      + (id === 'code' ? worktrees.filter(s => s.status === 'blocked').length : 0)
+    const counter = countedRows.reduce((n, s) => n + (!s.muted && s.attention === 'needs' ? (Number(s.count) || 1) : 0), 0)
+      + (id === 'code' ? dedupedWorktrees.filter(s => s.status === 'blocked' && !(!s.muted && s.attention === 'needs')).length : 0)
     const body = id === 'work' ? label(t('people')) + forKind('person') + label(t('groups')) + forKind('group')
       : id === 'code' ? treeList() : rows.map(row).join('')
     if (id === 'work' && !rows.length || !body) return ''

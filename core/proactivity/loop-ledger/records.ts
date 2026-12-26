@@ -1,3 +1,4 @@
+import { followLoop } from './matters.ts'
 import { immutableSet } from '../../sdk/collections.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -22,8 +23,6 @@ export type UnifiedLoopKind =
   | 'deferred_card'
   | 'ambient_triage'
   | 'routine'
-export const STALE_SOURCE_REFUSAL_MS = 24 * 60 * 60 * 1000
-
 const VALID_TRANSITIONS: Record<UnifiedLoopState, ReadonlySet<UnifiedLoopState>> = {
   detected: immutableSet<UnifiedLoopState>(['pre_researching', 'pending_me', 'waiting_other', 'answered_unverified', 'done', 'snoozed', 'ignored']),
   pre_researching: immutableSet<UnifiedLoopState>(['pending_me', 'waiting_other', 'answered_unverified', 'done', 'snoozed', 'ignored']),
@@ -382,8 +381,14 @@ export class LoopRecords implements LoopLedgerPort {
       if (entityKey && entityKey.trim()) {
         this.linkEntity(loopId, entityKey.trim(), input.linkKind ?? 'evidence', now)
       }
+      this.written([loopId])
       return this.getUnifiedLoop(loopId)!
     })
+  }
+
+  /** The matter of a loop follows every change of it. `matters` holds the state; the loop keeps its own details. */
+  private written(loopIds: readonly string[]): void {
+    if (this.hasTable('matters')) for (const id of loopIds) followLoop(this.db, id, this.nowMs())
   }
 
   transitionState(
@@ -410,6 +415,7 @@ export class LoopRecords implements LoopLedgerPort {
       SET state = ?, unified_state = ?, snooze_until = ?, resolution = ?, closed_at = ?, updated_at = ?
       WHERE loop_id = ? AND owner = ?
     `).run(sqlState, nextState, snoozeUntil, resolution, closedAt, now, existing.loopId, owner)
+    this.written([existing.loopId])
     return { ok: true, loop: this.getUnifiedLoop(existing.loopId) }
   }
 
@@ -419,25 +425,7 @@ export class LoopRecords implements LoopLedgerPort {
       SET state = 'pending_me', unified_state = 'pending_me', direction = 'i_owe', closed_at = NULL, updated_at = ?
       WHERE loop_id = ? AND owner = ?
     `).run(nowMs, loopId, owner)
-  }
-
-  snoozeLoop(owner: string, loopId: string, untilMs: number, nowMs?: number): UnifiedLoopRecord | null {
-    return this.transitionState(owner, loopId, 'snoozed', { snoozeUntil: untilMs, nowMs }).loop
-  }
-
-  syncFromObligation(
-    owner: string,
-    ob: { id: string; entityKey: string; state: string; summary?: string; title?: string; stream?: string; updatedAt?: number },
-  ): UnifiedLoopRecord {
-    const state: UnifiedLoopState = ob.state === 'waiting_other' || ob.state === 'done' || ob.state === 'ignored' || ob.state === 'snoozed' ? ob.state : 'pending_me'
-    return this.upsertRecord({
-      owner, dedupeKey: `v2_ob:${ob.id}`, stream: ob.stream ?? ob.entityKey,
-      state: toSqlLoopState(state, state === 'waiting_other' ? 'waiting_on' : 'i_owe'),
-      unifiedState: state, kind: 'obligation', direction: state === 'waiting_other' ? 'waiting_on' : 'i_owe',
-      title: ob.title ?? ob.summary ?? ob.entityKey, sourceRef: ob.entityKey, entityKey: ob.entityKey, entityKeys: [ob.entityKey],
-      originSource: 'obligations', originId: ob.id,
-      linkKind: 'v2_obligation', nowMs: ob.updatedAt ?? this.nowMs(),
-    })
+    this.written([loopId])
   }
 
   loopRow(loopId: string): Record<string, unknown> | undefined {
@@ -460,24 +448,8 @@ export class LoopRecords implements LoopLedgerPort {
     return row ? this.mapUnifiedLoop(row) : null
   }
 
-  getLoopByDedupeKey(dedupeKey: string): OpenLoopRecord | null {
-    const row = this.db.prepare('SELECT * FROM open_loops WHERE dedupe_key = ?').get(dedupeKey)
-    return row ? this.mapLoop(row) : null
-  }
-
   getUnifiedByDedupeKey(dedupeKey: string): UnifiedLoopRecord | null {
     const row = this.db.prepare('SELECT * FROM open_loops WHERE dedupe_key = ?').get(dedupeKey)
-    return row ? this.mapUnifiedLoop(row) : null
-  }
-
-  findByConversationKey(owner: string, conversationKey: string, kind?: UnifiedLoopKind): UnifiedLoopRecord | null {
-    const row = kind
-      ? this.db
-          .prepare("SELECT * FROM open_loops WHERE owner = ? AND conversation_key = ? AND kind = ? AND state NOT IN ('done', 'ignored') ORDER BY updated_at DESC LIMIT 1")
-          .get(owner, conversationKey, kind)
-      : this.db
-          .prepare("SELECT * FROM open_loops WHERE owner = ? AND conversation_key = ? AND state NOT IN ('done', 'ignored') ORDER BY updated_at DESC LIMIT 1")
-          .get(owner, conversationKey)
     return row ? this.mapUnifiedLoop(row) : null
   }
 
@@ -572,37 +544,21 @@ export class LoopRecords implements LoopLedgerPort {
   markDoneByStream(owner: string, stream: string, kinds?: readonly string[], nowMs = this.nowMs()): number {
     if (kinds && kinds.length > 0) {
       const placeholders = kinds.map(() => '?').join(', ')
-      const res = this.db.prepare(`
+      const done = this.db.prepare(`
         UPDATE open_loops
         SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, resolution = COALESCE(resolution, 'stream_cleared')
-        WHERE owner = ? AND stream = ? AND kind IN (${placeholders}) AND state NOT IN ('done', 'ignored')
-      `).run(nowMs, nowMs, owner, stream, ...kinds)
-      return Number(res.changes ?? 0)
+        WHERE owner = ? AND stream = ? AND kind IN (${placeholders}) AND state NOT IN ('done', 'ignored') RETURNING loop_id
+      `).all(nowMs, nowMs, owner, stream, ...kinds).map(row => String(row.loop_id))
+      this.written(done)
+      return done.length
     }
-    const res = this.db.prepare(`
+    const done = this.db.prepare(`
       UPDATE open_loops
       SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, resolution = COALESCE(resolution, 'stream_cleared')
-      WHERE owner = ? AND stream = ? AND state NOT IN ('done', 'ignored')
-    `).run(nowMs, nowMs, owner, stream)
-    return Number(res.changes ?? 0)
-  }
-
-  markDoneByEntityKey(owner: string, entityKey: string, kinds?: readonly string[], nowMs = this.nowMs()): number {
-    if (kinds && kinds.length > 0) {
-      const placeholders = kinds.map(() => '?').join(', ')
-      const res = this.db.prepare(`
-        UPDATE open_loops
-        SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, resolution = COALESCE(resolution, 'entity_resolved')
-        WHERE owner = ? AND entity_key = ? AND kind IN (${placeholders}) AND state NOT IN ('done', 'ignored')
-      `).run(nowMs, nowMs, owner, entityKey, ...kinds)
-      return Number(res.changes ?? 0)
-    }
-    const res = this.db.prepare(`
-      UPDATE open_loops
-      SET state = 'done', unified_state = 'done', closed_at = ?, updated_at = ?, resolution = COALESCE(resolution, 'entity_resolved')
-      WHERE owner = ? AND entity_key = ? AND state NOT IN ('done', 'ignored')
-    `).run(nowMs, nowMs, owner, entityKey)
-    return Number(res.changes ?? 0)
+      WHERE owner = ? AND stream = ? AND state NOT IN ('done', 'ignored') RETURNING loop_id
+    `).all(nowMs, nowMs, owner, stream).map(row => String(row.loop_id))
+    this.written(done)
+    return done.length
   }
 
   linkEntity(loopId: string, entityKey: string, linkKind = 'evidence', createdAt = this.nowMs()): EntityLinkRecord {

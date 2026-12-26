@@ -1,0 +1,175 @@
+{"id":"open-001","suite":"progress","inbound":["不用发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-002","suite":"progress","inbound":["那我不发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-003","suite":"progress","inbound":["就不发你了，自己看群文件"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-004","suite":"progress","inbound":["不给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-005","suite":"progress","inbound":["这个不用给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-006","suite":"progress","inbound":["取消了，不发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-007","suite":"progress","inbound":["不再发给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-008","suite":"progress","inbound":["懒得发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-009","suite":"progress","inbound":["别处理完了再说"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-010","suite":"progress","inbound":["发你了解一下"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-011","suite":"progress","inbound":["给你了解一下"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"否定"}
+{"id":"open-012","suite":"progress","inbound":["十分钟后发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-013","suite":"progress","inbound":["今晚八点发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-014","suite":"progress","inbound":["周五发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-015","suite":"progress","inbound":["晚点发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-016","suite":"progress","inbound":["晚些时候发给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-017","suite":"progress","inbound":["回头发给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-018","suite":"progress","inbound":["下班前发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-019","suite":"progress","inbound":["到时候发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-020","suite":"progress","inbound":["过两天发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-021","suite":"progress","inbound":["改天发给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-022","suite":"progress","inbound":["今天搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-023","suite":"progress","inbound":["周五搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-024","suite":"progress","inbound":["明早搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-025","suite":"progress","inbound":["这周搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-026","suite":"progress","inbound":["两天搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-027","suite":"progress","inbound":["月底办结"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-028","suite":"progress","inbound":["三天内处理完"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-029","suite":"progress","inbound":["今天内处理完"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-030","suite":"progress","inbound":["下周一签完"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-031","suite":"progress","inbound":["周五前处理完"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-032","suite":"progress","inbound":["必须今天处理完"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-033","suite":"progress","inbound":["我要发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-034","suite":"progress","inbound":["要签完了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-035","suite":"progress","inbound":["已安排明天寄出"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-036","suite":"progress","inbound":["已确认下周五交付"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-037","suite":"progress","inbound":["已完成初稿，终稿明天"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-038","suite":"progress","inbound":["十点前搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-039","suite":"progress","inbound":["三点搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-040","suite":"progress","inbound":["下午搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-041","suite":"progress","inbound":["晚上搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-042","suite":"progress","inbound":["中午搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"将来"}
+{"id":"open-043","suite":"progress","inbound":["签完了发我"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-044","suite":"progress","inbound":["处理完了叫我"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-045","suite":"progress","inbound":["搞定了告诉我一声"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-046","suite":"progress","inbound":["审核通过了我就发你"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-047","suite":"progress","inbound":["办妥了通知你"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-048","suite":"progress","inbound":["老板签了我就发你"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-049","suite":"progress","inbound":["签了再说"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-050","suite":"progress","inbound":["通过了才能发"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-051","suite":"progress","inbound":["下午签完了告诉你"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-052","suite":"progress","inbound":["周五签完了给你"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-053","suite":"progress","inbound":["传给你了吗我不记得"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-054","suite":"progress","inbound":["合同签了再发你"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-055","suite":"progress","inbound":["签了就寄给你"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"有条件"}
+{"id":"open-056","suite":"progress","inbound":["已提交，等审核"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-057","suite":"progress","inbound":["已提交审批，等结果"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-058","suite":"progress","inbound":["发你了，但有问题要改"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-059","suite":"progress","inbound":["已签，不过还有个疑问"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-060","suite":"progress","inbound":["已审过，有问题"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-061","suite":"progress","inbound":["已提交，待财务确认"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-062","suite":"progress","inbound":["approved by legal, waiting for finance"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-063","suite":"progress","inbound":["Signed, waiting for the client"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"还有下一步"}
+{"id":"open-064","suite":"progress","inbound":["交给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-065","suite":"progress","inbound":["这事交给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-066","suite":"progress","inbound":["都交给你了，拜托"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-067","suite":"progress","inbound":["剩下的交给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-068","suite":"progress","inbound":["后面就交给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-069","suite":"progress","inbound":["靠你了，交给你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-070","suite":"progress","inbound":["交给我搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-071","suite":"progress","inbound":["我来搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-072","suite":"progress","inbound":["我去搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-073","suite":"progress","inbound":["我负责搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-074","suite":"progress","inbound":["想办法搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-075","suite":"progress","inbound":["尽力搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-076","suite":"progress","inbound":["保证搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-077","suite":"progress","inbound":["肯定搞定"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"转手"}
+{"id":"open-078","suite":"progress","inbound":["老板发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"他人"}
+{"id":"open-079","suite":"progress","inbound":["小王发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"他人"}
+{"id":"open-080","suite":"progress","inbound":["财务已经发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"他人"}
+{"id":"open-081","suite":"progress","inbound":["王总已签"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"他人"}
+{"id":"open-082","suite":"progress","inbound":["法务已审核"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"他人"}
+{"id":"open-083","suite":"progress","inbound":["小李签完了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"他人"}
+{"id":"open-084","suite":"progress","inbound":["客户签好了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"他人"}
+{"id":"open-085","suite":"progress","inbound":["Let me get this done"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-086","suite":"progress","inbound":["I'll get it done tomorrow"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-087","suite":"progress","inbound":["Getting it done now"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-088","suite":"progress","inbound":["I want to get this done today"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-089","suite":"progress","inbound":["need this done by Friday"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-090","suite":"progress","inbound":["Trying to get it finished"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-091","suite":"progress","inbound":["Get it done"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-092","suite":"progress","inbound":["I need it signed"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-093","suite":"progress","inbound":["Waiting to be approved"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-094","suite":"progress","inbound":["To be delivered Friday"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-095","suite":"progress","inbound":["to be signed tomorrow"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-096","suite":"progress","inbound":["Tom sent it"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-097","suite":"progress","inbound":["Alice has already sent it"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-098","suite":"progress","inbound":["I'd have sent it"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-099","suite":"progress","inbound":["I sent you the wrong file"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-100","suite":"progress","inbound":["Sent to the wrong person"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-101","suite":"progress","inbound":["I sent the invoice to Alice instead"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"english"}
+{"id":"open-102","suite":"progress","inbound":["已确认延期"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"其他"}
+{"id":"open-103","suite":"progress","inbound":["已更新进度，继续做"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"其他"}
+{"id":"open-104","suite":"progress","inbound":["我以为发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-105","suite":"progress","inbound":["好像发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-106","suite":"progress","inbound":["似乎已经发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-107","suite":"progress","inbound":["感觉签完了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-108","suite":"progress","inbound":["我记得发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-109","suite":"progress","inbound":["可能已经发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-110","suite":"progress","inbound":["也许已经处理完了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-111","suite":"progress","inbound":["大约上午发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-112","suite":"progress","inbound":["说不定已经签了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-113","suite":"progress","inbound":["不确定是不是发你了"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-114","suite":"progress","inbound":["已处理大半"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-115","suite":"progress","inbound":["I thought I sent it"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-116","suite":"progress","inbound":["It seems to be sent"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-117","suite":"progress","inbound":["I believe it is done"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-118","suite":"progress","inbound":["Not sure, maybe sent it"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-119","suite":"progress","inbound":["Looks like it is done"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"open-120","suite":"progress","inbound":["Sent from my iPhone"],"open":["对方把合同发给我"],"expected":"not_done","source":"reading-progress","note":"没把握"}
+{"id":"done-121","suite":"progress","inbound":["发你了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-122","suite":"progress","inbound":["刚发你了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-123","suite":"progress","inbound":["蓝桥清单已发"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-124","suite":"progress","inbound":["已经发给你了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-125","suite":"progress","inbound":["发好了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-126","suite":"progress","inbound":["我刚刚发给你了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-127","suite":"progress","inbound":["签完了"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-128","suite":"progress","inbound":["合同已签。"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-129","suite":"progress","inbound":["办妥了"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-130","suite":"progress","inbound":["已经发给您了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-131","suite":"progress","inbound":["我完成了签字。"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-132","suite":"progress","inbound":["确认单已签好。"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-133","suite":"progress","inbound":["你要的文件已经发你了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-134","suite":"progress","inbound":["已提交。"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-135","suite":"progress","inbound":["已经签完合同。"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-136","suite":"progress","inbound":["The review is complete and signed."],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-137","suite":"progress","inbound":["任务已完成。"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-138","suite":"progress","inbound":["已完成100%"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-139","suite":"progress","inbound":["我刚才亲自签完了。"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-140","suite":"progress","inbound":["说明书发你了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-141","suite":"progress","inbound":["快递已经寄给你了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-142","suite":"progress","inbound":["我已经将文件发你了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-143","suite":"progress","inbound":["发布计划已完成。"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-144","suite":"progress","inbound":["计划书刚发给你了。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-145","suite":"progress","inbound":["我已完成准备工作。"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-146","suite":"progress","inbound":["Sent the plan."],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-147","suite":"progress","inbound":["I sent it after lunch."],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-148","suite":"progress","inbound":["Have sent the list."],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-149","suite":"progress","inbound":["展厅色板已确认。"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-150","suite":"progress","inbound":["处理完了。"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-151","suite":"progress","inbound":["搞定"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-152","suite":"progress","inbound":["Done."],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-153","suite":"progress","inbound":["Sent."],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-154","suite":"progress","inbound":["I signed the contract."],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-155","suite":"progress","inbound":["Just sent it to you."],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-156","suite":"progress","inbound":["It is now complete and submitted."],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-157","suite":"progress","inbound":["今早发你了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-158","suite":"progress","inbound":["今天上午发你了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-159","suite":"progress","inbound":["上午发你了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-160","suite":"progress","inbound":["昨天发你了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-161","suite":"progress","inbound":["合同今天签了"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-162","suite":"progress","inbound":["我下午已经发你了"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-163","suite":"progress","inbound":["报告下午已提交"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-164","suite":"progress","inbound":["文件10点已发"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-165","suite":"progress","inbound":["上午已处理"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-166","suite":"progress","inbound":["合同今天已签"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-167","suite":"progress","inbound":["今天已提交"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-168","suite":"progress","inbound":["今早已处理完"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-169","suite":"progress","inbound":["周报发你了，有问题随时找我。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-170","suite":"progress","inbound":["报告发你了，有问题随时联系。"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-171","suite":"progress","inbound":["发你了，有疑问随时沟通"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-172","suite":"progress","inbound":["合同已签，有问题联系法务"],"open":["对方签合同"],"expected":"done","source":"reading-progress"}
+{"id":"done-173","suite":"progress","inbound":["已处理，有问题随时说"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}
+{"id":"done-174","suite":"progress","inbound":["发你了，有问题告诉我"],"open":["对方把文件发给我"],"expected":"done","source":"reading-progress"}
+{"id":"done-175","suite":"progress","inbound":["Done, waiting on your review"],"open":["对方把这件事办完"],"expected":"done","source":"reading-progress"}

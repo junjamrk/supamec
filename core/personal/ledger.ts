@@ -8,11 +8,12 @@ import { CorrectionError } from '../knowledge/correction.ts'
 import { formatDreamBriefSummary } from '../knowledge/dream.ts'
 import type { actionRequest } from '../storage/snoozes.ts'
 import type { z } from 'zod'
-import type { ReplySource } from '../watch/reply-source.ts'
-import type { ReplyBinding } from '../storage/reply-waits.ts'
 import { parseRef,type Obligation } from '../domain.ts'
 
 import type { ChatWorker } from '../derive/chat-worker.ts'
+import { UnifiedMatterLedger } from './matters.ts'
+import { recordResponsibility } from './matter-obligations.ts'
+import { isNativeMatterVisible, listVerifiedNativeMatters, loadResolvedMatterStatuses } from './matters-projection.ts'
 import { describe, parsePredicate, propose } from '../rules/predicate.ts'
 import { baselineOnly, RuleLabels, ruleItem, type RuleSubject } from '../rules/facts.ts'
 import type { RuleItem } from '../rules/ignore-rules.ts'
@@ -23,22 +24,29 @@ const open=(state:string)=>state==='pending_me' || state==='waiting_other' || st
 type PrivateObligation=Obligation & {actionVersion?:string,owner:string,project:string,sourceTitle:{zh:string,en:string},
   confidence?:ConfidenceLevel,urgency?:UrgencyLevel,tier?:FunnelTier,freshness?:'FRESH'|'SWR'|'EXPIRED'|'UNVERIFIED',checkedAt?:string|null,
   ignoredBy?:{rule:string,version:number,description:string,reason:'confirmed'|'new_item'}}
+/** The matter ledger decides whether an item is closed. The source row beside it only supplies its text and history. */
+function applyMatterClosure(closures:ReturnType<typeof loadResolvedMatterStatuses>,item:PrivateObligation):PrivateObligation {
+  const closed=closures.get(item.id)
+  if(!closed || item.state==='done' || item.state==='ignored')return item
+  if(closed.status==='ignored')return {...item,state:'ignored'}
+  return {...item,state:'done',resolution:{kind:'manual',ref:item.id},history:[...item.history,
+    {state:'done',occurredAt:new Date(closed.resolvedAtMs).toISOString(),reason:'Unified matter resolved',evidence:item.evidence}]}
+}
 export class PersonalLedger {
-  private store:Store
+  readonly store:Store
   private caps:Capabilities
-  private replies?:ReplySource
   readonly chats?:ChatWorker
-  constructor(store:Store,caps:Capabilities,replies?:ReplySource,chats?:ChatWorker) { this.store=store; this.caps=caps; this.replies=replies;this.chats=chats }
-  private async targets(item:PrivateObligation,now:Date) {
+  constructor(store:Store,caps:Capabilities,chats?:ChatWorker) { this.store=store; this.caps=caps; this.chats=chats }
+  /** Clean public SQLite accessor for Matter Ledger routes (eliminates private field casts). */
+  get rawDb() { return this.store.rawDb }
+  private async targets(item:PrivateObligation) {
     if(item.state!=='pending_me' && item.state!=='waiting_other')return []
-    if(item.systemOfRecord==='chat')return (await this.chats?.targets(item.owner,item.id)) ?? []
-    if(!this.replies)return []
-    return this.replies.targets({id:item.id,project:item.project,entity:item.entityKey,capability:item.systemOfRecord},now.getTime())
+    return item.systemOfRecord==='chat' ? (await this.chats?.targets(item.owner,item.id)) ?? [] : []
   }
   async inspect(owner:string,id:string,clock:()=>Date) {
     const {detail}=await this.read(owner,clock(),id)
     if(!detail)return
-    const offers=await this.targets(detail,clock())
+    const offers=await this.targets(detail)
     if(!offers.length)return detail
     const current=(await this.read(owner,clock(),id)).detail
     if(current?.actionVersion!==detail.actionVersion)return current
@@ -97,7 +105,7 @@ export class PersonalLedger {
     const ignored:PrivateObligation[]=[]
     const allObligations:PrivateObligation[]=[]
     let latestCheckedMs=0
-
+    const resolvedMatters = loadResolvedMatterStatuses(this.store.rawDb, owner)
     for(const row of this.store.responsibilities.candidates(owner,start)){
       const presented=this.present(owner,row,now)
       if(!presented)continue
@@ -111,7 +119,7 @@ export class PersonalLedger {
         freshness,
         checkedAt:checkedMs?new Date(checkedMs).toISOString():null,
       }
-      const item=this.ignore(owner,enriched)
+      const item=applyMatterClosure(resolvedMatters,this.ignore(owner,enriched))
       allObligations.push(item)
       if(item.state==='ignored')ignored.push(item)
       else if(item.state==='snoozed')groups.snoozed.push(item)
@@ -127,7 +135,7 @@ export class PersonalLedger {
           || (row.counterparty?.ref ? muteLookup.senders.has(row.counterparty.ref) : false)
         if(muted)continue
         const enriched:PrivateObligation={...row,freshness:'UNVERIFIED',checkedAt:null}
-        const item=this.ignore(owner,enriched)
+        const item=applyMatterClosure(resolvedMatters,this.ignore(owner,enriched))
         if(item.state==='done' && item.history.at(-1)!.occurredAt<start)continue
         allObligations.push(item)
         if(item.state==='ignored')ignored.push(item)
@@ -143,6 +151,7 @@ export class PersonalLedger {
     const candidates = allCandidates.filter(c=>{
       if(c.state==='dismissed' || c.state==='muted') suppressedCandidates += 1
       if(c.state!=='open' && c.state!=='promoted')return false
+      if(resolvedMatters.has(c.id) || (c.entityKey && resolvedMatters.has(c.entityKey))) return false
       return !muteLookup.isMuted({
         stream:c.stream,
         sender:c.sender,
@@ -209,14 +218,29 @@ export class PersonalLedger {
     if(!origin)throw new CorrectionError(404,'Not found')
     const description=describe(parsePredicate(input.predicate),scope.labels.label)
     // Known IDs are re-read inside the transaction: an item recorded after the dry run changes the proof and is never swept in unconfirmed.
-    return this.store.transaction(()=>this.store.personal.rules.activate(owner,{...input,predicate:input.predicate,project:origin.project,description},
-      scope.items(origin.project),now.getTime()))
+    const items=scope.items(origin.project)
+    return this.store.transaction(()=>{
+      const result=this.store.personal.rules.activate(owner,{...input,predicate:input.predicate,project:origin.project,description},items,now.getTime())
+      this.rewriteMatters(owner,items,now)
+      return result
+    })
+  }
+  /** A rule that starts, stops or is removed changes which matters the owner still has. */
+  private rewriteMatters(owner:string,items:readonly {id:string}[],now:Date) {
+    for(const {id} of items){
+      recordResponsibility(this.store.rawDb,this.store.personal,id,now.getTime())
+      this.chats?.rewriteMatter(owner,id)
+    }
   }
   async changeRule(owner:string,id:string,kind:'disable'|'delete',input:{requestId:string,baseVersion:number},clock:()=>Date) {
     const now=clock(), rule=this.store.personal.rules.view(owner,id)
     const items=rule ? (await this.ruleScope(owner,now)).items(rule.project) : []
     const rules=this.store.personal.rules
-    return this.store.transaction(()=>kind==='disable' ? rules.disable(owner,{...input,id},items,now.getTime()) : rules.remove(owner,{...input,id},items,now.getTime()))
+    return this.store.transaction(()=>{
+      const result=kind==='disable' ? rules.disable(owner,{...input,id},items,now.getTime()) : rules.remove(owner,{...input,id},items,now.getTime())
+      this.rewriteMatters(owner,items,now)
+      return result
+    })
   }
   rules(owner:string) { return {items:this.store.personal.rules.list(owner)} }
   async rule(owner:string,id:string,clock:()=>Date) {
@@ -231,24 +255,14 @@ export class PersonalLedger {
     const {detail,verificationIncomplete}=await this.read(owner,clock(),id)
     if(!detail)throw new CorrectionError(verificationIncomplete?503:404,verificationIncomplete?'Verification temporarily unavailable':'Not found')
     if(detail.systemOfRecord==='chat' && this.chats)return this.chats.act(owner,id,input)
-    let enrollment:{binding:ReplyBinding,head:number}|undefined
-    if(input.action==='snooze' && 'token' in input.until && !this.store.personal.snoozes.replay(owner,id,input)) {
-      const token=input.until.token
-      const target=(await this.targets(detail,clock())).find(t=>t.token===token)
-      if(!target)throw new CorrectionError(409,'Reply target no longer available')
-      const verified=(await this.read(owner,clock(),id)).detail
-      if(!verified)throw new CorrectionError(404,'Not found')
-      if(verified.actionVersion!==input.baseVersion)throw new CorrectionError(409,'Item changed')
-      const head=await this.replies?.enroll(target.binding,detail.entityKey)
-      if(head==null)throw new CorrectionError(409,'Conversation could not be verified')
-      enrollment={binding:target.binding,head}
-    }
+    if(input.action==='snooze' && 'token' in input.until && !this.store.personal.snoozes.replay(owner,id,input))
+      throw new CorrectionError(409,'Reply target no longer available')
     return this.store.transaction(()=>{
       const now=clock(), row=this.store.responsibilities.candidates(owner,now.toISOString(),id)[0]
       if(!row)throw new CorrectionError(404,'Not found')
       const snoozes=this.store.personal.snoozes
       if(snoozes.apply(owner,row.data,input,now.getTime())) {
-        if(enrollment)this.store.replies.save(owner,id,input.requestId,enrollment.binding,enrollment.head)
+        recordResponsibility(this.store.rawDb,this.store.personal,id,now.getTime())
         this.store.personal.obligationChanged(owner,row.project,row.entity,id,input.requestId,now.getTime())
       }
       const result=this.present(owner,row,now)
@@ -307,10 +321,11 @@ export class PersonalLedger {
         else if('kind' in error && error.kind==='not_found')gone.push(row.id)
       }
     }
+    const resolvedMatters = loadResolvedMatterStatuses(this.store.rawDb, owner)
     for(let i=0;i<rows.length;i+=3){
       for(const found of await Promise.all(rows.slice(i,i+3).map(verify))){
         if(!found)continue
-        const item=this.ignore(owner,found)
+        const item=applyMatterClosure(resolvedMatters,this.ignore(owner,found))
         if (id) detail=item
         else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)
@@ -324,7 +339,7 @@ export class PersonalLedger {
       chatsIncomplete=chat.incomplete
       verificationIncomplete ||= chatsIncomplete
       for(const row of chat.rows){
-        const item=this.ignore(owner,row)
+        const item=applyMatterClosure(resolvedMatters,this.ignore(owner,row))
         if(id)detail=item
         else if(item.state==='ignored')ignored.push(item)
         else if(item.state==='snoozed')groups.snoozed.push(item)
@@ -332,6 +347,33 @@ export class PersonalLedger {
         else if(item.state==='pending_me' || item.state==='waiting_other')groups[item.state].push(item)
         else if(item.state==='done' && item.history.at(-1)!.occurredAt>=start)groups.done_today.push(item)
       }
+    }
+    // C1/E2 (Blocker #8 + Major #10): Project ONLY verified native/external unified matters
+    // (never leaking unverified source-backed chat/responsibility rows when source verification fails).
+    const seen = new Set<string>([
+      ...(detail ? [detail.id] : []),
+      ...groups.snoozed.map(i => i.id),
+      ...groups.pending_me.map(i => i.id),
+      ...groups.waiting_other.map(i => i.id),
+      ...groups.done_today.map(i => i.id),
+      ...groups.life.map(i => i.id),
+      ...ignored.map(i => i.id),
+    ])
+    const muteLookupRead = loadActiveMuteLookup(this.store, owner)
+    for (const projected of listVerifiedNativeMatters(this.store.rawDb, owner, {
+      id,
+      includeResolvedSinceMs: Date.parse(start),
+      nowMs: now.getTime(),
+      seenIds: seen,
+      isMuted: q => muteLookupRead.isMuted(q),
+    })) {
+      const item = this.ignore(owner, projected)
+      if (id) detail = item
+      else if (item.state === 'ignored') ignored.push(item)
+      else if (item.state === 'snoozed') groups.snoozed.push(item)
+      else if (item.category === 'life') groups.life.push(item)
+      else if (item.state === 'done') groups.done_today.push(item)
+      else if (item.state === 'pending_me' || item.state === 'waiting_other') groups[item.state].push(item)
     }
     return {groups,detail,verificationIncomplete,chatsIncomplete,ignored,gone}
   }
@@ -510,8 +552,10 @@ export function buildDeskView(
     ...waitingMap.keys(),
     ...mat.funnel.dispositions.brief.map(b => b.id),
   ])
+  const resolvedInMatters = loadResolvedMatterStatuses(store.rawDb, owner)
   for (const loop of store.openLoops.listDeskLoops(owner)) {
     if (seenIds.has(loop.loopId) || (loop.originId && seenIds.has(loop.originId))) continue
+    if (resolvedInMatters.has(loop.loopId) || (loop.originId && resolvedInMatters.has(loop.originId))) continue
     if (loop.kind === 'candidate') continue
     if (loop.stream && muteLookup.streams.has(loop.stream)) continue
     seenIds.add(loop.loopId)
@@ -554,6 +598,64 @@ export function buildDeskView(
         entityKey: loop.entityKey ?? loop.sourceRef ?? null,
         ...(loop.summary ? { reason: scrubLegacyTierTokens(loop.summary) } : {}),
       })
+    }
+  }
+
+  // C1/E2 (Blocker #6 fix): Project ONLY verified native/external unified matters into Desk,
+  // excluding source-backed `chat`/`chat_signals`/`responsibility_loops` rows & muted streams/senders!
+  if (store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get()) {
+    const matterLedger = new UnifiedMatterLedger(store.rawDb)
+    for (const matter of matterLedger.listMatters(owner, { statuses: ['pending_owner', 'waiting_other', 'in_progress'] })) {
+      if (seenIds.has(matter.matterId)) continue
+      if (!isNativeMatterVisible(store.rawDb, owner, matter, { isMuted: q => muteLookup.isMuted(q) })) continue
+      seenIds.add(matter.matterId)
+      const priority: 'P0' | 'P1' | 'P2' | 'P3' =
+        matter.urgency === 'high' ? 'P0' : matter.urgency === 'low' ? 'P3' : 'P2'
+      const dueAtIso = matter.dueAtMs != null ? new Date(matter.dueAtMs).toISOString() : null
+      const primaryRef = matter.primarySessionId ?? matter.sessionIds[0] ?? matter.entityRefs[0] ?? null
+      // Blocker #7 fix: Redact hidden/unverified/muted predecessor titles inside Desk `pausedBecause`!
+      const readiness = matterLedger.evaluateReadiness(owner, matter.matterId, {
+        isMatterVisible: m => isNativeMatterVisible(store.rawDb, owner, m, { isMuted: q => muteLookup.isMuted(q) }),
+      })
+      const reason = readiness.pausedBecause ?? (matter.summary || undefined)
+      const freshness = matter.touchedByUntrustedSource ? 'UNVERIFIED' as const : 'FRESH' as const
+      if (matter.status === 'waiting_other') {
+        waitingMap.set(matter.matterId, {
+          id: matter.matterId,
+          stream: primaryRef,
+          title: matter.title,
+          project: 'default',
+          category: matter.category,
+          priority,
+          disposition: 'ledger',
+          state: 'waiting_other',
+          dueAt: dueAtIso,
+          pendingSince: new Date(matter.createdAtMs).toISOString(),
+          freshness,
+          itemCount: 1,
+          items: [{ id: matter.matterId, title: matter.title, category: matter.category, priority, dueAt: dueAtIso }],
+          entityKey: matter.entityRefs[0] ?? null,
+          ...(reason ? { reason } : {}),
+          replyStatus: 'pending',
+          unverifiedReplyRef: null,
+        })
+      } else {
+        rawPending.push({
+          id: matter.matterId,
+          stream: primaryRef,
+          title: matter.title,
+          project: 'default',
+          category: matter.category,
+          priority,
+          disposition: matter.urgency === 'high' ? 'interrupt' : 'ledger',
+          state: 'pending_me',
+          dueAt: dueAtIso,
+          pendingSince: new Date(matter.createdAtMs).toISOString(),
+          freshness,
+          entityKey: matter.entityRefs[0] ?? null,
+          ...(reason ? { reason } : {}),
+        })
+      }
     }
   }
 

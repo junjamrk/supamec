@@ -27,11 +27,6 @@ export function parseJsonRecord(raw: unknown): Record<string, unknown> {
   }
 }
 
-export function epochMsToIsoString(ms: number | null | undefined): string | null {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return null
-  return new Date(ms).toISOString()
-}
-
 export function sqlTimeToEpochMs(val: unknown, fallback = 0): number {
   if (typeof val === 'number') return Number.isFinite(val) ? val : fallback
   if (val === null || val === undefined) return fallback
@@ -71,13 +66,6 @@ export function fromKbSqlTrustTag(kbTag: string, perceptionHint?: unknown): Trus
     return perceptionHint === 'sor_authoritative' ? 'sor_authoritative' : 'repo_declared'
   }
   return 'agent_inferred'
-}
-
-export function inferKbDecayTier(predicate: string): 'event_1w' | 'commitment_3m' | 'durable_1y' | 'evergreen' {
-  if (predicate === 'commitment' || predicate === 'deadline') return 'commitment_3m'
-  if (predicate === 'deployed_at') return 'event_1w'
-  if (predicate === 'invariant') return 'evergreen'
-  return 'durable_1y'
 }
 
 export function extractValueJsonText(raw: unknown): string {
@@ -232,22 +220,4 @@ export function scopedReplySituation(db: DatabaseSync, episode: EpisodeRecord, r
     AND json_extract(metadata_json, '$.accountId') IS ? AND json_extract(metadata_json, '$.audienceScope')=? LIMIT 2`)
     .all(episode.owner, episode.streamId, replyTo, episode.accountId ?? null, episode.audienceScope)
   return rows.length === 1 && typeof rows[0]?.id === 'string' ? rows[0].id : null
-}
-
-export function querySameStreamOpenSituations(
-  db: DatabaseSync,
-  owner: string,
-  streamId: string,
-  minUpdatedAtMs: number,
-): Array<{ situation_id: string }> {
-  return db
-    .prepare(
-      `SELECT DISTINCT json_extract(metadata_json, '$.situationId') AS situation_id
-       FROM open_loops
-       WHERE owner = ? AND stream = ? AND state IN ('pending_me', 'waiting_other')
-         AND json_extract(metadata_json, '$.situationId') IS NOT NULL
-         AND json_extract(metadata_json, '$.accountId') IS NULL
-         AND updated_at >= ?`,
-    )
-    .all(owner, streamId, minUpdatedAtMs) as Array<{ situation_id: string }>
 }

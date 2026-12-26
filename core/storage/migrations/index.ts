@@ -1,3 +1,9 @@
+import { sessionListedMigration } from './102-session-listed.ts'
+import { inboxFailureCountMigration } from './103-inbox-failure-count.ts'
+import { appHostStorageMigration, ensureAppHostStorageSchema } from './101-app-host-storage.ts'
+import { brainMemoryControlsMigration, ensureBrainMemoryControlsSchema } from './100-brain-memory-controls.ts'
+import { ensureUnifiedMattersReviewerSchema, unifiedMattersReviewerMigration } from './099-unified-matters-reviewer.ts'
+import { ensureUnifiedInboxTimersSourcesSchema, unifiedInboxTimersSourcesMigration } from './098-unified-inbox-timers-sources.ts'
 import { readingDigestTriesMigration } from './097-reading-digest-tries.ts'
 import { sessionAutonomyMigration } from './096-session-autonomy.ts'
 import { taskFrameIndexMigration } from './095-task-frame-index.ts'
@@ -47,11 +53,10 @@ import {
   REAL_FLOW_MAILBOX_DELEGATION_SQL,
   realFlowMailboxDelegationAndProvenanceMigration,
 } from './051-real-flow-mailbox-delegation-and-provenance.ts'
-import { convergePerception, perceptionConvergenceMigration } from './050-perception-convergence.ts'
+import { perceptionConvergenceMigration } from './050-perception-convergence.ts'
 import { delegationLifecycleMigration } from './049-delegation-lifecycle.ts'
 import { legacyOutboundProofMigration } from './048-outbound-proof.ts'
 import { inboundProjectionMigration } from './047-inbound-projections.ts'
-import type { DatabaseSync } from 'node:sqlite'
 import type { Migration } from './runner.ts'
 import {
   briefingMigration,
@@ -100,7 +105,6 @@ import {
 import {
   ensureClaimsSchema,
   ensureKbClaimsV4Columns,
-  ensureKbLegacyClaimColumn,
   ensureLivingKbSchema,
   ensureMemoryV3Schema,
   ensureReviewLearningsOriginSupport,
@@ -222,7 +226,6 @@ export {
   ensureHarnessV3Schema,
   ensureHarnessV4Schema,
   ensureKbClaimsV4Columns,
-  ensureKbLegacyClaimColumn,
   ensureLearningProposalsV4,
   ensureLegacyKnowledgeFkRemoved,
   ensureLivingKbSchema,
@@ -241,6 +244,16 @@ export {
   ensureSummaryNodesAndWakeupQueueSchema,
   ensureSyncCursorsV2Schema,
   ensureUnifiedBriefingsSchema,
+  ensureUnifiedInboxTimersSourcesSchema,
+  ensureUnifiedMattersReviewerSchema,
+  ensureBrainMemoryControlsSchema,
+  ensureAppHostStorageSchema,
+  appHostStorageMigration,
+  sessionListedMigration,
+  inboxFailureCountMigration,
+  brainMemoryControlsMigration,
+  unifiedInboxTimersSourcesMigration,
+  unifiedMattersReviewerMigration,
   ensureV6SingleSourceConvergence,
   ensureDreamLayerAndOpsSchema,
   ensureVectorlessAndCodeIntelSchema,
@@ -366,104 +379,10 @@ export const MIGRATIONS: readonly Migration[] = [
   taskFrameIndexMigration,
   sessionAutonomyMigration,
   readingDigestTriesMigration,
+  unifiedInboxTimersSourcesMigration,
+  unifiedMattersReviewerMigration,
+  brainMemoryControlsMigration,
+  appHostStorageMigration,
+  sessionListedMigration,
+  inboxFailureCountMigration,
 ] as const
-
-export function applyUnifiedSchemaModules(db: DatabaseSync): void {
-  const fkRow = db.prepare('PRAGMA foreign_keys').get() as { foreign_keys?: number } | undefined
-  const fkWasOn = Number(fkRow?.foreign_keys ?? 0) === 1
-  const inTx = db.isTransaction
-  if (!inTx && fkWasOn) {
-    db.exec('PRAGMA foreign_keys = OFF;')
-  }
-  try {
-    if (!inTx) {
-      db.exec('BEGIN IMMEDIATE;')
-    } else {
-      db.exec('SAVEPOINT apply_unified_schema_modules;')
-    }
-    try {
-      db.exec(SCHEMA_UNIFICATION_SQL)
-      ensureMemoryV3Schema(db)
-      ensureLivingKbSchema(db)
-      ensureDynamicHarnessSchema(db)
-      ensurePolicyAndChannelsSchema(db)
-      runSchemaUnificationUpgrades(db)
-      runSingleTrackConvergenceBackfill(db)
-      ensureVectorlessAndCodeIntelSchema(db)
-      ensurePerceptionFusionSchema(db)
-      ensureSelfEvolutionSchema(db)
-      ensureAttributionV5Schema(db)
-      ensureV6SingleSourceConvergence(db)
-      ensureDreamLayerAndOpsSchema(db)
-      db.exec(inboundProjectionMigration.sql)
-      convergePerception(db)
-      ensureRealFlowMailboxDelegationAndProvenanceSchema(db)
-      ownerIdentitiesMigration.run!(db)
-      db.exec(observationRuntimeMigration.sql)
-      db.exec(decisionBatchesMigration.sql)
-      db.exec(acpApprovalsMigration.sql)
-      db.exec(learningLedgerMigration.sql)
-      db.exec(cluesMigration.sql)
-      db.exec(eventErasureMigration.sql)
-      peopleUnifyMigration.run!(db)
-      autonomyLevelsMigration.run!(db)
-      db.exec(dropAttentionProposalsMigration.sql)
-      db.exec(preferencesMigration.sql)
-      responsibilityLoopsMigration.run!(db)
-      db.exec(remoteDevicesMigration.sql)
-      orchestrationMigration.run!(db)
-      automationRunsMigration.run!(db)
-      db.exec(workspaceCheckpointsMigration.sql)
-      db.exec(sessionStateMigration.sql)
-      db.exec(sourceInstallationsMigration.sql)
-      db.exec(automationResultsMigration.sql)
-      sessionAttentionMigration.run!(db)
-      db.exec(computerAccessMigration.sql)
-      db.exec(workPeopleMigration.sql)
-      chiefConversationMigration.run!(db)
-      db.exec(replyReceiptsMigration.sql)
-      db.exec(usageMigration.sql)
-      db.exec(programAssistantsMigration.sql)
-      db.exec(readingWorkMigration.sql)
-      db.exec(readingPromotionMigration.sql)
-      readingLimitsMigration.run!(db)
-      db.exec(readingDepthMigration.sql)
-      readingHistoryMigration.run!(db)
-      db.exec(routineWaitMigration.sql)
-      readingPartsMigration.run!(db)
-      usageLatencyMigration.run!(db)
-      sessionContextMigration.run!(db)
-      cacheCounterMigration.run!(db)
-      db.exec(missedRepliesMigration.sql)
-      aiLabelMigration.run!(db)
-      readingWakeMigration.run!(db)
-      db.exec(taskCanvasMigration.sql)
-      taskScheduleMigration.run!(db)
-      db.exec(taskFrameIndexMigration.sql)
-      sessionAutonomyMigration.run!(db)
-      readingDigestTriesMigration.run!(db)
-      const fkViolations = db.prepare('PRAGMA foreign_key_check').all()
-      if (fkViolations.length > 0) {
-        throw new Error(`Foreign key check failed during applyUnifiedSchemaModules: ${JSON.stringify(fkViolations[0])}`)
-      }
-      if (!inTx) {
-        db.exec('COMMIT;')
-      } else {
-        db.exec('RELEASE SAVEPOINT apply_unified_schema_modules;')
-      }
-    } catch (err) {
-      if (!inTx) {
-        try { db.exec('ROLLBACK;') } catch { /* ignore */ }
-      } else {
-        try {
-          db.exec('ROLLBACK TO SAVEPOINT apply_unified_schema_modules; RELEASE SAVEPOINT apply_unified_schema_modules;')
-        } catch { /* ignore */ }
-      }
-      throw err
-    }
-  } finally {
-    if (!inTx && fkWasOn) {
-      db.exec('PRAGMA foreign_keys = ON;')
-    }
-  }
-}

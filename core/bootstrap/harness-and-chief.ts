@@ -15,7 +15,6 @@ import type { HookBus } from '../hooks/bus.ts'
 import { isFirstPartyDreamModel, type DreamConsolidator, type DreamEngine } from '../knowledge/dream.ts'
 import {
   distillSemanticStyleFromCorrectionAsync,
-  learnStyleFromCorrection,
   resumePendingStyle,
 } from '../knowledge/curator/style-learner.ts'
 import { learningCodingHooks } from '../learning/coding-hooks.ts'
@@ -27,14 +26,20 @@ import type { ChatModelPort } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DeferredAgencyCoordinator } from '../proactivity/engine.ts'
+import { followupVerdict } from '../proactivity/routine-evaluators.ts'
 import { detectOutboundFollowupIntent } from '../proactivity/routines.ts'
+import { hostTimeZone } from '../clock.ts'
+import { chiefSpecId } from '../harness/chief-spec.ts'
+import { replyTracking } from '../reading/rubric.ts'
 import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import { registerSkillTools, type SkillLoader } from '../skills/loader.ts'
 import type { Store } from '../storage/store.ts'
-import { streamSchema } from '../domain.ts'
+import { streamSchema, type Ref } from '../domain.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { ReadingContext } from '../reading/models.ts'
+import { agentReadCeiling, sessionReadCeiling } from '../reading/read-ceiling.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
+import { wirePlan9RuntimeServices } from './plan9-services.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 export function wireHarnessAndChief(params: {
@@ -69,6 +74,7 @@ export function wireHarnessAndChief(params: {
   chief: ChiefAgent | undefined
   harnessTools: HarnessToolset
   learning: LearningService
+  disposePlan9Services: () => Promise<void>
 } {
   const {
     options,
@@ -100,12 +106,12 @@ export function wireHarnessAndChief(params: {
 
   const baseChiefTools = createExtendedChiefTools()
 
-  const resolveToolRegistryCtx = (): ChiefToolContext => ({
+  const resolveToolRegistryCtx = (sessionId?: string): ChiefToolContext => ({
     owner: ownerForKnowledge,
     store,
     clock: options.clock,
     origin: 'agent_inferred',
-    maxSensitivity: 'normal',
+    maxSensitivity: sessionReadCeiling(store, sessionId),
     policyGate,
     hookBus,
     toolRegistry: toolPlane,
@@ -210,7 +216,7 @@ export function wireHarnessAndChief(params: {
     ...(resolvedCaCertPath ? { caCertPath: resolvedCaCertPath } : {}),
     ...(options.security?.sessionTokenSecret ? { sessionTokenSecret: options.security.sessionTokenSecret } : {}),
     get coreMcpServerUrl() { return options.security?.coreMcpServerUrl ?? refs.coreMcpServerUrl },
-    ...(options.security?.enableStdioMcpMount !== undefined ? { enableStdioMcpMount: options.security.enableStdioMcpMount } : {}),
+    agentReadCeiling: runtimeId => agentReadCeiling(store.context.services.connections, runtimeId),
     mcpDbPath: options.dbPath,
     mcpBrainsDir: dualBrain.baseDir,
     defaultLoopTools: (session, run) =>
@@ -264,7 +270,7 @@ export function wireHarnessAndChief(params: {
       })
     },
   })
-  store.context.services.onReadingResume.add(async () => { await resumePendingStyle(ownerForKnowledge, styleOptions()) })
+  store.context.services.onReadingResume.add(async () => { if (!memoryRouter.isPaused(ownerForKnowledge)) await resumePendingStyle(ownerForKnowledge, styleOptions()) })
 
   const handleStyleLearningSignal = (sig: {
     signalId: string
@@ -274,25 +280,13 @@ export function wireHarnessAndChief(params: {
     payload?: Record<string, unknown>
     createdAt?: string
   }) => {
-    if (sig.owner !== ownerForKnowledge) return
-    if (sig.kind === 'draft_edited' || sig.kind === 'verbal_correction') {
+    if (sig.owner !== ownerForKnowledge || memoryRouter.isPaused(sig.owner)) return
+    if (sig.kind === 'draft_edited') {
       const payload = sig.payload ?? {}
       const originalText = typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null)
       const editedText = typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null)
-      const correctionText = typeof payload.message === 'string' ? payload.message : null
       const signalNowMs = sig.createdAt ? Date.parse(sig.createdAt) || options.clock.now().getTime() : options.clock.now().getTime()
-      learnStyleFromCorrection({
-        owner: sig.owner,
-        kind: sig.kind,
-        scopeKey: sig.scopeKey ?? undefined,
-        originalText,
-        editedText,
-        correctionText,
-        memfs: dualBrain.memfs,
-        attributionLedger: memoryRouter.attribution,
-        nowMs: signalNowMs,
-      })
-      if (sig.kind === 'draft_edited' && originalText !== editedText) {
+      if (originalText !== editedText) {
         queueMicrotask(() => {
           void distillSemanticStyleFromCorrectionAsync({
             ...styleOptions(), owner: sig.owner, signalId: sig.signalId, kind: 'draft_edited',
@@ -463,20 +457,25 @@ export function wireHarnessAndChief(params: {
     failMode: 'open',
     handler: (payload) => {
       if (!payload.chatReply) return
+      if (payload.receipt) refs.chats?.delivered(payload.owner, payload.target as Ref, payload.receipt as Ref)
       deferredAgency.cancelForConversation(payload.owner, payload.target, options.clock.now().getTime())
       const intent = outboundGate?.getIntent(payload.owner, payload.idempotencyKey)
       const op = intent?.op
       const sentText = op && (op.kind === 'send' || op.kind === 'reply') ? op.text : ''
       if (!sentText) return
-      const followup = detectOutboundFollowupIntent({
-        target: payload.target,
-        stream: payload.target,
-        text: sentText,
-        nowMs: options.clock.now().getTime(),
-      })
-      if (followup.detected) {
-        refs.api?.publishCustom('outbound.followup_detected', followup)
-      }
+      const sentAt = options.clock.now()
+      // The message has already gone out. Asking what is still open must not hold up the send.
+      void (async () => {
+        const timeZone = config?.chief?.timeZone ?? hostTimeZone()
+        const result = await store.context.services.judge?.ask(replyTracking('sent', sentText, sentAt, timeZone),
+          { sensitivity: config?.chief?.streamSensitivity?.(payload.target as Ref) ?? 'normal', session: payload.target })
+        if (result?.status !== 'answered') return
+        const followup = detectOutboundFollowupIntent({
+          target: payload.target, stream: payload.target, text: sentText, nowMs: sentAt.getTime(),
+          chiefSpecId: chiefSpecId(payload.owner), rubricVerdict: followupVerdict(result.answers.sent),
+        })
+        if (followup.detected) refs.api?.publishCustom('outbound.followup_detected', followup)
+      })().catch(err => config?.onError?.(err))
     },
   })
 
@@ -508,5 +507,19 @@ export function wireHarnessAndChief(params: {
     })
   }
 
-  return { harness, chief, harnessTools, learning }
+  const disposePlan9Services = wirePlan9RuntimeServices({
+    options,
+    config,
+    store,
+    ownerForKnowledge,
+    packRegistry,
+    policyGate,
+    toolPlane,
+    outboundGate,
+    runtimeRegistry,
+    perceptionBridge,
+    refs,
+  })
+
+  return { harness, chief, harnessTools, learning, disposePlan9Services }
 }

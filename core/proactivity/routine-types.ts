@@ -31,7 +31,7 @@ export function ensureRoutinesAndAttentionSchema(db: DatabaseSync): void {
   ensureRoutinesAndAttentionSchemaMigration(db)
 }
 
-export { automationPlanSchema, type AutomationPlan, type AutomationDelivery } from './automation-plan.ts'
+export { automationPlanSchema, type AutomationPlan } from './automation-plan.ts'
 
 export type ScheduledAutomation = RoutineRecord & { agentSpecId: string; plan: AutomationPlan }
 
@@ -141,16 +141,6 @@ export interface EventDispatchResult {
   executed: boolean
   result?: Pick<Extract<AutomationOutcome, { result: string }>, 'state' | 'result'>
   skippedReason?: RunSkipReason | 'not_matched' | 'execution_failed' | 'quota_exceeded'
-}
-
-export interface WatchDiffResult<T = unknown> {
-  routineId: string
-  changed: boolean
-  woken: boolean
-  llmInvoked: boolean
-  previousHash: string | null
-  currentHash: string
-  snapshot?: T
 }
 
 export interface SlaCandidateItem {

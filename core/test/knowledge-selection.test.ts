@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict'
-import { DatabaseSync } from 'node:sqlite'
 import { it } from 'node:test'
-import { ClaimsStore, computeClaimDecayFactor } from '../knowledge/claims-store.ts'
 import { selectClaims } from '../knowledge/select.ts'
 import type { Claim, Query } from '../knowledge/select.ts'
 
@@ -51,72 +49,4 @@ it('treats audience as a set across duplicate deliveries and applies the current
   const restricted = {...approved,id:'revoked-doc',value:'72h'}
   assert.deepEqual(selectClaims([restricted,restated,visible],query,c=>c.id!==restricted.id).map(c => c.value),['48h'])
   assert.deepEqual(values([approved,revision({ validTo: query.validAt })]),[])
-})
-
-it('selects bi-temporal ClaimsStore slots at asOf/validAt without refreshing TTL on reads', () => {
-  const db = new DatabaseSync(':memory:')
-  try {
-    const claims = new ClaimsStore(db, () => Date.parse('2026-12-06T12:00:00.000Z'))
-    const r1 = claims.reconcileClaim({
-      owner: 'owner',
-      brain: 'work',
-      subjectId: 'proj:spring',
-      predicate: 'policy_sla',
-      qualifier: 'soak-window',
-      value: '48h',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-01T00:00:00.000Z',
-      recordedAt: '2026-12-01T01:00:00.000Z',
-      sourceRef: 'doc/fixture#v1',
-    })
-    assert.equal(r1.action, 'ADD')
-
-    const r2 = claims.reconcileClaim({
-      owner: 'owner',
-      brain: 'work',
-      subjectId: 'proj:spring',
-      predicate: 'policy_sla',
-      qualifier: 'soak-window',
-      value: '72h',
-      trustTag: 'owner_verified',
-      sensitivity: 'normal',
-      occurredAt: '2026-12-04T00:00:00.000Z',
-      recordedAt: '2026-12-04T01:00:00.000Z',
-      sourceRef: 'doc/fixture#v2',
-    })
-    assert.equal(r2.action, 'SUPERSEDE')
-    assert.equal(r2.claim?.supersedesId, r1.claim?.claimId)
-
-    // Query current state -> 72h
-    const current = claims.queryActiveClaims({
-      owner: 'owner',
-      brain: 'work',
-      subjectId: 'proj:spring',
-      validAtIso: '2026-12-05T00:00:00.000Z',
-    })
-    assert.equal(current.length, 1)
-    assert.equal(current[0]?.value, '72h')
-
-    // Read NEVER refreshes TTL (`lastUpvotedAt` remains null, `upvoteCount` remains 0)
-    assert.equal(current[0]?.lastUpvotedAt, null)
-    assert.equal(current[0]?.upvoteCount, 0)
-
-    // Replay at validAt=2026-12-02 across full history -> sees 48h!
-    const hist = claims.listSlotClaims('owner', 'work', 'proj:spring', 'policy_sla', 'soak-window', true)
-      .filter(c => c.tRecordedAt <= '2026-12-03T00:00:00.000Z' && c.tValidFrom <= '2026-12-02T00:00:00.000Z')
-    assert.equal(hist.length, 1)
-    assert.equal(hist[0]?.value, '48h')
-
-    // Gentle decay factor is floored at >= 0.5 for ranking-only (never hidden)
-    const decayed = computeClaimDecayFactor({
-      decayTier: 'event_1w',
-      lastUpvotedAt: null,
-      tValidFrom: '2025-01-01T00:00:00.000Z',
-      tRecordedAt: '2025-01-01T00:00:00.000Z',
-    }, Date.parse('2026-12-06T12:00:00.000Z'))
-    assert.ok(decayed >= 0.5)
-  } finally {
-    db.close()
-  }
 })

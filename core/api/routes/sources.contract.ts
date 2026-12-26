@@ -37,3 +37,9 @@ export const disconnectSource = defineRoute({
   summary: 'Retire the account, drain its deliveries and erase its credentials and archive.',
   params, response: sourceChangeSchema,
 })
+
+export const removeSource = defineRoute({
+  method: 'DELETE', path: '/api/sources/{sourceId}',
+  summary: 'Erase what a declared source delivered, then delete the source, its settings and its saved secrets.',
+  params, response: z.object({ ok: z.literal(true) }),
+})

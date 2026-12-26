@@ -2,12 +2,7 @@ import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { SensitivityLevel } from '../chief/tools.ts'
 import type { Ref } from '../domain.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import {
-  resolveDraftRuleProvenance,
-  type EvolutionContextRuleReader,
-} from '../knowledge/evolution/causal-attribution.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
-import { isPrivateMemoryScope } from '../knowledge/trust.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { FunnelStore } from '../storage/funnel.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
@@ -35,7 +30,6 @@ export function createHarnessTools(
     dualBrain?: DualBrainKB
     memoryRouter?: MemoryRouter
     outboundGate?: OutboundGate
-    evolutionService?: EvolutionContextRuleReader
     funnelStore?: FunnelStore
     streamSensitivity?: (stream: Ref) => SensitivityLevel
   } = {},
@@ -44,70 +38,6 @@ export function createHarnessTools(
   const knowledge = createKnowledgeAndDraftTools(engine, opts)
   const coordinationTools = createCoordinationTools(engine, knowledge.recordSessionTrustTag)
   const controlTools = createControlAndLifecycleTools(engine)
-  const wrapCreateDraftForAgent = (tool: HarnessTool): HarnessTool => ({
-    ...tool,
-    async execute(rawInput, ctx) {
-      const gate = ctx.outboundGate ?? opts.outboundGate
-      if (!gate || ctx.isAgentTurn !== true) {
-        return tool.execute(rawInput, ctx)
-      }
-      const evo =
-        opts.evolutionService
-        ?? gate.getEvolutionService()
-        ?? (
-          (ctx.memoryRouter ?? opts.memoryRouter) as unknown as {
-            store?: { context?: { services?: { evolutionService?: EvolutionContextRuleReader } } }
-          }
-        )?.store?.context?.services?.evolutionService
-      const inputObj = rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {}
-      const session = ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null
-      const allowPrivate = Boolean(session && session.runtimeId === 'internal' && session.maxSensitivity === 'l4')
-      const project = typeof inputObj.project === 'string' ? inputObj.project : undefined
-      const contextScopeKey = typeof inputObj.contextScopeKey === 'string' ? inputObj.contextScopeKey : undefined
-      const contactRef = typeof inputObj.contactRef === 'string' ? inputObj.contactRef : undefined
-      const target = typeof inputObj.target === 'string' ? inputObj.target : undefined
-      const draftText = typeof inputObj.text === 'string'
-        ? inputObj.text
-        : (inputObj.op && typeof inputObj.op === 'object' && typeof (inputObj.op as { text?: unknown }).text === 'string'
-          ? (inputObj.op as { text: string }).text
-          : undefined)
-      const appliedRules = resolveDraftRuleProvenance({
-        initiatedBy: 'agent',
-        evolutionService: evo,
-        owner: ctx.owner,
-        defaultScopeKey: contextScopeKey ?? contactRef ?? target,
-        draftText,
-        scopes: [
-          contextScopeKey,
-          contactRef,
-          target,
-          project ? `project:${project}` : undefined,
-          project,
-        ],
-        filterRule: (rule) => !isPrivateMemoryScope(rule.scopeKey) || allowPrivate,
-      })
-      const wrappedGate = new Proxy(gate, {
-        get(targetGate, prop) {
-          if (prop === 'executeAutoSend') {
-            return (payload: Parameters<OutboundGate['executeAutoSend']>[0]) =>
-              targetGate.executeAutoSend(payload.appliedRules !== undefined ? payload : { ...payload, appliedRules })
-          }
-          if (prop === 'createDraft') {
-            return (payload: Parameters<OutboundGate['createDraft']>[0]) =>
-              targetGate.createDraft(payload.appliedRules !== undefined ? payload : { ...payload, appliedRules })
-          }
-          if (prop === 'createDraftAsync') {
-            return (payload: Parameters<OutboundGate['createDraftAsync']>[0]) =>
-              targetGate.createDraftAsync(payload.appliedRules !== undefined ? payload : { ...payload, appliedRules })
-          }
-          const val = Reflect.get(targetGate, prop, targetGate)
-          return typeof val === 'function' ? val.bind(targetGate) : val
-        },
-      })
-      return tool.execute(rawInput, { ...ctx, outboundGate: wrappedGate })
-    },
-  })
-
   const toolOrder = [
     'define_agent',
     'spawn',
@@ -134,7 +64,7 @@ export function createHarnessTools(
   ]
   const rawMap = new Map<string, HarnessTool>()
   for (const t of [...controlTools, ...coordinationTools, ...knowledge.tools]) {
-    rawMap.set(t.name, t.name === 'create_draft' ? wrapCreateDraftForAgent(t) : t)
+    rawMap.set(t.name, t)
   }
   const tools: readonly HarnessTool[] = toolOrder
     .map((name) => rawMap.get(name)!)
@@ -203,7 +133,6 @@ export function registerHarnessToolsInRegistry(
     dualBrain?: DualBrainKB
     memoryRouter?: MemoryRouter
     outboundGate?: OutboundGate
-    evolutionService?: EvolutionContextRuleReader
     funnelStore?: FunnelStore
     streamSensitivity?: (stream: Ref) => SensitivityLevel
   } = {},

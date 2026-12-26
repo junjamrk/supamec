@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
 import type { Store } from '../storage/store.ts'
-import { extractRegressionPhrasesFromDiff } from '../tools/eval/eval-harness-v3.ts'
+import { extractRegressionPhrasesFromDiff } from './nightly-gate.ts'
 import {
   appendReaddTombstone,
   isSafeDisclosureRegex,
@@ -116,8 +116,10 @@ export function canRevertDreamRun(store: Store, dualBrain: DualBrainKB, run: KbD
   if (run.headSha === run.baseSha) return promotions === 'unchanged'
   const repo = dualBrain.repoDirFor(brain)
   try {
-    return runGit(repo, ['rev-parse', 'HEAD']) === run.headSha
-      && !runGit(repo, ['--no-optional-locks', 'status', '--porcelain'])
+    // Notes and files the owner added are kept beside the pages and never committed, so they do not stand in the way.
+    // A later change elsewhere does not either, as long as the pages of this run are still as it left them.
+    return !runGit(repo, ['--no-optional-locks', 'status', '--porcelain', '--', '.', ':(exclude)scoped', ':(exclude)documents'])
+      && !runGit(repo, ['diff', '--name-only', run.headSha, 'HEAD', '--', ...run.filesChanged])
   } catch {
     return false
   }

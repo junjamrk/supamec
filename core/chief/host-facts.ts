@@ -1,7 +1,14 @@
 import { immutableSet } from '../sdk/collections.ts'
 import type { HarnessStore } from '../harness/store.ts'
-import { isVerifierLikeRole } from '../harness/verifier-binding.ts'
 import type { ChiefExecutionMode, ChiefIntentClassification } from './intent-router.ts'
+
+const VERIFIER_ROLE_TOKENS = ['verif', 'review', 'auditor'] as const
+
+function isVerifierLikeRole(role: string | null | undefined): boolean {
+  const lower = (role ?? '').trim().toLowerCase()
+  if (!lower) return false
+  return VERIFIER_ROLE_TOKENS.some((tok) => lower.includes(tok))
+}
 
 export const MUTATING_OR_HIGH_STAKES_CHIEF_TOOLS: ReadonlySet<string> = immutableSet([
   'file_edit',
@@ -164,6 +171,12 @@ export function collectChiefHostFacts(params: {
       if (ev.kind === 'workspace.reversible_write' || ev.kind === 'write_gate.reversible_write') {
         mutatingTools.add('record_reversible_write')
         if (ev.sessionId && ev.sessionId !== rootSessionId && !childMutatingSessionIds.includes(ev.sessionId)) {
+          childMutatingSessionIds.push(ev.sessionId)
+        }
+      } else if (ev.kind === 'evidence.recorded' && ev.sessionId && ev.sessionId !== rootSessionId) {
+        // Programs edit with tools of their own. Core's record of what they changed counts, whatever the tool.
+        const { evidence } = (ev.payload ?? {}) as { evidence?: { kind?: unknown } }
+        if ((evidence?.kind === 'commit' || evidence?.kind === 'diff') && !childMutatingSessionIds.includes(ev.sessionId)) {
           childMutatingSessionIds.push(ev.sessionId)
         }
       } else if (ev.kind === 'outbound.dispatched' || ev.kind === 'external_action.dispatched') {

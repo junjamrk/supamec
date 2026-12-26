@@ -1,8 +1,9 @@
+import { consumeFollowUpTimer } from '../reading/follow-up.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { pendingSessionSend, recordVisibilityPulse, undoStatusOf } from './undo.ts'
+import { expiresUnattended, recordVisibilityPulse, undoStatusOf } from './undo.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
-import type { Op, OutboundOp } from '../domain.ts'
+import type { OutboundOp } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
 import {
@@ -13,26 +14,24 @@ import {
   creationSnapshot,
   deriveChannelIdempotencyKey,
   deriveOpFromDomainIntent,
-  detectCommitmentCues,
+  detectStructuredMoneyCues,
   evaluateGroupAudience,
   evaluateRedLines,
   extractDomainIntentText,
   extractOpText,
   hasMentionAllCue,
-  isSourceIntent,
   normalizeBinding,
   outboundKey,
-  parseOp,
   requireText,
   sameOutcome,
   VALID_STATES,
   validTime,
 } from './intent-policy.ts'
 import {
-  assertChannelRegisteredDb,
   decodeIntent,
   getAllowRiskAutoSendDb,
   getChannelDb,
+  getOutboundRuntimeConfigDb,
   hasV2SchemaDb,
   hasV3SchemaDb,
   insertDraftInTxDb,
@@ -42,6 +41,9 @@ import {
   readStopRowDb,
   registerChannelDb,
   setAllowRiskAutoSendDb,
+  setOutboundRuntimeConfigDb,
+  type OutboundRuntimeConfigRecord,
+  type UpdateOutboundRuntimeConfigInput,
 } from './intent-store-channels.ts'
 import {
   CHANNELS_AND_POLICY_TABLES_SQL,
@@ -81,7 +83,7 @@ export {
   computeIntentIdempotencyKey,
   deriveChannelIdempotencyKey,
   deriveOpFromDomainIntent,
-  detectCommitmentCues,
+  detectStructuredMoneyCues,
   ensurePolicyAndChannelsSchema,
   evaluateGroupAudience,
   evaluateRedLines,
@@ -106,6 +108,7 @@ export {
   type OutboundErrorCode,
   type OutboundErrorStatus,
   type OutboundIntentRecord,
+  type OutboundRuntimeConfigRecord,
   type OutboundState,
   type ProvenanceItem,
   type RedLineCode,
@@ -115,6 +118,7 @@ export {
   type Sensitivity,
   type StopState,
   type TargetKind,
+  type UpdateOutboundRuntimeConfigInput,
 }
 
 export class OutboundStore {
@@ -152,10 +156,6 @@ export class OutboundStore {
     requiresRedlineCheck?: boolean
   }): ChannelRecord {
     return registerChannelDb(this.db, input)
-  }
-
-  assertChannelRegistered(channelId: string): ChannelRecord {
-    return assertChannelRegisteredDb(this.db, channelId)
   }
 
   private write<T>(work: () => T): T {
@@ -231,15 +231,28 @@ export class OutboundStore {
   }
 
   getAllowRiskAutoSend(owner: string): boolean {
-    return getAllowRiskAutoSendDb(this.db, owner)
+    const cfg = getOutboundRuntimeConfigDb(this.db, owner)
+    return cfg.allowRiskAutoSend || getAllowRiskAutoSendDb(this.db, owner)
   }
 
-  setAllowRiskAutoSend(
-    owner: string,
-    allow: boolean,
-    at: number,
-  ): { owner: string; allowRiskAutoSend: boolean; updatedAt: number } {
-    return setAllowRiskAutoSendDb(this.db, work => this.write(work), owner, allow, at)
+  setAllowRiskAutoSend(owner: string, allow: boolean, at: number): { owner: string; allowRiskAutoSend: boolean; updatedAt: number } {
+    const saved = setAllowRiskAutoSendDb(this.db, work => this.write(work), owner, allow, at)
+    // Only update an existing runtime-config row (never synthesize a live default row over observe-only).
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_runtime_config'").get()) {
+      this.write(() => {
+        this.db.prepare('UPDATE outbound_runtime_config SET allow_risk_auto_send = ?, updated_at_ms = ? WHERE owner = ?')
+          .run(allow ? 1 : 0, at, saved.owner)
+      })
+    }
+    return saved
+  }
+
+  getRuntimeMode(owner: string, defaults?: Parameters<typeof getOutboundRuntimeConfigDb>[2]): OutboundRuntimeConfigRecord {
+    return getOutboundRuntimeConfigDb(this.db, owner, defaults)
+  }
+
+  setRuntimeMode(owner: string, patch: UpdateOutboundRuntimeConfigInput, at: number, defaults?: Parameters<typeof setOutboundRuntimeConfigDb>[5]): OutboundRuntimeConfigRecord {
+    return setOutboundRuntimeConfigDb(this.db, work => this.write(work), owner, patch, at, defaults)
   }
 
   saveDraftIntent(input: SaveDraftIntentInput, at: number): OutboundIntentRecord {
@@ -438,7 +451,9 @@ export class OutboundStore {
         throw new OutboundError(404, 'not_found', 'Outbound intent not found')
       }
       if (sameOutcome(current, parsed) && (cleanError === undefined || current.lastError === cleanError)) return current
-      if (current.state !== 'submitted') {
+      // The source can settle an unknown outcome later. Nothing turns a settled one back.
+      const settles = current.state === 'unknown' && (parsed.state === 'confirmed' || parsed.state === 'denied')
+      if (current.state !== 'submitted' && !settles) {
         throw new OutboundError(409, 'invalid_state', `Cannot record outcome for intent in state ${current.state}`)
       }
       const { receipt: _r, deeplink: _d, degraded: _g, evidence: _e, lastError: _le, ...rest } = current
@@ -454,8 +469,14 @@ export class OutboundStore {
         ...(parsed.degraded !== undefined ? { degraded: parsed.degraded } : {}),
         ...(parsed.state !== 'confirmed' && cleanError !== undefined ? { lastError: cleanError } : {}),
       }
-      return this.persistUpdate(updated)
+      const saved = this.persistUpdate(updated)
+      if (parsed.state === 'confirmed') this.fireFollowUpTimer(normalizedOwner, saved.sourceReply?.followUp?.timerId, timestamp)
+      return saved
     })
+  }
+
+  private fireFollowUpTimer(owner: string, timerId: string | undefined, at: number): void {
+    if (timerId && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='timers'").get()) consumeFollowUpTimer(this.db, owner, timerId, at)
   }
 
   revertToDraft(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
@@ -501,15 +522,12 @@ export class OutboundStore {
         throw new OutboundError(409, 'invalid_state', `Cannot resolve intent in state ${current.state}`)
       }
       const nextState: OutboundState = resolution === 'mark_sent' ? 'confirmed' : 'denied'
-      return this.persistUpdate({
-        ...current,
-        state: nextState,
-        manualResolution: true,
-        resolution,
-        resolvedAt: timestamp,
-        updatedAt: timestamp,
-        ...(note !== undefined ? { resolutionNote: note } : {}),
+      const saved = this.persistUpdate({
+        ...current, state: nextState, manualResolution: true, resolution,
+        resolvedAt: timestamp, updatedAt: timestamp, ...(note !== undefined ? { resolutionNote: note } : {}),
       })
+      if (nextState === 'confirmed') this.fireFollowUpTimer(normalizedOwner, saved.sourceReply?.followUp?.timerId, timestamp)
+      return saved
     })
   }
 
@@ -637,53 +655,12 @@ export class OutboundStore {
       if (current.state !== 'draft' && current.state !== 'approved') {
         throw new OutboundError(409, 'invalid_state', `Cannot reject intent in state ${current.state}`)
       }
-      return this.persistUpdate({
-        ...current,
-        state: 'denied',
-        rejectedExplicit: true,
-        expired: false,
-        resolvedAt: timestamp,
-        revertedReason: reason,
-        updatedAt: timestamp,
+      const saved = this.persistUpdate({
+        ...current, state: 'denied', rejectedExplicit: true, expired: false,
+        resolvedAt: timestamp, revertedReason: reason, updatedAt: timestamp,
       })
-    })
-  }
-
-  editDraftBody(owner: string, key: string, newOp: Op, at: number): OutboundIntentRecord {
-    const normalizedOwner = requireText(owner, 'owner')
-    const normalizedKey = requireText(key, 'idempotencyKey')
-    const parsedOp = parseOp(newOp)
-    const timestamp = validTime(at)
-    return this.write(() => {
-      const current = this.readIntent(normalizedOwner, normalizedKey)
-      if (!current) {
-        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
-      }
-      if (current.state !== 'draft') {
-        throw new OutboundError(409, 'invalid_state', `Cannot edit intent in state ${current.state}`)
-      }
-      if (current.op.kind === 'action' || parsedOp.kind === 'action') {
-        throw new OutboundError(409, 'invalid_state', 'Review a new action instead of editing message text')
-      }
-      if (isDeepStrictEqual(current.op, parsedOp)) return current
-      const originalBody = current.originalBody ?? extractOpText(current.op)
-      const knownContact = !current.redLines.some(hit => hit.code === 'first_contact')
-      const redLines = evaluateRedLines({
-        ...current, op: parsedOp, ownerHasSentToTarget: knownContact, ownerHasPostedInTarget: knownContact,
-      })
-      for (const hit of current.redLines) {
-        if (!redLines.some(next => next.code === hit.code)) redLines.push(hit)
-      }
-      const { effectiveText: _text, ...draft } = current
-      return this.persistUpdate({
-        ...draft,
-        ...(isSourceIntent(draft) && { draftRevision: draft.draftRevision + 1 }),
-        ...(draft.autonomy && isAutoLevel(draft.autonomy) ? { autonomy: 'ask' } : {}),
-        redLines,
-        op: parsedOp,
-        originalBody,
-        updatedAt: timestamp,
-      })
+      this.fireFollowUpTimer(normalizedOwner, saved.sourceReply?.followUp?.timerId, timestamp)
+      return saved
     })
   }
 
@@ -744,6 +721,32 @@ export class OutboundStore {
     })
   }
 
+  /**
+   * Forgets what these messages left in the outbound history. An answer nobody received goes with the message it
+   * answered. A claimed one stays as the record of what the owner's account said, without the incoming words.
+   */
+  eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number {
+    if (!sourceRefs.length) return 0
+    return this.write(() => {
+      const refs = JSON.stringify(sourceRefs)
+      const rows = this.db.prepare(`WITH refs(ref) AS (SELECT value FROM json_each(?))
+        SELECT data FROM personal_outbound_intents WHERE owner = ? AND (
+          EXISTS(SELECT 1 FROM json_tree(data) n WHERE n.value IN (SELECT ref FROM refs))
+          OR (json_valid(source_ref) AND EXISTS(SELECT 1 FROM json_tree(source_ref) n WHERE n.value IN (SELECT ref FROM refs))))`)
+        .all(refs, requireText(owner, 'owner'))
+      const audits = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbound_review_audits'").get()
+      for (const row of rows) {
+        const { reviewEvidence: _evidence, scopedFacts: _facts, ...record } = decodeIntent(String(row.data))
+        if (record.submittedAt === null) {
+          this.db.prepare('DELETE FROM personal_outbound_intents WHERE owner = ? AND idempotency_key = ?').run(owner, record.idempotencyKey)
+        } else this.persistUpdate(record)
+        // The reviewer quotes the conversation it judged.
+        if (audits) this.db.prepare('DELETE FROM outbound_review_audits WHERE owner = ? AND intent_key = ?').run(owner, record.idempotencyKey)
+      }
+      return rows.length
+    })
+  }
+
   listUnattendedExpiredCandidates(owner: string, cutoffMs: number): OutboundIntentRecord[] {
     const normalizedOwner = requireText(owner, 'owner')
     const cutoff = validTime(cutoffMs)
@@ -761,7 +764,7 @@ export class OutboundStore {
     const out: OutboundIntentRecord[] = []
     for (const row of rows) {
       const rec = decodeIntent(String(row.data))
-      if (rec.createdAt <= cutoff && !rec.expired && !pendingSessionSend(rec)) {
+      if (rec.createdAt <= cutoff && !rec.expired && expiresUnattended(rec)) {
         out.push(rec)
       }
     }

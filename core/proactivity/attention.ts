@@ -1,7 +1,6 @@
 import type { PeopleDirectory } from '../pack-ports.ts'
 import type { WorkflowStateKind } from '../perception/types.ts'
 import type { UrgentLoop } from '../perception/urgent-loops.ts'
-import { immutableSet } from '../sdk/collections.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { upsertPresenceCurrent } from '../storage/retention.ts'
@@ -11,13 +10,12 @@ import {
   computeBayesianNetUtility,
   deadlineNear,
   DEFAULT_CALIBRATION_DAYS,
-  DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
-  DEFAULT_CALIBRATION_MIN_SAMPLES,
   DEFAULT_HEARTBEAT_STALE_SECONDS,
-  DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY,
   DEFAULT_MAC_IDLE_SECONDS,
   DEFAULT_MEETING_MUTE_GRACE_MS,
   demoteChannel,
+  assessWait,
+  computeDailyBudget,
   formatAttentionDay,
   isDeepCodingApp,
   isStrictP0Whitelisted,
@@ -25,6 +23,7 @@ import {
   normalizePresenceSnapshot,
   parseWorkdayWindow,
   scoreToChannel,
+  STARTING_ATTENTION_BUDGET,
   zonedClockInfo,
   type AttentionChannel,
   type AttentionConfidence,
@@ -32,15 +31,13 @@ import {
   type AttentionIntentKind,
   type PresenceSnapshot,
   type PresenceSnapshotInput,
+  type WaitAssessment,
 } from './attention-math.ts'
 import { hostTimeZone } from '../clock.ts'
 
 export {
   DEFAULT_CALIBRATION_DAYS,
-  DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
-  DEFAULT_CALIBRATION_MIN_SAMPLES,
   DEFAULT_HEARTBEAT_STALE_SECONDS,
-  DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY,
   DEFAULT_MAC_IDLE_SECONDS,
   DEFAULT_MEETING_MUTE_GRACE_MS,
   formatAttentionDay,
@@ -69,10 +66,11 @@ export interface AttentionEngineConfig {
   timeZone?: string
   workdayWindow?: string
   p0OnlyOutsideActiveHours?: boolean
+  /** Judged interruptions a day until the owner's own reactions set the budget. */
   interruptPerWorkday?: number
+  /** When the next briefing runs. Without it the shipped default (09:00) is assumed. */
+  nextBriefingAt?: (owner: string, nowMs: number) => number | undefined
   calibrateDays?: number
-  calibrateMinSamples?: number
-  calibrateMinPositiveRate?: number
   macIdleSeconds?: number
   macHeartbeatStaleSeconds?: number
   meetingMuteGraceMs?: number
@@ -109,6 +107,16 @@ export interface AttentionInput {
   intent: AttentionIntentKind
   isP0?: boolean
   ddlHours?: number
+  /** Someone cannot continue until the owner acts. */
+  someoneBlocked?: boolean
+  /** The typed judgement on whether waiting for the next briefing makes things worse. */
+  judgedWorse?: boolean
+  /** Only interrupt when waiting for the next briefing makes things worse. Every production path sets it. */
+  weighWaiting?: boolean
+  /** Number of downstream matters/cards blocked on this item. */
+  blocksDownstreamCount?: number
+  /** Owner alert frequency dial (`less` | `default` | `more`). */
+  alertFrequency?: 'less' | 'more' | 'default'
   confidence?: AttentionConfidence
   scopeKey?: string
   ref?: string
@@ -129,26 +137,17 @@ export interface AttentionDecision {
   expectedValue: number
   interruptionCost: number
   netUtility: number
+  /** Whether waiting until the next briefing makes things worse, and why. */
+  wait: WaitAssessment
+  dynamicDailyBudget: number
   rawChannel: AttentionChannel
   channel: AttentionChannel
   wouldInterrupt: boolean
-  calibrationPending: boolean
   quotaExceeded: boolean
   suppressedBy: string[]
   coalescedDigestId?: string
   delivery: 'mac' | 'remote'
   reasons: string[]
-}
-
-export interface CalibrationStatus {
-  unlocked: boolean
-  elapsedDays: number
-  calibrateDays: number
-  totalSamples: number
-  minSamples: number
-  positiveSamples: number
-  positiveRate: number
-  bayesianPositiveRate: number
 }
 
 export interface CoalescedDigestEntry {
@@ -174,6 +173,7 @@ export class AttentionEngine {
   private readonly suppressPerceptionInterrupt?: AttentionEngineConfig['suppressPerceptionInterrupt']
   private readonly urgentCategories?: () => readonly string[]
   private readonly initiativeFor?: AttentionEngineConfig['initiativeFor']
+  private readonly nextBriefingAt?: AttentionEngineConfig['nextBriefingAt']
   private readonly db: DatabaseSync
   private readonly config: Required<
     Pick<
@@ -183,8 +183,6 @@ export class AttentionEngine {
       | 'p0OnlyOutsideActiveHours'
       | 'interruptPerWorkday'
       | 'calibrateDays'
-      | 'calibrateMinSamples'
-      | 'calibrateMinPositiveRate'
       | 'macIdleSeconds'
       | 'macHeartbeatStaleSeconds'
       | 'meetingMuteGraceMs'
@@ -200,6 +198,7 @@ export class AttentionEngine {
     this.people = config.people
     this.urgentCategories = config.urgentCategories
     this.initiativeFor = config.initiativeFor
+    this.nextBriefingAt = config.nextBriefingAt
     this.db = db
     this.suppressPerceptionInterrupt = config.suppressPerceptionInterrupt
     this.nowMs = config.nowMs ?? (() => Date.now())
@@ -207,10 +206,8 @@ export class AttentionEngine {
       timeZone: config.timeZone ?? hostTimeZone(),
       workdayWindow: config.workdayWindow ?? '09:00-21:00',
       p0OnlyOutsideActiveHours: config.p0OnlyOutsideActiveHours ?? false,
-      interruptPerWorkday: config.interruptPerWorkday ?? DEFAULT_INTERRUPT_QUOTA_PER_WORKDAY,
+      interruptPerWorkday: config.interruptPerWorkday ?? STARTING_ATTENTION_BUDGET,
       calibrateDays: config.calibrateDays ?? DEFAULT_CALIBRATION_DAYS,
-      calibrateMinSamples: config.calibrateMinSamples ?? DEFAULT_CALIBRATION_MIN_SAMPLES,
-      calibrateMinPositiveRate: config.calibrateMinPositiveRate ?? DEFAULT_CALIBRATION_MIN_POSITIVE_RATE,
       macIdleSeconds: config.macIdleSeconds ?? DEFAULT_MAC_IDLE_SECONDS,
       macHeartbeatStaleSeconds: config.macHeartbeatStaleSeconds ?? DEFAULT_HEARTBEAT_STALE_SECONDS,
       meetingMuteGraceMs: Math.max(0, config.meetingMuteGraceMs ?? DEFAULT_MEETING_MUTE_GRACE_MS),
@@ -254,10 +251,6 @@ export class AttentionEngine {
     return 1
   }
 
-  scoreToChannel(score: number): AttentionChannel {
-    return scoreToChannel(score)
-  }
-
   isWithinActiveHours(tsMs: number = this.nowMs()): boolean {
     const { dayOfWeek, minuteOfDay } = zonedClockInfo(tsMs, this.config.timeZone)
     if (dayOfWeek === 0 || dayOfWeek === 6) return false
@@ -267,27 +260,6 @@ export class AttentionEngine {
 
   private ensureAttentionFeedbackTable(): void {
     if (!this.hasTable('attention_feedback')) ensureAttentionFeedbackSchema(this.db)
-  }
-
-  recordCalibrationSample(
-    owner: string,
-    positive: boolean,
-    opts: { scopeKey?: string; ref?: string; note?: string; category?: string; senderId?: string; appContext?: string; action?: string; nowMs?: number } = {},
-  ): string {
-    ensureRoutinesAndAttentionSchema(this.db)
-    this.ensureAttentionFeedbackTable()
-    const now = opts.nowMs ?? this.nowMs()
-    const day = formatAttentionDay(now, this.config.timeZone)
-    const entryId = `cal_${randomUUID()}`
-    this.db.prepare(`
-      INSERT INTO attention_ledger (entry_id, owner, day, kind, scope_key, channel, delivery, score, payload_json, created_at)
-      VALUES (?, ?, ?, 'calibration_sample', ?, NULL, NULL, NULL, ?, ?)
-    `).run(entryId, owner, day, opts.scopeKey ?? null, JSON.stringify({ positive, ...(opts.ref ? { ref: opts.ref } : {}), ...(opts.note ? { note: opts.note } : {}) }), now)
-    this.db.prepare(`
-      INSERT OR REPLACE INTO attention_feedback (feedback_id, owner, category, sender_id, app_context, action, positive, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(entryId, owner, opts.category?.trim() || 'general', opts.senderId ?? null, opts.appContext ?? null, opts.action?.trim() || (positive ? 'useful' : 'dismiss'), positive ? 1 : 0, now)
-    return entryId
   }
 
   getFeedbackPosterior(
@@ -310,29 +282,6 @@ export class AttentionEngine {
     const alpha = priorAlpha + positive
     const beta = priorBeta + Math.max(0, total - positive)
     return { total, positive, alpha, beta, posteriorMean: Number((alpha / (alpha + beta)).toFixed(4)) }
-  }
-
-  getCalibrationStatus(owner: string, nowMs: number = this.nowMs()): CalibrationStatus {
-    ensureRoutinesAndAttentionSchema(this.db)
-    this.ensureAttentionFeedbackTable()
-    const cutoff = this.config.calibrateDays > 0 ? nowMs - this.config.calibrateDays * 86_400_000 : 0
-    const fbRow = this.db.prepare(`
-      SELECT COUNT(*) AS total, SUM(CASE WHEN positive = 1 THEN 1 ELSE 0 END) AS positive, MIN(created_at) AS started_at
-      FROM attention_feedback WHERE owner = ? AND created_at >= ? AND created_at <= ?
-    `).get(owner, cutoff, nowMs) as { total?: number; positive?: number | null; started_at?: number | null } | undefined
-    const ledgerRow = this.db.prepare(`
-      SELECT COUNT(*) AS total, SUM(CASE WHEN json_extract(payload_json, '$.positive') = 1 THEN 1 ELSE 0 END) AS positive, MIN(created_at) AS started_at
-      FROM attention_ledger
-      WHERE owner = ? AND kind = 'calibration_sample' AND created_at >= ? AND created_at <= ?
-        AND entry_id NOT IN (SELECT feedback_id FROM attention_feedback WHERE owner = ?)
-    `).get(owner, cutoff, nowMs, owner) as { total?: number; positive?: number | null; started_at?: number | null } | undefined
-    const totalSamples = Number(fbRow?.total ?? 0) + Number(ledgerRow?.total ?? 0)
-    const positiveSamples = Number(fbRow?.positive ?? 0) + Number(ledgerRow?.positive ?? 0)
-    const positiveRate = totalSamples > 0 ? positiveSamples / totalSamples : 0
-    const bayesianPositiveRate = Number(((positiveSamples + 2) / (totalSamples + 4)).toFixed(4))
-    const startedCandidates = [fbRow?.started_at, ledgerRow?.started_at].filter((v): v is number => v != null).map(Number)
-    const elapsedDays = Math.max(0, (nowMs - (startedCandidates.length > 0 ? Math.min(...startedCandidates) : nowMs)) / 86_400_000)
-    return { unlocked: true, elapsedDays: Number(elapsedDays.toFixed(2)), calibrateDays: this.config.calibrateDays, totalSamples, minSamples: this.config.calibrateMinSamples, positiveSamples, positiveRate, bayesianPositiveRate }
   }
 
   recordPresenceSnapshot(owner: string, rawSnapshot: PresenceSnapshotInput, nowMs: number = this.nowMs()): PresenceSnapshot {
@@ -465,6 +414,22 @@ export class AttentionEngine {
   }
 
   /**
+   * Counts active downstream matters blocked (`wait`/`order`) on `refOrMatterId` for E3 wait-cost ranking.
+   */
+  countBlockedDownstreamMatters(owner: string, refOrMatterId: string | undefined): number {
+    if (!refOrMatterId || !this.hasTable('task_lines')) return 0
+    const row = this.db.prepare(`
+      SELECT COUNT(DISTINCT l.successor) AS n FROM task_lines l
+      JOIN matters m_from ON m_from.owner = l.owner AND m_from.matter_id = l.predecessor
+      JOIN matters m_to ON m_to.owner = l.owner AND m_to.matter_id = l.successor
+      WHERE l.owner = ? AND l.origin <> 'removed' AND l.kind IN ('wait', 'order')
+        AND (m_from.matter_id = ? OR m_from.legacy_id = ?)
+        AND m_to.status NOT IN ('resolved', 'cancelled', 'ignored')
+    `).get(owner, refOrMatterId, refOrMatterId) as { n?: number } | undefined
+    return Number(row?.n ?? 0)
+  }
+
+  /**
    * Decides how a loop the owner must act on reaches them: an interrupt when budget and presence
    * allow it, otherwise the coalesced digest. A near deadline may interrupt coding, but never overrides a meeting.
    */
@@ -475,8 +440,10 @@ export class AttentionEngine {
     const title = `[${loop.priority}] ${loop.title.slice(0, 60)}`
     const decision = this.evaluate({
       owner: loop.owner, category: 'urgent_obligation_interrupt', intent: 'decision', ref: loop.loopId, title, scopeKey,
-      confidence: urgent.confidence, now: atMs, isP0, ddlHours, accountId:loop.accountId,
-      senderId:loop.counterpartyId ?? undefined, ...(isP0 ? { template: 'incident.perception', severity: 'p0' } : {}),
+      confidence: urgent.confidence, now: atMs, isP0, ddlHours,
+      weighWaiting: true,
+      accountId: loop.accountId,
+      senderId: loop.counterpartyId ?? undefined, ...(isP0 ? { template: 'incident.perception', severity: 'p0' } : {}),
     }, { recordLedger: false })
     const held = !isP0 && ((workflowState === 'DEEP_FLOW' && !deadlineNear(ddlHours)) || workflowState === 'IN_MEETING') ? workflowState : undefined
     const suppressed = held ?? (decision.channel === 'interrupt'
@@ -497,6 +464,66 @@ export class AttentionEngine {
     if (!state || state.updatedAt <= 0) return false
     const ageMs = nowMs - state.updatedAt
     return ageMs >= 0 && ageMs <= this.config.macHeartbeatStaleSeconds * 1000 && !state.locked && state.idleSeconds < this.config.macIdleSeconds
+  }
+
+  /**
+   * The owner's daily attention budget: how many interruptions a day they acted on lately,
+   * scaled by their `alertFrequency` dial.
+   */
+  getDynamicDailyBudget(
+    owner: string,
+    opts: { alertFrequency?: 'less' | 'more' | 'default'; nowMs?: number } = {},
+  ): number {
+    const now = opts.nowMs ?? this.nowMs()
+    let dial = opts.alertFrequency
+    if (!dial && this.hasTable('policy_dials')) {
+      const row = this.db.prepare(
+        "SELECT value_json FROM policy_dials WHERE owner = ? AND scope_key = 'owner' AND field = 'alertFrequency' LIMIT 1",
+      ).get(owner) as { value_json?: string } | undefined
+      if (row?.value_json) {
+        try {
+          const parsed = JSON.parse(String(row.value_json))
+          if (parsed === 'less' || parsed === 'more') dial = parsed
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return computeDailyBudget({
+      startingBudget: this.config.interruptPerWorkday,
+      usefulPerDay: this.usefulInterruptsPerDay(owner, now),
+      alertFrequency: dial ?? 'default',
+    })
+  }
+
+  /** Undefined until the owner has reacted to a few interruptions. */
+  private usefulInterruptsPerDay(owner: string, nowMs: number): number | undefined {
+    const { total, positive } = this.getFeedbackPosterior(owner, { nowMs })
+    if (total < 4) return undefined
+    const row = this.db.prepare(`SELECT COUNT(DISTINCT day) AS days FROM attention_ledger
+      WHERE owner = ? AND kind = 'interrupt' AND created_at BETWEEN ? AND ?`)
+      .get(owner, nowMs - this.config.calibrateDays * 86_400_000, nowMs)
+    return positive / Math.max(1, Number(row?.days ?? 0))
+  }
+
+  /** The facts that settle "is waiting for the next briefing worse?" without asking the agent. */
+  assessWait(input: Pick<AttentionInput, 'owner' | 'ref' | 'isP0' | 'ddlHours' | 'someoneBlocked' | 'judgedWorse' | 'blocksDownstreamCount'>,
+    nowMs: number): WaitAssessment {
+    return assessWait({
+      isP0: input.isP0, ddlHours: input.ddlHours, someoneBlocked: input.someoneBlocked, judgedWorse: input.judgedWorse,
+      hoursToNextBriefing: this.hoursToNextBriefing(input.owner, nowMs),
+      blocksDownstreamCount: input.blocksDownstreamCount ?? this.countBlockedDownstreamMatters(input.owner, input.ref),
+    })
+  }
+
+  /** A day, when the owner paused the briefing: there is nothing sooner to wait for. */
+  hoursToNextBriefing(owner: string, nowMs: number): number {
+    if (this.nextBriefingAt) {
+      const at = this.nextBriefingAt(owner, nowMs)
+      return at === undefined ? 24 : Math.max(0, (at - nowMs) / 3_600_000)
+    }
+    const minutes = 9 * 60 - zonedClockInfo(nowMs, this.config.timeZone).minuteOfDay
+    return (minutes > 0 ? minutes : minutes + 24 * 60) / 60
   }
 
   evaluate(input: AttentionInput, opts: { recordLedger?: boolean; enforceCalibration?: boolean } = {}): AttentionDecision {
@@ -524,10 +551,12 @@ export class AttentionEngine {
       nowMs: now,
     })
 
-    const rawChannel: AttentionChannel = isP0 ? 'interrupt' : scoreToChannel(score)
+    const wait = this.assessWait({ ...input, isP0 }, now)
+    // The score sorts items between briefing, desk and silence. Whether to interrupt is only about waiting.
+    const interrupts = wait.waitingIsWorse && intentWeight >= 2 && vipWeight > 0 && confidence >= 0.7
+    const rawChannel: AttentionChannel = isP0 || (input.weighWaiting && interrupts) ? 'interrupt' : scoreToChannel(score)
     let channel: AttentionChannel = rawChannel
     let wouldInterrupt = rawChannel === 'interrupt'
-    const calibrationPending = false
     let quotaExceeded = false
     const suppressedBy: string[] = []
     const reasons: string[] = [isBossUrgentDm ? 'Boss 紧急私聊白名单穿透' : isP0 ? 'P0 紧急告警穿透' : `注意力评分 ${score}（VIP ${vipWeight} × 意图 ${intentWeight} × 紧迫 ${urgency} × 置信度 ${confidence}）`]
@@ -538,6 +567,17 @@ export class AttentionEngine {
     const hasFreshPresence = Boolean(input.presence) || (effectivePresence !== null && effectivePresence.updatedAt > 0 && now - effectivePresence.updatedAt >= 0 && now - effectivePresence.updatedAt <= staleThresholdMs)
 
     const utility = computeBayesianNetUtility({ baseScore, rawChannel, posterior, presence: effectivePresence, hasFreshPresence, isP0 })
+    const dynamicDailyBudget = this.getDynamicDailyBudget(input.owner, {
+      alertFrequency: input.alertFrequency,
+      nowMs: now,
+    })
+    if (input.weighWaiting && !isP0 && channel === 'interrupt') {
+      reasons.push(wait.reason)
+      if (!interrupts) {
+        suppressedBy.push('wait_for_briefing')
+        channel = 'digest'
+      }
+    }
     if (utility.negativeUtilityDemoted && (channel === 'interrupt' || channel === 'decide')) {
       suppressedBy.push('negative_net_utility')
       channel = 'digest'
@@ -569,10 +609,10 @@ export class AttentionEngine {
       if (effectivePresence.focus.length > 0 && channel !== 'silent') { const prev = channel; channel = demoteChannel(channel, 1); if (prev !== channel) { suppressedBy.push('focus_mode'); reasons.push(`专注模式（${effectivePresence.focus}）降权一档`) } }
     }
     if (input.cooldownSuppressed && !isP0 && channel !== 'silent') { suppressedBy.push('cooldown'); channel = 'digest'; reasons.push('冷却期内合并至摘要（绝不静默丢弃）') }
-    if (channel === 'interrupt' && !isP0) {
+    if (channel === 'interrupt' && !isP0 && wait.basis !== 'deadline' && wait.basis !== 'blocked') {
       const used = this.getDailyInterruptCount(input.owner, formatAttentionDay(now, this.config.timeZone))
-      if (used >= this.config.interruptPerWorkday) {
-        quotaExceeded = true; wouldInterrupt = true; channel = 'digest'; suppressedBy.push('daily_quota'); reasons.push(`今日打断配额已满（${used}/${this.config.interruptPerWorkday}），合并至摘要`)
+      if (used >= dynamicDailyBudget) {
+        quotaExceeded = true; wouldInterrupt = true; channel = 'digest'; suppressedBy.push('daily_quota'); reasons.push(`今日动态注意力预算已满（${used}/${dynamicDailyBudget}），合并至摘要`)
       }
     }
 
@@ -589,20 +629,12 @@ export class AttentionEngine {
       vipWeight, intentWeight, urgency, confidence, score,
       posteriorMean: utility.posteriorMean, expectedValue: utility.expectedValue,
       interruptionCost: utility.interruptionCost, netUtility: utility.netUtility,
-      rawChannel, channel, wouldInterrupt, calibrationPending, quotaExceeded, suppressedBy,
+      wait,
+      dynamicDailyBudget,
+      rawChannel, channel, wouldInterrupt, quotaExceeded, suppressedBy,
       ...(coalescedDigestId !== undefined ? { coalescedDigestId } : {}), delivery, reasons,
     }
   }
 }
 
 function ownerOrFallback(owner: string): string { return owner.trim() || 'owner' }
-
-const POSITIVE_DESK_FEEDBACK_ACTIONS = immutableSet(['accept', 'useful', 'approve', 'promote'])
-const NEGATIVE_DESK_FEEDBACK_ACTIONS = immutableSet(['dismiss', 'mute', 'mute_stream', 'mute_sender', 'mute_template', 'snooze', 'reject'])
-
-export function classifyDeskFeedbackPositive(action: string): boolean | null {
-  const norm = action.trim().toLowerCase()
-  if (POSITIVE_DESK_FEEDBACK_ACTIONS.has(norm)) return true
-  if (NEGATIVE_DESK_FEEDBACK_ACTIONS.has(norm)) return false
-  return null
-}

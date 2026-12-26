@@ -1,12 +1,15 @@
 import { z } from 'zod'
-import { zodToJsonSchema } from 'zod-to-json-schema'
 import {
   createChiefTools,
   createExtendedChiefTools,
+  type ChiefToolContext,
   type McpShapeTool,
 } from '../../chief/tools.ts'
 import { isSensitivityPermitted } from '../../harness/schema.ts'
 import type { SensitivityLevel, SkillLoaderPort } from '../../tools/registry.ts'
+import { modelSchema } from '../../tools/tool-shelf.ts'
+import { createChiefCanvasTools } from './chief-canvas.ts'
+import { proposeSourceDeclaration } from './chief-source-proposal.ts'
 
 export function toMcpToolSchema(tool: McpShapeTool): {
   type: 'object'
@@ -14,12 +17,7 @@ export function toMcpToolSchema(tool: McpShapeTool): {
   required?: string[]
   [key: string]: unknown
 } {
-  const raw = zodToJsonSchema(tool.inputSchema, { $refStrategy: 'none' }) as Record<string, unknown>
-  const { $schema: _ignored, ...rest } = raw
-  return {
-    type: 'object',
-    ...rest,
-  }
+  return { ...modelSchema(tool.inputSchema), type: 'object' }
 }
 
 export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
@@ -114,45 +112,49 @@ export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
   }
 
   const readSkillReferenceSchema = z.object({
-    name: z.string().trim().min(1).max(160),
-    relPath: z.string().trim().min(1).max(400),
+    name: z.string().trim().min(1).max(120),
+    relPath: z.string().trim().min(1).max(260),
   }).strict()
   const readSkillReference: McpShapeTool<z.infer<typeof readSkillReferenceSchema>> = {
     name: 'read_skill_reference',
-    description: 'Read a reference/template file inside an installed SKILL.md directory (read-only, traversal-guarded).',
+    description: 'Read a Layer-3 reference document inside an installed skill directory (strictly path-traversal guarded, read-only).',
     inputSchema: readSkillReferenceSchema,
     readOnly: true,
     replay: 'safe',
-    execute(input, ctx) {
+    async execute(input, ctx) {
       const loader = ctx.skillLoader as (SkillLoaderPort & {
-        readSkillReference?: (name: string, relPath: string) => { path: string; relPath: string; content: string }
+        readSkillReference?(name: string, relPath: string): Promise<string | null> | string | null
       }) | undefined
       if (!loader || typeof loader.readSkillReference !== 'function') {
         return { ok: false, error: 'SkillLoader.readSkillReference is not configured on this host' }
       }
-      return { ok: true, ...loader.readSkillReference(input.name, input.relPath) }
+      const content = await loader.readSkillReference(input.name, input.relPath)
+      if (content === null) {
+        return { ok: false, found: false, error: `Skill reference not found: ${input.name}/${input.relPath}` }
+      }
+      return { ok: true, found: true, name: input.name, relPath: input.relPath, content }
     },
   }
 
   const runSkillScriptSchema = z.object({
-    name: z.string().trim().min(1).max(160),
-    relPath: z.string().trim().min(1).max(400),
-    args: z.array(z.string()).max(32).optional(),
-    timeoutMs: z.number().int().min(500).max(60_000).optional(),
+    name: z.string().trim().min(1).max(120),
+    relPath: z.string().trim().min(1).max(260),
+    args: z.array(z.string()).max(20).optional(),
+    timeoutMs: z.number().int().min(500).max(30_000).optional(),
   }).strict()
   const runSkillScript: McpShapeTool<z.infer<typeof runSkillScriptSchema>> = {
     name: 'run_skill_script',
-    description: 'Execute a script under <skillDir>/scripts/ inside a read-only no-network Seatbelt/sanitized sandbox.',
+    description: 'Run a Layer-3 script inside an installed skill scripts/ directory in a sanitized subprocess.',
     inputSchema: runSkillScriptSchema,
     readOnly: false,
     replay: 'unsafe',
-    execute(input, ctx) {
+    async execute(input, ctx) {
       const loader = ctx.skillLoader as (SkillLoaderPort & {
-        runSkillScript?: (
+        runSkillScript?(
           name: string,
           relPath: string,
           opts?: { args?: readonly string[]; timeoutMs?: number },
-        ) => unknown
+        ): Promise<unknown>
       }) | undefined
       if (!loader || typeof loader.runSkillScript !== 'function') {
         return { ok: false, error: 'SkillLoader.runSkillScript is not configured on this host' }
@@ -165,18 +167,44 @@ export function createCoreExtendedMcpTools(): readonly McpShapeTool[] {
   }
 
   const selected: McpShapeTool[] = [...base]
-  for (const name of ['query_knowledge_base', 'harness_spawn', 'harness_board', 'read_skill',
-    'list_agent_specs', 'invoke_subagent', 'send_message']) {
+  const seen = new Set(selected.map(t => t.name))
+  for (const name of [
+    'query_kb',
+    'query_knowledge_base',
+    'write_knowledge_page',
+    'harness_spawn',
+    'harness_board',
+    'harness_control',
+    'handoff_to_agent',
+    'wait',
+    'run_workflow',
+    'read_skill',
+    'list_agent_specs',
+    'define_agent',
+    'delete_agent_spec',
+    'invoke_subagent',
+    'send_message',
+  ]) {
     const tool = byName.get(name)
-    if (tool) selected.push(tool)
+    if (tool && !seen.has(tool.name)) {
+      selected.push(tool)
+      seen.add(tool.name)
+    }
   }
-  selected.push(
+  for (const extra of [
+    ...createChiefCanvasTools(base),
+    proposeSourceDeclaration as McpShapeTool,
     readSkillReference as McpShapeTool,
     runSkillScript as McpShapeTool,
     harnessStatus as McpShapeTool,
     capsList as McpShapeTool,
     ledgerSummary as McpShapeTool,
-  )
+  ]) {
+    if (!seen.has(extra.name)) {
+      selected.push(extra)
+      seen.add(extra.name)
+    }
+  }
   return selected
 }
 

@@ -13,6 +13,9 @@ import { chatDecision, decodeChat } from './codecs.ts'
 import { checkedRequest, type Answers, type DecisionRequest } from './decision.ts'
 import type { unavailableReason } from './policy.ts'
 import { agentBound, oneShot } from './one-shot.ts'
+import { isSensitivityPermitted } from '../harness/schema.ts'
+import { readCeiling } from './read-ceiling.ts'
+import { keyLaunchFor, programLaunchFor, ResidentReaders, type ReaderLaunch } from './resident-reader.ts'
 
 export type UnavailableReason = z.infer<typeof unavailableReason>
 export type Unavailable = { status: 'unavailable'; reason: UnavailableReason; call?: string }
@@ -36,6 +39,7 @@ export interface ReadingContext {
   role?: UsageContext['role']
   use?: 'reading' | 'shadow'
   signal?: AbortSignal
+  timeoutMs?: number
   stillAllowed?: (phase?: 'paid') => boolean
   confirmEvidence?: (phase?: 'paid') => Promise<boolean>
   retained?: (id: string) => boolean
@@ -47,6 +51,8 @@ export interface ReadingOptions {
   connections: ProviderConnections
   programs: ProgramDirectory
   ledger: UsageLedger
+  /** Answer with this source instead of the one the owner chose for background reading. */
+  choice?: SourceSelection
 }
 type Task<T> = {
   purpose: string
@@ -83,12 +89,16 @@ export function sourceIdentity(selection: SourceSelection, version: string) {
 
 function decisionTask(original: DecisionRequest): Task<Answers> {
   // Keep the same batch-local numbering in the preflight and the actual wire payload.
-  const request = { ...original, items: original.items.map(({ evidence }, i) => ({ id: String(i), evidence })) }
+  const request = {
+    ...original, items: original.items.map(({ evidence }, i) => ({ id: String(i), evidence })),
+    ...(original.background && { background: original.background.map(({ evidence }, i) => ({ id: 'b' + i, evidence })) }),
+  }
+  const quoted = Object.values(request.questions).filter(q => q.type === 'datetime' || (q.type !== 'score' && q.quoteFor)).length
   return {
     purpose: request.purpose, stage: 'judge', prompt: () => chatDecision(request),
     needsScores: Object.values(request.questions).some(q => q.type === 'score'),
     decode: raw => decodeChat(request, raw),
-    tokens: Math.min(16_384, 64 + request.items.length * (64 + 14 * Object.keys(request.questions).length)),
+    tokens: Math.min(16_384, 64 + request.items.length * (64 + 14 * Object.keys(request.questions).length + 48 * quoted)),
   }
 }
 
@@ -111,13 +121,19 @@ function extractionTask<T>(task: Extraction<T>): Task<T> {
 export class ReadingModels {
   private readonly options: ReadingOptions
   readonly quality: JudgeQuality
+  private readonly residents = new ResidentReaders()
   constructor(options: ReadingOptions) {
     this.options = options
     this.quality = new JudgeQuality(options.ledger, this, (request, ctx) => this.decideOnce(request, ctx))
   }
 
+  close(): void { this.residents.close() }
+
+  /** The same reading on another source, for work the owner started and is waiting for. Close it afterwards. */
+  using(choice: SourceSelection): ReadingModels { return new ReadingModels({ ...this.options, choice }) }
+
   describe(use: 'reading' | 'shadow' = 'reading') {
-    const choice = this.options.connections.selection(use)
+    const choice = this.options.choice ?? this.options.connections.selection(use)
     if (!choice) return undefined
     if (choice.kind === 'program') {
       const status = this.options.programs.list().find(item => item.id === choice.id)
@@ -133,6 +149,11 @@ export class ReadingModels {
       choice, local:provider.local, judge:sourceIdentity(choice, JSON.stringify([provider.grantVersion,program,version])),
       format:'cli' as const, available:!!program && provider.models.includes(choice.model),
     }
+  }
+
+  /** Whether the reader the owner chose can answer now. */
+  available(): boolean {
+    try { return this.describe()?.available === true } catch { return false }
   }
 
   pool() {
@@ -151,7 +172,11 @@ export class ReadingModels {
   private async decideOnce(original: DecisionRequest, ctx: ReadingContext): Promise<DecisionResult> {
     const result = await this.execute(decisionTask(original), ctx)
     if (result.status === 'unavailable') return result
-    const answers = Object.fromEntries(original.items.map(({ id }, i) => [id, result.answers[String(i)]!]))
+    const named = new Map([...original.items.map(({ id }, i) => [String(i), id] as const),
+      ...(original.background ?? []).map(({ id }, i) => ['b' + i, id] as const)])
+    const answers = Object.fromEntries(original.items.map(({ id }, i) => [id, Object.fromEntries(
+      Object.entries(result.answers[String(i)]!).map(([key, answer]) => [key, answer.citations
+        ? { ...answer, citations: answer.citations.map(c => ({ ...c, itemId: named.get(c.itemId)! })) } : answer]))]))
     return { ...result, answers }
   }
 
@@ -164,7 +189,7 @@ export class ReadingModels {
   private prefix(n: number, lane: 'live' | 'history', stage: 'judge' | 'digest', taskAt: (size: number) => Task<unknown>) {
     if (n <= 1) return n
     const { connections, ledger } = this.options
-    const choice = connections.selection('reading')
+    const choice = this.options.choice ?? connections.selection('reading')
     if (!choice || choice.kind !== 'provider') return n
     const provider = connections.describe(choice.id)
     if (provider.local) return n
@@ -195,7 +220,7 @@ export class ReadingModels {
 
   private async execute<T>(task: Task<T>, ctx: ReadingContext): Promise<ReadingResult<T>> {
     const { connections, programs, ledger } = this.options
-    const timeout = AbortSignal.timeout(30_000)
+    const timeout = AbortSignal.timeout(ctx.timeoutMs ?? 30_000)
     const signal = ctx.signal ? AbortSignal.any([timeout, ctx.signal]) : timeout
     let call: string | undefined
     const started = (id: string) => { call = id; ctx.onStart?.(id) }
@@ -210,24 +235,34 @@ export class ReadingModels {
       const target = this.describe(ctx.use)
       if (!target) return { status: 'unavailable', reason: 'no_reading_source' }
       const { choice, local, judge, available } = target
-      if (!local && (ctx.sensitivity === 'l4' || (ctx.sensitivity === 'unknown' && ctx.use === 'shadow'))) {
+      if (!isSensitivityPermitted(ctx.sensitivity, readCeiling(local)) || (!local && ctx.sensitivity === 'unknown' && ctx.use === 'shadow')) {
         return { status: 'unavailable', reason: 'privacy' }
       }
       if (!available) return { status: 'unavailable', reason: 'provider_error' }
       if (task.needsScores) {
         return { status: 'unavailable', reason: 'unsupported' }
       }
-      const common = { ledger, context, signal, started, model: choice.model, outputBound: task.tokens }
+      const common = {
+        ledger, context, signal, started, model: choice.model, outputBound: task.tokens,
+      }
+      const resident = (launch: ReaderLaunch | undefined) => launch && {
+        resident: (prompt: Parameters<ResidentReaders['ask']>[1], until: AbortSignal) => this.residents.ask(launch, prompt, until),
+      }
       let answers: T
       if (choice.kind === 'program') {
         const reader = programs.reader(choice.id)
         if (!reader) return { status: 'unavailable', reason: 'provider_error' }
-        answers = await oneShot({ ...common, reader, program: choice.id, ...task.prompt(), decode: task.decode })
+        const agent = programs.agent(choice.id)
+        const version = programs.list().find(item => item.id === choice.id)?.version ?? ''
+        answers = await oneShot({ ...common, ...resident(agent && programLaunchFor(agent, choice.id, version, choice.model)),
+          reader, program: choice.id, ...task.prompt(), decode: task.decode })
       } else {
         const { provider, secret } = connections.target(choice.id)
         const route = keyProgram(programs, provider)
         if (!route) return { status: 'unavailable', reason: 'provider_error' }
-        answers = await oneShot({ ...common, ...route, ...task.prompt(), decode:task.decode,
+        const executable = programs.keyAgentExecutable(route.program, route.program)
+        answers = await oneShot({ ...common, ...resident(executable && keyLaunchFor(executable, provider, secret, choice.model)),
+          ...route, ...task.prompt(), decode:task.decode,
           key:{ ...provider, secret, pricing:providerPricing(provider) } })
       }
       if (!call) throw new ConnectionError('provider_error')

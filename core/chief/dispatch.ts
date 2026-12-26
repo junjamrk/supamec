@@ -1,10 +1,11 @@
 import { resolveEffectiveMemoryScope, type AgentSpec } from '../harness/agent-spec.ts'
-import { chiefSpecId } from '../harness/chief-spec.ts'
+import { chiefSpecId, isChiefSpec } from '../harness/chief-spec.ts'
 import { maxSensitivityLevel, type HarnessSession } from '../harness/schema.ts'
 import type { HarnessStore } from '../harness/store.ts'
 import type { ModelRouter } from '../model/router.ts'
 import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
-import type { ChiefToolContext } from './tools.ts'
+import { agentReadCeiling } from '../reading/read-ceiling.ts'
+import type { ChiefToolContext, SensitivityLevel } from './tools.ts'
 
 export class ChiefSpecError extends Error {
   readonly status: number
@@ -93,7 +94,10 @@ export function scopeChiefContext(
   const scope = resolveEffectiveMemoryScope(spec.memoryScope, { isExternal: !firstPartyModel })
   const noBrain = scope.scope === 'none' || scope.scope === 'run'
   const loader = ctx.skillLoader
-  const skills = new Set(spec.skills)
+  const hasExplicitSkillAllowlist = isChiefSpec(spec)
+    ? (ctx.store?.harness?.hasConfiguredAgentSkills?.(spec.specId) ?? false)
+    : true
+  const skills = hasExplicitSkillAllowlist ? new Set(spec.skills) : null
   const baseCtx: typeof ctx = {
     ...ctx,
     firstPartyModel,
@@ -101,13 +105,46 @@ export function scopeChiefContext(
       ? ctx.maxSensitivity : 'normal',
     ...(noBrain ? { memoryRouter: undefined, dualBrain: undefined, dreamEngine: undefined } : {}),
     ...(scope.projectSlug ? { appliesTo: [scope.projectSlug] } : {}),
-    skillLoader: loader && {
-      formatSkillIndexPrompt: loader.formatSkillIndexPrompt ? () => loader.formatSkillIndexPrompt!([...skills]) : undefined,
-      listSkills: async () => (await loader.listSkills?.() ?? []).filter(s => skills.has(s.name)),
-      readSkill: name => skills.has(name) ? loader.readSkill?.(name) ?? loader.getSkill?.(name) ?? null : null,
-    },
+    skillLoader: loader && (skills === null
+      ? loader
+      : {
+          formatSkillIndexPrompt: loader.formatSkillIndexPrompt ? () => loader.formatSkillIndexPrompt!([...skills]) : undefined,
+          listSkills: async () => (await loader.listSkills?.() ?? []).filter(s => skills.has(s.name)),
+          readSkill: name => skills.has(name) ? loader.readSkill?.(name) ?? loader.getSkill?.(name) ?? null : null,
+        }),
   }
   return { baseCtx, noBrain }
+}
+
+/**
+ * How private the chats may be that a chief on a connected agent reads: as private as a reader's on the same agent.
+ * Only the owner's own turns and Core's follow-ups to them read chats. Memory keeps its own, lower limit.
+ */
+export function chiefChatCeiling(
+  ctx: Pick<ChiefToolContext, 'store' | 'origin' | 'maxSensitivity'>, runtimeId: string,
+): SensitivityLevel {
+  if (ctx.maxSensitivity === 'normal' || (ctx.origin !== 'owner_local' && ctx.origin !== 'system_observation')) return 'normal'
+  return agentReadCeiling(ctx.store.context.services.connections, runtimeId)
+}
+
+/** Told to the chief so that it says a chat is withheld instead of answering as if it were empty. */
+export function chatNotice(ceiling: SensitivityLevel, selected: SensitivityLevel | undefined): string {
+  if (selected === 'l4') {
+    return '[Chats]\nThe owner keeps the source of the selected chat on this Mac, so its text is withheld from you. If asked about it, say exactly that.'
+  }
+  return ceiling === 'normal'
+    ? '[Chats]\nThe owner has not enabled this agent to read chats, so chat text is withheld from you. If asked about a chat, say that you cannot read it and that the owner can enable this agent under Connections. Never answer as if there were no messages.'
+    : ''
+}
+
+/**
+ * An agent keeps its own record of the conversation, so an earlier answer may still quote what the owner has since
+ * corrected, forgotten or paused.
+ */
+export function memoryNotice(paused: boolean): string {
+  return paused
+    ? '[Memory]\nThe owner paused memory: nothing is read from it or written to it now. Do not answer from what earlier turns of this conversation quoted from memory. If asked for something that needs it, say that memory is paused.'
+    : '[Memory]\nMemory is what this turn supplies and what the memory tools return now. Earlier answers here may quote something the owner has since corrected or forgotten; do not repeat it from there.'
 }
 
 export function bindChiefModel(

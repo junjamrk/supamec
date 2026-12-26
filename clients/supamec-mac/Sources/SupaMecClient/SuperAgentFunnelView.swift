@@ -34,22 +34,13 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
   public let autonomy: String?
   public let visibleAt: Int64?
   public let verificationBadge: String?
-  public let slowSourceLabel: String?
   public let cancelledOob: Bool?
   public let driftWarning: OutboundDriftWarning?
-
-  public var isAnsweredUnverified: Bool {
-    state == "answered_unverified" || replyStatus == "answered_unverified"
-  }
 
   public var effectiveIntentKey: String? {
     let raw = intentKey ?? idempotencyKey
     let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
     return (trimmed?.isEmpty == false) ? trimmed : nil
-  }
-
-  public var isAutoUndoCard: Bool {
-    autonomy == "auto_undo"
   }
 
   private enum CodingKeys: String, CodingKey {
@@ -58,7 +49,7 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
     case reason, replyStatus, unverifiedReplyRef
     case intentKey, intent_key, idempotencyKey, idempotency_key
     case autonomy, visibleAt, visible_at
-    case verificationBadge, verification_badge, slowSourceLabel, slow_source_label
+    case verificationBadge, verification_badge
     case cancelledOob, cancelled_oob, driftWarning, drift_warning
   }
 
@@ -91,8 +82,6 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
       ?? c.decodeIfPresent(Int64.self, forKey: .visible_at))
     self.verificationBadge = try (c.decodeIfPresent(String.self, forKey: .verificationBadge)
       ?? c.decodeIfPresent(String.self, forKey: .verification_badge))
-    self.slowSourceLabel = try (c.decodeIfPresent(String.self, forKey: .slowSourceLabel)
-      ?? c.decodeIfPresent(String.self, forKey: .slow_source_label))
     self.cancelledOob = try (c.decodeIfPresent(Bool.self, forKey: .cancelledOob)
       ?? c.decodeIfPresent(Bool.self, forKey: .cancelled_oob))
     self.driftWarning = try (c.decodeIfPresent(OutboundDriftWarning.self, forKey: .driftWarning)
@@ -162,20 +151,6 @@ public struct OutboundDriftWarning: Codable, Equatable, Sendable {
   public let decidedAt: String?
   public let topicKey: String?
 
-  public init(
-    oldValue: String,
-    newValue: String,
-    newSourceRef: String? = nil,
-    decidedAt: String? = nil,
-    topicKey: String? = nil
-  ) {
-    self.oldValue = oldValue
-    self.newValue = newValue
-    self.newSourceRef = newSourceRef
-    self.decidedAt = decidedAt
-    self.topicKey = topicKey
-  }
-
   private enum CodingKeys: String, CodingKey {
     case oldValue, old_value
     case newValue, new_value
@@ -226,30 +201,6 @@ public struct EvolutionRule: Codable, Equatable, Identifiable, Sendable {
   public var tombstonedUntil: String?
   public let skillMarkdown: String?
   public let sourceKind: String?
-
-  public init(
-    id: String,
-    title: String,
-    summary: String = "",
-    status: String = "probation",
-    scopeKey: String = "global",
-    adoptionCount: Int = 0,
-    positiveRate: Double = 0,
-    tombstonedUntil: String? = nil,
-    skillMarkdown: String? = nil,
-    sourceKind: String? = nil
-  ) {
-    self.id = id
-    self.title = title
-    self.summary = summary
-    self.status = status
-    self.scopeKey = scopeKey
-    self.adoptionCount = adoptionCount
-    self.positiveRate = positiveRate
-    self.tombstonedUntil = tombstonedUntil
-    self.skillMarkdown = skillMarkdown
-    self.sourceKind = sourceKind
-  }
 
   private enum CodingKeys: String, CodingKey {
     case id, ruleId, rule_id, title, summary, ruleText, rule_text, status
@@ -345,20 +296,6 @@ public struct DeskApiResponse: Decodable, Equatable, Sendable {
   public let suppressed_count: Int
   public let perceptionStats: PerceptionStats?
 
-  public init(
-    pending_me: [DeskApiCard],
-    waiting_other: [DeskApiCard],
-    brief: [DeskApiBriefItem],
-    suppressed_count: Int,
-    perceptionStats: PerceptionStats? = nil
-  ) {
-    self.pending_me = pending_me
-    self.waiting_other = waiting_other
-    self.brief = brief
-    self.suppressed_count = suppressed_count
-    self.perceptionStats = perceptionStats
-  }
-
   private enum CodingKeys: String, CodingKey {
     case pending_me, waiting_other, brief, suppressed_count
     case perceptionStats, perception_stats
@@ -384,33 +321,6 @@ public struct DeskApiResponse: Decodable, Equatable, Sendable {
   }
 }
 
-struct SuperAgentMute: Decodable, Identifiable, Equatable {
-  let id: String
-  let kind: String
-  let target: String
-  let label: String
-  let active: Bool?
-}
-
-struct SuperAgentMuteList: Decodable {
-  let items: [SuperAgentMute]
-}
-
-struct SuperAgentMemoryRecord: Decodable, Identifiable, Equatable {
-  let id: String
-  let section: String
-  let project: String
-  let key: String
-  let value: String
-  let reason: String?
-  let origin: String?
-  let revertedAt: Int64?
-}
-
-struct SuperAgentMemoryList: Decodable {
-  let items: [SuperAgentMemoryRecord]
-}
-
 struct SuperAgentMemoryStatusResponse: Decodable {
   let paused: Bool?
   let dreamRuns: [DreamRun]?
@@ -426,27 +336,6 @@ struct SuperAgentMemoryStatusResponse: Decodable {
     if let r = runs, !r.isEmpty { return r }
     if let single = latestDream ?? latest_dream ?? latest { return [single] }
     return []
-  }
-}
-
-struct DeskDreamDiffResponse: Decodable {
-  let diff: String?
-  let diffSummary: String?
-  let diff_summary: String?
-
-  var resolvedDiff: String {
-    diff ?? diffSummary ?? diff_summary ?? ""
-  }
-}
-
-struct DeskDreamRevertResponse: Decodable {
-  let ok: Bool?
-  let dreamRun: DreamRun?
-  let dream_run: DreamRun?
-  let dream: DreamRun?
-
-  var resolvedDreamRun: DreamRun? {
-    dreamRun ?? dream_run ?? dream
   }
 }
 
@@ -468,24 +357,6 @@ public struct MorningNote: Codable, Identifiable, Equatable, Sendable {
   public var summary: String
   public var pagesChanged: [String]
   public var status: String
-
-  public init(
-    id: String,
-    dateKey: String = "",
-    dreamId: String? = nil,
-    title: String = "晨间摘要",
-    summary: String = "",
-    pagesChanged: [String] = [],
-    status: String = "pending"
-  ) {
-    self.id = id
-    self.dateKey = dateKey
-    self.dreamId = dreamId
-    self.title = title
-    self.summary = summary
-    self.pagesChanged = pagesChanged
-    self.status = status
-  }
 
   private enum CodingKeys: String, CodingKey {
     case id, noteId, note_id, dateKey, date_key, dreamId, dream_id, title, summary, text, pagesChanged, pages_changed, status
@@ -520,104 +391,20 @@ public struct MorningNote: Codable, Identifiable, Equatable, Sendable {
   }
 }
 
-public struct OpenLoopRecord: Codable, Identifiable, Equatable, Sendable {
-  public let id: String
-  public var conversationKey: String
-  public var title: String
-  public var project: String
-  public var state: String
-  public var priority: String
-  public var itemCount: Int
-  public var reason: String?
-  public var dueAt: String?
-
-  public init(
-    id: String,
-    conversationKey: String = "",
-    title: String,
-    project: String = "default",
-    state: String = "open",
-    priority: String = "P2",
-    itemCount: Int = 1,
-    reason: String? = nil,
-    dueAt: String? = nil
-  ) {
-    self.id = id
-    self.conversationKey = conversationKey.isEmpty ? id : conversationKey
-    self.title = title
-    self.project = project
-    self.state = state
-    self.priority = priority
-    self.itemCount = itemCount
-    self.reason = reason
-    self.dueAt = dueAt
-  }
-
-  private enum CodingKeys: String, CodingKey {
-    case id, loopId, loop_id, conversationKey, conversation_key, entityKey, entity_key
-    case title, summary, project, state, status, priority, itemCount, item_count, reason, dueAt, due_at
-  }
-
-  public init(from decoder: Decoder) throws {
-    let c = try decoder.container(keyedBy: CodingKeys.self)
-    let decodedId = try (c.decodeIfPresent(String.self, forKey: .id)
-      ?? c.decodeIfPresent(String.self, forKey: .loopId)
-      ?? c.decodeIfPresent(String.self, forKey: .loop_id)) ?? UUID().uuidString
-    self.id = decodedId
-    self.conversationKey = try (c.decodeIfPresent(String.self, forKey: .conversationKey)
-      ?? c.decodeIfPresent(String.self, forKey: .conversation_key)
-      ?? c.decodeIfPresent(String.self, forKey: .entityKey)
-      ?? c.decodeIfPresent(String.self, forKey: .entity_key)) ?? decodedId
-    self.title = try (c.decodeIfPresent(String.self, forKey: .title)
-      ?? c.decodeIfPresent(String.self, forKey: .summary)) ?? decodedId
-    self.project = try c.decodeIfPresent(String.self, forKey: .project) ?? "default"
-    self.state = try (c.decodeIfPresent(String.self, forKey: .state)
-      ?? c.decodeIfPresent(String.self, forKey: .status)) ?? "open"
-    self.priority = try c.decodeIfPresent(String.self, forKey: .priority) ?? "P2"
-    self.itemCount = try (c.decodeIfPresent(Int.self, forKey: .itemCount)
-      ?? c.decodeIfPresent(Int.self, forKey: .item_count)) ?? 1
-    self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
-    self.dueAt = try (c.decodeIfPresent(String.self, forKey: .dueAt)
-      ?? c.decodeIfPresent(String.self, forKey: .due_at))
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    var c = encoder.container(keyedBy: CodingKeys.self)
-    try c.encode(id, forKey: .id)
-    try c.encode(conversationKey, forKey: .conversationKey)
-    try c.encode(title, forKey: .title)
-    try c.encode(project, forKey: .project)
-    try c.encode(state, forKey: .state)
-    try c.encode(priority, forKey: .priority)
-    try c.encode(itemCount, forKey: .itemCount)
-    try c.encodeIfPresent(reason, forKey: .reason)
-    try c.encodeIfPresent(dueAt, forKey: .dueAt)
-  }
-}
-
-struct OpenLoopListResponse: Decodable {
-  let items: [OpenLoopRecord]?
-  let loops: [OpenLoopRecord]?
-  let openLoops: [OpenLoopRecord]?
-  let open_loops: [OpenLoopRecord]?
-
-  var resolvedItems: [OpenLoopRecord] {
-    items ?? loops ?? openLoops ?? open_loops ?? []
-  }
-}
-
 struct ProposalsListResponse: Decodable {
   let items: [LearningProposal]
   let evolutionRules: [EvolutionRule]
+  private enum CodingKeys: String, CodingKey { case items, proposals, evolutionRules, evolution_rules }
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    items = (try? c.decodeIfPresent([LearningProposal].self, forKey: .items)) ?? (try? c.decodeIfPresent([LearningProposal].self, forKey: .proposals)) ?? []
+    evolutionRules = (try? c.decodeIfPresent([EvolutionRule].self, forKey: .evolutionRules)) ?? (try? c.decodeIfPresent([EvolutionRule].self, forKey: .evolution_rules)) ?? []
+  }
 }
 
 struct UnifiedBriefingSections: Decodable, Equatable {
   let learning_proposals: [LearningProposal]?
   let learningProposals: [LearningProposal]?
-
-  var resolvedProposals: [LearningProposal] {
-    learning_proposals ?? learningProposals ?? []
-  }
 }
 
 struct UnifiedBriefing: Decodable, Equatable {
@@ -643,126 +430,5 @@ struct SuperAgentDigest: Decodable, Equatable {
 
   var resolvedMorningNote: MorningNote? {
     morningNote ?? morning_note ?? unified_briefing?.resolvedMorningNote ?? unifiedBriefing?.resolvedMorningNote
-  }
-
-  var resolvedProposals: [LearningProposal] {
-    unified_briefing?.sections?.resolvedProposals ?? unifiedBriefing?.sections?.resolvedProposals ?? []
-  }
-}
-
-struct SuperAgentChiefToolTrace: Decodable, Equatable {
-  let turn: Int?
-  let name: String
-  let ok: Bool
-  let elapsedMs: Int?
-}
-
-struct SuperAgentChiefMeter: Decodable, Equatable {
-  let turns: Int
-  let inputTokens: Int
-  let cachedInputTokens: Int
-  let outputTokens: Int
-  let totalTokens: Int
-  let elapsedMs: Int
-}
-
-struct SuperAgentChiefAnswer: Decodable, Equatable {
-  let answer: String
-  let citations: [String]?
-  let draftKeys: [String]?
-  let toolCalls: [SuperAgentChiefToolTrace]?
-  let meter: SuperAgentChiefMeter?
-  let stoppedReason: String?
-  let model: String?
-  let verificationBadge: String?
-  let slowSourceLabel: String?
-}
-
-struct SuperAgentGenericAck: Decodable {
-  let ok: Bool?
-}
-
-// MARK: - Morning Dream Diff & Git Revert Sheet
-
-struct DreamDiffSheetView: View {
-  @ObservedObject var desk: DeskStore
-  let brief: DreamBriefSummary
-  let onClose: () -> Void
-
-  @State private var loadingDiff = false
-  @State private var reverting = false
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      HStack(spacing: 10) {
-        Image(systemName: "sparkles").foregroundStyle(Theme.agent)
-        VStack(alignment: .leading, spacing: 2) {
-          Text("夜间知识整理 Diff").font(Theme.font(16, .bold))
-          Text(verbatim: brief.summaryText).font(Theme.font(12)).foregroundStyle(Theme.muted)
-        }
-        Spacer()
-        Button("关闭", action: onClose).modifier(DeskPillStyle())
-          .keyboardShortcut(.cancelAction)
-      }
-
-      Divider()
-
-      SupaMecGifBannerView(name: "dream-cycle", aspect: 640.0 / 230.0)
-        .frame(maxHeight: 168)
-
-      if loadingDiff {
-        HStack(spacing: 8) {
-          ProgressView().controlSize(.small)
-          Text("正在读取 Git diff…").font(Theme.font(12.5)).foregroundStyle(Theme.muted)
-        }
-        .padding(.vertical, 12)
-      } else {
-        let diffText = desk.dreamDiffs[brief.dreamId] ?? brief.diffSummary
-        ScrollView {
-          Text(verbatim: diffText.isEmpty ? "暂无可展示的 diff 详情。" : diffText)
-            .font(.system(size: 11.5, design: .monospaced))
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-        }
-        .frame(maxHeight: 340)
-        .background(Color(rgb: 0xf7f7f9), in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
-      }
-
-      HStack {
-        Text(verbatim: "Dream ID: \(brief.dreamId) · 状态: \(brief.status)")
-          .font(.system(size: 11, design: .monospaced))
-          .foregroundStyle(Theme.muted)
-        Spacer()
-        if brief.status == "committed" {
-          Button(reverting ? "撤销中…" : "一键撤销 (git revert)") {
-            guard !reverting else { return }
-            reverting = true
-            Task {
-              let ok = await desk.revertDreamRun(dreamId: brief.dreamId)
-              reverting = false
-              if ok { onClose() }
-            }
-          }
-          .font(Theme.font(12, .semibold)).foregroundStyle(.white)
-          .padding(.horizontal, 14).frame(height: 30)
-          .background(Color(rgb: 0xc0352b), in: Capsule())
-          .disabled(reverting)
-        }
-      }
-    }
-    .padding(20)
-    .frame(width: 560)
-    .background(.white, in: RoundedRectangle(cornerRadius: 18))
-    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.line, lineWidth: 1))
-    .buttonStyle(.plain)
-    .task {
-      if desk.dreamDiffs[brief.dreamId] == nil {
-        loadingDiff = true
-        _ = await desk.fetchDreamDiff(dreamId: brief.dreamId)
-        loadingDiff = false
-      }
-    }
   }
 }

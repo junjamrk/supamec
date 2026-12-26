@@ -48,18 +48,6 @@ struct NativeAssistantPrograms: Equatable {
     return sessionText("setup_program_acp", ["name": name])
   }
 
-  /// The sandbox provider that serves a tier, by its own name (web runtime-model.js sandboxName).
-  func sandboxName(_ tier: AgentSpec.SandboxTier) -> String {
-    let providers = probe.providers
-    let all: [(String, [String])] = [
-      (providers.localSeatbelt.displayName, providers.localSeatbelt.sandboxTiers.map(\.rawValue)),
-      (providers.localSrt.displayName, providers.localSrt.sandboxTiers.map(\.rawValue)),
-      (providers.appleContainer.displayName, providers.appleContainer.sandboxTiers.map(\.rawValue)),
-      (providers.sshRemote.displayName, providers.sshRemote.sandboxTiers.map(\.rawValue)),
-    ]
-    return all.first { $0.1.contains(tier.rawValue) }?.0 ?? ""
-  }
-
   static func label(_ id: String) -> String {
     id == "internal" ? sessionText("setup_program_internal") : id
   }
@@ -72,17 +60,7 @@ struct NativeAssistantExecution {
 
   var id: String { session.sessionId }
   var title: String { run.title.isEmpty ? session.role : run.title }
-  var ended: Bool { run.state == .stopped || session.state == .stopped }
   var turns: Int { max(session.turns ?? 0, 1) }
-  var canSend: Bool {
-    !ended && !run.outboxFrozen && approval == nil && session.stopRequestedAt == nil &&
-      [.running, .waiting, .blocked].contains(session.state)
-  }
-  var canResume: Bool {
-    canSend && session.hasLiveExec != true &&
-      (session.state == .waiting || session.state == .blocked || session.hasLiveExec == false) &&
-      (session.runtimeId == "internal" || session.nativeSessionId?.isEmpty == false)
-  }
 
   /// web data/runtime-model.js sessionStatus.
   var status: NativeAssistantStatus {
@@ -94,17 +72,8 @@ struct NativeAssistantExecution {
     }
   }
 
-  var sandbox: String {
-    let tier = session.sandboxTier.rawValue
-    return sessionText(tier.contains("rw") || tier.contains("egress") ? "rtui_workspace_write" : "rtui_read_only")
-  }
-
   /// Core's branch; absent when Core does not know it, and a folder name is never shown as one.
   var branch: String? { session.branch }
-
-  func matches(_ response: SupaMecAPI.HarnessSession) -> Bool {
-    response.sessionId == id && response.runId == run.runId && response.agentSpecId == session.agentSpecId
-  }
 }
 
 enum NativeAssistantStatus: String {
@@ -115,17 +84,6 @@ enum NativeAssistantStatus: String {
   case done = "rtui_done"
   case failed = "rtui_failed"
   case offline = "status_offline"
-
-  var symbol: String {
-    switch self {
-    case .ready: return "checkmark.circle"
-    case .running: return "waveform"
-    case .waiting: return "clock"
-    case .blocked: return "hand.raised.fill"
-    case .done: return "checkmark.circle.fill"
-    case .failed, .offline: return "exclamationmark.triangle"
-    }
-  }
 
   var tint: Color {
     switch self {
@@ -144,17 +102,6 @@ enum NativeAssistantStatus: String {
     case .done: return .green
     default: return .gray
     }
-  }
-
-  @MainActor var badge: some View {
-    Label {
-      Text(sessionText(rawValue))
-    } icon: {
-      Image(systemName: symbol).foregroundStyle(tint)
-    }
-      .font(.caption.weight(.medium))
-      .padding(.horizontal, 7).padding(.vertical, 3)
-      .background(tint.opacity(0.1), in: Capsule())
   }
 }
 
@@ -183,7 +130,8 @@ struct NativeAssistantSnapshot {
       return $0.session.updatedAt > $1.session.updatedAt
     }
     var paths = Set<String>()
-    directories = ([spec.defaultCwd].compactMap { $0 } + executions.map(\.session.cwd))
+    // A writer's session runs in its own copy. The next one starts from the owner's folder, not from a copy.
+    directories = ([spec.defaultCwd].compactMap { $0 } + executions.map(\.session.cwd).filter { !$0.contains("/.mec-worktrees/") })
       .filter { !$0.isEmpty && paths.insert($0).inserted }
   }
 

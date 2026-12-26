@@ -1,14 +1,4 @@
 export {
-  EvolutionTriageBudget,
-  extractDeterministicCorrectionRule,
-  isAllowlistedEvolutionTool,
-  mineDraftEditedSignals,
-  minePostTurnSignals,
-  mineQuickDismissalSignals,
-  type MinedSignalPlan,
-  type SessionTurnSnapshot,
-} from './miners.ts'
-export {
   EvolutionService,
   type EvolutionServiceDeps,
 } from './service.ts'
@@ -28,16 +18,13 @@ export {
   EVOLUTION_SOURCE_KINDS,
   evolutionRuleStatusSchema,
   evolutionSourceKindSchema,
-  explicitRulePostRequestSchema,
   GLOBAL_MIN_DISTINCT_SCOPES,
   PROBATION_MIN_OCCURRENCES_DEFAULT,
   PROBATION_MIN_OCCURRENCES_SENSITIVE,
   PROMOTION_MIN_ADOPTIONS,
   PROMOTION_MIN_POSITIVE_RATE,
-  QUICK_DISMISSAL_DWELL_MS,
   TOMBSTONE_DURATION_DAYS,
   TOMBSTONE_DURATION_MS,
-  type DraftEditedEvolutionSignal,
   type EnqueuedEvolutionEvent,
   type EvolutionEventKind,
   type EvolutionRegressionCheckInput,
@@ -48,12 +35,7 @@ export {
   type EvolutionRuleRecord,
   type EvolutionRuleStatus,
   type EvolutionSourceKind,
-  type EvolutionTriageDistillPort,
   type ExplicitRuleInput,
   type ImplicitObservationInput,
   type PostTurnEvolutionContext,
-  type QuickDismissalSignal,
-  type VerifiedOutcome,
-  type RuleFeedbackResult,
 } from './types.ts'
-export { DecisionLoop, type DecisionBatch, type DecisionScope, type DecisionState, type DecisionTask } from './decision-loop.ts'

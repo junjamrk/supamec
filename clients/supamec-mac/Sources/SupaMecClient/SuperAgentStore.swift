@@ -33,6 +33,7 @@ public final class SuperAgentStore: ObservableObject {
   @Published public var pendingDispatch: PendingEpisodeDispatch?
   @Published public var toastMessage: String?
 
+  var onCancelActiveChiefTurn: (() -> Void)?
   private var toastTask: Task<Void, Never>?
 
   public nonisolated static func isDemoLaunch() -> Bool {
@@ -125,7 +126,9 @@ public final class SuperAgentStore: ObservableObject {
     }
     transport.onAudit = auditSink
     chief.toastHandler = toastSink
-    navigation.onClearChief = { [weak chief] in
+    navigation.onClearChief = { [weak self, weak chief] in
+      self?.navigation.chiefFocus = nil
+      self?.onCancelActiveChiefTurn?()
       chief?.proactiveTurns = []
       chief?.clearConversation()
     }
@@ -171,6 +174,7 @@ public final class SuperAgentStore: ObservableObject {
     let previous = transport.configurationID
     transport.configure(baseURL: baseURL, bearerToken: bearerToken, urlSessionConfiguration: urlSessionConfiguration)
     if previous != transport.configurationID {
+      navigation.chiefFocus = nil
       navigation.onClearChief?()
       harness.stopHarnessEventStream()
       voice.connectionDidChange()
@@ -238,59 +242,5 @@ public final class SuperAgentStore: ObservableObject {
   public func openProfile(tab: SuperProfileTab = .me) {
     profileTab = tab
     profileOpen = true
-  }
-
-  public func dockEdgeColor() -> Color {
-    if !harness.pendingApprovals.isEmpty { return Color(rgb: 0xb45309) }
-    if harness.harnessSessions.contains(where: { $0.state == .running }) { return Color(rgb: 0x17634e) }
-    return Color.primary.opacity(0.14)
-  }
-
-  public func openInSystemTerminal(cwd: String, sshTarget: String? = nil) {
-    let expanded = (cwd as NSString).expandingTildeInPath
-    if let sshTarget, !sshTarget.isEmpty {
-      let cmd = "ssh \(sshTarget) -t 'cd \(expanded) && exec $SHELL'"
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(cmd, forType: .string)
-      showToast("已复制 SSH 命令到剪贴板")
-      return
-    }
-    let url = URL(fileURLWithPath: expanded, isDirectory: true)
-    if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
-      NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
-    }
-  }
-
-  // MARK: - Forwarding for Non-Owned DiffReviewView.swift
-  public var sessionDiffs: [String: HarnessDiffResponse] { harness.sessionDiffs }
-  public var sessionDiffNotes: [String: [HarnessDiffNote]] { harness.sessionDiffNotes }
-
-  @discardableResult
-  public func fetchSessionDiff(sessionId: String, baseRef: String? = nil) async -> HarnessDiffResponse? {
-    await harness.fetchSessionDiff(sessionId: sessionId, baseRef: baseRef)
-  }
-
-  @discardableResult
-  public func addDiffNote(
-    sessionId: String,
-    filePath: String,
-    startLine: Int,
-    endLine: Int,
-    body: String,
-    diffIdentity: String? = nil
-  ) async -> HarnessDiffNote? {
-    await harness.addDiffNote(
-      sessionId: sessionId,
-      filePath: filePath,
-      startLine: startLine,
-      endLine: endLine,
-      body: body,
-      diffIdentity: diffIdentity
-    )
-  }
-
-  @discardableResult
-  public func sendDiffNotes(sessionId: String, noteIds: [String]? = nil) async -> Bool {
-    await harness.sendDiffNotes(sessionId: sessionId, noteIds: noteIds)
   }
 }

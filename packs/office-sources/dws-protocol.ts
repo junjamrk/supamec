@@ -38,6 +38,8 @@ export const conversationRow = z.object({
   ...chatFields, title: z.string().nullish(), name: z.string().nullish(), conversationTitle: z.string().nullish(),
   type: z.union([z.string(), z.number()]).nullish(),
   peer: person.nullish(), peerUserId: stringId.nullish(), peerOpenDingTalkId: identifier.nullish(),
+  members: z.array(z.union([stringId, person])).optional(),
+  memberIds: z.array(stringId).optional(),
   ...openIds,
 })
 export type Room = {
@@ -53,7 +55,19 @@ export function roomFor(row: z.infer<typeof conversationRow>, account: Account):
   if (!id || (!group && !['single', 'dm', 'p2p', 'o2o', '1'].includes(type))) return
   const ref = native(account, 'conversation', id)
   const title = row.title?.trim() || row.conversationTitle?.trim() || row.name?.trim() || row.peer?.name?.trim() || id
-  if (group) return { id, conversation: { ref, kind: 'group', title }, target: ['--chat-id', id] }
+  if (group) {
+    const parsedMembers = new Set<Ref>([native(account, 'participant', account.id)])
+    for (const idItem of row.memberIds ?? []) parsedMembers.add(native(account, 'participant', String(idItem)))
+    for (const m of row.members ?? []) {
+      if (typeof m === 'string') parsedMembers.add(native(account, 'participant', m))
+      else {
+        const uid = m.openDingTalkId ?? m.openDingtalkId ?? m.userId ?? m.id
+        if (uid) parsedMembers.add(native(account, 'participant', String(uid)))
+      }
+    }
+    const members = parsedMembers.size >= 2 ? [...parsedMembers].sort() : undefined
+    return { id, conversation: { ref, kind: 'group', title, ...(members ? { members } : {}) }, target: ['--chat-id', id] }
+  }
   const openId = row.peerOpenDingTalkId ?? row.peer?.openDingTalkId ?? row.peer?.openDingtalkId ?? row.openDingTalkId ?? row.openDingtalkId
   const userId = row.peerUserId ?? row.peer?.userId ?? row.userId
   const peer = openId ?? userId

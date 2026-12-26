@@ -1,17 +1,22 @@
+import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
 import { parseRef, type Ref } from '../domain.ts'
 import type { Clock, Link as ConnectionLink, UserSessionConnector } from '../ports.ts'
 import type { SecretVault } from '../security/vault.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
+import { DEFAULT_HISTORY_SCAN_BUDGET } from './declarative-source.ts'
 import { ConnectorSetupError, type ConnectorAccount } from './manifest.ts'
 import { defineSource, transitionSource, type SourceAdapter, type SourceEvent, type SourceState, type SourceTriage } from './source-adapter.ts'
 import { SourceDelivery, type Link } from './source-delivery.ts'
 import { authorizationFailed, pollBackoffMs } from './source-runner.ts'
+import { attachConnectorAdapterMeta } from './source-runner-helpers.ts'
 import type { SourceStore } from './source-store.ts'
 
 export interface SourceCatalog {
   adapters: readonly SourceAdapter[] | (() => readonly SourceAdapter[])
   live: boolean
   writeEnabled: boolean
+  /** Host-level write capability ceiling (independent of runtime observe/live toggle). */
+  writeCapable?: boolean
   configs?: Record<string, Record<string, unknown>>
 }
 
@@ -19,6 +24,7 @@ interface Feed {
   start(): Promise<void>
   ready(): boolean
   link?(): ConnectionLink
+  refresh?(): Promise<void>
   resumeProjections?(): void
   stop(): Promise<void>
 }
@@ -30,7 +36,7 @@ interface SourceHost extends SourceCatalog {
   vault: SecretVault
   router?: OutboundChannelRouter
   mount(name: string, connector: UserSessionConnector, accountId: Ref, version: string, onConnectionChange: () => void): Feed
-  erase(name: string, member: string): void
+  erase(name: string, member: string, sourceId: string): void
   busy?(name: string): boolean
   /** Set while chat triage is refused for this connector. */
   triage?(connectorId: string): SourceTriage | undefined
@@ -79,18 +85,96 @@ function recovering(entry: Entry) {
 function listing(entry: Entry, triage?: SourceTriage) {
   const { adapter, mounted } = entry
   const state = currentState(entry)
-  const { connect, setup, ...description } = adapter
+  const { connect, setup, declaration: _declaration, ...description } = adapter
   const writeEnabled = state.phase === 'connected' && Boolean(mounted?.delivery && mounted.link.writable)
   return { ...description, ...state, writeEnabled, ...(state.phase === 'connected' && triage && { triage }) }
+}
+
+function synthesizeDeclaration(adapter: SourceAdapter): SourceDeclaration {
+  const declaration = adapter.declaration ?? describeAdapter(adapter)
+  // Whatever can read history says how much of it, so the owner can be asked before any of it is read.
+  return adapter.capabilities.history && !declaration.initialHistoryBudget
+    ? { ...declaration, initialHistoryBudget: DEFAULT_HISTORY_SCAN_BUDGET } : declaration
+}
+
+function describeAdapter(adapter: SourceAdapter): SourceDeclaration {
+  return {
+    id: adapter.id,
+    platform: adapter.platform,
+    name: adapter.name,
+    version: '1.0.0',
+    origin: 'builtin',
+    transport: 'builtin_connector',
+    configFields: [],
+    itemSchema: {
+      idField: 'id',
+      statusField: 'status',
+      refField: 'ref',
+      titleField: 'title',
+      bodyField: 'body',
+      occurredAtField: 'occurredAt',
+    },
+    risk: {
+      level: adapter.risk.level,
+      readOnly: !adapter.capabilities.send,
+      allowedDomains: [],
+      identityMode: adapter.identity === 'owner' ? 'owner' : 'bot',
+      note: adapter.risk.note,
+    },
+    trusted: adapter.trusted ?? (adapter.identity === 'owner'),
+    localOnly: adapter.localOnly ?? false,
+    sessionProjection: {
+      unit: adapter.platform === 'github' ? 'per-connection' : 'per-stream',
+      surface: adapter.platform === 'github' ? 'builtin:review' : 'builtin:conversation',
+      supportsOutboundReply: adapter.capabilities.send,
+      supportedActions: adapter.capabilities.send ? ['send', 'reply'] : [],
+    },
+  }
 }
 
 export class SourceService {
   private catalog?: Map<string, Entry>
   private readonly host: SourceHost
   private readonly abort = new AbortController()
+  private writeEnabled: boolean
 
   constructor(host: SourceHost) {
     this.host = host
+    this.writeEnabled = Boolean(host.writeEnabled) && host.writeCapable !== false
+  }
+
+  /**
+   * Dynamically toggle runtime live write delivery across connected owner sources (E1)
+   * without tearing down sockets or mutating `grantVersion` when `writeCapable: true`.
+   * Respects immutable `host.writeCapable === false` ceiling and retires/drains all active
+   * `SourceDelivery` writers cleanly when leaving live mode (`!next`).
+   */
+  async setWriteEnabled(enabled: boolean): Promise<void> {
+    const next = Boolean(enabled) && this.host.writeCapable !== false
+    if (this.writeEnabled === next) return
+    this.writeEnabled = next
+    if (!this.catalog || this.abort.signal.aborted) return
+
+    this.syncDeliveries()
+    if (!next) {
+      const draining: Promise<void>[] = []
+      for (const entry of this.catalog.values()) {
+        if (entry.mounted?.draining) draining.push(entry.mounted.draining)
+      }
+      await Promise.allSettled(draining)
+    }
+  }
+
+  /** Trigger bounded backfill immediately on an already-connected source after history consent approval (#137). */
+  async triggerHistoryBackfill(sourceId: string): Promise<boolean> {
+    if (!this.catalog || this.abort.signal.aborted) return false
+    const entry = this.catalog.get(sourceId)
+    if (!entry?.mounted?.feed || currentState(entry).phase !== 'connected') return false
+    if (typeof entry.mounted.feed.refresh === 'function') {
+      await entry.mounted.feed.refresh()
+      return true
+    }
+    return false
   }
 
   private get entries() {
@@ -154,6 +238,15 @@ export class SourceService {
     return [...this.entries.values()].map(entry => this.listing(entry))
   }
 
+  listDeclarations(): readonly SourceDeclaration[] {
+    return [...this.entries.values()].map(entry => synthesizeDeclaration(entry.adapter))
+  }
+
+  getDeclaration(id: string): SourceDeclaration | null {
+    const entry = this.entries.get(id)
+    return entry ? synthesizeDeclaration(entry.adapter) : null
+  }
+
   private listing(entry: Entry) {
     return listing(entry, this.host.triage?.(entry.adapter.connectorId))
   }
@@ -196,10 +289,19 @@ export class SourceService {
       if (entry.mounted && currentState(entry).phase === 'connected') ready.set(entry.adapter.connectorId, entry.mounted)
     }
     for (const { adapter, mounted } of this.entries.values()) {
-      if (!mounted?.link.writable) continue
+      if (!mounted) continue
+      // Recompute live writability for ALL mounted sources (including temporarily recovering ones) without tearing down read-only feeds (#145.2).
+      const wantWritable = Boolean(
+        this.host.router && this.writeEnabled && this.host.writeCapable !== false
+        && mounted.link.connector.ownerDeliveryEnabled && adapter.identity === 'owner' && adapter.capabilities.send,
+      )
+      if (mounted.link.writable !== wantWritable) {
+        mounted.link = { ...mounted.link, writable: wantWritable }
+        if (wantWritable) this.host.store.register(adapter.id, adapter.name)
+      }
       const { link } = mounted
       const readersReady = (adapter.deliversFor ?? []).every(name => ready.get(name)?.link.member === link.member)
-      if (ready.has(adapter.connectorId) && readersReady) {
+      if (link.writable && ready.has(adapter.connectorId) && readersReady) {
         mounted.delivery ??= new SourceDelivery(link, this.host.clock, this.host.router)
       } else if (mounted.delivery) {
         mounted.draining = Promise.all([mounted.draining, mounted.delivery.retire()]).then(() => {})
@@ -210,13 +312,26 @@ export class SourceService {
 
   private async open(entry: Entry, account: ConnectorAccount, restore?: Restore) {
     const { adapter } = entry
-    const { owner, clock, vault, live, writeEnabled, configs, store, router } = this.host
+    const { owner, clock, vault, live, configs, store, router } = this.host
+    // Keep connector grantVersion & ownerDeliveryEnabled stable across observe <-> live toggles when host is writeCapable (#134/#135).
+    const connectWritable = Boolean(this.host.writeCapable ?? this.writeEnabled)
+    const hadPriorInstall = Boolean(store.get(adapter.id))
+    let installedHere = false
     apply(entry, { type: 'start' })
     const config = configs?.[adapter.id] ?? configs?.[adapter.connectorId] ?? configs?.[adapter.platform]
     let client: UserSessionConnector | undefined
     let feed: Feed | undefined
     try {
-      const connector = client = await adapter.connect({ owner, clock, vault, live, writeEnabled, config })
+      const connector = client = await adapter.connect({ owner, clock, vault, live, writeEnabled: connectWritable, config })
+      const effectiveLocalOnly = Boolean((connector as { localOnly?: boolean }).localOnly ?? adapter.localOnly)
+      const effectiveDeclaration = synthesizeDeclaration(adapter)
+      attachConnectorAdapterMeta(connector, {
+        sourceId: adapter.id,
+        connectorId: adapter.connectorId,
+        declaration: effectiveDeclaration,
+        trusted: adapter.trusted,
+        localOnly: effectiveLocalOnly,
+      })
       const { owner: member, grantVersion: version } = await connector.me()
       const identity = parseRef(member)
       if (identity.kind !== 'participant' || identity.platform !== adapter.platform ||
@@ -234,6 +349,14 @@ export class SourceService {
       }
       verifyAccount()
       if (restore) restore.version ??= version
+      // Seed pending declaration with enabled=false BEFORE feed.start() so B6 consent blocks unapproved initial backfill without creating phantom enabled sidebar rows (#145.1).
+      store.ensureBuiltinDeclaration?.(effectiveDeclaration, {
+        trusted: adapter.trusted,
+        localOnly: effectiveLocalOnly,
+        choseLocalOnly: !restore && effectiveLocalOnly,
+        enabled: false,
+        nowMs: clock.now().getTime(),
+      })
       if (adapter.capabilities.history || adapter.capabilities.realtime) {
         feed = this.host.mount(adapter.connectorId, connector, member, version, this.syncDeliveries)
         await feed.start()
@@ -242,11 +365,23 @@ export class SourceService {
       }
       this.abort.signal.throwIfAborted()
       const installation = store.install(adapter.id, member, clock.now().getTime())
-      const writable = Boolean(router && writeEnabled && connector.ownerDeliveryEnabled && adapter.identity === 'owner' && adapter.capabilities.send)
+      installedHere = !hadPriorInstall
+      // Re-read LIVE this.writeEnabled after async open/feed.start so concurrent toggles are reconciled accurately (#135.1).
+      const writable = Boolean(
+        router && this.writeEnabled && this.host.writeCapable !== false
+        && connector.ownerDeliveryEnabled && adapter.identity === 'owner' && adapter.capabilities.send,
+      )
       if (writable) store.register(adapter.id, adapter.name)
       entry.mounted = { link: { adapter, connector, member, version, installation, writable }, feed }
       apply(entry, { type: 'ready', account })
       this.syncDeliveries()
+      // Enable built-in declaration ONLY after open()/feed.start()/store.install()/syncDeliveries() all succeed (#145.1).
+      store.ensureBuiltinDeclaration?.(effectiveDeclaration, {
+        trusted: adapter.trusted,
+        localOnly: effectiveLocalOnly,
+        enabled: true,
+        nowMs: clock.now().getTime(),
+      })
       feed?.resumeProjections?.()
     } catch (error) {
       const link = feed?.link?.()
@@ -254,6 +389,11 @@ export class SourceService {
         : error instanceof ConnectorSetupError && error.status === 409 ? 'account'
         : feed ? feedFailure(link) ?? 'archive' : 'transport'
       apply(entry, { type: 'error', reason })
+      if (installedHere && !hadPriorInstall) {
+        store.retire(adapter.id)
+        store.remove(adapter.id)
+      }
+      if (!restore && !store.get(adapter.id)) store.disableBuiltinDeclaration?.(adapter.id)
       if (entry.mounted) await this.stop(entry)
       else await feed?.stop()
       await client?.close?.().catch(() => {})
@@ -317,7 +457,7 @@ export class SourceService {
         await this.stop(entry)
         await mounted?.link.connector.revoke()
         await adapter.setup.disconnect({ vault })
-        if (prior) this.host.erase(adapter.connectorId, prior.member)
+        if (prior) this.host.erase(adapter.connectorId, prior.member, id)
         store.remove(id)
         apply(entry, { type: 'retired' })
         return { source: this.listing(entry) }

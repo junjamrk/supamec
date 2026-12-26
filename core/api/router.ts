@@ -7,12 +7,10 @@ import type { PersonalAgent } from '../personal/agent.ts'
 import { handlePersonalResource, type PersonalAccess } from './routes/personal.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { apiEventSchema, ledgerResponse } from './schemas.ts'
+import { apiEventSchema } from './schemas.ts'
 import type { ApiEvent } from './schemas.ts'
 import { apiErrorSchema, sseFrame } from './contract.ts'
-import { getEntity, getHealth, getStatus, listConversationMessages, listConversations, listEntityObservations } from './router.contract.ts'
-import { instantSchema, streamSchema } from '../domain.ts'
-import { EntityLookupFailed } from '../capabilities.ts'
+import { getHealth, getStatus } from './router.contract.ts'
 import type { Capabilities } from '../capabilities.ts'
 import type { SourceRunner } from '../connectors/source-runner.ts'
 import type { Store } from '../storage/store.ts'
@@ -25,12 +23,13 @@ import {
   type CoreMcpHttpHandler,
 } from '../mcp/server.ts'
 import { MessageContextAPI } from './message-context.ts'
-import type { CardSource } from '../watch/card-source.ts'
 import { SessionEvents } from './session-events.ts'
 import { InboxEvents } from '../notifications/events.ts'
 import { isValidCsrfOrigin, isValidLocalHostHeader } from '../security/http-csrf.ts'
 import { verifySessionToken, type SessionTokenClaims } from '../security/session-token.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
+import { sessionReadCeiling } from '../reading/read-ceiling.ts'
+import { tighterSensitivity } from '../mcp/server/extended-tools.ts'
 import { handleSuperAgentRoute, type SuperAgentApiDeps } from './agent-routes.ts'
 
 export { handleSuperAgentRoute, type SuperAgentApiDeps }
@@ -66,11 +65,11 @@ function frame(event: ApiEvent) {
   return sseFrame(apiEventSchema.parse(event))
 }
 
-export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, cards?: CardSource,chats?:ChatWorker,
+export function createApi(store: Store, sources: SourceRunner[], caps: Capabilities, clock: Clock, personal?: PersonalAccess, chats?: ChatWorker,
   verifyBriefing?:(id:number)=>ReturnType<PersonalAgent["checkDigest"]>,
   superAgent?: Omit<SuperAgentApiDeps, 'store' | 'clock' | 'caps' | 'ledger'> & { readonly paths?: MecPaths }) {
-  const ledger=personal && new PersonalLedger(store,caps,cards?.replies,chats)
-  const messages = personal && new MessageContextAPI(store,personal,cards,chats)
+  const ledger=personal && new PersonalLedger(store,caps,chats)
+  const messages = personal && new MessageContextAPI(store,personal,chats)
   const superDeps: SuperAgentApiDeps = { store, clock, caps, ledger, ...superAgent }
   const checkBriefing=async(id:number)=>{
     try {
@@ -121,7 +120,9 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     sessionBearerToken: string,
   ): CoreMcpHttpHandler => {
     const allowedSet = new Set(claims.allowedTools)
-    const cacheKey = createHash('sha256').update(sessionBearerToken).digest('hex')
+    // When the owner turns the agent on or off mid-turn, the next call gets a handler with the new ceiling.
+    const maxSensitivity = tighterSensitivity(claims.maxSensitivity, sessionReadCeiling(store, claims.sessionId))
+    const cacheKey = createHash('sha256').update(sessionBearerToken).digest('hex') + maxSensitivity
     const existing = sessionMcpHandlers.get(cacheKey)
     if (existing) return existing
     if (sessionMcpHandlers.size >= 64) {
@@ -156,7 +157,8 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       ...(activeToolPlane ? { toolPlane: activeToolPlane } : {}),
       allowedTools: claims.allowedTools,
       origin: 'agent_inferred',
-      maxSensitivity: claims.maxSensitivity,
+      maxSensitivity,
+      streamSensitivity: superDeps.streamSensitivity,
       taintTags: claims.maxSensitivity === 'l4' ? ['l4'] : [],
       ...(scopedTools ? { tools: scopedTools } : {}),
       token: sessionBearerToken,
@@ -230,7 +232,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     const isHealth = req.method === 'GET' && url.pathname === '/api/health'
     const isWebhook = req.method === 'POST' && path[2] === 'webhooks' && path.length === 4
     const authRequired = Boolean(personal || superDeps.authToken || superDeps.sessionTokenSecret)
-    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger,readBriefings,superDeps.outboundGate,superDeps.memoryRouter)) return
+    if (await handlePersonalResource(req, res, path, url, store.personal, personal, clock,messages,inboxEvents,ledger,readBriefings,superDeps.memoryRouter)) return
     if (await handleSuperAgentRoute(req, res, path, url, personal, superDeps)) return
     const privateArchive = store.privateArchive()
     const eventsOnly = ownerTokenMatched && path.length === 3 && path[2] === 'events' && req.method === 'GET'
@@ -257,12 +259,6 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     if (path.length === 3) {
       switch (path[2]) {
         case 'health': return json(res, getHealth.spec.response, { ok: true })
-        case 'conversations': return json(res, listConversations.spec.response, store.conversations())
-        case 'ledger': {
-          const today = clock.now()
-          today.setHours(0, 0, 0, 0)
-          return json(res, ledgerResponse, store.ledger(today.toISOString()))
-        }
         case 'status':
           await Promise.all(sources.map(source => source.refresh()))
           return json(res, getStatus.spec.response, {
@@ -281,38 +277,6 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
           return
       }
     }
-    const key = path[3]
-    if (key && path[2] === 'entities') {
-      if (path.length === 5 && path[4] === 'observations') return json(res, listEntityObservations.spec.response, { items: caps.sharedObservations(key) })
-      if (path.length === 4) {
-        try {
-          const result = await caps.entity(key)
-          if (result) return json(res, getEntity.spec.response, result)
-          return json(res, apiErrorSchema, { error: 'not_found' }, 404)
-        } catch (error) {
-          if (!(error instanceof EntityLookupFailed)) throw error
-          const code = { auth_missing_scope: 403, not_found: 404, timeout: 504, unavailable: 503 }[error.reason.kind]
-          return json(res, apiErrorSchema, { error: error.reason.kind }, code)
-        }
-      }
-    }
-    if (key && path.length === 5 && path[2] === 'conversations' && path[4] === 'messages') {
-      const parsed = streamSchema.safeParse(key)
-      if (!parsed.success) throw new BadRequest('Invalid conversation ref')
-      const canonical = store.canonical(parsed.data)
-      if (!canonical) return json(res, apiErrorSchema, { error: 'Unknown conversation' }, 404)
-      const limit = Number(url.searchParams.get('limit') ?? 50)
-      if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new BadRequest('limit must be between 1 and 200')
-      const token = url.searchParams.get('before')
-      let before
-      if (token !== null) {
-        const date = instantSchema.safeParse(token)
-        const time = date.success ? date.data : store.messageTime(token, canonical)
-        if (!time) throw new BadRequest('Invalid message cursor or timestamp')
-        before = { time, id: date.success ? '' : token }
-      }
-      return json(res, listConversationMessages.spec.response, store.messages(canonical, limit, before))
-    }
     json(res, apiErrorSchema, { error: 'Not found' }, 404)
   }
   /** Handles one request. The owner listener and the remote-access listener (core/remote) both use it. */
@@ -323,6 +287,10 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       })
     }
     const work = route(req, res).catch(error => {
+      // The reply says nothing about the cause, so the log must.
+      if (!(error instanceof BadRequest)) {
+        process.stderr.write(`[supamec][api] ${req.method} ${req.url?.split('?')[0]} failed: ${error instanceof Error ? error.message : String(error)}\n`)
+      }
       json(res, apiErrorSchema, { error: error instanceof BadRequest ? error.message : 'Internal server error' },
         error instanceof BadRequest ? 400 : 500)
     }).finally(() => active.delete(work))
@@ -344,6 +312,7 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       return `http://127.0.0.1:${address.port}`
     },
     sessionAlert: sessionEvents.alert.bind(sessionEvents),
+    alertsListening: () => sessionEvents.listening,
     publish(event: ApiEvent) {
       if (event.type === 'session.alert') return
       sessionEvents.invalidate()

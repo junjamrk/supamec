@@ -55,7 +55,7 @@ export class VerifyAndLearnStage {
 
   async execute(params: VerifyAndLearnStageInput): Promise<ChiefAskResult> {
     const { input, turn, exec, now } = params
-    const { loopRes, usage, aborted, approvalBlockedReason, failedCallsAndFixes, recentToolFailures, escalationsUsed, slowTailMeta } = exec
+    const { loopRes, usage, aborted, approvalBlockedReason, failedCallsAndFixes, recentToolFailures } = exec
     const baseCtx = turn.resolvedCtx
     const onChunk = input.onChunk
     const makeMeter = (turns: number): ChiefMeterSnapshot => ({
@@ -82,6 +82,9 @@ export class VerifyAndLearnStage {
     const lastText = loopRes.text.trim()
     if (loopRes.stoppedReason === 'error') {
       const msg = loopRes.errorMessage ?? 'Model error'
+      if (turn.durableStore.getSession(turn.sessionId)?.state === 'running') {
+        turn.durableStore.updateSession(turn.sessionId, { state: 'waiting', hasLiveExec: false }, now())
+      }
       if (turn.requestId) {
         turn.durableStore.upsertDurableRequest({
           owner: baseCtx.owner, scope: 'chief_ask', requestId: turn.requestId,
@@ -109,10 +112,7 @@ export class VerifyAndLearnStage {
         : loopRes.stoppedReason === 'aborted' ? 'timeout' : loopRes.stoppedReason
 
     const notice = limitNotice(loopRes.stoppedReason, turns)
-    let rawAnswer = lastText || notice || (aborted ? '已中断本轮，可以继续。' : '本轮没有生成答复，可继续提问。')
-    if (slowTailMeta?.timedOut && slowTailMeta.slowSourceLabel && !rawAnswer.includes(slowTailMeta.slowSourceLabel)) {
-      rawAnswer = `${rawAnswer}\n[${slowTailMeta.slowSourceLabel}]`
-    }
+    const rawAnswer = lastText || notice || (aborted ? '已中断本轮，可以继续。' : '本轮没有生成答复，可继续提问。')
 
     const validated = lastText
       ? validateChiefFinalAnswer(
@@ -124,7 +124,6 @@ export class VerifyAndLearnStage {
     if (notice && lastText) validated.answer += '\n\n' + notice
 
     let verificationBadge: ChiefVerificationBadge | undefined
-    let slowSourceLabel: string | undefined
 
     const hostFacts = collectChiefHostFacts({
       durableStore: turn.durableStore,
@@ -157,9 +156,6 @@ export class VerifyAndLearnStage {
       }
     } else if (hostFacts.independentVerificationPassed || hasIndependentVerificationReceipt(turn.durableStore, turn.runId)) {
       verificationBadge = 'verifier_independent'
-    } else if (slowTailMeta?.timedOut && slowTailMeta.slowSourceLabel) {
-      verificationBadge = 'slow_tail_converged'
-      slowSourceLabel = slowTailMeta.slowSourceLabel
     }
 
     emitChiefPostTurnSignals({
@@ -188,8 +184,7 @@ export class VerifyAndLearnStage {
       ...(turn.requestId ? { requestId: turn.requestId } : {}), ...(loopRes.resumed ? { resumed: true } : {}),
       ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
       ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
-      ...(verificationBadge ? { verificationBadge } : {}), ...(slowSourceLabel ? { slowSourceLabel } : {}),
-      ...(escalationsUsed > 0 ? { escalationsUsed } : {}),
+      ...(verificationBadge ? { verificationBadge } : {}),
     }
 
     if (turn.requestId) {
@@ -208,7 +203,7 @@ export class VerifyAndLearnStage {
         violations: validated.validation.violations, turnSensitivity: turn.getTurnSensitivity(),
         toolCalls: [...turn.toolCalls], failedCallsAndFixes: [...failedCallsAndFixes],
         draftKeys: [...turn.draftKeys], stoppedReason,
-        ...(verificationBadge ? { verificationBadge } : {}), ...(slowSourceLabel ? { slowSourceLabel } : {}),
+        ...(verificationBadge ? { verificationBadge } : {}),
         dispatchedAtMs: doneNow,
       },
       onAsyncEvolutionDispatch: params.onAsyncEvolutionDispatch,

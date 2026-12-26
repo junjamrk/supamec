@@ -104,10 +104,10 @@
 
 安装和重新连接都要核对读取端的安装标识、账号、租户和授权版本。适配器只观察当前窗口，同一次观察必须给出唯一的账号和会话证据。它用密钥库中对应读取端的 HTTP 接口核对目录，无法确认就拒绝连接。发送前还要核对目标、编辑框、回复关系和末条消息。发送后通过读取端独立回读。密钥库中的授权被替换或操作权限被撤销时，适配器停止后续操作。
 
-唯一验证过的映射示例是[离线脚本里的两组模拟字段](../scripts/session-model/verify-desktop-host.mjs)。`invalid.fixture.personal` 和 `invalid.fixture.company` 都是模拟应用。[Mac 快照解码器](../core/computer/protocol.ts) 从 `snapshot.elements` 读取控件类型、标识和原始值。真实应用的控件映射尚未验证，缺少标识或值、内容有歧义或被截断时会拒绝连接。适配器不会猜测真实控件，也不会按窗口标题或显示名选择会话。
+字段映射只在离线环境用两组模拟应用验证过。[Mac 快照解码器](../core/computer/protocol.ts) 从 `snapshot.elements` 读取控件类型、标识和原始值。真实应用的控件映射尚未验证，缺少标识或值、内容有歧义或被截断时会拒绝连接。适配器不会猜测真实控件，也不会按窗口标题或显示名选择会话。
 
 ## 离线验证
 
-运行 `node scripts/session-model/verify-desktop-host.mjs` 后执行 `npm run typecheck`。脚本只使用模拟提供方、注入的 HTTP 函数、内存密钥库和内存日志。它验证两种桌面来源的安装、投递、重建适配器后的幂等回读、权限撤销和目标歧义处理。脚本拦截第三方 IM 库的加载，不访问真实应用或网络。
+两种桌面来源的安装、投递、幂等回读、权限撤销和目标歧义处理，以及各本地来源的风险确认、账号隔离、错发防护和并发幂等，曾用模拟提供方和固定响应离线验证。脚本随该轮验收结束移除。
 
-[验证脚本](../scripts/session-model/verify-local-im.mjs) 使用固定的 HTTP 和桌面响应、内存密钥库、内存 SQLite、真实的 `SourceRunner` 和工作会话投影。它覆盖安装、风险确认、授权切换、目录和媒体、分页、实时中断、账号隔离、错发防护、并发幂等及回读。运行 `node scripts/session-model/verify-local-im.mjs` 后执行 `npm run typecheck`。未接入注册表时，另用 `tsc -p tsconfig.json` 检查所有包。没有验证真实设备、第三方服务或登录。
+目前没有自动测试覆盖这些来源，改动后至少运行 `npm run typecheck`，再在真机上核对。没有验证真实设备、第三方服务或登录。

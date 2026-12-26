@@ -25,6 +25,23 @@ enum NativeRoomRedLine: String {
   }
 }
 
+extension CoreClient {
+  /// Prepares or decides a reply. A reply held back by another task says so instead of "something changed".
+  func reply<R>(_ request: CoreRequest<R>) async throws -> R {
+    do { return try await send(request, serverMessages: true) }
+    catch CoreError.server(let status, _, let code) {
+      throw code == "held_by_task" ? NativeRoomFailure.message("conv_held") : CoreError.badStatus(status)
+    }
+  }
+}
+
+/// "Asking first, because …" for a reply that waits for the owner, or nothing when the level alone explains it.
+func askExplanation(_ card: SessionDelivery) -> String? {
+  let reasons = (card.reasons ?? []).filter { $0.undocumentedValue == nil }.map { sessionText("ask_" + $0.rawValue) }
+  guard !reasons.isEmpty else { return nil }
+  return sessionText("ask_because", ["reasons": reasons.joined(separator: L10n.isEnglish ? ", " : "、")])
+}
+
 extension NativeRoomModel {
   private func decide(_ card: SessionDelivery, _ decision: DecideDeliveryBody.Decision,
                       acknowledged: Bool = false) async throws -> SessionDelivery {
@@ -35,7 +52,7 @@ extension NativeRoomModel {
     let body = DecideDeliveryBody(decision: decision, version: card.version,
                                   acknowledgedRedLines: decision == .approve ? acknowledged : nil,
                                   continuousMs: decision == .visible ? visibility.continuousMs : nil)
-    let result = try await context.client.send(
+    let result = try await context.client.reply(
       CoreAPI.decideDelivery(sessionId: identity.id, deliveryId: card.id, body))
     try checkCurrent()
     guard result.id == card.id, result.version == card.version,
@@ -107,7 +124,7 @@ extension NativeRoomModel {
         prepared = original
       } else {
         let body = PrepareDeliveryBody(requestId: UUID().uuidString, text: text, replyRevision: revision)
-        prepared = try await context.client.send(CoreAPI.prepareDelivery(sessionId: identity.id, body))
+        prepared = try await context.client.reply(CoreAPI.prepareDelivery(sessionId: identity.id, body))
         try checkCurrent()
         guard prepared.id != original?.id, prepared.channel == nil, prepared.messageId == nil else {
           throw CoreError.badResponse

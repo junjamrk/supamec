@@ -30,14 +30,6 @@ public final class WorkspaceGitBranchWatcher: @unchecked Sendable {
     #endif
   }
 
-  public func reset() {
-    stopWatching()
-    lock.withLock {
-      signatureByRepo.removeAll()
-      pendingFsChange = false
-    }
-  }
-
   @discardableResult
   public func checkDidChange(forRepoPath repoPath: String?) -> Bool {
     guard let repo = repoPath?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty else { return false }

@@ -1,15 +1,11 @@
 import { immutableSet } from '../sdk/collections.ts'
 import type { SensitivityLevel } from '../chief/tools.ts'
-import {
-  resolveSendPolicy,
-  type ResolveSendPolicyInput,
-  type SendTransportPlan,
-} from '../outbound/send-plan.ts'
 
 export type { SensitivityLevel }
 
 export const TRUST_TAGS = [
   'owner_verified',
+  'agent_consolidated',
   'agent_dreamed',
   'third_party_untrusted',
   'repo_declared',
@@ -23,10 +19,14 @@ export function isPrivateMemoryScope(scope?: string | null): boolean {
   return scope === 'private' || scope?.startsWith('private:') === true
 }
 
-export const UNVERIFIED_MEMORY_TRUST_TAGS: ReadonlySet<TrustTag> = immutableSet([
-  'agent_dreamed',
-  'third_party_untrusted',
-])
+export function brainForMemory(memory: { section: string; project?: string; brain?: BrainKind }): BrainKind {
+  const personal = memory.section === 'user' || memory.section === 'soul' || isPrivateMemoryScope(memory.project)
+  return memory.brain === 'work' && !personal ? 'work' : 'private'
+}
+
+export function memorySensitivity(memory: { brain?: BrainKind; sensitivity?: SensitivityLevel }): SensitivityLevel {
+  return memory.sensitivity ?? (memory.brain === 'work' ? 'normal' : 'l4')
+}
 
 export interface MemoryCitation {
   trustTag: TrustTag
@@ -56,17 +56,14 @@ export function normalizeTrustTag(
   return isTrustTag(value) ? value : fallback
 }
 
-export function isUnverifiedTrustTag(tag: unknown): boolean {
-  if (!isTrustTag(tag)) return true
-  return UNVERIFIED_MEMORY_TRUST_TAGS.has(tag)
-}
-
 export function trustWeight(tag: TrustTag): number {
   switch (tag) {
     case 'owner_verified':
       return 1.25
     case 'repo_declared':
       return 1.1
+    case 'agent_consolidated':
+      return 1.05
     case 'agent_dreamed':
       return 0.9
     case 'third_party_untrusted':
@@ -84,31 +81,6 @@ export function normalizeSensitivity(
   return fallback
 }
 
-/**
- * Loophole 5 closure:
- * Any outbound draft citing `agent_dreamed` or `third_party_untrusted` memory
- * (or unrecognized/unverified trust tags, or `'l4'`/`'unknown'` sensitivity)
- * requires human confirmation and must lower `silent_auto` -> `ask`.
- */
-export function requiresHumanConfirmationFromMemory(
-  citations: readonly MemoryCitationLike[],
-): boolean {
-  for (const item of citations) {
-    if (typeof item === 'string') {
-      if (isUnverifiedTrustTag(item)) return true
-      continue
-    }
-    const tag = item.trustTag
-    if (tag === undefined || isUnverifiedTrustTag(tag)) {
-      return true
-    }
-    if (item.sensitivity === 'l4' || item.sensitivity === 'unknown') {
-      return true
-    }
-  }
-  return false
-}
-
 export function extractMemoryTrustTags(
   citations: readonly MemoryCitationLike[],
 ): TrustTag[] {
@@ -121,27 +93,6 @@ export function extractMemoryTrustTags(
     }
   }
   return [...tags]
-}
-
-export function resolveMemoryOutboundPolicy(
-  citations: readonly MemoryCitationLike[],
-  sendPolicyInput: Omit<ResolveSendPolicyInput, 'memoryTrustTags'>,
-): {
-  requiresHumanConfirmation: boolean
-  memoryTrustTags: TrustTag[]
-  transportPlan: SendTransportPlan
-} {
-  const memoryTrustTags = extractMemoryTrustTags(citations)
-  const requiresHumanConfirmation = requiresHumanConfirmationFromMemory(citations)
-  const transportPlan = resolveSendPolicy({
-    ...sendPolicyInput,
-    memoryTrustTags,
-  })
-  return {
-    requiresHumanConfirmation,
-    memoryTrustTags,
-    transportPlan,
-  }
 }
 
 export function canAccessBrainSensitivity(

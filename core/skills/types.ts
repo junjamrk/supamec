@@ -34,8 +34,6 @@ export interface SkillSummary extends SkillEntryLike {
   readonly updatedAt: number
 }
 
-export type SkillEntry = SkillSummary
-
 export interface SkillScriptEntry {
   readonly name: string
   readonly relPath: string
@@ -71,6 +69,8 @@ export interface SkillLoaderOptions {
   workspaceDir?: string
   userSkillsDir?: string
   builtinPlaybooksDir?: string
+  /** Include global `~/.agents/skills` and CLI skill roots (defaults to `true`). */
+  includeGlobalRoots?: boolean
   roots?: readonly SkillRoot[]
   additionalRoots?: readonly SkillRoot[]
   packSkills?: readonly PackSkill[]

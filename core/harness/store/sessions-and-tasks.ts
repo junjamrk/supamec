@@ -209,14 +209,6 @@ export class SessionsAndTasksStore {
     return Number(row?.count ?? 0)
   }
 
-  countDirectChildren(parentSessionId: string): number {
-    const row = this.db.prepare(`
-      SELECT COUNT(*) AS count FROM sessions
-      WHERE parent_session_id = ?
-    `).get(parentSessionId)
-    return Number(row?.count ?? 0)
-  }
-
   countActiveGlobalSessions(): number {
     const row = this.db.prepare(`
       SELECT COUNT(*) AS count FROM sessions
@@ -372,19 +364,6 @@ export class SessionsAndTasksStore {
         },
         nowMs,
       )
-    })
-  }
-
-  addSessionTokens(sessionId: string, deltaTokens: number, nowMs = Date.now()): HarnessSession | null {
-    return withSavepoint(this.db, () => {
-      const current = this.getSession(sessionId)
-      if (!current) return null
-      const delta = Math.max(0, Math.floor(deltaTokens))
-      this.db.prepare(`
-        UPDATE sessions SET used_tokens = used_tokens + ?, updated_at = ? WHERE session_id = ?
-      `).run(delta, nowMs, sessionId)
-      this.addRunTokens(current.runId, delta, nowMs, sessionId)
-      return this.getSession(sessionId)
     })
   }
 
@@ -718,6 +697,18 @@ export class SessionsAndTasksStore {
       }
       return { updated: true, task: updated }
     })
+  }
+
+  deleteUnclaimedTasks(taskIds: readonly string[], activeClaimers: ReadonlySet<string>): number {
+    let deleted = 0
+    for (const taskId of taskIds) {
+      const latest = this.getTask(taskId)
+      if (!latest?.claimedBySessionId || !activeClaimers.has(latest.claimedBySessionId)) {
+        this.db.prepare('DELETE FROM harness_dispatches WHERE task_id = ?').run(taskId)
+        deleted += Number(this.db.prepare('DELETE FROM shared_tasks WHERE task_id = ?').run(taskId).changes)
+      }
+    }
+    return deleted
   }
 
   private mapTask(row: Record<string, unknown>): SharedTaskWithVerification {

@@ -193,6 +193,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
         autoStart: !hasOutputSchema,
         postResultToBoard: true,
         requestId: input.requestId,
+        beforeHandOut: () => ctx.signal?.throwIfAborted(),
       })
 
       const child = spawned.sessions[0]

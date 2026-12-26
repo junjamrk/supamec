@@ -20,11 +20,6 @@ export function readable(client: UserSessionConnector | undefined): client is Us
 }
 
 type Sensitivity = ChatScope['sensitivity']
-export function readingSensitivity(client: UserSessionConnector, configured: Sensitivity): Sensitivity {
-  // Match projectSourceChange's override for a private semantic archive.
-  return client.projectPerception && client.archiveAccess === 'private' ? 'l4' : configured
-}
-
 export function projected(lane: ChatLane, row: Change) {
   if (row.kind !== 'source.observed' || row.stream !== lane.scope.stream) return
   const result = sourcePerceptionSchema.safeParse(lane.client.projectPerception?.(publicChangeSchema.parse(row)))
@@ -37,7 +32,7 @@ export function artifactEvidence(lane: ChatLane, row: Change) {
 }
 
 export function artifactSensitivity(store: Store, lane: ChatLane, ids: Iterable<Ref>): Sensitivity {
-  let level = readingSensitivity(lane.client, lane.scope.sensitivity)
+  let level = lane.scope.sensitivity
   if (!lane.client.projectPerception || level === 'l4') return level
   for (const id of ids) {
     const row = store.archive.forProjection(id, lane.scope)

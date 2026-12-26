@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import type { Ref } from '../domain.ts'
 import { requestOf, type IntakeMemoryContext, type ChatItem, type ChatLine, type ChatScope } from '../derive/chat-intake.ts'
+import { CONCLUSION_MAX_CHARS } from '../contract/verdict.ts'
 import { validateVerdict } from '../contract/validate.ts'
 import type { Store } from '../storage/store.ts'
 import type { Extraction } from './models.ts'
@@ -8,12 +9,18 @@ import type { Extraction } from './models.ts'
 const finding = z.object({
   id: z.string().min(1),
   kind: z.enum(['task', 'commitment', 'decision', 'deadline', 'change', 'link', 'knowledge', 'brief']),
-  summary: z.string().trim().min(1).max(80), quote: z.string().trim().min(1).max(240),
+  summary: z.string().trim().min(1).max(400), quote: z.string().trim().min(1).max(240),
   related: z.string().min(1).nullable(),
 }).strict()
 const digest = z.object({ findings: z.array(finding).max(120) }).strict()
 export type Finding = z.infer<typeof finding> & { id: Ref }
 type Digest = z.infer<typeof digest>
+
+/** A heading that runs long is cut to the limit. It must not cost the other findings of the window. */
+function heading(summary: string): string {
+  const letters = [...summary]
+  return letters.length <= CONCLUSION_MAX_CHARS ? summary : letters.slice(0, CONCLUSION_MAX_CHARS - 1).join('').trimEnd() + '…'
+}
 
 export function validHeading(store: Store, event: Ref, summary: string, at: number) {
   return validateVerdict({ conclusion: summary, evidence: { events: [event], entities: [] } }, {
@@ -34,7 +41,7 @@ export function digestRequest(
     instruction: 'Extract new facts in the original language. Skip small talk, duplicates, suggestions and resolved tasks. ' +
       'Report outstanding requests for the owner (task), promises involving the owner (commitment), decisions, deadlines, changes, ' +
       'links to earlier items, durable knowledge about a person or project, and at most one useful briefing line (brief). ' +
-      'Use the exact message id and a verbatim supporting quote for each fact. Write a short factual summary. ' +
+      'Use the exact message id and a verbatim supporting quote for each fact. Write a factual summary of up to 40 characters. ' +
       'Use related only for a link, giving the earlier message id or an open item anchor. Return empty findings when appropriate. Never draft replies.',
   }
 }
@@ -54,7 +61,7 @@ export function grounded(
     const related = fact.related === null ? null : references.get(fact.related)
     if (related === undefined) return
     if (fact.kind === 'link' && related && !retained(related)) continue
-    const item = { ...fact, related }
+    const item = { ...fact, summary: heading(fact.summary), related }
     const line = lines.get(id)
     if (!line || !line.text.includes(item.quote) || !authorized(id, item.summary)) return
     if (item.kind === 'link') {

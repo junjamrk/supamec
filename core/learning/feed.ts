@@ -1,3 +1,4 @@
+import { ABOUT_YOU_SLUG } from '../knowledge/about-you.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import { DreamConflictError } from '../knowledge/dream-lifecycle.ts'
 import { inferBrainFromBranch } from '../knowledge/dream-types.ts'
@@ -38,6 +39,12 @@ const previewLength = 8192
 function text(...fields: unknown[]): string {
   const field = fields.find(value => typeof value === 'string' && value.trim())
   return typeof field === 'string' ? field.trim().slice(0, 800) : ''
+}
+
+/** The pages a run changed, by the names the owner knows them by. Git's own statistics stay in the diff. */
+function changedPages(files: readonly string[]): string {
+  return files.filter(file => file.endsWith('.md') && !/(?:^|\/)(?:MEMORY|SOUL|INDEX)\.md$/u.test(file))
+    .map(file => file === `${ABOUT_YOU_SLUG}.md` ? '关于你' : file.slice(file.lastIndexOf('/') + 1, -'.md'.length).replaceAll('-', ' ')).join('、')
 }
 
 export class LearningFeed {
@@ -135,9 +142,10 @@ export class LearningFeed {
         if (dreamEngine && (!changed || [run.baseSha, run.headSha].every(sha => sha && /^[a-f0-9]{40,64}$/u.test(sha)))) {
           try { diff = dreamEngine.getDreamDiff(owner, sourceId).diff } catch { /* The journal outlives Git history. */ }
         }
-        const applied = run.status === 'committed' && (changed || store.claims.hasDreamPromotions(owner, brain, sourceId))
+        // A run that only refreshed its own index learned nothing, so it belongs to the history.
+        const applied = run.status === 'committed' && (run.pagesUpdated > 0 || store.claims.hasDreamPromotions(owner, brain, sourceId))
         return describe(run, {
-          kind: 'dream', status: run.status, title: run.layer || run.triggerKind, summary: run.diffSummary, brain,
+          kind: 'dream', status: run.status, title: run.layer || run.triggerKind, summary: changedPages(run.filesChanged), brain,
           state: applied ? 'applied' : run.status.endsWith('_reverted') ? 'undone' : 'inactive',
           pagesUpdated: run.pagesUpdated, filesChanged: run.filesChanged,
           ...(diff !== undefined ? { diff: diff.slice(0, previewLength), diffTruncated: diff.length > previewLength } : {}),

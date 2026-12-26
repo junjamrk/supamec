@@ -1,26 +1,103 @@
 import { isDeepStrictEqual } from 'node:util'
+import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
 import { hasSensitiveText } from '../outbound/intent-policy.ts'
 import { TaskLines } from '../storage/task-lines.ts'
-import { artifactEpisodeId } from '../perception/graph/situation-graph.ts'
+import { candidateAt } from './rubric.ts'
+import { artifactEpisodeId, chatEpisodeId } from '../perception/episode-ids.ts'
 import type { ChatLane, ChatAccess } from '../derive/chat-cross-room.ts'
-import { refSchema } from '../domain.ts'
+import { parseRef, refSchema } from '../domain.ts'
 import { artifactSensitivity } from './artifacts.ts'
+import { isHearsay, saidBy, sharedInConversation } from './shared-facts.ts'
+import { isAutoLevel } from '../policy/autonomy.ts'
 import type { DispatchEvidence } from './evidence.ts'
 import { ReadingWork, type WorkItem } from './work.ts'
 import type { ChatItem, ChatLine, ChatScope } from '../derive/chat-intake-types.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import type { Ref } from '../domain.ts'
+import type { ConversationDocument } from '../knowledge/conversation-documents.ts'
+import { namedPersonSlug, PERSON_NOTE } from '../knowledge/about-you.ts'
 import type { KbClaimRecord } from '../knowledge/claims-schema.ts'
 import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
-import { chatEpisodeId } from '../perception/ingest/disentangler.ts'
 import type { Store } from '../storage/store.ts'
 
 const strictness = { normal: 0, unknown: 1, l4: 2 }
 
 function usableFact(c: KbClaimRecord) {
-  return c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
-    c.trustTag === 'owner_verified' && !c.holderId && typeof c.value === 'string' &&
+  return c.predicate !== PERSON_NOTE && c.status === 'active' && c.brain === 'work' && c.sensitivity === 'normal' &&
+    (c.trustTag === 'owner_verified' || c.trustTag === 'agent_consolidated') &&
+    !c.holderId && typeof c.value === 'string' &&
     !referencesScopedPage(JSON.stringify(c)) && !hasSensitiveText(c.qualifier + ' ' + c.value)
+}
+
+/**
+ * The subjects that hold facts about one participant: their directory page, their address from before it existed, and
+ * their name, if the owner spoke of them earlier and nobody else has that name.
+ */
+function personSubjects(store: Store, scope: ChatScope, author: Ref): string[] {
+  const slug = store.context.services.twinDirectory?.pageSlug(scope.owner, { accountId: scope.sessionOwner, participantRef: author })
+  const name = store.archive.accountName(scope, author)
+  const namesakes = store.context.services.twinDirectory?.findByName(scope.owner, name) ?? []
+  const byName = name && name !== parseRef(author).nativeId && namesakes.every(other => other === slug) ? [namedPersonSlug(name)] : []
+  return [...slug ? [slug] : [], author, ...byName]
+}
+
+/**
+ * What an automatic draft may rest on: this conversation, its card and clue box, the about-you page and facts
+ * already said in this conversation. Each entry carries its own content, because a reviewer has to quote it.
+ */
+export function buildAutoScopedFacts(
+  store: Store,
+  scope: ChatScope,
+  author: Ref,
+  at: number,
+  opts: {
+    readonly cards?: TwinContext['cards']
+    /** Earlier lines of this conversation. The message being answered is a request, not a fact, so leave it out. */
+    readonly said?: readonly { id: string; own: boolean; text: string }[]
+  } = {},
+): readonly ScopedAutoAuthorityFact[] {
+  const out: ScopedAutoAuthorityFact[] = []
+  const seen = new Set<string>()
+  const push = (fact: ScopedAutoAuthorityFact) => {
+    if (!fact.content.trim() || seen.has(fact.factId) || hasSensitiveText(fact.content)) return
+    seen.add(fact.factId)
+    out.push(fact)
+  }
+  const claims = (subjectIds: string[]) => store.claims.queryActiveClaims({
+    owner: scope.owner, subjectIds, status: 'active', asOfIso: new Date(at).toISOString(), isExternalCaller: true,
+  }).filter(usableFact)
+  const claimFact = (c: KbClaimRecord, kind: 'about_owner' | 'shared_with_counterpart') => push({
+    factId: c.claimId, scope: c.trustTag === 'agent_consolidated' ? 'agent_consolidated' : kind,
+    content: `${c.qualifier || c.predicate}: ${String(c.value).slice(0, 300)}`, revision: `${c.status}:${c.tRecordedAt}`,
+  })
+
+  if (!store.knowledgeJournal.isMemoryPaused(scope.owner).paused) {
+    const identity = store.context.services.twinDirectory?.identity(scope.owner)
+    if (identity) push({ factId: 'owner_identity', scope: 'about_owner', content: identity.slice(0, 1_000), revision: 'live' })
+    for (const c of claims(['global', scope.owner]).slice(0, 12)) claimFact(c, 'about_owner')
+    // A missing `direct` never counts as a direct conversation.
+    const subjects = scope.direct === true ? personSubjects(store, scope, author) : [scope.stream]
+    for (const c of claims(subjects).filter(c => knownToThem(store, scope, author, c)).slice(0, 12)) claimFact(c, 'shared_with_counterpart')
+  }
+  for (const line of (opts.said ?? []).slice(-12)) {
+    push({ factId: `said:${line.id}`, scope: 'current_session',
+      content: `${line.own ? 'Owner' : 'They'} said: ${line.text.slice(0, 300)}`, revision: 'live' })
+  }
+  for (const [idx, card] of (opts.cards ?? []).entries()) {
+    push({
+      factId: `clue_card:${idx}:${card.state}`,
+      scope: 'matter_clue_frame',
+      content: `${card.title} (${card.state}${card.dueAt ? `, due ${card.dueAt}` : ''})`,
+      revision: 'live',
+    })
+  }
+  return out
+}
+
+/** Said in this conversation, or said by this person themselves anywhere. */
+function knownToThem(store: Store, scope: ChatScope, author: Ref, claim: KbClaimRecord) {
+  return sharedInConversation(store.rawDb, claim, scope.stream, scope.direct === true ? [author] : undefined)
+    || (scope.direct === true && saidBy(store.rawDb, claim, author))
 }
 
 /** 只重取这份拟稿引用的事实。计时中跨过有效期、停止记忆或撤权，原稿就失效。 */
@@ -42,23 +119,33 @@ function pages(store: Store, scope: ChatScope, author: Ref, at: number) {
   const directory = store.context.services.twinDirectory
   const profile = paused ? null : directory?.person(owner, { accountId, participantRef: author })
   const claimRevisions: Record<string, string> = {}
-  const facts = (subjectIds: string[]) => paused ? [] : store.claims.queryActiveClaims({
+  const level = scope.session ? new SessionPreferences(store.rawDb).list(owner).get(scope.session)?.level : undefined
+  // A draft that may leave without the owner's eyes on it only sees what this person already knows.
+  const unattended = !!level && isAutoLevel(level)
+  const facts = (subjectIds: string[], keep: (c: KbClaimRecord) => boolean = () => true) => paused ? [] : store.claims.queryActiveClaims({
     owner, subjectIds, status: 'active', asOfIso: new Date(at).toISOString(), isExternalCaller: true,
-  }).filter(usableFact).slice(0, 12)
+  }).filter(c => usableFact(c) && keep(c)).slice(0, 12)
     .map(c => {
       claimRevisions[c.claimId] = c.status + ':' + c.tRecordedAt
       return { key: c.qualifier || c.predicate, value: String(c.value).slice(0, 400) }
     })
   return {
     claimRevisions,
+    paused,
     aboutYou: () => ({
-      facts: facts(['global', owner, scope.project]),
-      style: paused ? '' : directory?.style(owner) ?? '',
-      level: scope.session ? new SessionPreferences(store.rawDb).list(owner).get(scope.session)?.level : undefined,
+      identity: paused ? '' : directory?.identity(owner) ?? '',
+      facts: facts(unattended ? ['global', owner] : ['global', owner, scope.project]),
+      style: paused ? '' : directory?.style(owner, {
+        scopes: [scope.session, scope.stream, `contact:${scope.stream}`, ...(scope.direct ? [author, `contact:${author}`] : [])].filter(id => id !== undefined),
+        channels: [parseRef(scope.stream).platform, scope.connector],
+      }) ?? '',
+      level,
     }),
     person: {
       displayName: profile?.displayName ?? store.archive.accountName(scope, author), title: profile?.title, organization: profile?.organization,
-      summary: profile?.summary, facts: facts([author]),
+      summary: unattended ? undefined : profile?.summary,
+      facts: scope.direct === true ? facts(personSubjects(store, scope, author), c => !isHearsay(store.rawDb, c, author)
+        && (!unattended || knownToThem(store, scope, author, c))) : [],
     },
   }
 }
@@ -68,9 +155,22 @@ export function twinPages(store: Store, scope: ChatScope, author: Ref, at: numbe
   return { ...other, aboutYou: aboutYou() }
 }
 
-export type TwinContext = Omit<ReturnType<typeof twinPages>, 'claimRevisions'> & {
+type Pages = Pick<ReturnType<typeof pages>, 'claimRevisions' | 'paused' | 'person'>
+
+/**
+ * Whether what the agent read still holds when its answer arrives, seconds later. The directory profile is left out:
+ * it counts messages, so the very message being read changes it. Everything the owner can withdraw is compared.
+ */
+export function pagesHold<T extends Pages>(before: T | undefined, now: T | undefined) {
+  const settled = (page: T | undefined) => page && { ...page, person: page.person.facts }
+  return isDeepStrictEqual(settled(before), settled(now))
+}
+
+export type TwinContext = Omit<ReturnType<typeof twinPages>, 'claimRevisions' | 'paused'> & {
   recent: Pick<ChatLine, 'at' | 'text' | 'own'>[]
   cards: { title: string; state: string; dueAt?: string; current: boolean }[]
+  /** Passages from files attached to this conversation. */
+  documents?: ConversationDocument[]
 }
 
 type Sources = {
@@ -136,7 +236,7 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
   let pending: WorkItem | undefined = 'entry' in focus ? focus.entry : undefined
   while (pending && !pending.rules && !pending.projected_at) {
     const same = pending.judgment?.same_matter
-    const selected = pending.candidates[same === 'A' ? 0 : same === 'B' ? 1 : -1]
+    const selected = candidateAt(pending.candidates, same)
     if (!selected) break
     const other = sources.readingLane(owner, selected.scope, selected.version)
     if (!other || !include(other, selected.version, selected.event) || other !== lane ||
@@ -147,7 +247,10 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
     chatEpisodeId(owner, { accountId: l.scope.sessionOwner, stream: l.scope.stream, eventId })
   const roots = alone ? [] : [...groups].flatMap(([target, group]) =>
     [...group.ids].flatMap(id => target.client.projectPerception ? [episode(target, id), artifactEpisodeId(owner, id)] : [episode(target, id)]))
-  const frames = links.frameIds(roots)
+  // 任务在哪条线索里以事项账本为准，本人拖动过的也在其中。还没成为任务的原话才看它自己落在哪里。
+  const items = alone ? [] : [...groups].flatMap(([target, group]) => [...group.ids].flatMap(id =>
+    store.chats.atAnchor(target.key, group.version, id)?.signal.item ?? []))
+  const frames = items.length ? links.framesOf(items) : links.frameIds(roots)
   const siblings = frames.length ? store.rawDb.prepare(`SELECT e.episode_id,e.source_kind,i.scope,i.version,i.event
     FROM situation_episodes e JOIN reading_items i ON i.owner=e.owner AND (i.stream=e.stream_id OR e.source_kind='artifact_event')
       AND i.event=json_extract(e.event_refs_json,'$[0]') AND i.rules IS NULL
@@ -158,7 +261,12 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
     const id = refSchema.parse(row.event)
     if (!other) continue
     const expected = row.source_kind === 'artifact_event' && other.client.projectPerception ? artifactEpisodeId(owner, id) : episode(other, id)
-    if (expected === row.episode_id) include(other, String(row.version), id)
+    const item = store.chats.atAnchor(other.key, String(row.version), id)?.signal.item
+    if (expected === row.episode_id && (!item || links.framesOf([item]).some(frame => frames.includes(frame)))) include(other, String(row.version), id)
+  }
+  for (const row of links.frameRoots(frames)) {
+    const other = sources.readingLane(owner, String(row.scope), String(row.version))
+    if (other) include(other, String(row.version), refSchema.parse(row.event))
   }
 
   const cards: TwinContext['cards'] = []
@@ -200,7 +308,7 @@ export async function twinCards(store: Store, sources: Sources, lane: ChatLane, 
   }
   const frameCurrent = () => {
     return [...relevant].every(id => links.isDetached(id) === detached.has(id)) &&
-      (!records.length || isDeepStrictEqual(records, links.frameRecords(links.frameIds(roots))))
+      (!records.length || isDeepStrictEqual(records, links.frameRecords(items.length ? links.framesOf(items) : links.frameIds(roots))))
   }
   return { cards, outside, sensitivity, local: groups.get(lane)!.ids, frameCurrent }
 }
@@ -211,14 +319,14 @@ export async function wakePages(store: Store, sources: Sources, lane: ChatLane, 
   const { cards, sensitivity, frameCurrent } = await twinCards(store, sources, lane, version, line, { candidates }, evidence, now)
   const read = () => {
     if (line.own || line.authorKind && line.authorKind !== 'human') return
-    const { person, claimRevisions } = pages(store, lane.scope, line.author, now().getTime())
-    return { person, claimRevisions }
+    const { person, claimRevisions, paused } = pages(store, lane.scope, line.author, now().getTime())
+    return { person, claimRevisions, paused }
   }
   const page = read()
   return {
     context: { person: page?.person, cards: cards.length ? cards : undefined },
     sensitivity,
-    current: () => frameCurrent() && isDeepStrictEqual(read(), page),
+    current: () => frameCurrent() && pagesHold(page, read()),
     evidence,
   }
 }

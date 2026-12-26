@@ -33,7 +33,7 @@ IM 是可选输入。宿主把[声明式应用](APP-MARKET.md)编译为现有的
 | 场景包与引擎实例 | `main.ts` 注入内置包及动态加载工厂，包通过 [SDK](../core/sdk/) 声明能力。每个引擎的 [CoreContext](../core/context.ts) 持有自己的命令权限、读槽、预算和订阅。 | 架构检查覆盖导入方向及模块级可变状态。双引擎用相同 owner 访问各自的工作区，关闭一个后，另一个可以继续检索并处理委派。 |
 | 感知、判断与提醒 | 来源事件与语音转写进入 [Core 感知流水线](../core/perception/pipeline.ts)。确定性识别后，需要模型的聊天和群观察共享按授权版本保存的判断。漏斗决定处置，AttentionEngine 决定提醒或延迟。 | 真实入口测试覆盖两种抵达顺序、并发、授权变更、专注期延迟与定时冲刷。 |
 | 待办、事实与检索 | [UnifiedLoopLedger](../core/proactivity/unified-loops.ts) 写待办，obligation 提供来源证据。[ClaimsStore](../core/knowledge/claims-store.ts) 保存事实与版本，[MemoryRouter](../core/knowledge/memory/router.ts) 提供检索及可见性检查。 | 架构测试限制 SQL 的归属。迁移 050 保留旧提醒、事实修订、引用及待办原始行，在旧库副本上验证重跑。 |
-| API 与文件归属 | HTTP、API 路由和 MCP 分别有装配入口，仓库实施 800 行文件限制。 | Phase 5 由 `api/router.ts` 统一挂载路由。按职责合并或拆分文件，删除纯转发文件，最大长度改为 1500 行。 |
+| API 与文件归属 | HTTP、API 路由和 MCP 分别有装配入口，架构测试把手写文件限制在 1500 行以内。 | Phase 5 由 `api/router.ts` 统一挂载路由。按职责合并或拆分文件，删除纯转发文件。 |
 
 ## 升级已有安装
 

@@ -1,4 +1,3 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
 import {
   type CanonicalToolDescriptor,
@@ -17,13 +16,14 @@ import {
   runSandboxedCommand,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
-  WebhookDeduplicator,
 } from '../../core/sdk/index.ts'
 import { createGitForgeChannelWriters, enhanceForgeChannelWriters, type GitForgeTransport } from '../coding/index.ts'
 import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
+import { buildGitHubSourceDeclaration, mapGitHubStateToLifecycle, unifiedGitHubEntityKey, unifiedGitHubItemToObservation } from './declarative.ts'
 import { githubScenario } from './scenario.ts'
 
 export { GitHubReadConnector, githubStreamRef } from './connector.ts'
+export { buildGitHubSourceDeclaration, mapGitHubStateToLifecycle, unifiedGitHubEntityKey, unifiedGitHubItemToObservation } from './declarative.ts'
 
 export interface GitHubIssueOrPrItem {
   kind: 'pull_request' | 'issue'
@@ -53,6 +53,38 @@ function assertSafeRepo(repo: string): string {
     throw new Error(`Invalid GitHub repository slug: '${repo}'`)
   }
   return trimmed
+}
+
+function normalizeRawGitHubItem(
+  kind: 'pull_request' | 'issue',
+  repo: string,
+  raw: Record<string, unknown>,
+  fallbackUpdatedAt: string,
+): GitHubIssueOrPrItem {
+  const rawState = String(raw.state ?? 'open').toLowerCase()
+  const state: GitHubIssueOrPrItem['state'] =
+    kind === 'pull_request' && (raw.merged === true || rawState === 'merged')
+      ? 'merged'
+      : rawState === 'closed' ? 'closed' : 'open'
+  const authorObj = (raw.author ?? raw.user) as { login?: string } | undefined
+  const assigneesArr = Array.isArray(raw.assignees) ? raw.assignees : []
+  const revSource = raw.reviewRequests ?? raw.requested_reviewers
+  const revArr = kind === 'pull_request' && Array.isArray(revSource) ? revSource : []
+  const urlVal = typeof raw.url === 'string' ? raw.url : (typeof raw.html_url === 'string' ? raw.html_url : undefined)
+  return {
+    kind,
+    repo,
+    number: Number(raw.number ?? 0),
+    title: String(raw.title ?? ''),
+    state,
+    author: String(authorObj?.login ?? ''),
+    assignees: assigneesArr.map(a => String((a as { login?: string })?.login ?? '')).filter(Boolean),
+    requestedReviewers: revArr.map(r => String((r as { login?: string; name?: string })?.login ?? (r as { name?: string })?.name ?? '')).filter(Boolean),
+    updatedAt: String(raw.updatedAt ?? raw.updated_at ?? fallbackUpdatedAt),
+    url: urlVal,
+    ...(kind === 'pull_request' && typeof raw.headRefName === 'string' ? { headBranch: raw.headRefName } : {}),
+    ...(kind === 'pull_request' && typeof raw.baseRefName === 'string' ? { baseBranch: raw.baseRefName } : {}),
+  }
 }
 
 export const GITHUB_PACK_AUTHORIZED_DOMAINS: readonly string[] = [
@@ -143,44 +175,10 @@ export function createDefaultGitHubCliTransport(
     return res.stdout
   }
 
-  const mapPr = (repo: string, raw: Record<string, unknown>): GitHubIssueOrPrItem => {
-    const rawState = String(raw.state ?? 'OPEN').toLowerCase()
-    const authorObj = raw.author as { login?: string } | undefined
-    const assigneesArr = Array.isArray(raw.assignees) ? raw.assignees : []
-    const revArr = Array.isArray(raw.reviewRequests) ? raw.reviewRequests : []
-    return {
-      kind: 'pull_request',
-      repo,
-      number: Number(raw.number ?? 0),
-      title: String(raw.title ?? ''),
-      state: rawState === 'merged' ? 'merged' : rawState === 'closed' ? 'closed' : 'open',
-      author: String(authorObj?.login ?? ''),
-      assignees: assigneesArr.map(a => String((a as { login?: string })?.login ?? '')).filter(Boolean),
-      requestedReviewers: revArr.map(r => String((r as { login?: string; name?: string })?.login ?? (r as { name?: string })?.name ?? '')).filter(Boolean),
-      updatedAt: String(raw.updatedAt ?? new Date().toISOString()),
-      url: typeof raw.url === 'string' ? raw.url : undefined,
-      headBranch: typeof raw.headRefName === 'string' ? raw.headRefName : undefined,
-      baseBranch: typeof raw.baseRefName === 'string' ? raw.baseRefName : undefined,
-    }
-  }
-
-  const mapIssue = (repo: string, raw: Record<string, unknown>): GitHubIssueOrPrItem => {
-    const rawState = String(raw.state ?? 'OPEN').toLowerCase()
-    const authorObj = raw.author as { login?: string } | undefined
-    const assigneesArr = Array.isArray(raw.assignees) ? raw.assignees : []
-    return {
-      kind: 'issue',
-      repo,
-      number: Number(raw.number ?? 0),
-      title: String(raw.title ?? ''),
-      state: rawState === 'closed' ? 'closed' : 'open',
-      author: String(authorObj?.login ?? ''),
-      assignees: assigneesArr.map(a => String((a as { login?: string })?.login ?? '')).filter(Boolean),
-      requestedReviewers: [],
-      updatedAt: String(raw.updatedAt ?? new Date().toISOString()),
-      url: typeof raw.url === 'string' ? raw.url : undefined,
-    }
-  }
+  const mapPr = (repo: string, raw: Record<string, unknown>): GitHubIssueOrPrItem =>
+    normalizeRawGitHubItem('pull_request', repo, raw, new Date().toISOString())
+  const mapIssue = (repo: string, raw: Record<string, unknown>): GitHubIssueOrPrItem =>
+    normalizeRawGitHubItem('issue', repo, raw, new Date().toISOString())
 
   return {
     async listPullRequests(repo, state = 'open') {
@@ -219,49 +217,11 @@ export function createDefaultGitHubCliTransport(
 }
 
 export function githubEntityKey(repo: string, kind: 'pr' | 'issue', number: number): string {
-  return formatRef({
-    platform: 'github',
-    tenant: 'repo',
-    kind: 'entity',
-    nativeId: `${repo}#${kind}:${number}`,
-  })
+  return unifiedGitHubEntityKey(repo, kind, number)
 }
 
 export function itemToObservation(item: GitHubIssueOrPrItem, observedAtIso: string): Observation {
-  const kindTag = item.kind === 'pull_request' ? 'pr' : 'issue'
-  const entityType = item.kind === 'pull_request' ? 'github.pull_request' : 'github.issue'
-  const entityKey = githubEntityKey(item.repo, kindTag, item.number)
-  const updatedMs = Date.parse(item.updatedAt) || Date.parse(observedAtIso)
-  return {
-    status: 'ok',
-    entityKey,
-    entityType,
-    observedAt: observedAtIso,
-    evidenceVersion: '1',
-    source: {
-      capability: 'github',
-      command: item.kind === 'pull_request' ? 'pr' : 'issue',
-      args: [item.repo, String(item.number)],
-    },
-    freshness: {
-      maxAgeSec: item.state === 'open' ? 600 : 86_400,
-      swrSec: 60,
-      sieSec: 3600,
-    },
-    fields: {
-      repo: item.repo,
-      number: item.number,
-      identifier: `${item.repo}#${item.number}`,
-      kind: item.kind,
-      title: item.title,
-      state: item.state,
-      author: item.author,
-      assignees: item.assignees,
-      requestedReviewers: item.requestedReviewers,
-      updatedAt: updatedMs,
-      ...(item.url ? { url: item.url } : {}),
-    },
-  }
+  return unifiedGitHubItemToObservation(item, observedAtIso)
 }
 
 export function projectGitHubObligation(
@@ -419,133 +379,6 @@ export class GitHubCapability implements Capability {
 
   projectObligation(entity: Observation, selfId: string, prev?: Obligation | null): ProjectedObligation | null {
     return projectGitHubObligation(entity, selfId || this.selfId, prev)
-  }
-}
-
-export interface VerifyGitHubWebhookInput {
-  secret: string
-  rawBody: string | Buffer
-  signature256Header?: string | null
-  deliveryId?: string | null
-  eventType?: string | null
-  selfId?: string
-  nowMs?: number
-  deduplicator?: WebhookDeduplicator
-}
-
-export interface VerifiedGitHubWebhookResult {
-  ok: boolean
-  eventType?: string
-  deliveryId?: string
-  duplicate?: boolean
-  observation?: Observation
-  projectedObligation?: ProjectedObligation | null
-  reason?:
-    | 'missing_secret'
-    | 'missing_signature'
-    | 'invalid_signature'
-    | 'duplicate_replay'
-    | 'invalid_payload'
-}
-
-export function verifyGitHubWebhook(input: VerifyGitHubWebhookInput): VerifiedGitHubWebhookResult {
-  if (!input.secret) {
-    return { ok: false, reason: 'missing_secret' }
-  }
-  const sig = input.signature256Header?.trim()
-  if (!sig) {
-    return { ok: false, reason: 'missing_signature' }
-  }
-  const match = /^sha256=([a-f0-9]{64})$/iu.exec(sig)
-  if (!match) {
-    return { ok: false, reason: 'invalid_signature' }
-  }
-  const actualBuf = Buffer.from(match[1]!.toLowerCase(), 'hex')
-  const expectedHex = createHmac('sha256', input.secret).update(input.rawBody).digest('hex')
-  const expectedBuf = Buffer.from(expectedHex, 'hex')
-  if (actualBuf.length !== expectedBuf.length || !timingSafeEqual(actualBuf, expectedBuf)) {
-    return { ok: false, reason: 'invalid_signature' }
-  }
-
-  const nowMs = input.nowMs ?? Date.now()
-  const deliveryId = input.deliveryId?.trim() || undefined
-  if (input.deduplicator && deliveryId) {
-    if (!input.deduplicator.checkAndRecord(`gh:${deliveryId}`, nowMs)) {
-      return { ok: false, deliveryId, duplicate: true, reason: 'duplicate_replay' }
-    }
-  }
-
-  let payload: Record<string, unknown>
-  try {
-    const str = typeof input.rawBody === 'string' ? input.rawBody : input.rawBody.toString('utf8')
-    const parsed = JSON.parse(str) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, reason: 'invalid_payload' }
-    }
-    payload = parsed as Record<string, unknown>
-  } catch {
-    return { ok: false, reason: 'invalid_payload' }
-  }
-
-  const eventType = input.eventType?.trim() || 'unknown'
-  const repoObj = payload.repository as { full_name?: string } | undefined
-  const repo = typeof repoObj?.full_name === 'string' ? repoObj.full_name : undefined
-  const prObj = payload.pull_request as Record<string, unknown> | undefined
-  const issueObj = payload.issue as Record<string, unknown> | undefined
-  const observedAt = new Date(nowMs).toISOString()
-
-  let observation: Observation | undefined
-  if (repo && prObj && typeof prObj.number === 'number') {
-    const merged = Boolean(prObj.merged)
-    const rawState = String(prObj.state ?? 'open').toLowerCase()
-    const state = merged ? 'merged' : rawState === 'closed' ? 'closed' : 'open'
-    const reviewers = Array.isArray(prObj.requested_reviewers)
-      ? prObj.requested_reviewers.map(r => String((r as { login?: string })?.login ?? '')).filter(Boolean)
-      : []
-    const assignees = Array.isArray(prObj.assignees)
-      ? prObj.assignees.map(a => String((a as { login?: string })?.login ?? '')).filter(Boolean)
-      : []
-    observation = itemToObservation({
-      kind: 'pull_request',
-      repo,
-      number: prObj.number,
-      title: String(prObj.title ?? ''),
-      state,
-      author: String((prObj.user as { login?: string } | undefined)?.login ?? ''),
-      assignees,
-      requestedReviewers: reviewers,
-      updatedAt: String(prObj.updated_at ?? observedAt),
-      url: typeof prObj.html_url === 'string' ? prObj.html_url : undefined,
-    }, observedAt)
-  } else if (repo && issueObj && typeof issueObj.number === 'number') {
-    const rawState = String(issueObj.state ?? 'open').toLowerCase()
-    const assignees = Array.isArray(issueObj.assignees)
-      ? issueObj.assignees.map(a => String((a as { login?: string })?.login ?? '')).filter(Boolean)
-      : []
-    observation = itemToObservation({
-      kind: 'issue',
-      repo,
-      number: issueObj.number,
-      title: String(issueObj.title ?? ''),
-      state: rawState === 'closed' ? 'closed' : 'open',
-      author: String((issueObj.user as { login?: string } | undefined)?.login ?? ''),
-      assignees,
-      requestedReviewers: [],
-      updatedAt: String(issueObj.updated_at ?? observedAt),
-      url: typeof issueObj.html_url === 'string' ? issueObj.html_url : undefined,
-    }, observedAt)
-  }
-
-  const projectedObligation = observation && input.selfId
-    ? projectGitHubObligation(observation, input.selfId)
-    : undefined
-
-  return {
-    ok: true,
-    eventType,
-    ...(deliveryId ? { deliveryId } : {}),
-    duplicate: false,
-    ...(observation ? { observation, projectedObligation } : {}),
   }
 }
 

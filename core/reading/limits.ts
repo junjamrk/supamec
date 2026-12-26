@@ -8,6 +8,28 @@ import { allowed, keyFor, level, mode, readingPolicy, transition,
   type PoolKey, type PoolState, type ReadingPolicy, type policyUpdate, type readingStatus } from './policy.ts'
 
 export type ReadingPool = Pick<PoolKey,'sourceKind'> & { program?: string }
+export interface HistoryBackfillPreview {
+  readonly sourceId: string
+  readonly estimatedTotalItems: number
+  readonly boundedItems: number
+  readonly lookbackDays: number
+  readonly estimatedEventCost: number
+  readonly remainingHistoryBudget: number
+  readonly percentOfHistoryBudget: number
+  readonly exceedsBudget: boolean
+  readonly requiresOwnerApproval: true
+}
+export interface EventQuotaSummary {
+  readonly liveEventsUsed: number
+  readonly liveEventsBudget: number
+  readonly historyEventsUsed: number
+  readonly historyEventsBudget: number
+  readonly subscriptionLiveCeiling: number
+  readonly subscriptionHistoryCeiling: number
+  readonly maxInitialHistoryDays: number
+  readonly maxInitialHistoryItems: number
+  readonly paused: boolean
+}
 type Lane = PoolKey['lane']
 type Settings = { settings:ReadingPolicy; revision:number }
 type Status = z.infer<typeof readingStatus>
@@ -181,18 +203,43 @@ export class ReadingLimits {
     return Math.max(0,max-state.used-state.reserved)
   }
 
+  private dailyEventCounts(lane: Lane): { used: number; pending: number } {
+    const { db, owner } = this.ledger
+    const day = this.ledger.day()
+    const row = db.prepare(`
+      SELECT
+        COUNT(*) FILTER (WHERE outcome <> 'pending') AS used,
+        COUNT(*) FILTER (WHERE outcome = 'pending') AS pending
+      FROM model_usage
+      WHERE owner = ? AND origin = 'reading' AND lane = ? AND day = ?
+    `).get(owner, lane, day) as { used?: number; pending?: number } | undefined
+    return { used: Number(row?.used ?? 0), pending: Number(row?.pending ?? 0) }
+  }
+
   admit(attempt:UsageAttempt):{reserved:number}|{blocked:Limit} {
     const {context:c,sourceKind,program}=attempt
     if(c.origin==='owner')return {reserved:0}
+    const lane: Lane = c.lane ?? 'live'
+    const { settings } = this.configuration()
     // A bound explains the previous request, not the price of the next one.
     // Recheck its actual size. An overrun still freezes the entire pool.
-    const state=this.state(keyFor(sourceKind,c.lane??'live',program),false)
+    const state=this.state(keyFor(sourceKind,lane,program),false)
     const stage=c.stage==='judge' && (!c.role || c.role==='active') ? 'judge' : c.stage==='deep' ? 'deep':'digest'
     if(state.mode==='paused')return {blocked:'paused'}
     if(!allowed(state.mode,stage))return {blocked:'limit'}
+    // B6: Enforce configured daily event quota consistently across non-subscription pools alongside token/call ceilings.
+    if (sourceKind !== 'subscription') {
+      const eventBudget = lane === 'history' ? settings.historyEventBudget : settings.dailyEvents
+      const counts = this.dailyEventCounts(lane)
+      if (counts.used + counts.pending + 1 > eventBudget) {
+        if (counts.used + 1 <= eventBudget) this.waitingForCapacity = true
+        else this.remember({ ...state, mode: 'rules' }, 'bound')
+        return { blocked: 'limit' }
+      }
+    }
     if(state.ceiling===null)return {reserved:0}
     const reserved=sourceKind==='subscription'?1:Math.max(1,attempt.bound??1)
-    const {reservePercent}=this.configuration().settings
+    const {reservePercent}=settings
     const ceiling=stage==='judge'?state.ceiling:period(state.ceiling,100-reservePercent)
     if(state.used+state.reserved+reserved>ceiling){
       if(state.used+reserved<=ceiling)this.waitingForCapacity=true
@@ -277,6 +324,80 @@ export class ReadingLimits {
       this.onRenew?.()
       this.schedule()
     })
+  }
+
+  /**
+   * Event-based quota visibility (B6): uses the exact same window & budget accounting as `admit()`.
+   * For subscription pools, reports counts over the active program's `windowMinutes` window;
+   * for metered/local pools, reports daily counts against `dailyEvents` / `historyEventBudget`.
+   */
+  eventQuotaSummary(active?: ReadingPool): EventQuotaSummary {
+    const { settings } = this.configuration()
+    const subLive = period(settings.estimatedCalls, settings.subscriptionPercent)
+    const subHist = period(settings.estimatedCalls, settings.subscriptionHistoryPercent)
+    if (active?.sourceKind === 'subscription') {
+      const liveState = this.state(keyFor('subscription', 'live', active.program), false)
+      const histState = this.state(keyFor('subscription', 'history', active.program), false)
+      return {
+        liveEventsUsed: liveState.used + liveState.reserved,
+        liveEventsBudget: liveState.ceiling ?? subLive,
+        historyEventsUsed: histState.used + histState.reserved,
+        historyEventsBudget: histState.ceiling ?? subHist,
+        subscriptionLiveCeiling: subLive,
+        subscriptionHistoryCeiling: subHist,
+        maxInitialHistoryDays: settings.maxInitialHistoryDays,
+        maxInitialHistoryItems: settings.maxInitialHistoryItems,
+        paused: settings.paused,
+      }
+    }
+    const live = this.dailyEventCounts('live')
+    const history = this.dailyEventCounts('history')
+    return {
+      liveEventsUsed: live.used + live.pending,
+      liveEventsBudget: settings.dailyEvents,
+      historyEventsUsed: history.used + history.pending,
+      historyEventsBudget: settings.historyEventBudget,
+      subscriptionLiveCeiling: subLive,
+      subscriptionHistoryCeiling: subHist,
+      maxInitialHistoryDays: settings.maxInitialHistoryDays,
+      maxInitialHistoryItems: settings.maxInitialHistoryItems,
+      paused: settings.paused,
+    }
+  }
+
+  /**
+   * Upfront history backfill budget preview (B6): bounds lookback & item count to the recent window
+   * and returns the exact event quota impact so the owner must explicitly approve before bulk reading.
+   */
+  estimateHistoryBackfill(input: {
+    readonly sourceId: string
+    readonly estimatedItemCount: number
+    readonly requestedLookbackDays?: number
+    readonly batchSize?: number
+    readonly activePool?: ReadingPool
+  }): HistoryBackfillPreview {
+    const { settings } = this.configuration()
+    const summary = this.eventQuotaSummary(input.activePool)
+    const lookbackDays = Math.max(1, Math.min(settings.maxInitialHistoryDays, Math.floor(input.requestedLookbackDays ?? settings.maxInitialHistoryDays)))
+    const rawCount = Math.max(0, Math.floor(input.estimatedItemCount))
+    const boundedItems = Math.min(rawCount, settings.maxInitialHistoryItems)
+    const batchSize = Math.max(1, Math.floor(input.batchSize ?? 10))
+    const estimatedEventCost = boundedItems === 0 ? 0 : Math.ceil(boundedItems / batchSize)
+    const remainingHistoryBudget = Math.max(0, summary.historyEventsBudget - summary.historyEventsUsed)
+    const percentOfHistoryBudget = summary.historyEventsBudget > 0
+      ? Math.min(100, Math.round((estimatedEventCost / summary.historyEventsBudget) * 100))
+      : 100
+    return {
+      sourceId: input.sourceId,
+      estimatedTotalItems: rawCount,
+      boundedItems,
+      lookbackDays,
+      estimatedEventCost,
+      remainingHistoryBudget,
+      percentOfHistoryBudget,
+      exceedsBudget: estimatedEventCost > remainingHistoryBudget,
+      requiresOwnerApproval: true,
+    }
   }
 
   close() {

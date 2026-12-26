@@ -17,6 +17,7 @@ import {
 } from '../proactivity/anti-pingpong.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { capPlanByAutonomy } from './autonomy-cap.ts'
+import type { OutboundRuntimeDefaults } from './intent-store-channels.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import type { SourceAutoContext, TargetKind } from './intent-types.ts'
 import type { AutoSendBreaker } from './breaker.ts'
@@ -58,8 +59,23 @@ export interface GateContext {
   styleMemfs?: MemFS
   stylePlaybookPath?: string
   approvalTtlMs: number
+  independentReviewer?: import('../contracts/plan-to-nine.ts').IndependentReviewerPort
+  requireIndependentReview?: boolean
+  observeOnly?: boolean
+  observeByDefault?: boolean
+  /** Keys of drafts at a channel right now. Any other submitted draft lost its answer. */
+  sending: Set<string>
   sleep: (ms: number) => Promise<void>
   nowMs: () => number
+}
+
+/** An explicit observe-only start is a lock; an observing default yields to the owner's saved choice. */
+export function runtimeDefaults(ctx: Pick<GateContext, 'observeOnly' | 'observeByDefault' | 'breaker'>): OutboundRuntimeDefaults {
+  return {
+    defaultLiveWrites: !ctx.observeOnly && !ctx.observeByDefault,
+    observeLocked: ctx.observeOnly === true,
+    ...(ctx.breaker ? ctx.breaker.defaultThresholds : {}),
+  }
 }
 
 export function validateParticipants(refs: readonly Ref[] | undefined, label: string): Ref[] | undefined {
@@ -262,6 +278,18 @@ export async function reconcileSubmitted(
   }
 }
 
+/** What the channel says became of a claimed draft. Undefined when it could not be asked. */
+export async function askOutcome(ctx: GateContext, intent: OutboundIntentRecord): Promise<WriteResult | undefined> {
+  if (!isSourceIntent(intent)) return reconcileSubmitted(ctx, intent)
+  if (!intent.sendChannel || !ctx.channelRouter?.hasWriter(intent.sendChannel)) return undefined
+  try {
+    const answer = await ctx.channelRouter.reconcile(intent)
+    return answer.state === 'unsupported' ? { state: 'unknown' } : answer
+  } catch {
+    return undefined
+  }
+}
+
 export async function dispatchSubmitted(
   ctx: GateContext,
   intent: OutboundIntentRecord,
@@ -271,6 +299,17 @@ export async function dispatchSubmitted(
     opOverride?: OutboundOp
     sendChannel?: ExtensibleSendChannel
   },
+): Promise<OutboundIntentRecord> {
+  ctx.sending.add(intent.idempotencyKey)
+  try {
+    return await dispatchClaimed(ctx, intent, options)
+  } finally {
+    ctx.sending.delete(intent.idempotencyKey)
+  }
+}
+
+async function dispatchClaimed(
+  ctx: GateContext, intent: OutboundIntentRecord, options: Parameters<typeof dispatchSubmitted>[2],
 ): Promise<OutboundIntentRecord> {
   const conn = options?.connector ?? ctx.connector
   const op = options?.opOverride ?? intent.op
@@ -562,10 +601,6 @@ export function recordApproveSignals(
     (existing.originalBody !== undefined && currentText !== existing.originalBody)
     || approval.edited === true
   const scopeKey = existing.contextScopeKey ?? existing.contactRef ?? existing.target
-  if (wasEdited && (ctx.styleMemfs || ctx.stylePlaybookPath)) {
-    // Imported lazily or passed via callback? No, style-learner is already imported cleanly.
-    // Handled in caller or directly below via parameter if needed.
-  }
   if (ctx.policyGate) {
     if (wasEdited) {
       const originalText = existing.originalBody ?? null

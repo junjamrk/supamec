@@ -7,7 +7,9 @@ import {
 } from '../finish-contract.ts'
 import { LcmContextManager } from '../lcm.ts'
 import type { MailboxRouter } from '../mailbox.ts'
+import { computeRunCosts } from '../run-controls.ts'
 import type { HarnessRun, HarnessSession } from '../schema.ts'
+import { shouldAutoRetryAssistantTurn } from '../task-completion.ts'
 import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
 import {
   createBeforeToolCallGuard,
@@ -20,6 +22,16 @@ import {
   wrapSessionModelPort,
 } from './shared.ts'
 
+function sessionCachedRepeatSavings(
+  s: Pick<HarnessSession, 'turns' | 'cachedInputTokens' | 'inputTokens' | 'usedTokens'>,
+): number {
+  const turns = Math.max(0, s.turns ?? 0)
+  const cap = Math.max(s.inputTokens ?? 0, s.usedTokens ?? 0)
+  const cached = Math.max(0, Math.min(s.cachedInputTokens ?? 0, cap))
+  if (turns <= 1 || cached <= 0) return 0
+  return Math.floor(cached * ((turns - 1) / turns) * 0.9)
+}
+
 export function prepareSessionBudget(
   core: HarnessCoreState,
   session: HarnessSession,
@@ -30,22 +42,37 @@ export function prepareSessionBudget(
 ) {
   const activeSession = core.store.reallocateReturnedBudgetSlice(session.sessionId, now) ?? session
   const sessionSpec = core.store.executionSpec(activeSession)
-  const maxCostUsd = sessionSpec?.budget?.maxCostUsd
+  const specMaxCostUsd = sessionSpec?.budget?.maxCostUsd
+  const latestRun = core.store.getRun(run.runId) ?? run
+  const runCosts = computeRunCosts(core, latestRun)
+  const otherSessionsCost = Math.max(0, (runCosts.actualCostUsd ?? 0) - (activeSession.costUsd ?? 0))
+  const runAllowedForSession = runCosts.budgetCeilingUsd !== null && runCosts.budgetCeilingUsd > 0
+    ? Math.max(0, runCosts.budgetCeilingUsd - otherSessionsCost)
+    : undefined
+  const maxCostUsd = specMaxCostUsd !== undefined && specMaxCostUsd > 0
+    ? (runAllowedForSession !== undefined ? Math.min(specMaxCostUsd, runAllowedForSession) : specMaxCostUsd)
+    : runAllowedForSession
   const sliceSrc = core.store.getSessionBudgetSliceSource(activeSession.sessionId)
   const effectiveBudget = core.store.getEffectiveSessionBudgetTokens(activeSession.sessionId, activeSession)
   const childAllocated = core.store.getDirectParentSlicedChildrenBudget(activeSession.sessionId)
-  const latestRun = core.store.getRun(run.runId) ?? run
-  const runRem = (latestRun as { budgetTokensRemaining?: number }).budgetTokensRemaining ?? Math.max(0, latestRun.budgetTokens - latestRun.usedTokens)
+  const selfSavings = sessionCachedRepeatSavings(activeSession)
+  const runSavings = core.store.listSessions({ runId: latestRun.runId }).reduce((acc, s) => acc + sessionCachedRepeatSavings(s), 0)
+  const rawRunRem = (latestRun as { budgetTokensRemaining?: number }).budgetTokensRemaining
+  const runRem = rawRunRem !== undefined && runSavings === 0
+    ? rawRunRem
+    : Math.max(0, latestRun.budgetTokens - Math.max(0, latestRun.usedTokens - runSavings))
+  const effectiveUsedTokens = Math.max(0, activeSession.usedTokens - selfSavings)
   const effectiveSessionCap =
     activeSession.budgetTokens > 0
       ? sliceSrc === 'none'
-        ? Math.min(effectiveBudget, activeSession.usedTokens + runRem)
-        : Math.max(activeSession.usedTokens, effectiveBudget - childAllocated)
+        ? Math.min(effectiveBudget, effectiveUsedTokens + runRem)
+        : Math.max(effectiveUsedTokens, effectiveBudget - childAllocated)
       : 0
   const tokenBudgetHit = enforcesTokenCap(sessionSpec, sliceSrc, opts.external)
-    && activeSession.budgetTokens > 0 && activeSession.usedTokens >= effectiveSessionCap
+    && activeSession.budgetTokens > 0 && effectiveUsedTokens >= effectiveSessionCap
   const costBudgetHit =
-    maxCostUsd !== undefined && maxCostUsd > 0 && (activeSession.costUsd ?? 0) >= maxCostUsd
+    (runCosts.budgetCeilingUsd !== null && runCosts.budgetExceeded)
+    || (maxCostUsd !== undefined && (maxCostUsd === 0 || (activeSession.costUsd ?? 0) >= maxCostUsd))
   if (tokenBudgetHit || costBudgetHit) {
     const note = limitNotice('budget_exceeded', 0, costBudgetHit)
     if (opts.prompt) core.store.appendTranscriptMessage(session.sessionId, { role: 'user', content: opts.prompt }, now)
@@ -80,7 +107,7 @@ export function prepareSessionBudget(
     return { blocked }
   }
 
-  return { activeSession, sessionSpec, maxCostUsd, effectiveSessionCap }
+  return { activeSession, sessionSpec, specMaxCostUsd, maxCostUsd, effectiveSessionCap, effectiveUsedTokens }
 }
 
 export function startInternalLoopExecution(
@@ -110,9 +137,9 @@ export function startInternalLoopExecution(
   const now = core.nowMs()
   const budget = prepareSessionBudget(core, session, run, now, cfg.mode === 'resume', { prompt: cfg.prompt })
   if (budget.blocked) return budget.blocked
-  const { activeSession, sessionSpec, maxCostUsd, effectiveSessionCap } = budget
+  const { activeSession, sessionSpec, specMaxCostUsd, effectiveSessionCap, effectiveUsedTokens } = budget
   const remainingBudget =
-    activeSession.budgetTokens > 0 ? Math.max(1, effectiveSessionCap - activeSession.usedTokens) : 0
+    activeSession.budgetTokens > 0 ? Math.max(1, effectiveSessionCap - effectiveUsedTokens) : 0
 
   const { loopTools, allowedToolNames } = projectInternalLoopTools(core, activeSession, run, sessionSpec)
   const finishContract = getSessionFinishContract(core, session.sessionId)
@@ -198,7 +225,13 @@ export function startInternalLoopExecution(
     tools: loopTools,
     maxTurns: cfg.maxTurns,
     budgetTokens: cfg.mode === 'resume' ? effectiveSessionCap : remainingBudget,
-    ...(maxCostUsd !== undefined && maxCostUsd > 0 ? { budgetCostUsd: maxCostUsd } : {}),
+    ...(specMaxCostUsd !== undefined && specMaxCostUsd > 0 ? { budgetCostUsd: specMaxCostUsd } : {}),
+    isExternalCostBudgetExceeded: () => {
+      const liveRun = core.store.getRun(run.runId)
+      if (!liveRun) return false
+      const liveCosts = computeRunCosts(core, liveRun)
+      return liveCosts.budgetCeilingUsd !== null && liveCosts.budgetExceeded
+    },
     priorCostUsd: activeSession.costUsd ?? 0,
     timeoutMs: cfg.timeoutMs,
     nowMs: core.nowMs,
@@ -273,6 +306,7 @@ export function startInternalLoopExecution(
       } else if (ev.type === 'tool_start') {
         internalToolsUsed.push(ev.toolName)
         internalSteps.push(ev.toolName)
+        core.activeToolCalls.set(session.sessionId, evNow)
         core.recordProgress(session.sessionId, `tool:${ev.toolName}:${ev.toolCallId}`)
         core.emitAndRecordEvent({
           runId: session.runId,
@@ -287,6 +321,7 @@ export function startInternalLoopExecution(
           },
         })
       } else if (ev.type === 'tool_end') {
+        core.activeToolCalls.delete(session.sessionId)
         if (ev.isError) {
           const errStr =
             typeof ev.result === 'string'
@@ -413,15 +448,63 @@ export function startInternalLoopExecution(
   })
 
   const execPromise = (async () => {
+    const retryOnceFromTranscript = async () =>
+      core.store.loadTranscript(session.sessionId).length > 0
+        ? loop.resume()
+        : loop.run(cfg.prompt)
+
     try {
-      const result = cfg.mode === 'resume' ? await loop.resume() : await loop.run(cfg.prompt)
+      let result
+      try {
+        result = cfg.mode === 'resume' ? await loop.resume() : await loop.run(cfg.prompt)
+      } catch (firstErr) {
+        const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr)
+        const snap = core.store.getSession(session.sessionId) ?? session
+        if (!shouldAutoRetryAssistantTurn({ core, session: snap, stoppedReason: 'error', errorMessage: errMsg })) {
+          throw firstErr
+        }
+        const retryAt = core.nowMs()
+        core.sessionRetryCounts.set(session.sessionId, (core.sessionRetryCounts.get(session.sessionId) ?? 0) + 1)
+        core.emitAndRecordEvent({
+          runId: session.runId,
+          sessionId: session.sessionId,
+          kind: 'session.retried',
+          taintTags: snap.taintTags,
+          payload: { attempt: 1, worktreePath: snap.worktreePath ?? snap.cwd, error: errMsg.slice(0, 300) },
+          nowMs: retryAt,
+        })
+        result = await retryOnceFromTranscript()
+      }
+      if (
+        (result.stoppedReason === 'error' || result.stoppedReason === 'timeout')
+        && !sessionApprovalBlocked
+      ) {
+        const snap = core.store.getSession(session.sessionId) ?? session
+        if (shouldAutoRetryAssistantTurn({ core, session: snap, stoppedReason: result.stoppedReason, errorMessage: result.errorMessage })) {
+          const retryAt = core.nowMs()
+          core.sessionRetryCounts.set(session.sessionId, (core.sessionRetryCounts.get(session.sessionId) ?? 0) + 1)
+          core.emitAndRecordEvent({
+            runId: session.runId,
+            sessionId: session.sessionId,
+            kind: 'session.retried',
+            taintTags: snap.taintTags,
+            payload: { attempt: 1, worktreePath: snap.worktreePath ?? snap.cwd, error: (result.errorMessage ?? result.stoppedReason).slice(0, 300) },
+            nowMs: retryAt,
+          })
+          result = await retryOnceFromTranscript()
+        }
+      }
       core.flushDeltaBuffer(session.sessionId)
       const doneAt = core.nowMs()
       const current = core.store.getSession(session.sessionId)
       if (!current) return
 
+      const isCostExceeded = Boolean(
+        (specMaxCostUsd && (result.costUsd ?? 0) >= specMaxCostUsd)
+        || (() => { const lr = core.store.getRun(run.runId); return lr ? computeRunCosts(core, lr).budgetExceeded : false })(),
+      )
       const notice = !sessionApprovalBlocked && current.state !== 'stopped'
-        ? limitNotice(result.stoppedReason, result.turns, Boolean(maxCostUsd && (result.costUsd ?? 0) >= maxCostUsd)) : ''
+        ? limitNotice(result.stoppedReason, result.turns, isCostExceeded) : ''
       let nextState = current.state
       core.store.runInTransaction(() => {
         if (notice) core.store.appendTranscriptMessage(session.sessionId, { role: 'assistant', content: notice }, doneAt)
@@ -518,41 +601,61 @@ export function startInternalLoopExecution(
             doneAt,
           )
           nextState = 'waiting'
-          if (cfg.postToBoard && finalText) {
-            mailbox.postBoard({
-              runId: session.runId,
-              fromSessionId: session.sessionId,
-              topic: 'result',
-              body: finalText.slice(0, 4_000),
-              trustTag: 'agent_dreamed',
-            })
-          }
-        }
-        const finished = core.store.getSession(session.sessionId)
-        if (
-          !sessionApprovalBlocked &&
-          !(current.kind === 'helper' && result.stoppedReason === 'aborted') &&
-          current.parentSessionId &&
-          (nextState === 'waiting' || nextState === 'blocked')
-        ) {
-          mailbox.enqueueWakeup({
-            targetSessionId: current.parentSessionId,
-            sourceSessionId: session.sessionId,
-            priority: nextState === 'blocked' ? 8 : 3,
-            kind: nextState === 'blocked' ? 'child_blocked' : 'child_completed',
-            payload: {
-              childSessionId: session.sessionId,
-              role: current.role,
-              state: nextState,
-              blockedReason: finished?.blockedReason ?? null,
-              summary: (finished?.summary ?? '').slice(0, 300),
-            },
-            dedupeKey: `child_${nextState}:${session.sessionId}:${doneAt}`,
-          })
         }
       })
 
+      // Run HOST_FACTS verification & run-budget check BEFORE posting board result, child_completed wakeup, or trajectory!
+      if (!sessionApprovalBlocked) {
+        if (nextState === 'waiting' && result.stoppedReason === 'completed') {
+          core.sessionRetryCounts.delete(session.sessionId)
+          await core.onSessionTurnSettled?.(session.sessionId, (finishSerializedOutput ?? result.text).trim(), 'completed')
+        } else if (result.stoppedReason === 'budget_exceeded') {
+          await core.onSessionTurnSettled?.(session.sessionId, '', 'budget_exceeded')
+        }
+      }
+
       const updatedAfter = core.store.getSession(session.sessionId)
+      const finalEffectiveState = updatedAfter?.state ?? nextState
+      const finalText = (finishSerializedOutput ?? result.text).trim()
+
+      if (
+        !sessionApprovalBlocked
+        && finalEffectiveState === 'waiting'
+        && result.stoppedReason === 'completed'
+        && cfg.postToBoard
+        && finalText
+      ) {
+        mailbox.postBoard({
+          runId: session.runId,
+          fromSessionId: session.sessionId,
+          topic: 'result',
+          body: finalText.slice(0, 4_000),
+          trustTag: 'agent_dreamed',
+        })
+      }
+
+      if (
+        !sessionApprovalBlocked
+        && !(current.kind === 'helper' && result.stoppedReason === 'aborted')
+        && current.parentSessionId
+        && (finalEffectiveState === 'waiting' || finalEffectiveState === 'blocked')
+      ) {
+        mailbox.enqueueWakeup({
+          targetSessionId: current.parentSessionId,
+          sourceSessionId: session.sessionId,
+          priority: finalEffectiveState === 'blocked' ? 8 : 3,
+          kind: finalEffectiveState === 'blocked' ? 'child_blocked' : 'child_completed',
+          payload: {
+            childSessionId: session.sessionId,
+            role: current.role,
+            state: finalEffectiveState,
+            blockedReason: updatedAfter?.blockedReason ?? null,
+            summary: (updatedAfter?.summary ?? '').slice(0, 300),
+          },
+          dedupeKey: `child_${finalEffectiveState}:${session.sessionId}:${doneAt}`,
+        })
+      }
+
       core.emitAndRecordEvent({
         runId: session.runId,
         sessionId: session.sessionId,
@@ -571,7 +674,7 @@ export function startInternalLoopExecution(
         canonicalSse: {
           event: 'session.state',
           payload: {
-            state: updatedAfter?.state ?? nextState,
+            state: finalEffectiveState,
             blockedReason: updatedAfter?.blockedReason ?? null,
             hasLiveExec: false,
           },
@@ -579,11 +682,11 @@ export function startInternalLoopExecution(
       })
 
       const trajectoryOutcome: 'success' | 'failed' | 'stopped' =
-        sessionApprovalBlocked || nextState === 'blocked'
+        sessionApprovalBlocked || finalEffectiveState === 'blocked'
           ? result.stoppedReason === 'budget_exceeded' || result.stoppedReason === 'timeout'
             ? 'stopped'
             : 'failed'
-          : result.stoppedReason === 'aborted' || result.stoppedReason === 'timeout' || result.stoppedReason === 'budget_exceeded'
+          : finalEffectiveState === 'stopped' || result.stoppedReason === 'aborted' || result.stoppedReason === 'timeout' || result.stoppedReason === 'budget_exceeded'
             ? 'stopped'
             : 'success'
       emitTrajectoryLearningSignal(core, {
@@ -600,7 +703,7 @@ export function startInternalLoopExecution(
         outcome: trajectoryOutcome,
       })
 
-      if (!sessionApprovalBlocked && (nextState === 'waiting' || nextState === 'blocked')) {
+      if (!sessionApprovalBlocked && (finalEffectiveState === 'waiting' || finalEffectiveState === 'blocked')) {
         core.store.returnSessionUnusedBudget(session.sessionId, doneAt)
       }
 
@@ -624,6 +727,7 @@ export function startInternalLoopExecution(
       }
     } finally {
       core.flushDeltaBuffer(session.sessionId)
+      core.activeToolCalls.delete(session.sessionId)
       core.loops.delete(session.sessionId)
       core.executions.delete(session.sessionId)
       if (!core.closed) {
@@ -632,6 +736,7 @@ export function startInternalLoopExecution(
           if (latestSess && (latestSess.state === 'stopped' || latestSess.state === 'blocked')) {
             core.store.returnSessionUnusedBudget(session.sessionId, core.nowMs())
           }
+          core.onSessionSlotFreed?.()
           core.maybeTransitionRunToWaiting(session.runId)
         } catch (err) {
           if (!isClosedSqliteError(err)) throw err

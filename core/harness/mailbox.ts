@@ -1,3 +1,4 @@
+import { tellPendingHelper } from './launch-queue.ts'
 import { canReadSessionText, delegationActor } from './delegation-guard.ts'
 import {
   canSessionReadTaint,
@@ -214,6 +215,8 @@ export class MailboxRouter {
     }
     if (target.state === 'running' && this.runner) {
       await this.runner.steerSession(tid, notice, 'steer')
+    } else if (tellPendingHelper(this.core, tid, notice)) {
+      // It has not been given its assignment yet, and gets this right after it.
     } else if (
       target.kind === 'chief' &&
       target.state === 'waiting' &&

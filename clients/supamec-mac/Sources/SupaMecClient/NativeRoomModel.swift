@@ -24,15 +24,9 @@ struct NativeRoomIdentity: Hashable {
     remote = session.remote
   }
 
-  /// Core answers a session with streams from those streams, and a stream-less app with its pack's feed, whose stream
-  /// is the workflow subject (core/api/routes/sessions.ts, core/sessions/applications.ts).
+  /// Core answers a session with the messages of its streams (core/api/routes/sessions.ts).
   func owns(_ message: SessionMessage) -> Bool {
-    guard !message.id.isEmpty else { return false }
-    if let streams { return streams.contains(message.stream) }
-    guard kind == .app, let packID, !packID.isEmpty, surface == "builtin:feed" || surface == "builtin:review" else {
-      return false
-    }
-    return message.author == packID && !message.isSelf
+    !message.id.isEmpty && streams?.contains(message.stream) == true
   }
 }
 
@@ -415,6 +409,12 @@ final class NativeRoomModel: ObservableObject {
         item.owner == session.owner && (ids.contains(item.id) || item.entityKey == stream || item.sourceNames?[stream] != nil)
       }
     }
+  }
+
+  /// The task the card in front of the owner is about: the one a delivery answers, or the task itself.
+  var answering: DeskEpisode? {
+    guard let message = detail?.delivery?.messageId else { return episode }
+    return episodes.first { $0.members.allSatisfy { $0.history.contains { $0.evidence?.contains { $0.ref == message } == true } } }
   }
 
   var draft: NativeRoomDraft? {
