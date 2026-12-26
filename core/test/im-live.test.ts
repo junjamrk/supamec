@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
+import { mkdtempSync,rmSync,writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setImmediate } from 'node:timers/promises'
-import { createImIngress,createImIngressPack } from '../../packs/im-ingress/index.ts'
+import { createImIngress } from '../../packs/im-ingress/index.ts'
 import type { LiveIO } from '../../packs/im-ingress/live.ts'
-import { SourceRunner } from '../connectors/source-runner.ts'
+import { createSuperAgentDaemon } from '../main.ts'
 import { VirtualClock } from '../clock.ts'
 import { Store } from '../storage/store.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import type { UserSessionConnector } from '../ports.ts'
+import { plainText } from '../domain.ts'
+import { until } from './default-install.ts'
 
 const now=1_800_000_000_000
 const start=new Date(now-60_000).toISOString(), end=new Date(now+60_000).toISOString()
@@ -92,4 +98,53 @@ test('DingTalk Stream only acknowledges after consumption, and revocation stops 
   await c.revoke()
   await done
   assert.equal(closed,true)
+})
+
+const dingtalk={robotCode:'A',chatbotCorpId:'T',senderCorpId:'T',senderId:'U',conversationId:'C',conversationType:'2',
+  msgtype:'text',msgId:'msg+/a=',createAt:now,text:{content:'private text'}}
+const wechat={message_id:'9007199254740993',from_user_id:'U',to_user_id:'A',message_type:1,message_state:2,
+  create_time_ms:now,item_list:[{type:1,text_item:{text:'private text'}}],context_token:'not-for-archive'}
+
+/** A read-only source that takes messages from a file another program writes. */
+function journal(t:TestContext,platform:'dingtalk'|'wechat') {
+  const dir=mkdtempSync(join(tmpdir(),'im-journal-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const journalPath=join(dir,'verified.jsonl')
+  const row=(extra:object={})=>({platform,tenant:'T',accountId:'A',payload:platform==='wechat'?wechat:dingtalk,...extra})
+  const publish=(...rows:unknown[])=>writeFileSync(journalPath,rows.map(value=>JSON.stringify(value)).join('\n'))
+  const room=platform==='wechat'?{id:'U',kind:'dm'}:{id:'C',kind:'group'}
+  return {row,publish,config:{tenant:'T',accountId:'A',journalPath,rooms:[room]}}
+}
+
+for (const platform of ['dingtalk','wechat'] as const) {
+  test(`a read-only ${platform} source reads only its own account and cannot send`,async t=>{
+    const {row,publish,config}=journal(t,platform)
+    const c=createImIngress(platform,config)
+    const stream=(await c.streams()).items[0]!
+    publish(row(),row())
+    const {items}=await c.backfill(stream,start,end)
+    assert.deepEqual(items.map(item=>[item.stream,plainText(item.content!),item.isSelf]),[[stream,'private text',false]])
+    assert.ok(!JSON.stringify(items).includes('not-for-archive'))
+    assert.deepEqual(await c.write(stream,{kind:'send',text:'x'},'key','grant'),{state:'unsupported'})
+    for (const extra of [{accountId:'other'},{tenant:'other'}]) {
+      publish(row(),row(extra))
+      await assert.rejects(c.backfill(stream,start,end))
+    }
+  })
+}
+
+test('messages from before the source was connected are kept as history and wake nobody',async t=>{
+  const {row,publish,config}=journal(t,'dingtalk')
+  publish(row())
+  const stateDir=mkdtempSync(join(tmpdir(),'im-daemon-'))
+  const dbPath=join(stateDir,'daemon.db')
+  const daemon=createSuperAgentDaemon({clock:new VirtualClock(now+1000),hasModelCredentials:()=>false,
+    config:{stateDir,dbPath,apiPort:0,owner,observeOnly:true,packs:{enabled:['im-ingress'],config:{}},connectors:{'im-ingress':{dingtalk:config}}}})
+  t.after(async()=>{await daemon.stop();rmSync(stateDir,{recursive:true,force:true})})
+  await daemon.start()
+  const db=new DatabaseSync(dbPath,{readOnly:true})
+  t.after(()=>db.close())
+  const query=db.prepare("SELECT trust_origin,status FROM event_mailbox WHERE source_id='im-dingtalk'")
+  await until(()=>query.get(),'the first message')
+  assert.deepEqual(query.all().map(found=>({...found})),[{trust_origin:'external_untrusted',status:'baseline_skipped'}])
 })
