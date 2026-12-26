@@ -8,12 +8,13 @@ export function state(v) {
   if (h.task === 'done') return h.exec === 'none' ? 'Done' : 'Done, and at work again'
   if (h.sess === 'stopped') return 'Stopped'
   if (h.exec === 'starting') return v.paused ? 'Starting in a paused run' : 'Program starting'
+  if (h.exec === 'refused') return 'Program closed again'
   if (h.exec === 'running') return v.paused && v.pausing === 0 ? 'Working in a paused run' : 'Working'
   if (h.exec === 'closing') return h.sess === 'blocked' ? 'Turn failed' : 'Turn over, not settled'
   if (h.review !== 'none') return 'Host looks at the result'
   if (h.sess === 'blocked') return 'Blocked'
-  if (h.queue !== 'none') return 'Queued'
   if (h.deferred) return 'Waits for an earlier task'
+  if (h.queue !== 'none') return 'Queued'
   return 'Claimed, nobody works on it'
 }
 
@@ -28,7 +29,7 @@ export function group(v) {
 export const colors = { Waiting: 'blue', 'Under way': 'yellow', 'Shown as stopped': 'orange', Settled: 'teal' }
 
 const labels = {
-  Create: 'the chief or the owner hands it out', Drain: 'a slot is free', ProgramStarts: 'the program is up',
+  HandOut: 'the chief or the owner hands it out', Launch: 'its turn to start', TurnedBack: 'the program is closed', PassOn: 'the message is passed on', Drain: 'a slot is free', ProgramStarts: 'the program is up',
   StartFails: 'the program does not start', TurnFinishes: 'the program answers', TurnFails: 'the program fails',
   Pause: 'the owner pauses', InterruptBegins: 'Pause reaches the helper', InterruptEnds: 'the interrupt is over',
   Resume: 'the owner resumes', Stop: 'the owner stops the run', StopReaches: 'Stop reaches the helper', Kill: 'the helper is stopped',

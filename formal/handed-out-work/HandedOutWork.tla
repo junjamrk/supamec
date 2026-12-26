@@ -11,10 +11,9 @@ CONSTANTS
   Tasks,       \* 1..n, in the order in which spawn() creates their helpers
   First, Then, \* task Then waits for task First. 0 for no dependency
   Cap,         \* maxConcurrentSessions
-  Spare,       \* another idle helper, or a helper description, fits the role of task Then
+  Spare,       \* another idle helper, or a helper description, fits the role of task Then. Matters only without "batch"
   Crashes, Quits, Failures, Pauses, Stops, Kills, Messages, Writes,   \* how often each of these may happen
-  Break,       \* checks taken out of the code, to see a rule fail
-  Repair       \* changes to the code that would close a finding
+  Break        \* checks and fixes taken out of the code, to see a rule fail
 
 VARIABLES
   \* One record per helper and its task.
@@ -22,25 +21,28 @@ VARIABLES
   \*     task      shared_tasks.status: "open", "claimed", "done", "blocked"; "taken" by another helper; "gone" when deleted
   \*     sess      sessions.state, "none" before the row exists
   \*     begun     a native session id or a transcript exists, so the session can be resumed
-  \*     saved     harness_pending_launches: "none", "deferred" or what is queued
+  \*     queue     harness_pending_launches, which LaunchQueue writes through. What its program has not been given yet starts with
+  \*               "task" (the assignment), "resume" ("Continue.") or "notice" (a message only). "none" without an entry
+  \*     said      how many messages follow in that entry (for "notice" the first one counts too)
+  \*     deferred  the entry waits for an earlier task
   \*     mail      an undelivered wake-up in wakeup_queue
   \*     abort     sessions.abort_intent is set
   \*   in memory:
-  \*     queue     LaunchQueue.waiting: "none", "task" (the assignment), "notice" (a message only), "resume" ("Continue.")
-  \*     deferred  LaunchQueue.deferred holds the assignment
-  \*     exec      "none", "starting" (launchingSessions), "running" (its program works), "closing" (turn recorded, execution not over)
-  \*     with      the prompt of the current or last launch, same values as queue
+  \*     exec      "none", "starting" (launchingSessions), "refused" (its program came up too late and is being closed),
+  \*               "running" (its program works), "closing" (turn recorded, execution not over)
+  \*     with, took   the prompt of the current or last launch: how it starts, and how many messages it has
   \*     via       who launched: "batch", "queue", "retry", "mail", "write"
   \*     intr      interruptedExternalSessions
   \*     review    settleClaimedSessionTasksOnSuccess waits for the host: "none", "valid", "stale" (the row changed since)
   \*     retries   sessionRetryCounts
   \*   only for the rules:
+  \*     owed      messages that were accepted and that no program has been given
   \*     knows     its program has been given the assignment
   \*     ended     how the last turn ended: "none", "finished", "failed", "cut"
   \*     told      a wake-up about that end was written for the parent
   \*     cut       what a restart interrupted: "none", "working", "settling", "failed"; or "refused": its start failed
   s,
-  hand,        \* executeSpawn: the next helper to create, 0 when it is done or gone, -1 before the batch is handed out
+  hand,        \* executeSpawn: the next helper to launch, 0 when it is done or gone, -1 before the batch is handed out
   paused,      \* harness_run_controls.paused
   toPause, pausing,   \* pauseHarnessRun: sessions still to interrupt, and the one it waits for (0 for none)
   frozen,      \* runs.outbox_frozen, the first thing Stop writes
@@ -50,9 +52,9 @@ VARIABLES
 vars == <<s, hand, paused, toPause, pausing, frozen, left, offence>>
 run  == <<paused, toPause, pausing, frozen>>
 
-New == [task |-> "open", sess |-> "none", begun |-> FALSE, saved |-> "none", mail |-> FALSE, abort |-> FALSE,
-        queue |-> "none", deferred |-> FALSE, exec |-> "none", with |-> "none", via |-> "none", intr |-> FALSE,
-        review |-> "none", retries |-> 0, knows |-> FALSE, ended |-> "none", told |-> FALSE, cut |-> "none"]
+New == [task |-> "open", sess |-> "none", begun |-> FALSE, queue |-> "none", said |-> 0, deferred |-> FALSE,
+        mail |-> FALSE, abort |-> FALSE, exec |-> "none", with |-> "none", took |-> 0, via |-> "none", intr |-> FALSE,
+        review |-> "none", retries |-> 0, owed |-> 0, knows |-> FALSE, ended |-> "none", told |-> FALSE, cut |-> "none"]
 
 Init ==
   /\ s = [h \in Tasks |-> New]
@@ -68,48 +70,54 @@ Waits(h) == h = Then /\ First # 0
 Ready(t, h) == Waits(h) => t[First].task = "done"
 
 \* tryAcquireConcurrencySlot: what works and what is starting takes a slot. A turn under review does not.
-Busy(t) == Cardinality({h \in Tasks : t[h].exec \in {"running", "closing"} \/ (t[h].exec = "starting" /\ "slot" \notin Break)})
+Busy(t) == Cardinality({h \in Tasks : t[h].exec \in {"running", "closing", "refused"} \/ (t[h].exec = "starting" /\ "slot" \notin Break)})
 Free(t) == Busy(t) < Cap
 
 Touched(r) == [r EXCEPT !.review = IF @ = "none" THEN "none" ELSE "stale"]     \* sessions.updated_at moved on
 
-\* enqueueSessionForConcurrency. A resume keeps an earlier launch; a launch replaces whatever was there.
-Enqueue(r, what) ==
-  LET kept == IF what = "resume" /\ r.queue \in {"task", "notice"} THEN r.queue ELSE what
-  IN [Touched(r) EXCEPT !.queue = kept, !.saved = IF "saved" \in Break THEN @ ELSE kept, !.sess = "waiting"]
+\* LaunchQueue.add and append. The assignment stays first, and nothing is replaced.
+Add(r, what, messages) ==
+  IF "replace" \in Break THEN [r EXCEPT !.queue = what, !.said = messages, !.deferred = FALSE]
+  ELSE [r EXCEPT !.queue = IF @ = "none" \/ what = "task" THEN what ELSE @, !.said = @ + messages, !.deferred = FALSE]
+Empty(r) == [r EXCEPT !.queue = "none", !.said = 0, !.deferred = FALSE]
+\* LaunchQueue.handOver and withdraw: only what was said since the prompt was made stays, as `rest`.
+Left(r, rest) == [r EXCEPT !.queue = IF r.said > r.took THEN rest ELSE "none", !.said = @ - r.took, !.owed = @ - r.took]
 
-\* launchSession up to its first wait: the slot is reserved in the same stretch.
-Begin(r, what, via) == [r EXCEPT !.exec = "starting", !.with = what, !.via = via, !.intr = FALSE]
+\* startQueued up to its first wait: the slot is reserved in the same stretch, and the entry stays.
+Begin(r, via) ==
+  LET out == [r EXCEPT !.exec = "starting", !.with = r.queue, !.took = r.said, !.via = via, !.intr = FALSE]
+  IN IF "early" \in Break THEN Empty(out) ELSE out
 
-LaunchOrQueue(t, h, r, what, via) ==
-  IF paused \/ ~Free([t EXCEPT ![h] = r]) THEN Enqueue(r, what) ELSE Begin(r, what, via)
+\* startQueued. Without a slot, or in a paused run, markQueued.
+LaunchOrQueue(t, h, r, via) ==
+  IF paused \/ ~Free([t EXCEPT ![h] = r]) THEN [Touched(r) EXCEPT !.sess = "waiting"] ELSE Begin(r, via)
 
 \* The row turns to stopped, and the trigger harness_dispatch_stop blocks its claimed task.
 Stopped(r) == [Touched(r) EXCEPT !.sess = "stopped", !.abort = FALSE, !.task = IF @ = "claimed" THEN "blocked" ELSE @]
 Killed(r) ==
-  [Stopped(r) EXCEPT !.queue = "none", !.deferred = FALSE, !.saved = "none", !.intr = TRUE,
-                     !.exec = IF @ = "running" THEN "closing" ELSE @,
-                     !.ended = IF r.exec = "running" THEN "cut" ELSE @]
+  [Empty(Stopped(r)) EXCEPT !.owed = 0, !.intr = TRUE,
+                            !.exec = IF @ = "running" THEN "closing" ELSE @,
+                            !.ended = IF r.exec = "running" THEN "cut" ELSE @]
 
 \* The catch of executeSpawn: every helper made so far is killed and every task of the batch is deleted.
 RolledBack(t) ==
   [h \in Tasks |-> IF t[h].sess = "none" THEN [t[h] EXCEPT !.task = "gone"]
-                   ELSE [Killed(t[h]) EXCEPT !.task = "gone", !.exec = IF @ = "starting" THEN @ ELSE "none"]]
+                   ELSE [Killed(t[h]) EXCEPT !.task = "gone", !.exec = IF @ \in {"starting", "refused"} THEN @ ELSE "none"]]
 
 \* wakeUnlockedDagTasks, inside the transaction that settles task h.
 Unlock(t, h) ==
   IF ~(First = h /\ t[Then].task = "open") \/ "unlock" \in Break THEN t
   ELSE LET r == t[Then] IN
-    IF r.sess = "waiting" /\ r.exec = "none" /\ r.queue = "none"
-    THEN [t EXCEPT ![Then] = LaunchOrQueue(t, Then, [r EXCEPT !.task = "claimed", !.deferred = FALSE, !.saved = "none"], "task", "queue")]
-    ELSE IF r.sess = "none" /\ hand # 0 /\ Spare /\ "batch" \notin Repair
+    IF r.sess = "waiting" /\ r.exec = "none"
+    THEN [t EXCEPT ![Then] = LaunchOrQueue(t, Then, Add([r EXCEPT !.task = "claimed"], "task", 0), "queue")]
+    ELSE IF r.sess = "none" /\ hand # 0 /\ Spare
     THEN [t EXCEPT ![Then].task = "taken"]
     ELSE t      \* only a wake-up for the root session
 
 Give(h, r) == s' = [s EXCEPT ![h] = r]
 
 \* The loop of executeSpawn waits only for a launch. Otherwise it goes on to the next helper in the same stretch.
-Launching == \E h \in Tasks : s[h].exec = "starting" /\ s[h].via = "batch"
+Launching == \E h \in Tasks : s[h].exec \in {"starting", "refused"} /\ s[h].via = "batch"
 Handing == hand > 0 /\ ~Launching
 \* pauseHarnessRun waits only while an interrupt does, and that wait is over when the execution is. Then it goes on to
 \* the next session in the same stretch.
@@ -119,29 +127,35 @@ Quiet == ~Handing /\ ~Interrupting
 -----------------------------------------------------------------------------
 (* Handing out: SessionSpawner.executeSpawn *)
 
+\* A helper with what it is to do.
+Made(t, h) ==
+  LET r == [Add(t[h], "task", 0) EXCEPT !.sess = "waiting"]
+  IN IF Ready(t, h) \/ "deps" \in Break THEN [r EXCEPT !.task = "claimed"] ELSE [r EXCEPT !.deferred = TRUE]
+
+\* One transaction stores every task, every helper and what each is to do.
 HandOut ==
   /\ Quiet /\ hand = -1 /\ ~frozen /\ hand' = 1
-  /\ UNCHANGED <<s, run, left, offence>>
+  /\ s' = IF "batch" \in Break THEN s ELSE [h \in Tasks |-> Made(s, h)]
+  /\ UNCHANGED <<run, left, offence>>
 
-Create(h) ==
+\* The loop that starts them. Without "batch" it also creates each helper when its turn comes.
+Launch(h) ==
   /\ hand = h /\ ~Launching /\ ~Interrupting
-  /\ IF s[h].task = "taken" \/ frozen
+  /\ IF s[h].sess = "none" /\ (s[h].task = "taken" \/ frozen)
      THEN /\ s' = RolledBack(s) /\ hand' = 0
           /\ offence' = offence \cup (IF frozen THEN {} ELSE {"batch undone"})
      ELSE /\ hand' = IF h + 1 \in Tasks THEN h + 1 ELSE 0
           /\ UNCHANGED offence
-          /\ IF Ready(s, h) \/ "deps" \in Break
-             THEN Give(h, LaunchOrQueue(s, h, [s[h] EXCEPT !.task = "claimed", !.sess = "waiting"], "task", "batch"))
-             ELSE Give(h, [s[h] EXCEPT !.sess = "waiting", !.deferred = TRUE, !.saved = "deferred"])
+          /\ LET r == IF s[h].sess = "none" THEN Made(s, h) ELSE s[h]
+             IN Give(h, IF r.queue = "none" \/ r.deferred \/ r.exec # "none" \/ r.sess # "waiting" THEN r ELSE LaunchOrQueue(s, h, r, "batch"))
   /\ UNCHANGED <<run, left>>
 
-\* drainConcurrencyQueue: when a slot is freed, on Resume, at boot and every 30 s. The row goes before the program starts.
+\* drainConcurrencyQueue: when a slot is freed, after a message, on Resume, at boot and every 30 s.
 Drain(h) ==
   LET r == s[h] IN
-  /\ Quiet /\ r.queue # "none" /\ r.sess = "waiting" /\ r.exec = "none" /\ ~frozen /\ Free(s)
+  /\ Quiet /\ r.queue # "none" /\ ~r.deferred /\ r.sess = "waiting" /\ r.exec = "none" /\ ~frozen /\ Free(s)
   /\ ~paused \/ "paused" \in Break
-  /\ LET out == [r EXCEPT !.queue = "none", !.saved = "none"]
-     IN Give(h, IF r.queue = "resume" /\ ~r.begun THEN [out EXCEPT !.sess = "blocked", !.cut = "refused"] ELSE Begin(out, r.queue, "queue"))
+  /\ Give(h, IF r.queue = "resume" /\ ~r.begun THEN [r EXCEPT !.sess = "blocked", !.cut = "refused"] ELSE Begin(r, "queue"))
   /\ offence' = offence \cup (IF paused THEN {"launched while paused"} ELSE {})
   /\ UNCHANGED <<hand, run, left>>
 
@@ -150,33 +164,46 @@ Drain(h) ==
 
 \* What a launch that throws leaves behind depends on who asked for it.
 StartRefused(h) ==
-  LET r == [s[h] EXCEPT !.exec = "none"] IN
-  CASE r.via = "batch"                                                              \* launchSpawnedChildSession, then the rollback
+  LET r == [s[h] EXCEPT !.exec = "none"]
+      failed == [Touched(r) EXCEPT !.sess = "blocked", !.cut = "refused"] IN
+  CASE r.sess = "stopped" /\ r.via # "batch" -> Give(h, r) /\ UNCHANGED hand
+    [] r.via = "batch"                                                              \* launchSpawnedChildSession, then the rollback
          -> s' = RolledBack([s EXCEPT ![h] = r]) /\ hand' = 0
-    [] r.via \in {"queue", "retry"}                                                 \* handleQueuedLaunchFailure; the catch in bindExecutionTokenCleanup
-         -> Give(h, IF r.sess = "stopped" THEN r ELSE [Touched(r) EXCEPT !.sess = "blocked", !.cut = "refused"]) /\ UNCHANGED hand
-    [] OTHER -> Give(h, r) /\ UNCHANGED hand                                        \* flushWakeups tries again; the owner gets the error
+    [] r.via = "queue" -> Give(h, failed) /\ UNCHANGED hand                         \* handleQueuedLaunchFailure keeps the entry
+    [] r.via = "retry" -> Give(h, IF r.said > 0 THEN failed ELSE Empty(failed)) /\ UNCHANGED hand   \* it had been given all that
+    [] OTHER -> Give(h, Left(r, "notice")) /\ UNCHANGED hand                        \* withdraw: flushWakeups tries again; the owner gets the error
 
-\* A launch that did not come from the queue leaves the queued one there today. The repair takes it along.
-Kept(r) == [r EXCEPT !.queue = "none", !.saved = IF @ = "deferred" THEN @ ELSE "none"]
-
-\* startExternalAdapterHandle returns, then attachExternalRuntimeExecution in the same stretch.
+\* startExternalAdapterHandle returns, then attachExternalRuntimeExecution in the same stretch. launchRefusal is asked first.
 ProgramStarts(h) ==
   LET r == s[h] IN
   /\ Quiet /\ r.exec = "starting"
   /\ IF (frozen \/ r.sess = "stopped") /\ "late" \notin Break
      THEN StartRefused(h) /\ UNCHANGED offence
-     ELSE IF paused /\ "pause" \in Repair
-     THEN /\ Give(h, Enqueue([r EXCEPT !.exec = "none", !.mail = IF r.via = "mail" THEN FALSE ELSE @], r.with))
-          /\ UNCHANGED <<hand, offence>>
-     ELSE /\ Give(h, [Touched(IF "message" \in Repair THEN Kept(r) ELSE r) EXCEPT !.exec = "running", !.sess = "running", !.abort = FALSE, !.begun = TRUE,
+     ELSE IF paused /\ "starting" \notin Break
+     THEN Give(h, [r EXCEPT !.exec = "refused"]) /\ UNCHANGED <<hand, offence>>
+     ELSE /\ Give(h, [Touched(IF "early" \in Break \/ r.with # r.queue THEN [r EXCEPT !.owed = @ - r.took] ELSE Left(r, "resume"))
+                        EXCEPT !.exec = "running", !.sess = "running", !.abort = FALSE, !.begun = TRUE,
                         !.knows = @ \/ r.with = "task", !.mail = IF r.via = "mail" THEN FALSE ELSE @,
                         !.ended = "none", !.told = FALSE, !.cut = "none"])
           /\ offence' = offence \cup (IF frozen \/ r.sess = "stopped" THEN {"started after stop"} ELSE {})
-                                \cup (IF r.task = "done" /\ (r.with = "task" \/ (r.with = "resume" /\ r.ended = "finished")) THEN {"worked after done"} ELSE {})
+                                \cup (IF r.task = "done" /\ (r.with = "task" \/ (r.with = "resume" /\ r.took = 0 /\ r.ended = "finished")) THEN {"worked after done"} ELSE {})
                                 \cup (IF r.cut = "refused" /\ ~r.knows /\ r.with # "task" THEN {"restarted without assignment"} ELSE {})
           /\ UNCHANGED hand
   /\ UNCHANGED <<run, left>>
+
+\* LaunchHeld: the program that came up in a paused run is closed. What it was to do is still stored.
+TurnedBack(h) ==
+  /\ Quiet /\ s[h].exec = "refused"
+  /\ Give(h, IF s[h].sess = "stopped" THEN [s[h] EXCEPT !.exec = "none"]
+             ELSE [Touched(s[h]) EXCEPT !.exec = "none", !.sess = "waiting", !.mail = IF s[h].via = "mail" THEN FALSE ELSE @])
+  /\ UNCHANGED <<hand, run, left, offence>>
+
+\* SessionRunner.handOver: what was said while it was starting. If this fails, it is the next turn.
+PassOn(h) ==
+  LET r == s[h] IN
+  /\ Quiet /\ r.exec = "running" /\ r.said > 0 /\ ~r.abort /\ r.sess = "running"
+  /\ Give(h, [Empty(r) EXCEPT !.owed = @ - r.said])
+  /\ UNCHANGED <<hand, run, left, offence>>
 
 StartFails(h) ==
   /\ Quiet /\ s[h].exec = "starting" /\ left.fail > 0
@@ -207,11 +234,11 @@ ExecutionEnds(h) ==
   /\ Quiet /\ s[h].exec = "closing"
   /\ IF s[h].intr \/ r.abort THEN Give(h, r) /\ UNCHANGED offence
      ELSE IF r.sess = "waiting"
-     THEN Give(h, [r EXCEPT !.retries = 0, !.review = IF r.task = "claimed" THEN "valid" ELSE @]) /\ UNCHANGED offence
+     THEN Give(h, [r EXCEPT !.retries = 0, !.review = IF r.task = "claimed" /\ r.ended = "finished" THEN "valid" ELSE @]) /\ UNCHANGED offence
      ELSE \/ Give(h, r) /\ UNCHANGED offence                       \* not an error worth another try
           \/ /\ r.sess = "blocked" /\ ~frozen /\ (r.retries = 0 \/ "retry" \in Break)
-             /\ LET again == [r EXCEPT !.retries = 1, !.sess = "waiting"]
-                IN Give(h, LaunchOrQueue(s, h, again, r.with, "retry"))
+             /\ LET again == Add([r EXCEPT !.retries = 1, !.sess = "waiting"], r.with, 0)
+                IN Give(h, LaunchOrQueue(s, h, again, "retry"))
              /\ offence' = offence \cup (IF r.retries = 0 THEN {} ELSE {"tried again twice"})
   /\ UNCHANGED <<hand, run, left>>
 
@@ -233,23 +260,24 @@ Pause ==
   /\ Quiet /\ ~paused /\ ~frozen /\ left.pause > 0 /\ toPause = {} /\ pausing = 0
   /\ left' = [left EXCEPT !.pause = @ - 1]
   /\ paused' = TRUE
-  /\ toPause' = {h \in Tasks : s[h].sess = "running" \/ s[h].exec # "none"}
+  /\ toPause' = {h \in Tasks : s[h].sess = "running"}
   /\ UNCHANGED <<s, hand, pausing, frozen, offence>>
 
+\* interruptSession after its wait, then pauseHarnessRun. A helper that was stopped in that time stays stopped.
 Interrupted(r) ==
   LET back == [Touched(r) EXCEPT !.abort = r.exec = "closing", !.sess = "waiting"]
-  IN IF r.sess = "stopped" /\ "revive" \in Repair THEN r
-     ELSE IF "requeue" \in Break THEN back ELSE Enqueue(back, "resume")
+  IN IF r.sess = "stopped" /\ "revive" \notin Break THEN r
+     ELSE IF "requeue" \in Break THEN back ELSE Add(back, "resume", 0)
 
-\* interruptSession. A session without a handle or an execution has nothing to wait for, so it goes on at once.
+\* One that finished or was stopped since is passed over. What it goes on with is stored before the wait.
 InterruptBegins(h) ==
-  LET r == [s[h] EXCEPT !.queue = "none", !.deferred = FALSE, !.saved = "none", !.intr = TRUE] IN
   /\ pausing = 0 /\ h \in toPause /\ \A x \in toPause : h <= x
   /\ toPause' = toPause \ {h}
-  /\ IF s[h].sess = "stopped" \/ ("pause" \in Repair /\ s[h].exec # "running")
+  /\ IF s[h].sess = "stopped" \/ ("recheck" \notin Break /\ s[h].sess # "running")
      THEN UNCHANGED <<s, pausing>>
-     ELSE IF s[h].exec \in {"none", "starting"} THEN Give(h, Interrupted(r)) /\ UNCHANGED pausing
-     ELSE Give(h, [Touched(r) EXCEPT !.abort = TRUE]) /\ pausing' = h
+     ELSE IF s[h].exec = "none" THEN Give(h, Interrupted(s[h])) /\ UNCHANGED pausing
+     ELSE LET r == [Touched(s[h]) EXCEPT !.abort = TRUE, !.intr = TRUE]
+          IN Give(h, IF {"requeue", "durable"} \cap Break = {} THEN Add(r, "resume", 0) ELSE r) /\ pausing' = h
   /\ UNCHANGED <<hand, paused, frozen, left, offence>>
 
 \* The program's turn is over. The execution may still be closing when 1.5 s have passed.
@@ -284,9 +312,10 @@ Kill(h) ==
 -----------------------------------------------------------------------------
 (* Messages *)
 
-HoldsAssignment(r) == r.queue = "task" \/ r.deferred
-Asks(r) == IF "message" \in Repair /\ r.task = "claimed" /\ ~r.knows THEN "task" ELSE "notice"
-Lost(r) == IF r.queue = "notice" /\ "message" \notin Repair THEN {"message lost"} ELSE {}      \* a launch replaces the queued one
+Told(r, what, n) == [Add(r, what, n) EXCEPT !.owed = @ + n]
+\* tellPendingHelper: it has something stored that its program was not given, so this goes behind it.
+Appended(r) == IF r.deferred THEN [r EXCEPT !.said = @ + 1, !.owed = @ + 1]
+               ELSE [Told(r, "notice", 1) EXCEPT !.sess = IF @ = "blocked" THEN "waiting" ELSE @]
 
 \* postBoard to one helper: the wake-up is stored.
 Message(h) ==
@@ -295,53 +324,59 @@ Message(h) ==
   /\ Give(h, [s[h] EXCEPT !.mail = TRUE])
   /\ UNCHANGED <<hand, run, offence>>
 
-\* MailboxRouter.deliver. While the session is starting launchSession throws, and while it closes the delivery is put off.
+\* MailboxRouter.deliver. While the session closes the delivery is put off, and a blocked helper is not started by it.
 Deliver(h) ==
   LET r == s[h] IN
   /\ Quiet /\ r.mail /\ ~frozen /\ r.exec # "closing"
-  /\ r.exec # "starting" \/ (r.via # "mail" /\ "busy" \in Break)
-  /\ "message" \in Repair => ~r.deferred
   /\ \/ r.sess = "running" /\ r.exec = "running" /\ Give(h, [r EXCEPT !.mail = FALSE]) /\ UNCHANGED offence
      \/ /\ r.sess = "waiting"
-        /\ LET next == LaunchOrQueue(s, h, r, Asks(r), "mail")
-           IN /\ Give(h, IF next.exec = "starting" THEN next ELSE [next EXCEPT !.mail = FALSE])
-              /\ offence' = offence \cup (IF next.queue = "notice" THEN Lost(r) ELSE {})
-                                    \cup (IF r.exec = "starting" THEN {"second program"} ELSE {})
+        /\ IF "busy" \in Break /\ r.exec = "starting"
+           THEN Give(h, r) /\ offence' = offence \cup {"second program"}
+           ELSE IF "aside" \in Break /\ r.queue # "none" /\ r.exec = "none" /\ Free(s) /\ ~paused
+           THEN Give(h, [r EXCEPT !.exec = "starting", !.with = "notice", !.took = 0, !.via = "mail", !.intr = FALSE]) /\ UNCHANGED offence
+           ELSE /\ UNCHANGED offence
+                /\ IF r.queue # "none" THEN Give(h, [Appended(r) EXCEPT !.mail = FALSE])
+                   ELSE /\ r.exec = "none"
+                        /\ LET next == LaunchOrQueue(s, h, Told(r, "notice", 1), "mail")
+                           IN Give(h, IF next.exec = "starting" THEN next ELSE [next EXCEPT !.mail = FALSE])
   /\ UNCHANGED <<hand, run, left>>
 
 \* steerSession, from the owner's session page or the chief.
 OwnerWrites(h) ==
   LET r == s[h] IN
-  /\ Quiet /\ left.write > 0 /\ ~frozen /\ r.sess \notin {"none", "stopped"} /\ r.exec # "closing"
-  /\ "message" \in Repair => ~(r.deferred \/ r.exec = "starting")
+  /\ Quiet /\ left.write > 0 /\ ~frozen /\ r.sess \notin {"none", "stopped"}
   /\ left' = [left EXCEPT !.write = @ - 1]
-  /\ CASE r.exec = "running" -> UNCHANGED <<s, offence>>
-       [] r.exec = "starting" -> Give(h, [Touched(r) EXCEPT !.sess = "running"]) /\ offence' = offence \cup {"message lost"}
-       [] OTHER -> LET next == LaunchOrQueue(s, h, r, Asks(r), "write")
-                   IN Give(h, next) /\ offence' = offence \cup (IF next.queue = "notice" THEN Lost(r) ELSE {})
-  /\ UNCHANGED <<hand, run>>
+  /\ CASE r.exec = "running" -> UNCHANGED s
+       [] r.exec # "running" /\ "dropped" \in Break /\ r.exec = "starting" -> Give(h, [Touched(r) EXCEPT !.owed = @ + 1])
+       [] r.exec # "running" /\ ~("dropped" \in Break /\ r.exec = "starting") /\ r.queue # "none" -> Give(h, Appended(r))
+       [] r.queue = "none" /\ r.exec = "closing" -> Give(h, [Touched(Told(r, "notice", 1)) EXCEPT !.sess = "waiting"])
+       [] r.queue = "none" /\ r.exec \in {"none", "refused"} -> Give(h, LaunchOrQueue(s, h, Told(r, "notice", 1), "write"))
+       [] OTHER -> UNCHANGED s
+  /\ UNCHANGED <<hand, run, offence>>
 
 -----------------------------------------------------------------------------
-(* Core stops and starts again: recoverOnStartup, then the queue is read back. Tasks are not looked at. *)
+(* Core stops and starts again: recoverOnStartup looks at each helper and its task, the queue is read back, and
+   settleFinishedTurns reviews what had been answered. *)
 
-Recovered(r) ==
-  LET kept == r.begun \/ r.saved # "none"
-      was == IF r.task # "claimed" \/ r.saved # "none" THEN "none"
+Recovered(r0) ==
+  LET r == IF "saved" \in Break THEN Empty(r0) ELSE r0
+      had == r.queue # "none"
+      was == IF r.task # "claimed" \/ had THEN "none"
              ELSE IF r.sess = "blocked" THEN "failed"
-             ELSE IF r.exec = "closing" \/ r.review # "none" THEN "settling" ELSE "working"
-      back == [r EXCEPT !.queue = IF r.saved = "deferred" THEN "none" ELSE r.saved, !.deferred = r.saved = "deferred",
-                        !.exec = "none", !.with = "none", !.via = "none", !.intr = FALSE, !.review = "none", !.retries = 0]
+             ELSE IF r.sess = "waiting" /\ r.ended = "finished" THEN "settling"
+             ELSE IF r.ended = "none" THEN "working" ELSE "none"      \* lastTurn: its last turn has no recorded end
+      back == [r EXCEPT !.exec = "none", !.with = "none", !.took = 0, !.via = "none", !.intr = FALSE, !.review = "none", !.retries = 0]
       again == [back EXCEPT !.abort = FALSE, !.sess = "waiting", !.cut = was]
-  IN IF r.sess = "none" THEN [back EXCEPT !.task = IF "restart" \in Repair /\ @ = "open" THEN "blocked" ELSE @]
-     ELSE IF r.sess = "stopped" THEN back
-     ELSE IF ~kept THEN Stopped(back)
-     ELSE IF "restart" \in Repair /\ was = "failed" THEN back
-     ELSE IF "restart" \in Repair /\ was # "none" THEN [again EXCEPT !.queue = "resume", !.saved = "resume"]
+  IN IF r.sess \in {"none", "stopped"} THEN back
+     ELSE IF ~(r.begun \/ had) THEN Stopped(back)
+     ELSE IF r.sess = "blocked" /\ "failed" \notin Break THEN [back EXCEPT !.abort = FALSE]
+     ELSE IF was = "settling" /\ "settle" \notin Break THEN [again EXCEPT !.review = "valid"]
+     ELSE IF was = "working" /\ "goon" \notin Break THEN Add(again, "resume", 0)
      ELSE again
 
 Restart(before) ==
   /\ s' = [h \in Tasks |-> Recovered(before[h])]
-  /\ offence' = offence \cup (IF \E h \in Tasks : before[h].queue \notin {"none", before[h].saved} THEN {"queue lost"} ELSE {})
+  /\ offence' = offence \cup (IF \E h \in Tasks : before[h].queue # "none" /\ s'[h].queue = "none" THEN {"queue lost"} ELSE {})
   /\ hand' = 0 /\ toPause' = {} /\ pausing' = 0
   /\ UNCHANGED <<paused, frozen>>
 
@@ -349,23 +384,22 @@ Crash ==
   /\ hand # -1 /\ left.crash > 0 /\ left' = [left EXCEPT !.crash = @ - 1]
   /\ Restart(s)
 
-\* shutdownActiveExecutions stops every session that is running. It does not know the ones that are still starting,
-\* and one of those may come up while Core closes.
+\* shutdownActiveExecutions stops every session that is running. A program that comes up while Core closes is closed
+\* again, so what a starting helper was to do is still stored.
 Quit ==
   /\ Quiet /\ hand # -1 /\ left.quit > 0 /\ left' = [left EXCEPT !.quit = @ - 1]
-  /\ \E up \in SUBSET {h \in Tasks : s[h].exec = "starting" /\ s[h].sess # "stopped" /\ ~frozen} :
-       Restart([h \in Tasks |->
-         IF s[h].exec = "running" /\ s[h].sess = "running" THEN Stopped([s[h] EXCEPT !.exec = "none", !.ended = "cut"])
-         ELSE IF h \in up THEN [s[h] EXCEPT !.begun = TRUE, !.knows = @ \/ s[h].with = "task"]
-         ELSE s[h]])
+  /\ Restart([h \in Tasks |->
+       IF s[h].exec = "running" /\ s[h].sess = "running" THEN [Stopped(s[h]) EXCEPT !.exec = "none", !.ended = "cut", !.owed = 0] ELSE s[h]])
 
 -----------------------------------------------------------------------------
 Next ==
   \/ HandOut
-  \/ \E h \in Tasks : Create(h)
+  \/ \E h \in Tasks : Launch(h)
   \/ \E h \in Tasks : Drain(h)
   \/ \E h \in Tasks : ProgramStarts(h)
   \/ \E h \in Tasks : StartFails(h)
+  \/ \E h \in Tasks : TurnedBack(h)
+  \/ \E h \in Tasks : PassOn(h)
   \/ \E h \in Tasks : TurnFinishes(h)
   \/ \E h \in Tasks : TurnFails(h)
   \/ \E h \in Tasks : ExecutionEnds(h)
@@ -386,11 +420,11 @@ Spec == Init /\ [][Next]_vars
 FairSpec ==
   /\ Spec /\ WF_vars(HandOut) /\ WF_vars(InterruptEnds)
   /\ \A h \in Tasks :
-       /\ WF_vars(Create(h)) /\ SF_vars(Drain(h)) /\ WF_vars(ProgramStarts(h)) /\ WF_vars(TurnFinishes(h))
+       /\ WF_vars(Launch(h)) /\ SF_vars(Drain(h)) /\ WF_vars(ProgramStarts(h)) /\ WF_vars(TurnedBack(h)) /\ WF_vars(TurnFinishes(h))
        /\ WF_vars(ExecutionEnds(h)) /\ WF_vars(ReviewEnds(h)) /\ WF_vars(InterruptBegins(h)) /\ WF_vars(StopReaches(h))
 
 -----------------------------------------------------------------------------
-(* Rules the code keeps *)
+(* The rules *)
 
 SeenAsEnded(h) == s[h].task \in {"done", "blocked", "gone"} \/ s[h].sess \in {"blocked", "stopped"}
 Handled(h) == s[h].exec # "none" \/ s[h].review # "none" \/ s[h].queue # "none" \/ h \in toPause \/ pausing = h
@@ -404,20 +438,18 @@ NoLaunchWhilePaused == "launched while paused" \notin offence
 QueueSurvivesRestart == "queue lost" \notin offence
 TriedAgainOnce == "tried again twice" \notin offence
 FinishedWakesParent == \A h \in Tasks : s[h].ended \in {"finished", "failed"} => s[h].told
-ClaimedWorkMoves == \A h \in Tasks : Stranded(h) => s[h].cut \in {"working", "settling", "failed"}
+ClaimedWorkMoves == \A h \in Tasks : ~Stranded(h)
 
 \* Without a pause that lasts. A task behind one that failed waits in sight of the owner.
 EveryTaskEnds == \A h \in Tasks : <>[](SeenAsEnded(h) \/ (Waits(h) /\ SeenAsEnded(First) /\ s[First].task # "done"))
 
-(* Rules the code breaks today. Each is a finding in README.md. *)
 PauseHolds == paused /\ toPause = {} /\ pausing = 0 => \A h \in Tasks : s[h].exec # "running"
 NoWorkAfterDone == "worked after done" \notin offence
 AssignmentIsKept ==
-  \A h \in Tasks : s[h].task = "claimed" /\ ~s[h].knows /\ s[h].sess \notin {"blocked", "stopped"} /\ ~frozen
-                     => HoldsAssignment(s[h]) \/ (s[h].exec = "starting" /\ s[h].with = "task")
+  \A h \in Tasks : s[h].task = "claimed" /\ ~s[h].knows /\ s[h].sess # "stopped" /\ ~frozen => s[h].queue = "task"
 DoneOnlyIfAssigned == \A h \in Tasks : s[h].task = "done" => s[h].knows
 RestartedWithAssignment == "restarted without assignment" \notin offence
-MessageIsKept == "message lost" \notin offence
+MessageIsKept == \A h \in Tasks : s[h].owed <= s[h].said
 DependentStarts == \A h \in Tasks : s[h].task = "open" /\ s[h].sess = "waiting" /\ ~frozen => ~Ready(s, h)
 BatchFailsForCause == "batch undone" \notin offence
 CutWorkGoesOn == \A h \in Tasks : ~(Stranded(h) /\ s[h].cut = "working")
@@ -432,5 +464,6 @@ CalledFinished ==
   /\ \A h \in Tasks : s[h].task \in {"done", "blocked", "gone"} /\ s[h].sess \notin {"running", "blocked"}
                         /\ s[h].queue = "none" /\ s[h].exec = "none"
   /\ \E h \in Tasks : s[h].sess = "waiting"
-FinishedMeansDone == CalledFinished => \A h \in Tasks : s[h].task # "blocked" \/ "stage" \in Repair
+  /\ "stage" \in Break \/ \A h \in Tasks : s[h].task # "blocked"
+FinishedMeansDone == CalledFinished => \A h \in Tasks : s[h].task # "blocked" 
 =============================================================================
