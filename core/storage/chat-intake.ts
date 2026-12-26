@@ -12,7 +12,7 @@ const classifiableSQL=`e.kind='message.created' AND json_extract(e.data,'$.autho
     WHERE json_extract(b.value,'$.type')='text' AND trim(coalesce(json_extract(span.value,'$.text'),json_extract(span.value,'$.label'),''))!='')
   AND NOT EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b WHERE json_extract(b.value,'$.type')='card')`
 /** Messages that arrived live and that nobody has taken from the inbox. `failed`: taking them went wrong every time. */
-export const liveArrivalsSQL=`SELECT status,payload_json->>'$.receipt.connector' AS connector,payload_json->>'$.receipt.member' AS member,
+export const liveArrivalsSQL=`SELECT status,failure_count,payload_json->>'$.receipt.connector' AS connector,payload_json->>'$.receipt.member' AS member,
   payload_json->>'$.receipt.version' AS version,payload_json->>'$.receipt.event' AS event,
   payload_json->>'$.receipt.stream' AS stream,payload_json->'$.receipt' AS receipt,received_at_ms AS received
   FROM inbox_entries WHERE owner=? AND status IN ('queued','leased','failed') AND payload_json->>'$.receipt.live'=1`

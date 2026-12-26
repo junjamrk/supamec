@@ -1,4 +1,4 @@
-import type { InboxEntry } from '../contracts/plan-to-nine.ts'
+import type { DeferredInboxEntry, InboxEntry } from '../contracts/plan-to-nine.ts'
 import type { Clock } from '../clock.ts'
 import type { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import type { UnifiedInbox } from './unified-inbox.ts'
@@ -22,7 +22,8 @@ export interface InboxWorkerOptions {
 }
 
 const RETRY_MS = 5_000
-const MAX_FAILURES = 5
+export const ARRIVAL_RETRY_THRESHOLD = 5
+const slowRetryMs = [60_000, 5 * 60_000, 30 * 60_000]
 
 export function clockSchedule(clock: Clock | undefined): InboxWorkerOptions['schedule'] {
   return clock ? (ms, run) => clock.schedule(ms, run) : (ms, run) => {
@@ -74,8 +75,8 @@ export class InboxWorker {
       this.again = false
       const lease = inbox.leaseNextDomainBatch({ owner, nowMs: nowMs(), maxEntries: 200, bypassCoalesce: true })
       if (!lease) return
-      const processed: string[] = [], silent: string[] = [], later: string[] = [], retried: string[] = []
-      const postponed: Array<[inboxId: string, untilMs: number]> = []
+      const processed: string[] = [], silent: string[] = []
+      const deferred: DeferredInboxEntry[] = []
       const failed: Array<{ inboxId: string; error: string }> = []
       const verdicts: Array<{ entry: InboxEntry; outcome: Exclude<ArrivalOutcome, { state: 'later' }> }> = []
       for (const entry of lease.entries) {
@@ -83,26 +84,26 @@ export class InboxWorker {
         try {
           const outcome = await handle(entry)
           if (outcome.state === 'later') {
-            later.push(entry.inboxId)
-            if (outcome.failed) retried.push(entry.inboxId)
-            if (outcome.afterMs) postponed.push([entry.inboxId, nowMs() + outcome.afterMs])
+            deferred.push({ inboxId: entry.inboxId, eligibleAtMs: nowMs() + (outcome.afterMs ?? RETRY_MS), failed: !!outcome.failed })
             continue
           }
           ;(outcome.state === 'woke' ? processed : silent).push(entry.inboxId)
           verdicts.push({ entry, outcome })
         } catch (error) {
           onError(error)
-          retried.push(entry.inboxId)
-          if (entry.failureCount + 1 < MAX_FAILURES) later.push(entry.inboxId)
-          else failed.push({ inboxId: entry.inboxId, error: error instanceof Error ? error.message : String(error) })
+          const slow = entry.failureCount + 1 - ARRIVAL_RETRY_THRESHOLD
+          if (slow >= 0 && !('receipt' in entry.payload && entry.payload.receipt?.live)) {
+            failed.push({ inboxId: entry.inboxId, error: error instanceof Error ? error.message : String(error) })
+            continue
+          }
+          const delay = slow < 0 ? RETRY_MS : slowRetryMs[Math.min(slow, slowRetryMs.length - 1)]!
+          deferred.push({ inboxId: entry.inboxId, eligibleAtMs: nowMs() + delay, failed: true })
         }
       }
       const { leaseStillOwned } = inbox.commitBatchFenced({
-        leaseId: lease.leaseId, processedEntryIds: processed, silentEntryIds: silent, mergeToNextWindowIds: later,
-        failedEntries: failed, nextWindowDelayMs: RETRY_MS, completedAtMs: nowMs(),
+        leaseId: lease.leaseId, processedEntryIds: processed, silentEntryIds: silent,
+        deferredEntries: deferred, failedEntries: failed, completedAtMs: nowMs(),
       })
-      if (retried.length) inbox.countFailures(retried)
-      for (const [inboxId, untilMs] of postponed) inbox.postpone(inboxId, untilMs)
       if (!leaseStillOwned) continue
       for (const { entry, outcome } of verdicts) {
         decisionLog.append({

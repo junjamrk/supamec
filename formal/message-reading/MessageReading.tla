@@ -14,6 +14,7 @@ CONSTANTS
   Private,       \* the conversation is kept on this Mac and the reader is not local
   DuringScan,    \* messages may be written while the source is still going through its history
   Crashes, Drops, Slow, Failures, Changes, Edits, Late,   \* how often each of these may happen
+  ArrivalFailures, \* how often handling an inbox receipt throws before it has a reading row
   ReplayWindows, \* zero or more hours of delayed arrivals, the first of them checked every other pass
   Retries,       \* how often a failed call is tried again by time (retryWaits)
   Break          \* checks taken out of the code, to see a rule fail. {} is the code as it is
@@ -31,6 +32,7 @@ VARIABLES
   \*   in the database:
   \*     tag       receipt.live in its inbox entry: Core stored it as arriving live
   \*     inbox     inbox_entries.status: "none", "queued", "leased" (what it leads to is written, the entry not yet), "done"
+  \*     errors    failure_count for the receipt. Waiting for the source never adds to this count
   \*     lane      reading_items.lane, "none" without a row
   \*     judged    judged_at is set
   \*     reads     how often this text was judged, for the rules
@@ -54,14 +56,14 @@ VARIABLES
 
 vars == <<m, blind, conn, managed, worker, refused, job, left, offence>>
 
-New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, window |-> 0, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none",
+New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, window |-> 0, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none", errors |-> 0,
         lane |-> "none", judged |-> FALSE, reads |-> 0, deep |-> FALSE, wait |-> "none", replies |-> 0, tries |-> 0, failed |-> 0, retry |-> FALSE]
 Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, gone |-> FALSE]
 
 Init ==
   /\ m = [i \in Msgs |-> New]
   /\ blind = FALSE /\ conn = "off" /\ managed = FALSE /\ worker = "idle" /\ refused = FALSE /\ job = Free
-  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1]
+  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1, arrival |-> ArrivalFailures]
   /\ offence = {}
 
 Spend(what) == left[what] > 0 /\ left' = [left EXCEPT ![what] = @ - 1]
@@ -101,7 +103,7 @@ Edit(i) ==
 (* SourceRunner *)
 
 \* Store.ingest, ChatQueue.put and the inbox entry, in one transaction.
-Stored(r, live) == [r EXCEPT !.at = "in", !.tag = live, !.inbox = "queued"]
+Stored(r, live) == [r EXCEPT !.at = "in", !.tag = live, !.inbox = "queued", !.errors = 0]
 
 \* ChatWorker.registered: takeLiveArrivals, ReadingWork.register and wake. Every stored message without a row gets one. What
 \* arrived live and is still in the inbox gets it as live, the rest as history.
@@ -205,6 +207,14 @@ Handle(i) ==
      /\ managed \/ (conn = "scan" /\ (~r.tag \/ "mount" \in Break))
      /\ m' = LET t == [m EXCEPT ![i] = [IF managed THEN row ELSE r EXCEPT !.inbox = "leased"]] IN IF managed THEN Armed(t, refused) ELSE t
      /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
+
+\* The handler throws. commitBatchFenced records the count and the next eligible time under this lease in one write.
+\* After five failures, the entry stays queued at a slower cadence and the owner sees why the message has no answer.
+ArrivalFails(i) ==
+  LET r == m[i] IN
+  /\ Quiet /\ managed /\ worker = "idle" /\ r.inbox = "queued" /\ r.tag /\ r.lane = "none" /\ Spend("arrival")
+  /\ Set(i, [r EXCEPT !.errors = @ + 1, !.inbox = IF r.errors >= 4 /\ "abandon" \in Break THEN "failed" ELSE "queued"])
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
 \* commitBatchFenced
 Commit(i) ==
@@ -320,6 +330,7 @@ Next ==
   \/ \E i \in Msgs : Push(i)
   \/ \E i \in Msgs : EditStored(i)
   \/ WorkerWaits \/ WorkerGoesOn
+  \/ \E i \in Msgs : ArrivalFails(i)
   \/ \E i \in Msgs : Handle(i)
   \/ \E i \in Msgs : Commit(i)
   \/ \E i \in Msgs : Start(i)
@@ -341,7 +352,11 @@ FairSpec ==
 (* The rules *)
 
 \* readingNotices: live, and one of the reasons it has words for.
-Shown(i) == m[i].lane = "live" /\ m[i].wait \in {"failed", "permission", "privacy"}
+Shown(i) ==
+  \/ m[i].lane = "live" /\ m[i].wait \in {"failed", "permission", "privacy"}
+  \/ m[i].lane = "none" /\ m[i].tag /\ m[i].errors >= 5 /\ m[i].inbox = "queued" /\ "notice" \notin Break
+
+ArrivalWaitIsShown == \A i \in Msgs : m[i].errors >= 5 /\ m[i].lane = "none" /\ conn = "on" => Shown(i)
 
 NothingSkipped == \A i \in Msgs : ~m[i].passed
 ReadOnce == \A i \in Msgs : m[i].reads <= 1

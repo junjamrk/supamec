@@ -114,11 +114,17 @@ export interface InboxWorkerPoolPolicy {
   readonly leaseTtlMs: number
 }
 
+export interface DeferredInboxEntry {
+  readonly inboxId: string
+  readonly eligibleAtMs: number
+  readonly failed: boolean
+}
+
 export interface InboxBatchCommitInput {
   readonly leaseId: string
   readonly processedEntryIds: readonly string[]
   readonly silentEntryIds?: readonly string[]
-  readonly mergeToNextWindowIds?: readonly string[]
+  readonly deferredEntries?: readonly DeferredInboxEntry[]
   readonly failedEntries?: readonly { readonly inboxId: string; readonly error: string }[]
   readonly completedAtMs: number
 }

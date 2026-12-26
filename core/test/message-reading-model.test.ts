@@ -333,3 +333,20 @@ test('wait-counts: an arrival that waited for its source survives one error', as
   for (let i = 0; i < 8; i++) { await worker.pump(); now += 6_000 }
   assert.equal(inbox.getEntry(inboxId)!.status, 'processed', 'It was given up at its first error')
 })
+
+test('arrival: after five failed handoffs the owner sees the wait and reading resumes without reconnecting', async t => {
+  const core = await desk(t)
+  await core.connect()
+  core.store.rawDb.exec(`CREATE TRIGGER fail_arrival BEFORE INSERT ON reading_items WHEN NEW.lane='live'
+    BEGIN SELECT RAISE(ABORT, 'reading queue unavailable'); END;`)
+  const row = await core.writes('Where is the checklist?')
+  await core.eventually(() => Number(core.store.rawDb.prepare('SELECT failure_count FROM inbox_entries WHERE external_id=?').get(row.id)?.failure_count) >= 5,
+    'five failed handoffs')
+  const { sessions } = await core.api('/api/sessions') as { sessions: { id: string; kind: string }[] }
+  const path = '/api/sessions/' + encodeURIComponent(sessions.find(s => s.kind === 'person')!.id)
+  assert.deepEqual((await core.api(path)).reading, [{ code: 'arrival_retry', count: 1 }])
+  core.store.rawDb.exec('DROP TRIGGER fail_arrival')
+  await core.eventually(() => core.reading(row.id)?.judged_at, 'the retry')
+  assert.equal(core.reading(row.id)!.lane, 'live')
+  assert.deepEqual((await core.api(path)).reading, [])
+})
