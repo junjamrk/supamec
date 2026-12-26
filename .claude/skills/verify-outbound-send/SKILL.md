@@ -9,10 +9,10 @@ description: "Recheck that messages sent in the owner's name go out at most once
 
 ## Does your change touch it?
 
-Last confirmed against the code at commit **`48c0c449`**. List what moved since then, your uncommitted work included:
+Last confirmed against the code at commit **`062999c8`**. List what moved since then, including your uncommitted work.
 
 ```sh
-git diff 48c0c449 -- \
+git diff 062999c8 -- \
   core/outbound/{gate,gate-flows,gate-helpers,gate-drafts,intents,intent-policy,undo,router,breaker,reviewer}.ts \
   core/sessions/{inbound,authority,delivery,reply-context,cards,state}.ts \
   core/policy/gate.ts core/connectors/source-delivery.ts \
@@ -27,13 +27,15 @@ Only these functions are covered. A change elsewhere in those files has no effec
 | `core/outbound/gate-flows.ts` | `tryExecuteAutoUndoFlow`, `submitAuto`, `atomicFinalGuard`, `autoPolicyBlock`, `autoRefusal`, `executeAutoSendFlow`, `runApproveAndSubmitFlow`, `recoverOnStartupFlow`, `sessionPermits` |
 | `core/outbound/gate.ts` | `executeAutoSend`, `tryExecuteAutoUndo`, `approveAndSubmit`, `rejectDraft`, `startUndoTimers`, `sweepAutoUndo`, `askOpenSends`, `holdFailed`, `resendUnknown`, `setStop` |
 | `core/outbound/intents.ts` | `claimSubmission`, `markApproved`, `markSubmitted`, `markOutcome`, `downgradeToAsk`, `setStopped`, `markRejectedExplicit`, `discardDraft`, `resubmitUnknown`, `eraseBySourceRefs` |
-| `core/outbound/` others | `undoStatusOf`, `pendingSessionSend`, `awaitsAutoSend`, `expiresUnattended`, `creationSnapshot`, `askOutcome`, `dispatchSubmitted`, `recordOutcome`, `reconcileSubmitted`, router `dispatch`, `reconcile` and `sentRecord`, breaker `canAutoSend`, `recordAutoSend`, `recordHumanIntervention` |
+| `core/outbound/` others | `undoStatusOf`, `pendingSessionSend`, `awaitsAutoSend`, `expiresUnattended`, `creationSnapshot`, `askOutcome`, `settleOpenSend`, `dispatchSubmitted`, `dispatchClaimed`, `recordOutcome`, router `dispatch`, `reconcile` and `sentRecord`, breaker `canAutoSend`, `recordAutoSend`, `recordHumanIntervention` |
 | `core/sessions/` | `handleInbound`, `sessionAllowed`, `settingsAllow`, `currentReply`, `pendingCards`, `SessionPreferences.apply` |
 | the rest | `expireUnattendedIntents`, `SourceDelivery` `write` and `reconcile`, `reconcile` with a `SentRecord` in `packs/slack/connector.ts`, `packs/telegram/connector.ts`, `packs/office-sources/session.ts` and `packs/local-im/index.ts`, `reviewInChat`, and the order in which bootstrap recovers sends, registers sources and starts timers |
 
 Also look for new code that writes `personal_outbound_intents` or calls a source writer: `rg "personal_outbound_intents|\.write\(" core --glob '!core/test/**'`. A new writer is a new step.
 
 ## Run it
+
+For changes to a task, timer, session permit, channel preflight or receipt lookup, also follow [verify-held-replies](../verify-held-replies/SKILL.md). It checks what can change while the channel waits and when an unwritten claim may return to review.
 
 ```sh
 npm run core:test -- core/test/outbound-send-order.test.ts
