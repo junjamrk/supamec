@@ -109,7 +109,8 @@ export async function runDreamInWorktree(
     const lastForget = () => db?.prepare('SELECT max(rowid) AS id FROM memory_forget_tombstones WHERE owner=?').get(input.owner)?.id ?? null
     const forgetAtStart = lastForget()
     /** Why this run may no longer change memory. What it proposes was read before the owner decided otherwise. */
-    const withdrawn = () => lastForget() !== forgetAtStart ? 'forgotten_meanwhile' : undefined
+    const withdrawn = () => host.store.knowledgeJournal.isMemoryPaused(input.owner).paused ? 'memory_paused' as const
+      : lastForget() !== forgetAtStart ? 'forgotten_meanwhile' as const : undefined
     const nightly = scheduled ? await prepareNightly(host, brain, input, now) : undefined
     const modelPort = nightly ? nightly.model : input.modelPort
     const effectiveEvalRunner = input.evalRunner ?? host.defaultEvalRunner
@@ -338,6 +339,7 @@ export async function runDreamInWorktree(
         && !input.deltas
         && !consolidatorProducedChanges
         && (!nightly || nightly.allowed())
+        && !withdrawn()
         && db
         && claims
       ) {
@@ -367,7 +369,7 @@ export async function runDreamInWorktree(
         }
       }
 
-      const skills = nightly ? ('skills' in nightly ? nightly.skills : undefined) : { model: modelPort, allowed: () => true }
+      const skills = nightly ? ('skills' in nightly ? nightly.skills : undefined) : { model: modelPort, allowed: () => !withdrawn() }
       if (layer === 'L2_nightly' && claims && brain === 'work' && skills?.allowed()) {
         try {
           // Keep the same authorized records across normalization, candidate building and replay.
@@ -390,8 +392,8 @@ export async function runDreamInWorktree(
               enableHarness2Compose: true,
               includeMarkdown: true,
             })
-            if (skills.model) progress?.save(runs, null, now)
-            await host.store.context.services.evolutionService?.replay?.run()
+            if (skills.model && skills.allowed()) progress?.save(runs, null, now)
+            if (skills.allowed()) await host.store.context.services.evolutionService?.replay?.run()
           }
         } catch {
           // Non-fatal nightly skill distillation & shadow replay
@@ -444,7 +446,7 @@ export async function runDreamInWorktree(
         }
       }
 
-      if ((layer === 'L2_nightly' || layer === 'L1_session_end') && claims && (!nightly || nightly.allowed())) {
+      if ((layer === 'L2_nightly' || layer === 'L1_session_end') && claims && (!nightly || nightly.allowed()) && !withdrawn()) {
         for (const sigId of pendingSignalsToMark.map(s => s.signalId)) {
           const sigRow = db?.prepare('SELECT kind, scope_key, payload_json FROM learning_signals WHERE signal_id = ?')
             .get(sigId) as { kind?: string, scope_key?: string | null, payload_json?: string } | undefined
@@ -646,7 +648,7 @@ export async function runDreamInWorktree(
       if (reason) {
         cleanupWorktree()
         inserted = host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, { status: 'failed', diffSummary: reason })!
-        return { skipped: true, layer, run: inserted }
+        return { skipped: true, ...(reason === 'memory_paused' ? { reason } : {}), layer, run: inserted }
       }
 
       const finish = (sha: string) => db && candidates.length

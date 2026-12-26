@@ -100,7 +100,7 @@ export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => un
       if (ctx.stillAllowed?.() === false) return { status: 'unavailable', reason: 'permission' }
       const call = { purpose: task.purpose, instruction: task.instruction, evidence: JSON.stringify(task.evidence), output: task.output }
       calls.push(call)
-      const answers = task.output.parse(answer(call))
+      const answers = task.output.parse(await answer(call))
       return { status: 'answered', judge: 'scripted', answers, call: 'call', usage: { model: 'scripted', input: 1, output: 1, cached: 0 } }
     },
   } as unknown as ReadingModels

@@ -43,6 +43,24 @@ describe('the nightly upkeep run', () => {
     assert.doesNotMatch(await brain.page(), /Bluebird/u, 'the forgotten fact is back')
   })
 
+  it('changes no page when the owner pauses memory while the agent is still answering', async (t) => {
+    const brain: Awaited<ReturnType<typeof bootBrain>> = await bootBrain(t, async (call) => {
+      if (call.purpose === 'nightly') return { deltas: [{ op: 'ADD_BULLET', slug: 'projects/launch', title: 'Launch', text: 'The launch is in March.' }] }
+      // The run asks for this last, with the page change already prepared.
+      if (call.purpose === 'skill_review') await brain.api('/api/memory/pause', { body: { paused: true } })
+      return { text: 'release-check' }
+    })
+    brain.connectReader()
+    for (const release of [1, 2]) brain.store.claims.recordLearningSignal({
+      owner: brain.owner, kind: 'harness_trajectory', brain: 'work', createdAt: brain.clock.now().toISOString(),
+      payload: { goal: `Check release ${release}`, steps: ['open', 'read'], outcome: 'success', completed: true },
+    })
+    await brain.runNightly()
+    assert.ok(brain.calls.some(call => call.purpose === 'skill_review'))
+    await brain.api('/api/memory/pause', { body: { paused: false } })
+    assert.doesNotMatch(JSON.stringify((await brain.api('/api/memory/search?q=launch')).sections), /March/u)
+  })
+
   it('throws away a night that contradicts what the owner said, and keeps the next good one', async (t) => {
     let note = 'Skip the canary metrics before a rollout to save time.'
     const brain = await upkeep(t, () => [note])

@@ -328,7 +328,7 @@ export function createLlmDreamConsolidator(options: {
       timeoutMs,
     })
 
-    if (options.allowed && !options.allowed()) return
+    if (options.allowed?.() === false || options.store.knowledgeJournal.isMemoryPaused(options.owner).paused) return
     if (reflected.deltas.length > 0) {
       ctx.applyDeltas(reflected.deltas)
     }
