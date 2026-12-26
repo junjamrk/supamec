@@ -9,7 +9,6 @@
   },
   "main": "core/main.ts",
   "scripts": {
-    "showcase:bitcoin": "node scripts/bitcoin-paper/run.mjs",
     "core:typecheck": "tsc -p core/tsconfig.json",
     "core:personal-fixture": "node core/tools/personal-fixture.ts",
     "core:start": "node core/main.ts",

@@ -1,7 +1,0 @@
-{
-  "subject": "repo-a",
-  "revision": "build-52/attempt-1",
-  "observedAt": "2026-01-15T08:00:00.000Z",
-  "title": "CI 单元测试",
-  "fields": {"failed": true, "category": "flaky"}
-}
