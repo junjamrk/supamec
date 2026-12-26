@@ -68,7 +68,7 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `DraftIsRenewed` | `AppActionGate.dispatchThroughGate`, `renewDraft` |
 | `ChangeWorker` | `AppProcessHost.stopIdleAppProcess` and `notifyPermissionsUpdated` wait for an outstanding answer. `broken-manual` and `broken-permissions` each bypass that wait. |
 | `SwitchOff`, `StopEnds` | `DirectoryAppRuntime.disableApp` |
-| `GateRefuses`, `GatePasses` | `AppActionGate.dispatchThroughGate`, `runApproveAndSubmitFlow` in `core/outbound/gate-flows.ts`, the channel writer in `ensureGateChannel`, `AppActionExecutor.execute` up to its wait |
+| `GateRefuses`, `GatePasses` | `AppActionGate.dispatchThroughGate`, `runApproveAndSubmitFlow` in `core/outbound/gate-send.ts`, the channel writer in `ensureGateChannel`, `AppActionExecutor.execute` up to its wait |
 | `Wake`, `WorkerReady` | `AppProcessHost.wakeAppProcessUnlocked`, `spawnWorker`, the copy made in `buildAppWorkerSpawnSpec`, then `invokeWorkerAction` or `runScheduledSourcePoll`; `lifecycle/init` in `app-worker-bootstrap.mjs` |
 | `Holding` | `AppProcessHost.actionsEnded`, in `restartAppProcess` and `wakeAppProcessUnlocked` |
 | `StopStarts`, `StopEnds`, `WorkerDies` | `AppProcessHost.stopIdleAppProcessUnlocked`, `handleProcessExit` |

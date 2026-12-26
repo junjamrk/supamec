@@ -83,28 +83,28 @@ One step of the model is one stretch of code without an `await`, or one commit w
 
 | Step | Code |
 |---|---|
-| `ReaderStarts`, `ReaderSaves` | `core/sessions/inbound.ts` `handleInbound`; `core/outbound/gate.ts` `executeAutoSend`; `gate-drafts.ts` `buildAndSaveDraftFlow`. A draft `handleInbound` takes back right after saving it, because what it was written from changed, is denied and never sends. The reader may then write another, which is a new row and a new slot here |
+| `ReaderStarts`, `ReaderSaves` | `core/sessions/inbound.ts` `handleInbound`; `core/outbound/gate.ts` `executeAutoSend`; `gate.ts` `buildAndSaveDraftFlow`. A draft `handleInbound` takes back right after saving it, because what it was written from changed, is denied and never sends. The reader may then write another, which is a new row and a new slot here |
 | `PostSaved` | `core/bootstrap/execute-automation.ts` `reviewInChat` |
 | `ClockStarts` | `gate.ts` `startUndoTimers`, `sweepAutoUndo`, `tryExecuteAutoUndo` (one run per draft); the sweep's 15 seconds in `core/bootstrap/timers-and-routines.ts` |
 | `OrphanHandedBack` | `gate.ts` `sweepAutoUndo`, `silentRuns`; `undo.ts` `awaitsAutoSend` |
-| `ClockChecks` | `gate-flows.ts` `tryExecuteAutoUndoFlow`, after its permit |
-| `ChecksDone`, `CheckThrows` | `gate-flows.ts` `submitAuto`, up to the review; `gate.ts` `holdFailed`, `executeAutoSend` |
+| `ClockChecks` | `gate-auto-send.ts` `tryExecuteAutoUndoFlow`, after its permit |
+| `ChecksDone`, `CheckThrows` | `gate-auto-send.ts` `submitAuto`, up to the review; `gate.ts` `holdFailed`, `executeAutoSend` |
 | `ReviewerApproves`, `ReviewerRefuses` | `submitAuto`, the call to `reviewBeforeAutoSend` and its verdict |
 | `RechecksDone` | `submitAuto`, between the review and the claim |
-| `Claim` | `intents.ts` `claimSubmission`, with `atomicFinalGuard` or `manualGuard` from `gate-flows.ts` |
-| `CountAndCall` | `breaker.ts` `recordAutoSend`, `recordHumanIntervention`; `gate-helpers.ts` `dispatchSubmitted`, same tick |
+| `Claim` | `intents.ts` `claimSubmission`, with `atomicFinalGuard` in `gate-auto-send.ts` or `manualGuard` in `gate-send.ts` |
+| `CountAndCall` | `breaker.ts` `recordAutoSend`, `recordHumanIntervention`; `gate-send.ts` `dispatchSubmitted`, same tick |
 | `PreflightDeclined` | `dispatchClaimed` returns a submitted row through `downgradeToAsk` only if the writer explicitly declined before posting. The reserved call is released, the breaker remains charged. `broken-unwritten` lets an attempted send return to approval and be called again. |
-| `SourceAnswers`, `RecordOutcome` | `core/connectors/source-delivery.ts` `write`; `gate-helpers.ts` `recordOutcome`; `intents.ts` `markOutcome` |
-| `HandBack` | `gate-flows.ts` `autoRefusal`; `intents.ts` `downgradeToAsk` |
+| `SourceAnswers`, `RecordOutcome` | `core/connectors/source-delivery.ts` `write`; `gate-send.ts` `recordOutcome`; `intents.ts` `markOutcome` |
+| `HandBack` | `gate-auto-send.ts` `autoRefusal`; `intents.ts` `downgradeToAsk` |
 | `OwnerCancels` | `gate.ts` `rejectDraft`; `intents.ts` `markRejectedExplicit`. Disconnecting a source ends its unclaimed drafts the same way, by removing them in one transaction: `intents.ts` `eraseBySourceRefs` |
 | `OwnerSetsLevel` | `core/sessions/state.ts` `SessionPreferences.apply` (level and mute both move `autonomy_at`) |
 | `OwnerStops`, `OwnerResumes`, `OwnerObserves` | `intents.ts` `setStopped`; `gate.ts` `setRuntimeMode` |
-| `OwnerApproves` | `gate-flows.ts` `runApproveAndSubmitFlow`; `gate.ts` `approveAndSubmit` |
-| `OwnerResends` | `gate.ts` `resendUnknown`; `gate-helpers.ts` `askOutcome`; `intents.ts` `resubmitUnknown` |
-| `SourceAsked` | `gate.ts` `askOpenSends`, `gate-helpers.ts` `askOutcome` and `settleOpenSend`, `router.ts` `reconcile` and `sentRecord`, `source-delivery.ts` `reconcile`, `intents.ts` `markOutcome`. An unanswered retry leaves the same model state. |
+| `OwnerApproves` | `gate-send.ts` `runApproveAndSubmitFlow`; `gate.ts` `approveAndSubmit` |
+| `OwnerResends` | `gate.ts` `resendUnknown`; `gate-send.ts` `askOutcome`; `intents.ts` `resubmitUnknown` |
+| `SourceAsked` | `gate.ts` `askOpenSends`, `gate-send.ts` `askOutcome` and `settleOpenSend`, `router.ts` `reconcile` and `sentRecord`, `source-delivery.ts` `reconcile`, `intents.ts` `markOutcome`. An unanswered retry leaves the same model state. |
 | `Expires` | `core/policy/gate.ts` `expireUnattendedIntents`; `undo.ts` `expiresUnattended` |
-| `Restart` | `gate-flows.ts` `recoverOnStartupFlow`; `router.ts` `reconcile`; its place in `core/bootstrap/connectors.ts` |
-| `PolicyBlocks` | `gate-flows.ts` `autoPolicyBlock` |
+| `Restart` | `gate-send.ts` `recoverOnStartupFlow`; `router.ts` `reconcile`; its place in `core/bootstrap/connectors.ts` |
+| `PolicyBlocks` | `gate-auto-send.ts` `autoPolicyBlock` |
 | `AutoPermit`, `OwnerPermit` | `core/sessions/authority.ts` `sessionAllowed`; `reply-context.ts` `currentReply` |
 
 `TimePasses` lets any amount of time go by at any await, because a deadline compares wall-clock time while a promise survives the Mac's sleep.

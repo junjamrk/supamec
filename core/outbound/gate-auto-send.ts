@@ -1,9 +1,29 @@
+import type { Ref, OutboundOp } from '../domain.ts'
+import type { ScopedAutoAuthorityFact, IndependentReviewRequest } from '../contracts/plan-to-nine.ts'
+import {
+  type ConversationTurnSample,
+  evaluateAntiPingPong,
+  type AntiPingPongDecision,
+  type AntiPingPongInput,
+} from '../proactivity/anti-pingpong.ts'
+import { type OutboundIntentRecord, type SourceAutoContext, OutboundError } from './intent-types.ts'
+import { type SendTransportPlan, applyAiCloneSuffixToOp, DEFAULT_RISK_AUTO_MIN_JITTER_MS } from './send-plan.ts'
+import {
+  isAutoLevel,
+  outboundAutonomyAction,
+  outboundAutonomyAudience,
+  resolveAutonomy,
+  stricterLevel,
+  AUTO_UNDO_WINDOW_MS,
+} from '../policy/autonomy.ts'
+import {
+  isSourceIntent,
+  extractOpText,
+  extractStructuredMoneyAmount,
+  bindingOf,
+  bindingsMatch,
+} from './intent-policy.ts'
 import { randomUUID } from 'node:crypto'
-import type { OutboundOp } from '../domain.ts'
-import type {
-  IndependentReviewRequest,
-  ScopedAutoAuthorityFact,
-} from '../contracts/plan-to-nine.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import {
   OutOfBandActionReviewer,
@@ -11,104 +31,88 @@ import {
   saveReviewAuditReceipt,
   verifyReviewVerdictFailClosed,
 } from './reviewer.ts'
-import { extractStructuredMoneyAmount } from './intent-policy.ts'
-import { logOutcome } from './outcome-log.ts'
-import {
-  autoBlockReason,
-  buildScopeChain,
-  defaultAutoChannel,
-  defaultManualChannel,
-  dispatchSubmitted,
-  downgradePlanToManual,
-  evaluateAutoSendAntiPingPong,
-  isChatDelivery,
-  labelForSend,
-  isKnowledgeStale,
-  isLinkedDraftStale,
-  recordApproveSignals,
-  askOutcome,
-  settleOpenSend,
-  type GateContext,
-  runtimeDefaults,
-} from './gate-helpers.ts'
-import type {
-  ApprovalInput,
-  CreateDraftInput,
-  ExecuteAutoUndoResult,
-  ExecuteAutoSendResult,
-  AutoUndoRecheck,
-  RecoveryReport,
-  SessionCheck,
-  SessionPermit,
-  SnapshotProvider,
-} from './gate-types.ts'
-import { bindingOf, bindingsMatch, evaluateRedLines, extractOpText, normalizeBinding } from './intent-policy.ts'
-import { OutboundError, type OutboundIntentRecord } from './intent-types.ts'
-import {
-  applyAiCloneSuffixToOp,
-  DEFAULT_RISK_AUTO_MIN_JITTER_MS,
-  type SendTransportPlan,
-} from './send-plan.ts'
-import { AUTO_UNDO_WINDOW_MS, isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, stricterLevel } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
-import { isSourceIntent } from './intent-policy.ts'
 import { undoStatusOf } from './undo.ts'
+import type {
+  AutoUndoRecheck,
+  CreateDraftInput,
+  ExecuteAutoSendResult,
+  ExecuteAutoUndoResult,
+  GateContext,
+} from './gate.ts'
+import {
+  runtimeDefaults,
+  labelForSend,
+  defaultAutoChannel,
+  downgradePlanToManual,
+  dispatchSubmitted,
+  isLinkedDraftStale,
+  buildScopeChain,
+  isKnowledgeStale,
+  applySubmitHook,
+  sessionPermits,
+  boundMatterBlockReason,
+} from './gate-send.ts'
 
-async function applySubmitHook(
-  ctx: GateContext,
-  intent: OutboundIntentRecord,
-  op: OutboundOp,
-  opts: { acknowledgedRedLines?: boolean; disclosureScope?: readonly string[] } = {},
-): Promise<{ op: OutboundOp; redacted?: boolean; blocked?: undefined } | { blocked: string; status: 403 | 409 }> {
-  if (!ctx.hookBus) return { op }
-  const text = extractOpText(op)
-  const decision = await ctx.hookBus.emitBeforeOutboundSubmit({
-    owner: intent.owner,
-    target: intent.target,
-    targetKind: intent.targetKind,
-    text,
-    sourceRef: intent.sourceRef,
-    actionKind: intent.actionKind,
-    intent,
-  })
-  if (decision.blocked) return { blocked: decision.reason ?? 'blocked_by_hook', status: 403 }
-  if (decision.text !== text && op.kind === 'action') {
-    return { blocked: 'Review changed action before submitting', status: 409 }
+export function evaluateAutoSendAntiPingPong(
+  ctx: Pick<GateContext, 'store'>,
+  params: {
+    owner: string
+    target: Ref
+    sourceRef: string
+    op: OutboundOp
+    at: number
+    inboundMessageId?: string
+    inboundReplyTo?: string
+    inboundAuthorKind?: 'human' | 'bot' | 'agent'
+    inboundIsSelf?: boolean
+    inboundText?: string
+    recentTurns?: readonly ConversationTurnSample[]
+    consecutiveBotTurns?: number
+    maxConsecutiveBotTurns?: number
+  },
+): AntiPingPongDecision {
+  const inferredMessageId =
+    params.inboundMessageId
+    ?? (params.sourceRef.startsWith('ref:') && params.sourceRef.includes('/message/') ? params.sourceRef : undefined)
+  const inferredReplyTo =
+    params.inboundReplyTo
+    ?? (params.op.kind === 'reply' && params.op.target !== undefined ? params.op.target : undefined)
+  const inferredAuthorKind =
+    params.inboundAuthorKind
+    ?? (params.op.kind === 'reply' && params.op.target !== undefined && params.inboundMessageId === undefined
+      ? 'agent'
+      : 'human')
+  const antiInput: AntiPingPongInput = {
+    owner: params.owner,
+    stream: params.target,
+    ...(inferredMessageId !== undefined ? { messageId: inferredMessageId } : {}),
+    ...(inferredReplyTo !== undefined ? { replyTo: inferredReplyTo } : {}),
+    authorKind: inferredAuthorKind,
+    ...(params.inboundIsSelf !== undefined ? { isSelf: params.inboundIsSelf } : {}),
+    text: params.inboundText ?? '',
+    nowMs: params.at,
+    ...(params.recentTurns !== undefined ? { recentTurns: params.recentTurns } : {}),
+    ...(params.consecutiveBotTurns !== undefined ? { consecutiveBotTurns: params.consecutiveBotTurns } : {}),
+    ...(params.maxConsecutiveBotTurns !== undefined ? { maxConsecutiveBotTurns: params.maxConsecutiveBotTurns } : {}),
   }
-  if (decision.text === text || (op.kind !== 'send' && op.kind !== 'reply' && op.kind !== 'edit')) return { op }
-
-  const disclosure = opts.disclosureScope
-    ? ctx.policyGate?.checkDisclosureRules(intent.owner, decision.text, opts.disclosureScope)
-    : undefined
-  if (disclosure?.blocked) return { blocked: 'disclosure_rule_blocked', status: 403 }
-  const rewrittenOp = { ...op, text: disclosure?.redacted ? disclosure.redactedText : decision.text }
-  // Hooks can change text only. The draft records the first-contact decision made with its original history.
-  const knownContact = !intent.redLines.some(hit => hit.code === 'first_contact')
-  const hits = evaluateRedLines({
-    ...intent,
-    op: rewrittenOp,
-    ownerHasSentToTarget: knownContact,
-    ownerHasPostedInTarget: knownContact,
-  })
-  const unreviewed = hits.filter(hit => !opts.acknowledgedRedLines || !intent.redLines.some(reviewed =>
-    reviewed.code === hit.code && hit.refs.every(ref => reviewed.refs.includes(ref))))
-  if (unreviewed.length) {
-    return { blocked: `Review rewritten draft before sending (${unreviewed.map(hit => hit.code).join(', ')})`, status: 409 }
-  }
-  return { op: rewrittenOp, redacted: disclosure?.redacted }
+  const db = ctx.store.hasV2Schema() ? ctx.store.rawDb : undefined
+  return evaluateAntiPingPong(antiInput, db)
 }
 
-async function sessionPermits(ctx: GateContext, intent: OutboundIntentRecord, mode: SessionCheck): Promise<SessionPermit> {
-  if (!isSourceIntent(intent)) return () => true
-  if (!ctx.sessionAllowed || !intent.sendChannel?.startsWith('source.') || !intent.grantVersion.startsWith('source:')
-      || !ctx.channelRouter?.hasWriter(intent.sendChannel) || intent.autonomy === 'observe'
-      || (mode !== 'approve' && !intent.sourceAuto)) return false
-  try {
-    const permit = await ctx.sessionAllowed(intent, mode)
-    return typeof permit === 'function' ? permit : false
-  } catch {
-    return false
-  }
+export function autoBlockReason(
+  ctx: GateContext,
+  intent: { owner: string; target: Ref; sendChannel?: string; sourceAuto?: SourceAutoContext },
+  at: number,
+): string | undefined {
+  const { owner, target, sendChannel, sourceAuto } = intent
+  const decision = ctx.breaker.canAutoSend(owner, target, at)
+  if (!decision.allowed && decision.reason === 'breaker_tripped') return decision.reason
+  if (ctx.channelRouter?.requiresManualDelivery(target)) return 'manual_delivery_only'
+  if (sendChannel?.startsWith('source.')) {
+    if (!sourceAuto || !ctx.sessionAllowed || !ctx.channelRouter?.hasWriter(sendChannel)) return 'source_manual_only'
+  } else if (!decision.allowed) return decision.reason
+  return undefined
 }
 
 function autoRefusal(
@@ -116,47 +120,6 @@ function autoRefusal(
 ): ExecuteAutoUndoResult {
   const current = ctx.store.downgradeToAsk(intent.owner, intent.idempotencyKey, reason, ctx.nowMs())
   return { executed: false, reason, intent: current }
-}
-
-/**
- * Blocker #5 & #6 fix: Checks canonical `matter_id`, `legacy_id`, AND `entity_refs_json` per selector:
- * - Blocks if ANY bound matter is terminal (`matter_resolved`)
- * - Blocks if ANY single selector matches >1 active matter (`ambiguous_matter_binding`)
- * - Blocks if an explicitly bound `intent.matterId` no longer exists (`matter_missing`)
- */
-function boundMatterBlockReason(ctx: GateContext, intent: OutboundIntentRecord): string | undefined {
-  const matterIds = [...new Set([
-    intent.matterId,
-    intent.sourceReply?.task?.item,
-    intent.sourceReply?.followUp?.matterId,
-    intent.sourceReply?.followUp?.item,
-  ].filter((id): id is string => typeof id === 'string' && id.length > 0))]
-  if (!matterIds.length) return undefined
-  if (!ctx.store.rawDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='matters'").get()) {
-    return intent.matterId ? 'matter_missing' : undefined
-  }
-  const stmt = ctx.store.rawDb.prepare(`
-    SELECT DISTINCT matter_id, status FROM matters
-    WHERE owner = ? AND (
-      matter_id = ?
-      OR legacy_id = ?
-      OR EXISTS (SELECT 1 FROM json_each(entity_refs_json) WHERE value = ?)
-    )
-  `)
-  for (const refId of matterIds) {
-    const rows = stmt.all(intent.owner, refId, refId, refId) as Array<{ matter_id: string; status: string }>
-    if (rows.length === 0) {
-      if (refId === intent.matterId) return 'matter_missing'
-      continue
-    }
-    if (rows.some(r => r.status === 'resolved' || r.status === 'cancelled' || r.status === 'ignored')) {
-      return 'matter_resolved'
-    }
-    if (new Set(rows.map(r => String(r.matter_id))).size > 1) {
-      return 'ambiguous_matter_binding'
-    }
-  }
-  return undefined
 }
 
 function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?: CreateDraftInput): string | undefined {
@@ -480,175 +443,6 @@ export async function executeAutoSendFlow(
   }
 }
 
-export async function runApproveAndSubmitFlow(
-  ctx: GateContext,
-  owner: string,
-  key: string,
-  approval: ApprovalInput,
-  local = false,
-): Promise<OutboundIntentRecord> {
-  if (ctx.store.isStopped(owner)) {
-    throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-  }
-  const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
-  if (!runtimeMode.liveWrites && !local) {
-    throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
-  }
-  const existing = ctx.store.getIntent(owner, key)
-  if (!existing) {
-    throw new OutboundError(404, 'not_found', 'Outbound intent not found')
-  }
-  if (
-    existing.state === 'confirmed' ||
-    existing.state === 'unknown' ||
-    existing.state === 'denied' ||
-    existing.state === 'unsupported'
-  ) {
-    return existing
-  }
-  // An approval can arrive before the startup sweep. Only an abandoned claim needs a read-back.
-  if (existing.state === 'submitted') {
-    if (ctx.sending.has(key)) return existing
-    return settleOpenSend(ctx, existing, await askOutcome(ctx, existing))
-  }
-
-  if (existing.sourceAuto && existing.autonomy === 'auto_undo' &&
-      undoStatusOf(ctx.store.rawDb, existing, ctx.nowMs()).phase !== 'elapsed') {
-    throw new OutboundError(409, 'conflict', 'The undo window has not elapsed')
-  }
-  if (!await sessionPermits(ctx, existing, 'approve')) {
-    throw new OutboundError(403, 'invalid_state', 'Session delivery unavailable')
-  }
-  const expected = normalizeBinding({
-    draftRevision: approval.draftRevision,
-    knowledgeRevisions: approval.knowledgeRevisions,
-    audience: approval.audience,
-    grantVersion: approval.grantVersion,
-  })
-
-  const now = ctx.nowMs()
-  let stale = !bindingsMatch(bindingOf(existing), expected) || isLinkedDraftStale(ctx, existing, expected.draftRevision, now)
-  if (!stale && existing.contextScopeKey !== undefined && existing.contextRev !== undefined) {
-    const liveRev = ctx.contextRevProvider ? ctx.contextRevProvider(owner, existing.contextScopeKey) : existing.contextRev
-    if (liveRev !== existing.contextRev) {
-      stale = true
-    } else if (approval.expectedContextRev !== undefined && approval.expectedContextRev !== liveRev) {
-      stale = true
-    }
-  } else if (!stale && approval.expectedContextRev !== undefined && existing.contextRev !== undefined && approval.expectedContextRev !== existing.contextRev) {
-    stale = true
-  }
-  if (!stale && await isKnowledgeStale(ctx.knowledgeRevisionProvider, existing)) {
-    stale = true
-  }
-  if (!stale && ctx.snapshotProvider) {
-    const live = await ctx.snapshotProvider(existing)
-    if (live === null || !bindingsMatch(live, expected)) {
-      stale = true
-    }
-  }
-  if (stale) {
-    if (existing.state === 'approved') {
-      ctx.store.revertToDraft(owner, key, 'stale_approval', ctx.nowMs())
-    }
-    throw new OutboundError(409, 'stale_approval', 'Approval binding is stale; review before sending')
-  }
-  if (ctx.store.isStopped(owner)) {
-    throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-  }
-  if (existing.redLines.length > 0 && approval.acknowledgedRedLines !== true) {
-    throw new OutboundError(409, 'conflict', 'Confirm triggered red lines before sending')
-  }
-
-  const currentText = extractOpText(existing.op)
-  const scopeChain = buildScopeChain(existing)
-  let opOverride: OutboundOp | undefined
-  let disclosureRedacted = false
-  if (ctx.policyGate && currentText.length > 0) {
-    const disclosure = ctx.policyGate.checkDisclosureRules(owner, currentText, scopeChain)
-    if (disclosure.blocked) {
-      const labels = disclosure.hits.filter(h => h.action === 'hard_block').map(h => h.label).join(', ')
-      throw new OutboundError(403, 'conflict', `Blocked by disclosure_rules (${labels})`)
-    }
-    if (disclosure.redacted && existing.op.kind === 'action') {
-      throw new OutboundError(403, 'conflict', 'Review redacted action before submitting')
-    }
-    if (disclosure.redacted && (existing.op.kind === 'send' || existing.op.kind === 'reply' || existing.op.kind === 'edit')) {
-      opOverride = { ...existing.op, text: disclosure.redactedText }
-      disclosureRedacted = true
-    }
-  }
-
-  const hooked = await applySubmitHook(ctx, existing, opOverride ?? existing.op, {
-    acknowledgedRedLines: approval.acknowledgedRedLines,
-    disclosureScope: scopeChain,
-  })
-  if (hooked.blocked !== undefined) throw new OutboundError(hooked.status, 'conflict', hooked.blocked)
-  opOverride = hooked.op
-  disclosureRedacted ||= hooked.redacted === true
-
-  const actualChannel = existing.sendChannel ?? existing.actionIntent?.channel ?? defaultManualChannel(ctx)
-  const writer = ctx.channelRouter?.getWriter(actualChannel)
-  if (writer && ctx.channelRouter) {
-    const channelRedline = await ctx.channelRouter.checkRedlines(existing, {
-      ...(opOverride !== undefined ? { opOverride } : {}),
-      channelOverride: actualChannel,
-    })
-    if (channelRedline?.blocked) {
-      throw new OutboundError(409, 'conflict', channelRedline.reason ?? 'Blocked by channel writer redlineCheck')
-    }
-    if (channelRedline && channelRedline.redLines.length > 0 && approval.acknowledgedRedLines !== true) {
-      throw new OutboundError(409, 'conflict', channelRedline.reason ?? 'Confirm triggered channel red lines before sending')
-    }
-  }
-
-  const permit = await sessionPermits(ctx, existing, 'approve')
-  if (!permit || writer !== ctx.channelRouter?.getWriter(actualChannel)) {
-    throw new OutboundError(403, 'invalid_state', 'Session delivery unavailable')
-  }
-  if (isSourceIntent(existing)) {
-    const latest = ctx.policyGate?.checkDisclosureRules(owner, extractOpText(opOverride), scopeChain)
-    if (latest?.blocked || (latest?.redacted && !disclosureRedacted)) {
-      throw new OutboundError(409, 'conflict', 'Review updated disclosure rules before sending')
-    }
-  }
-  const approvedAt = ctx.nowMs()
-  // Blocker #6 fix: Re-verify `isStopped`, `liveWrites`, writer identity & session permit INSIDE `claimSubmission`!
-  const manualGuard = (): boolean => {
-    if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
-    const liveMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
-    if (!liveMode.liveWrites && !local) {
-      throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
-    }
-    if (writer !== ctx.channelRouter?.getWriter(actualChannel)) return false
-    return !boundMatterBlockReason(ctx, existing) && permit() === true
-  }
-  const claim = ctx.store.claimSubmission(existing, expected, opOverride, approvedAt, manualGuard, approval.acknowledgedRedLines)
-  if (!claim.claimed) return claim.intent
-  const chat = isChatDelivery(ctx, existing)
-  if (chat) ctx.breaker.recordHumanIntervention(owner, approvedAt, existing.target)
-
-  const outcome = await dispatchSubmitted(ctx, claim.intent, {
-    sendChannel: actualChannel, opOverride, checkedSourceWriter: writer,
-    deliveryBlock: () => boundMatterBlockReason(ctx, existing)
-      ?? (existing.sourceReply?.task && !permit() ? 'session_not_allowed' : undefined),
-  })
-
-  if (!chat || outcome.state !== 'confirmed' || outcome.revertedReason === 'matter_resolved') return outcome
-  try {
-    const replaces = existing.sourceReply?.replaces
-    if (existing.sourceRef.startsWith('["session",') && !replaces) return outcome
-    const prior = replaces && ctx.store.getIntent(owner, replaces.id)
-    const original = prior ? extractOpText(prior.op) : existing.originalBody
-    const edited = approval.edited === true || existing.draftRevision > 1 || (original !== undefined && currentText !== original)
-    logOutcome(ctx.store.rawDb, edited ? 'edit' : 'adoption', outcome, approvedAt)
-    recordApproveSignals(ctx, owner, existing, currentText, edited, original, approval, disclosureRedacted, approvedAt)
-  } catch {
-    console.error('Could not record feedback for a confirmed message')
-  }
-  return outcome
-}
-
 export async function tryExecuteAutoUndoFlow(
   ctx: GateContext,
   owner: string,
@@ -710,70 +504,4 @@ export async function recheckAutoUndoFlow(ctx: GateContext, owner: string): Prom
     }
   }
   return result
-}
-
-export async function recoverOnStartupFlow(
-  ctx: GateContext,
-  owner: string,
-  deps?: { currentSnapshot?: SnapshotProvider },
-): Promise<RecoveryReport> {
-  const report: RecoveryReport = { reconciled: [], submitted: [], reverted: [], paused: [] }
-
-  for (const intent of ctx.store.listIntents(owner, { state: 'submitted' })) {
-    if (ctx.sending.has(intent.idempotencyKey)) continue
-    report.reconciled.push(settleOpenSend(ctx, intent, await askOutcome(ctx, intent)))
-  }
-
-  const resolver = deps?.currentSnapshot ?? ctx.snapshotProvider
-  for (const intent of ctx.store.listIntents(owner, { state: 'approved' })) {
-    if (ctx.store.isStopped(owner)) {
-      report.paused.push(intent)
-      continue
-    }
-    const now = ctx.nowMs()
-    if (intent.approvedAt === null || now < intent.approvedAt || now - intent.approvedAt > ctx.approvalTtlMs) {
-      report.reverted.push(ctx.store.revertToDraft(owner, intent.idempotencyKey, 'approval_expired', now))
-      continue
-    }
-    if (intent.redLines.length > 0 && intent.acknowledgedRedLines !== true) {
-      report.reverted.push(ctx.store.revertToDraft(owner, intent.idempotencyKey, 'red_lines_unacknowledged', now))
-      continue
-    }
-    let dependencyChanged = isLinkedDraftStale(ctx, intent, intent.draftRevision, now)
-    if (!dependencyChanged && intent.contextScopeKey !== undefined && intent.contextRev !== undefined && ctx.contextRevProvider) {
-      if (ctx.contextRevProvider(owner, intent.contextScopeKey) !== intent.contextRev) {
-        dependencyChanged = true
-      }
-    }
-    if (!dependencyChanged && resolver) {
-      const current = await resolver(intent)
-      if (current === null || !bindingsMatch(current, bindingOf(intent))) {
-        dependencyChanged = true
-      }
-    }
-    if (dependencyChanged) {
-      report.reverted.push(ctx.store.revertToDraft(owner, intent.idempotencyKey, 'dependency_changed', ctx.nowMs()))
-      continue
-    }
-    if (ctx.store.isStopped(owner)) {
-      report.paused.push(intent)
-      continue
-    }
-    if (isSourceIntent(intent)) {
-      // Older versions persisted approval separately. Restore the draft and repeat the live checks.
-      const draft = ctx.store.revertToDraft(owner, intent.idempotencyKey, 'recheck_source', ctx.nowMs())
-      if (draft.autonomy && isAutoLevel(draft.autonomy)) {
-        report.reverted.push(draft)
-      } else if (await sessionPermits(ctx, draft, 'approve')) {
-        report.submitted.push(await runApproveAndSubmitFlow(ctx, owner, intent.idempotencyKey, {
-          ...bindingOf(draft), acknowledgedRedLines: intent.acknowledgedRedLines,
-        }))
-      } else report.reverted.push(draft)
-      continue
-    }
-    const submitted = ctx.store.markSubmitted(owner, intent.idempotencyKey, ctx.nowMs())
-    report.submitted.push(await dispatchSubmitted(ctx, submitted))
-  }
-
-  return report
 }

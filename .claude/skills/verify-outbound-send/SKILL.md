@@ -13,7 +13,7 @@ Last confirmed against the code at commit **`062999c8`**. List what moved since 
 
 ```sh
 git diff 062999c8 -- \
-  core/outbound/{gate,gate-flows,gate-helpers,gate-drafts,intents,intent-policy,undo,router,breaker,reviewer}.ts \
+  core/outbound/{gate,gate-auto-send,gate-send,settings,intents,intent-policy,undo,router,breaker,reviewer}.ts \
   core/sessions/{inbound,authority,delivery,reply-context,cards,state}.ts \
   core/policy/gate.ts core/connectors/source-delivery.ts \
   packs/{slack,telegram}/connector.ts packs/office-sources/session.ts packs/local-im/index.ts \
@@ -24,7 +24,8 @@ Only these functions are covered. A change elsewhere in those files has no effec
 
 | File | Covered |
 |---|---|
-| `core/outbound/gate-flows.ts` | `tryExecuteAutoUndoFlow`, `submitAuto`, `atomicFinalGuard`, `autoPolicyBlock`, `autoRefusal`, `executeAutoSendFlow`, `runApproveAndSubmitFlow`, `recoverOnStartupFlow`, `sessionPermits` |
+| `core/outbound/gate-auto-send.ts` | `tryExecuteAutoUndoFlow`, `submitAuto`, `atomicFinalGuard`, `autoPolicyBlock`, `autoRefusal`, `executeAutoSendFlow`, `recheckAutoUndoFlow` |
+| `core/outbound/gate-send.ts` | `runApproveAndSubmitFlow`, `manualGuard`, `recoverOnStartupFlow`, `sessionPermits`, `boundMatterBlockReason`, `dispatchSubmitted`, `dispatchClaimed`, `settleOpenSend`, `askOutcome`, `recordOutcome` |
 | `core/outbound/gate.ts` | `executeAutoSend`, `tryExecuteAutoUndo`, `approveAndSubmit`, `rejectDraft`, `startUndoTimers`, `sweepAutoUndo`, `askOpenSends`, `holdFailed`, `resendUnknown`, `setStop` |
 | `core/outbound/intents.ts` | `claimSubmission`, `markApproved`, `markSubmitted`, `markOutcome`, `downgradeToAsk`, `setStopped`, `markRejectedExplicit`, `discardDraft`, `resubmitUnknown`, `eraseBySourceRefs` |
 | `core/outbound/` others | `undoStatusOf`, `pendingSessionSend`, `awaitsAutoSend`, `expiresUnattended`, `creationSnapshot`, `askOutcome`, `settleOpenSend`, `dispatchSubmitted`, `dispatchClaimed`, `recordOutcome`, router `dispatch`, `reconcile` and `sentRecord`, breaker `canAutoSend`, `recordAutoSend`, `recordHumanIntervention` |

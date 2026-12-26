@@ -1,6 +1,6 @@
 ---
 name: verify-app-actions
-description: Check that an approved app action runs at most once, with the approved code, within the daily limit, and that an unknown outcome is neither repeated nor forgotten. Use before finishing any change to core/extensions/app-action-*.ts, app-outbound-writes.ts, app-process-host.ts, app-process-rpc.ts, app-hot-reloader.ts, disableApp in directory-app-runtime.ts, the approve flow in core/outbound/gate-flows.ts, or draft expiry in core/policy/gate.ts.
+description: Check that an approved app action runs at most once, with the approved code, within the daily limit, and that an unknown outcome is neither repeated nor forgotten. Use before finishing any change to core/extensions/app-action-*.ts, app-outbound-writes.ts, app-process-host.ts, app-process-rpc.ts, app-hot-reloader.ts, disableApp in directory-app-runtime.ts, the approve flow in core/outbound/gate-send.ts, or draft expiry in core/policy/gate.ts.
 ---
 
 # Verify app actions and money
@@ -29,7 +29,7 @@ Covered code, last confirmed against the model at **sync commit `957c3b88`**:
 - `core/extensions/app-worker-bootstrap.mjs`: `lifecycle/init`, `lifecycle/shutdown`, `worker/action`
 - `core/extensions/app-hot-reloader.ts`: `watchApp`, `reconcile`
 - `core/extensions/directory-app-runtime.ts`: `disableApp`, `onWorkerChanged`, `onUnknownOutcome`, `notify`
-- `core/outbound/gate-flows.ts`: `runApproveAndSubmitFlow`
+- `core/outbound/gate-send.ts`: `runApproveAndSubmitFlow`
 - `core/policy/gate.ts`: `expireUnattendedIntents`
 - `core/security/egress-broker/app-egress.ts`: `forwardApprovedAppWrite`
 

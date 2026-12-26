@@ -1,4 +1,4 @@
-import { isChatDelivery } from '../outbound/gate-helpers.ts'
+import { isChatDelivery } from '../outbound/gate-send.ts'
 import { UNCONFIRMED_SEND_MS, type OutboundIntentRecord } from '../outbound/intent-types.ts'
 import type { AutomationResult } from '../proactivity/automation-results.ts'
 import type { Store } from '../storage/store.ts'
