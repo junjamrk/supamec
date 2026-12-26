@@ -1,57 +1,549 @@
-import type { InboxSourceRuntime } from './inbox-runtime.ts'
-import type { UnifiedInbox } from './unified-inbox.ts'
+import type { DatabaseSync } from 'node:sqlite'
+import type { NormalizedSourceItem, SourceDeclaration, SourceItemLifecycleStatus } from '../contracts/plan-to-nine.ts'
+import { parseRef, type Change, type Ref, changeSchema, type Conversation } from '../domain.ts'
+import type { HookBus } from '../hooks/bus.ts'
 import {
-  attachConnectorStateStore,
-  authorizationFailed,
-  configureConnectorConsentWindow,
-  consumeSourceHistoryBudget,
-  duplicateOfficialIdsForBatch,
-  enqueueRunnerChangeToInbox,
-  ensureBuiltinConnectorDeclaration,
-  extractConnectorMeta,
-  hasReadingArchiveInit,
-  INITIAL_HISTORY_CAP_GAP_REASON,
-  isCursorExpiredError,
-  isHookBusInstance,
-  markReadingArchiveInit,
-  markSourceHistoryCompleted,
-  notifyConnectorBackfillOutcome,
-  persistCursorV2,
-  pollBackoffMs,
-  recordSourceHistoryBaseline,
-  repairableGapWindowsBefore,
+  WatchCursorExpired,
+  type Clock,
+  type Gap,
+  type UserSessionConnector,
+  type Link,
+  unverifiedLocalGap,
+} from '../ports.ts'
+import { ConnectorSetupError } from './manifest.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
+import { TimerService } from '../proactivity/scheduler/timers.ts'
+import { type ApiEvent, connectorStatus } from '../api/schemas.ts'
+import type { EventMailboxStore, IngestMailboxEventInput } from '../storage/event-mailbox.ts'
+import type { SensorBus } from './sensor-bus.ts'
+import type { Store } from '../storage/store.ts'
+import { ownerActionFor } from './declarative-source-schema.ts'
+import { DeclarativeSourceRegistry, normalizeItemStatus, type RegisteredDeclaredSource } from './declarative-source.ts'
+import type { InboxSourceRuntime } from './inbox-runtime.ts'
+import { SourceItemMatterBridge } from './matter-bridge.ts'
+import type { UnifiedInbox } from './unified-inbox.ts'
+import { withdrawal } from '../storage/message-context.ts'
+import {
+  type ResolvedHistoryBounds,
+  lookupDeclaredRow,
   resolveDeclaredHistoryBounds,
   syncSourceHistoryGrantVersion,
-  type InitialSyncMode,
-  type OnArchivedChange,
-  type ResolvedHistoryBounds,
-  type SourceRunnerConfig,
-  type SourceRunnerOptions,
-  type SourceSyncDescriptorOverrides,
-} from './source-runner-helpers.ts'
-export { authorizationFailed, pollBackoffMs } from './source-runner-helpers.ts'
-export type {
-  InitialSyncMode,
-  OnArchivedChange,
-  PlatformDedupeHook,
-  PreIngestReconciliationResult,
-  SourceRunnerConfig,
-  SourceRunnerOptions,
-  SourceSyncDescriptorOverrides,
-  StreamAliasMap,
-} from './source-runner-helpers.ts'
-import { ConnectorSetupError } from './manifest.ts'
-import type { SensorBus } from './sensor-bus.ts'
-import type { HookBus } from '../hooks/bus.ts'
-import { withdrawal } from '../storage/message-context.ts'
-import type { EventMailboxStore, IngestMailboxEventInput } from '../storage/event-mailbox.ts'
-import type { Clock, Gap, Link, UserSessionConnector } from '../ports.ts'
-import { WatchCursorExpired, unverifiedLocalGap } from '../ports.ts'
-import { connectorStatus } from '../api/schemas.ts'
-import type { ApiEvent } from '../api/schemas.ts'
-import { changeSchema } from '../domain.ts'
-import type { Change, Conversation, Ref } from '../domain.ts'
-import type { Store } from '../storage/store.ts'
+  recordSourceHistoryBaseline,
+  consumeSourceHistoryBudget,
+  markSourceHistoryCompleted,
+} from './source-history.ts'
+
+export type StreamAliasMap = ReadonlyMap<Ref, Ref>
+export type InitialSyncMode = 'baseline_only' | 'backfill'
+export type OnArchivedChange = (source: string, sessionOwner: Ref, row: Change, receivedAt: number, grantVersion: string, live: boolean) => void
+
+export interface SourceSyncDescriptorOverrides {
+  readonly initialSyncMode?: InitialSyncMode
+  readonly descriptor?: { readonly initialSyncMode?: InitialSyncMode }
+  readonly options?: { readonly initialSyncMode?: InitialSyncMode }
+}
+
+export interface SourceRunnerOptions {
+  initialSyncMode?: InitialSyncMode
+  mailbox?: EventMailboxStore
+  unifiedInbox?: UnifiedInbox
+  inboxRuntime?: InboxSourceRuntime
+  canonicalSourceId?: string
+  trustedSource?: boolean
+  localOnlySource?: boolean
+  owner?: string
+  accountId?: string
+  expectedGrant?: Awaited<ReturnType<UserSessionConnector['me']>>
+  sensorBus?: SensorBus
+  hookBus?: HookBus
+}
+
+export interface SourceRunnerConfig extends SourceRunnerOptions {
+  name: string
+  connector: UserSessionConnector & SourceSyncDescriptorOverrides
+  clock: Clock
+  store: Store
+  publish: (event: ApiEvent) => void
+  onArchived?: OnArchivedChange
+  onRegistered?: (source: string, member: Ref, stream: Ref, version: string) => void
+  privateEvents?: {
+    withdrawn: (source: string, member: Ref, stream: Ref, version: string, target: Ref, event: Ref, live: boolean) => void
+    ready: (source: string, member: Ref, version: string) => void
+  }
+}
+
+export interface PreIngestReconciliationResult {
+  toIngest: Array<{ change: Change; canonicalStream: Ref }>
+  skippedDuplicates: Array<{ officialId: Ref }>
+  reconciliation?: unknown
+}
+
+export interface PlatformDedupeHook {
+  resolveOfficialCandidate?(row: Change, canonicalStream: Ref): { officialStream: Ref; item: Change } | null
+  isNativeMessage?(row: Change): boolean
+  reconcile(nativeChanges: readonly Change[], incomingChanges: readonly Change[], confirmedAliases: StreamAliasMap, options?: { toleranceMs?: number }): PreIngestReconciliationResult
+}
+
+export const INITIAL_HISTORY_CAP_GAP_REASON = 'initial_history_item_cap'
+
+export interface SourceAdapterMeta {
+  readonly sourceId: string
+  readonly connectorId?: string
+  readonly declaration?: SourceDeclaration
+  readonly trusted?: boolean
+  readonly localOnly?: boolean
+}
+
+type AnnotatedConnector = UserSessionConnector & {
+  __sourceAdapterMeta?: SourceAdapterMeta
+  readonly canonicalSourceId?: string
+  readonly declaration?: SourceDeclaration
+  readonly trusted?: boolean
+  readonly localOnly?: boolean
+  setLiveBaseline?(atMs: number): void
+  setHistoryLookbackMs?(ms: number | undefined): void
+  discardUncommittedChanges?(ids: readonly Ref[]): void
+  commitObservedChanges?(ids: readonly Ref[]): void
+  attachStateStore?(store: {
+    load(grantVersion: string): readonly Record<string, unknown>[]
+    save(grantVersion: string, entries: readonly Record<string, unknown>[]): void
+    remove(grantVersion: string, itemKeys: readonly string[]): void
+  }): void
+}
+
+export function attachConnectorAdapterMeta(connector: UserSessionConnector, meta: SourceAdapterMeta): void {
+  ;(connector as AnnotatedConnector).__sourceAdapterMeta = meta
+}
+
+export function extractConnectorMeta(
+  connector: UserSessionConnector,
+  fallbackName: string,
+): SourceAdapterMeta {
+  const annotated = connector as AnnotatedConnector
+  const attached = annotated.__sourceAdapterMeta
+  const directSourceId = typeof annotated.canonicalSourceId === 'string' && annotated.canonicalSourceId.trim()
+    ? annotated.canonicalSourceId.trim()
+    : undefined
+  const directLocalOnly = typeof annotated.localOnly === 'boolean' ? annotated.localOnly : undefined
+  const directTrusted = typeof annotated.trusted === 'boolean' ? annotated.trusted : undefined
+  const directDecl = annotated.declaration && typeof annotated.declaration === 'object'
+    ? annotated.declaration
+    : undefined
+  return {
+    sourceId: attached?.sourceId ?? directSourceId ?? fallbackName,
+    connectorId: attached?.connectorId ?? fallbackName,
+    declaration: attached?.declaration ?? directDecl,
+    trusted: attached?.trusted ?? directTrusted,
+    localOnly: directLocalOnly ?? attached?.localOnly,
+  }
+}
+
+/**
+ * Attach durable per-grant item state store (`source_item_states`) onto connectors supporting it (#16).
+ */
+export function attachConnectorStateStore(
+  connector: UserSessionConnector,
+  db: DatabaseSync,
+  owner: string,
+  canonicalSourceId: string,
+): void {
+  const annotated = connector as AnnotatedConnector
+  if (typeof annotated.attachStateStore !== 'function') return
+  const hasTable = () => Boolean(
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='source_item_states'").get(),
+  )
+  annotated.attachStateStore({
+    load(grantVersion) {
+      if (!hasTable()) return []
+      const rows = db.prepare(`
+        SELECT state_json FROM source_item_states
+        WHERE owner = ? AND source_id = ? AND grant_version = ?
+        ORDER BY updated_at_ms ASC
+      `).all(owner, canonicalSourceId, grantVersion) as Array<{ state_json: string }>
+      const out: Record<string, unknown>[] = []
+      for (const r of rows) {
+        try { out.push(JSON.parse(String(r.state_json)) as Record<string, unknown>) } catch { /* skip malformed */ }
+      }
+      return out
+    },
+    save(grantVersion, entries) {
+      if (!hasTable() || entries.length === 0) return
+      const stmt = db.prepare(`
+        INSERT INTO source_item_states (owner, source_id, grant_version, item_key, thread_key, state_json, transition_seq, updated_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(owner, source_id, grant_version, item_key) DO UPDATE SET
+          thread_key = excluded.thread_key,
+          state_json = excluded.state_json,
+          transition_seq = MAX(source_item_states.transition_seq, excluded.transition_seq),
+          updated_at_ms = excluded.updated_at_ms
+      `)
+      const now = Date.now()
+      for (const entry of entries) {
+        const key = String(entry.messageId ?? entry.uid ?? entry.itemKey ?? '')
+        if (!key) continue
+        const threadKey = String(entry.threadId ?? entry.threadKey ?? '')
+        const seq = Number(entry.transitionSeq ?? 0)
+        stmt.run(owner, canonicalSourceId, grantVersion, key, threadKey, JSON.stringify(entry), seq, now)
+      }
+    },
+    remove(grantVersion, itemKeys) {
+      if (!hasTable() || itemKeys.length === 0) return
+      const stmt = db.prepare(
+        'DELETE FROM source_item_states WHERE owner = ? AND source_id = ? AND grant_version = ? AND item_key = ?',
+      )
+      for (const key of itemKeys) stmt.run(owner, canonicalSourceId, grantVersion, key)
+    },
+  })
+}
+
+export function configureConnectorConsentWindow(
+  connector: UserSessionConnector,
+  bounds: ResolvedHistoryBounds,
+  untilMs: number,
+): void {
+  const annotated = connector as AnnotatedConnector
+  if (bounds.skipBackfill) {
+    annotated.setLiveBaseline?.(bounds.baselineAtMs ?? untilMs)
+  } else if (bounds.maxLookbackMs !== undefined) {
+    annotated.setHistoryLookbackMs?.(bounds.maxLookbackMs)
+  }
+}
+
+export function notifyConnectorBackfillOutcome(
+  connector: UserSessionConnector,
+  committedIds: readonly Ref[],
+  discardedIds: readonly Ref[],
+): void {
+  const annotated = connector as AnnotatedConnector
+  if (discardedIds.length > 0) annotated.discardUncommittedChanges?.(discardedIds)
+  if (committedIds.length > 0) annotated.commitObservedChanges?.(committedIds)
+}
+
+export function repairableGapWindowsBefore(
+  gaps: readonly (Gap & { readonly stream?: string })[],
+  stream: Ref,
+  before: string,
+): Array<{ readonly from: string; readonly to: string }> {
+  const beforeMs = Date.parse(before)
+  if (!Number.isFinite(beforeMs)) return []
+  const last = new Date(beforeMs - 1).toISOString()
+  const filtered = gaps
+    .filter(g => g.stream === stream && g.reason !== INITIAL_HISTORY_CAP_GAP_REASON && g.from < before)
+    .map(g => ({ from: g.from, to: g.to < last ? g.to : last }))
+    .sort((a, b) => a.from.localeCompare(b.from))
+  const windows: Array<{ from: string; to: string }> = []
+  for (const w of filtered) {
+    const prev = windows.at(-1)
+    if (prev && w.from <= prev.to) {
+      if (prev.to < w.to) prev.to = w.to
+    } else {
+      windows.push({ ...w })
+    }
+  }
+  return windows
+}
+
+function buildFallbackBuiltinDeclaration(
+  canonicalId: string,
+  runnerName: string,
+  trusted: boolean,
+  localOnly: boolean,
+): SourceDeclaration {
+  const platform = canonicalId.split(/[.-]/u)[0] || runnerName.split(/[.-]/u)[0] || 'source'
+  return {
+    id: canonicalId,
+    platform,
+    name: canonicalId,
+    version: '1.0.0',
+    origin: 'builtin',
+    transport: 'builtin_connector',
+    configFields: [],
+    itemSchema: {
+      idField: 'id', statusField: 'status', refField: 'ref',
+      titleField: 'title', bodyField: 'body', occurredAtField: 'occurredAt',
+    },
+    risk: { level: 'low', readOnly: true, allowedDomains: [], identityMode: 'owner', note: 'Built-in read-only source connector.' },
+    trusted,
+    localOnly,
+    sessionProjection: { unit: 'per-connection', surface: 'builtin:feed', supportsOutboundReply: false, supportedActions: [] },
+  }
+}
+
+export function ensureBuiltinConnectorDeclaration(params: {
+  readonly db: DatabaseSync
+  readonly owner: string
+  readonly runnerName: string
+  readonly connector: UserSessionConnector
+  readonly registry?: DeclarativeSourceRegistry
+  readonly trusted?: boolean
+  readonly localOnly?: boolean
+  readonly nowMs: number
+}): RegisteredDeclaredSource | null {
+  const { db, owner, runnerName, connector, trusted, localOnly, nowMs } = params
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='declared_sources'").get()) return null
+  const meta = extractConnectorMeta(connector, runnerName)
+  const effectiveLocalOnly = Boolean(localOnly ?? meta.localOnly ?? false)
+  const effectiveTrusted = Boolean(trusted ?? meta.trusted ?? false)
+  const decl = meta.declaration ?? buildFallbackBuiltinDeclaration(meta.sourceId, runnerName, effectiveTrusted, effectiveLocalOnly)
+  const registry = params.registry ?? new DeclarativeSourceRegistry(db, { nowMs: () => nowMs })
+  const reg = registry.ensureBuiltinRegistered(owner, decl, {
+    trusted: effectiveTrusted,
+    localOnly: effectiveLocalOnly,
+    nowMs,
+  })
+  return reg
+}
+
+/**
+ * Resolve LIVE canonical `(sourceId, trusted, localOnly)` from `declared_sources` at ingestion time (#3)
+ * so policy updates (`PATCH /api/sources/:id/policy`) are ALWAYS authoritative (never reversed by connector defaults)!
+ */
+export function resolveLiveCanonicalSourcePolicy(
+  db: DatabaseSync | undefined,
+  owner: string,
+  runnerName: string,
+  connector: UserSessionConnector,
+  fallback: { readonly trusted?: boolean; readonly localOnly?: boolean; readonly projectedLocalOnly?: boolean },
+): { readonly sourceId: string; readonly trusted: boolean; readonly localOnly: boolean } {
+  const meta = extractConnectorMeta(connector, runnerName)
+  const connectorLocalOnly = Boolean((connector as AnnotatedConnector).localOnly || fallback.projectedLocalOnly)
+  const liveRow = db ? lookupDeclaredRow(db, owner, runnerName, meta.sourceId) : undefined
+  if (liveRow) {
+    return {
+      sourceId: String(liveRow.source_id),
+      trusted: Number(liveRow.trusted) === 1,
+      localOnly: Number(liveRow.local_only) === 1,
+    }
+  }
+  return {
+    sourceId: meta.sourceId,
+    trusted: Boolean(fallback.trusted ?? meta.trusted ?? false),
+    localOnly: Boolean((fallback.localOnly ?? meta.localOnly) || connectorLocalOnly),
+  }
+}
+
+export function observedChangeToNormalizedItem(
+  sourceId: string,
+  connector: UserSessionConnector,
+  row: Change,
+  fallbackNowMs: number,
+): NormalizedSourceItem {
+  const projected = connector.projectPerception?.(row)
+  const occurredAtMs = Date.parse(row.occurredAt) || fallbackNowMs
+  if (projected && projected.kind === 'artifact') {
+    const refs = projected.explicitRefs ?? []
+    const attrStatus = projected.attributes?.lifecycleStatus ?? projected.state
+    const status: SourceItemLifecycleStatus = normalizeItemStatus(
+      attrStatus,
+      { open: 'new', updated: 'progressed', closed: 'resolved' },
+      projected.state === 'closed' ? 'resolved' : projected.state === 'updated' ? 'progressed' : 'new',
+    )
+    return {
+      sourceId,
+      id: projected.artifactKey || row.id,
+      status,
+      ref: refs[0] || projected.artifactKey || row.id,
+      title: projected.title,
+      ...(projected.summary ? { body: projected.summary } : {}),
+      occurredAtMs,
+      sessionKey: row.stream,
+      ...(projected.authorId ? { counterpartRef: projected.authorId } : {}),
+      ...(refs.length ? { crossRefs: [...refs] } : {}),
+      attributes: { artifactKind: projected.artifactKind, state: projected.state, ...(projected.attributes ?? {}) },
+    }
+  }
+  const block = row.content?.blocks[0]
+  let parsed: Record<string, unknown> = {}
+  if (block?.type === 'system') {
+    try { parsed = JSON.parse(block.text) as Record<string, unknown> } catch { parsed = { text: block.text } }
+  }
+  const status = normalizeItemStatus(parsed.lifecycleStatus ?? parsed.status ?? parsed.state, undefined, 'new')
+  const title = String(parsed.title ?? parsed.summary ?? parsed.subject ?? row.id)
+  const body = typeof parsed.snippet === 'string' ? parsed.snippet : (typeof parsed.body === 'string' ? parsed.body : undefined)
+  return {
+    sourceId,
+    id: String(parsed.id ?? parsed.uid ?? row.id),
+    status,
+    ref: String(parsed.ref ?? parsed.url ?? row.id),
+    title,
+    ...(body ? { body } : {}),
+    occurredAtMs,
+    sessionKey: row.stream,
+    attributes: parsed,
+  }
+}
+
+export function enqueueRunnerChangeToInbox(params: {
+  readonly db?: DatabaseSync
+  readonly inbox: UnifiedInbox
+  readonly inboxRuntime?: InboxSourceRuntime
+  readonly owner: string
+  readonly sourceId: string
+  readonly connector: UserSessionConnector
+  readonly canonicalRow: Change
+  readonly ownerRef: Ref
+  readonly version: string
+  readonly trusted?: boolean
+  readonly localOnly?: boolean
+  readonly live: boolean
+  readonly receivedAtMs: number
+}): void {
+  const { db, inbox, inboxRuntime, owner, sourceId, connector, canonicalRow, ownerRef, version, trusted, localOnly, live, receivedAtMs } = params
+  const receipt = { connector: sourceId, member: ownerRef, version, stream: canonicalRow.stream, event: canonicalRow.id, live }
+  const projected = canonicalRow.kind === 'source.observed' ? connector.projectPerception?.(canonicalRow) : undefined
+  const projectedLocalOnly = projected?.kind === 'artifact'
+    && (projected.sensitivity === 'l4' || projected.audienceScope === 'local_private')
+  // F6/F7/B2 (#3): Resolve live canonical policy from declared_sources on every ingested event!
+  const policy = resolveLiveCanonicalSourcePolicy(db, owner, sourceId, connector, {
+    trusted,
+    localOnly,
+    projectedLocalOnly,
+  })
+
+  if (canonicalRow.kind === 'source.observed') {
+    const canonicalSourceId = policy.sourceId
+    const item = observedChangeToNormalizedItem(canonicalSourceId, connector, canonicalRow, receivedAtMs)
+    const declared = db && ensureBuiltinConnectorDeclaration({
+      db, owner, runnerName: sourceId, connector, registry: inboxRuntime?.registry,
+      trusted: policy.trusted, localOnly: policy.localOnly, nowMs: receivedAtMs,
+    })
+    const asksOwner = Boolean(declared && ownerActionFor(declared.declaration, item) === 'opens')
+    const { entry } = inbox.enqueueNormalizedItem({
+      owner, item, trusted: policy.trusted, localOnly: policy.localOnly, receivedAtMs, revision: String(canonicalRow.rev ?? ''),
+      receipt: { ...receipt, ...(asksOwner ? { asksOwner } : {}) },
+    })
+    if (db && declared) {
+      const bridge = inboxRuntime?.bridge ?? new SourceItemMatterBridge({
+        registry: new DeclarativeSourceRegistry(db, { nowMs: () => receivedAtMs }),
+        timers: new TimerService(db, { nowMs: () => receivedAtMs }),
+        matterLedger: new UnifiedMatterLedger(db, { nowMs: () => receivedAtMs }),
+        nowMs: () => receivedAtMs,
+      })
+      bridge.ingestItems(owner, canonicalSourceId, [item], { nowMs: receivedAtMs, inboxId: entry.inboxId })
+    }
+  } else {
+    inbox.enqueueChatChange({
+      owner,
+      sourceId: policy.sourceId,
+      change: canonicalRow,
+      ownerRef,
+      trusted: policy.trusted,
+      localOnly: policy.localOnly,
+      live,
+      receivedAtMs,
+      receipt,
+    })
+  }
+}
+
+export function duplicateOfficialIdsForBatch(
+  store: Store,
+  nowMs: number,
+  rows: readonly Change[],
+  mapped: readonly Ref[],
+): Set<Ref> {
+  const duplicates = new Set<Ref>()
+  const groups = new Map<string, { platform: string; officialStream: Ref; canonicalStream: Ref; items: Change[]; maxMs: number }>()
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!
+    const canonicalStream = mapped[i]!
+    let platform = ''
+    try { platform = parseRef(row.id).platform } catch { continue }
+    const hook = store.context.sourceHooks.dedupe.get(platform)
+    if (!hook) continue
+    let officialStream: Ref | null = null
+    let itemForReconcile = row
+    if (row.stream !== canonicalStream) {
+      officialStream = row.stream
+    } else if (hook.resolveOfficialCandidate) {
+      const candidate = hook.resolveOfficialCandidate(row, canonicalStream)
+      if (candidate) { officialStream = candidate.officialStream; itemForReconcile = candidate.item }
+    }
+    if (!officialStream) continue
+    const key = `${platform}\0${officialStream}\0${canonicalStream}`
+    const ms = Date.parse(row.occurredAt)
+    const group = groups.get(key)
+    if (group) {
+      group.items.push(itemForReconcile)
+      if (Number.isFinite(ms) && ms > group.maxMs) group.maxMs = ms
+    } else {
+      groups.set(key, { platform, officialStream, canonicalStream, items: [itemForReconcile], maxMs: Number.isFinite(ms) ? ms : nowMs })
+    }
+  }
+  for (const group of groups.values()) {
+    const hook = store.context.sourceHooks.dedupe.get(group.platform)
+    if (!hook) continue
+    const existingNative = store.messages(group.canonicalStream, Math.max(50, group.items.length * 4), { time: new Date(group.maxMs + 2_000).toISOString(), id: '\uffff' })
+      .items.filter(m => hook.isNativeMessage ? hook.isNativeMessage(m) : true)
+    if (!existingNative.length) continue
+    const result = hook.reconcile(existingNative, group.items, new Map([[group.officialStream, group.canonicalStream]]))
+    for (const match of result.skippedDuplicates) duplicates.add(match.officialId)
+  }
+  return duplicates
+}
+
+export function isCursorExpiredError(error: unknown): boolean {
+  if (error instanceof WatchCursorExpired) return true
+  if (!error || typeof error !== 'object') return false
+  const rec = error as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown }
+  if (rec.status === 410 || rec.statusCode === 410 || rec.code === 410 || rec.code === '410') return true
+  if (typeof rec.message === 'string') {
+    const lower = rec.message.toLowerCase()
+    if (lower.includes('410') || lower.includes('cursor expired') || lower.includes('cursor_expired')) return true
+  }
+  return false
+}
+
+export function persistCursorV2(
+  db: DatabaseSync | undefined,
+  cursorSource: string,
+  streamKey: Ref,
+  cursor: { watermark: string; cursor?: string },
+  updatedAtMs: number,
+): void {
+  if (!db) return
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_cursors_v2'").get()) return
+  db.prepare('INSERT OR REPLACE INTO sync_cursors_v2(connector_id, stream_key, cursor_json, updated_at) VALUES (?, ?, ?, ?)')
+    .run(cursorSource, streamKey, JSON.stringify(cursor), updatedAtMs)
+}
+
+export function isHookBusInstance(value: unknown): value is HookBus {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && typeof (value as HookBus).emit === 'function'
+    && typeof (value as HookBus).register === 'function',
+  )
+}
+
+export function pollBackoffMs(interval: number | undefined, failures: number, defaultPollModeIntervalMs = 60_000): number {
+  const base = interval !== undefined && Number.isFinite(interval) && interval >= 1
+    ? Math.floor(interval) : defaultPollModeIntervalMs
+  return Math.min(base * 2 ** Math.min(failures, 5), Math.max(base * 8, 5 * 60_000))
+}
+
+export function authorizationFailed(error: unknown): boolean {
+  return error instanceof ConnectorSetupError && (error.status === 401 || error.status === 403)
+}
+
+export function hasReadingArchiveInit(
+  db: DatabaseSync,
+  key: readonly [owner: string, source: string, member: Ref, version: string, stream: Ref] | undefined,
+): boolean {
+  if (!key) return true
+  return Boolean(db.prepare(`SELECT 1 FROM reading_archives
+    WHERE owner=? AND source=? AND member=? AND version=? AND stream=?`).get(...key))
+}
+
+export function markReadingArchiveInit(
+  db: DatabaseSync,
+  key: readonly [owner: string, source: string, member: Ref, version: string, stream: Ref] | undefined,
+  scannedAtMs: number,
+): void {
+  if (!key) return
+  db.prepare(`INSERT OR IGNORE INTO reading_archives
+    (owner,source,member,version,stream,scanned_at) VALUES(?,?,?,?,?,?)`).run(...key, scannedAtMs)
+}
 
 const overlapMs = 60_000
 const replayWindowMs = 3_600_000

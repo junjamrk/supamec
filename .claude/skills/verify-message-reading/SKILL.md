@@ -17,8 +17,8 @@ git diff 2ade8e72 -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verif
 
 Covered code, last confirmed against the model at **sync commit `2ade8e72`**:
 
-- `core/connectors/source-runner.ts`: `ingest`, `register`, `live`, `consume`, `recordInterruption`, `disconnect`, `backfill`, `scan`, `connect`, `runBackfillPass`, `pollSync`, `replayLate`, `repairKnownGap`, `check`
-- `core/connectors/source-runner-helpers.ts`: `enqueueRunnerChangeToInbox`, `resolveDeclaredHistoryBounds`
+- `core/connectors/source-runner.ts`: `ingest`, `register`, `live`, `consume`, `recordInterruption`, `disconnect`, `backfill`, `scan`, `connect`, `runBackfillPass`, `pollSync`, `replayLate`, `repairKnownGap`, `check`, `enqueueRunnerChangeToInbox`
+- `core/connectors/source-history.ts`: `resolveDeclaredHistoryBounds`
 - `core/connectors/source-service.ts`: `open`, `managesInbound`
 - `core/connectors/source-store.ts`: `get`
 - `core/connectors/inbox-worker.ts`: all of it
