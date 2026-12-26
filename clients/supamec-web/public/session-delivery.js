@@ -103,6 +103,36 @@ export async function reviewDelivery(ctx, session, text, done, existing) {
   })
 }
 
+const settleActions = { sent: 'mark_sent', drop: 'abandon', again: 'resend' }
+/** Core's refusals by code. `conflict`: the source could not be asked, so nothing was sent again. */
+const settleRefusals = { conflict: 'source', invalid_state: 'settled', not_found: 'settled' }
+
+/**
+ * Settles a message that may or may not have arrived. Sending again only puts the text back in front of the owner: on
+ * the draft Core made when it can still be sent, otherwise in the message box (`putBack`, without the
+ * twin's mark that sending adds).
+ */
+export async function settleSend({ apiGet, apiPost }, session, { id, text }, choice) {
+  if (choice === 'again' && session.sessionLevel === 0) return { key: 'send_refused_observe', refused: true }
+  let result
+  try {
+    result = await apiPost('/core/intents/' + enc(id) + '/resolve', { action: settleActions[choice] })
+  } catch (error) {
+    return { key: 'send_refused_' + (settleRefusals[error.body?.code] ?? 'failed'), refused: true }
+  }
+  if (result.action === 'abandon') return { key: 'send_settled_dropped' }
+  if (result.action === 'mark_sent') return { key: choice === 'again' ? 'send_settled_arrived' : 'send_settled_sent' }
+  const path = '/core/sessions/' + enc(session.id)
+  const draft = result.intent
+  const latest = await apiGet(path).catch(() => null)
+  const card = latest?.delivery
+  if (card?.id === draft.idempotencyKey && (!card.messageId || card.messageId === latest.messages.at(-1)?.id)) {
+    return { key: 'send_settled_card' }
+  }
+  await apiPost(path + '/deliveries/' + enc(draft.idempotencyKey) + '/decision', { decision: 'reject', version: draft.draftRevision }).catch(() => null)
+  return { key: 'send_settled_box', putBack: draft.op.text ?? text }
+}
+
 export async function decideCard(ctx, session, decision, continuousMs) {
   if (!activeRoom(ctx, session)) throw Error(t('conv_blocked'))
   const { id, version } = session.delivery

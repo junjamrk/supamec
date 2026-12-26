@@ -252,6 +252,19 @@ function suggestionCard(ctx, suggestion, actions) {
   </article>`
 }
 
+/** A message in the owner's name that may or may not have arrived. Only the owner can say, so the choices sit on it. */
+function unsureCard(ctx, { id, text, accepted }) {
+  const choice = (cls, name) => `<button type="button" class="${cls}" data-conv="settle" data-send="${ctx.esc(id)}" data-choice="${name}">${t('send_unsure_' + name)}</button>`
+  return `<article class="mec-focus-card">
+    <div class="between"><div class="row">${twin(ctx)}<strong>${t('send_unsure_title')}</strong></div></div>
+    <div class="mec-draft-box m-pre">${ctx.esc(text)}</div>
+    <div class="text-xs muted">${t(accepted ? 'send_unsure_accepted' : 'send_unsure_stopped')}${isEn() ? ' ' : ''}${t('send_unsure_hint')}</div>
+    ${ctx.ui.data.connection?.mode === 'local' ? `<div class="row-wrap">${choice('btn-pill', 'sent')}${choice('btn-pill', 'drop')}${choice('btn-pill', 'again')}</div>` : ''}
+  </article>`
+}
+
+const unsureSends = s => (s.results ?? []).flatMap(row => row.unconfirmedSend ?? [])
+
 /** Why this reply waits for the owner. A reason this client does not know yet is left out. */
 function askLine(s) {
   const reasons = (s.askReasons ?? []).map(code => ['ask_' + code, t('ask_' + code)]).filter(([key, label]) => label !== key).map(([, label]) => label)
@@ -295,6 +308,8 @@ function workStream(ctx, s, assistant) {
   const calibrationHtml = renderShadowCalibrationBannerHtml(s, s.calibration, ctx.esc)
   if (holdHtml) parts.push(holdHtml)
   if (calibrationHtml) parts.push(calibrationHtml)
+  for (const send of unsureSends(s)) parts.push(unsureCard(ctx, send))
+  if (ctx.state.room?.settled) parts.push(`<div role="status">${note(t(ctx.state.room.settled))}</div>`)
   for (const line of s.readingNotices ?? []) parts.push(note(text(line)))
   if (s.undo) parts.push(undoCard(ctx, s.undo))
   if (!s.delivery && s.replyStatusKey) parts.push(note(t(s.replyStatusKey)))
@@ -370,6 +385,7 @@ export function conversationPage(ctx, s) {
         start: () => act('ask', { kind: 'start' }),
         ignore: () => act('ignore'),
         mute30: () => act('mute30'),
+        settle: el => act('settle', { send: unsureSends(s).find(send => send.id === el.dataset.send), choice: el.dataset.choice }),
         approve: () => {
           const text = draft()
           return text.trim() ? act('approve', { text }) : ctx.error(t('conv_empty_text'))

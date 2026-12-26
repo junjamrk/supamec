@@ -14,7 +14,7 @@ import { reply } from '../contract.ts'
 import { readJsonOptional, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
 import { SourceSampleError } from '../../connectors/source-proposals.ts'
 import { eraseSourceEvents } from '../../storage/source-erasure.ts'
-import { disconnectSource, installSource, listSources } from './sources.contract.ts'
+import { disconnectSource, installSource, listSources, removeSource } from './sources.contract.ts'
 
 const policyPatchSchema = z.object({
   trusted: z.boolean().optional(),
@@ -389,7 +389,7 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
         eraseSourceEvents(store.rawDb, null, { owner, sourceId, loops: store.openLoops, facts: store.claims, outbound: store.outbound })
         registry.remove(owner, sourceId, deps.vault)
       })
-      respond(res, 200, { ok: true })
+      reply(res, removeSource, { ok: true })
       return true
     }
 

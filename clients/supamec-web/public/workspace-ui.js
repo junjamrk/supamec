@@ -10,7 +10,7 @@ import { assistantControls } from './assistant-ui.js'
 import { briefingPage, chiefBriefing, sessionResults } from './automation-results.js'
 import { brainPage } from './brain-ui.js'
 import { conversationPage, feedPage } from './conversation-ui.js'
-import { reviewDelivery, reviseDelivery, decideCard } from './session-delivery.js'
+import { reviewDelivery, reviseDelivery, decideCard, settleSend } from './session-delivery.js'
 import { firstConnection, openDepth } from './reading-session.js'
 import { settingsPage, settingsModal } from './settings-ui.js'
 import { readSources } from './source-ui.js'
@@ -442,6 +442,18 @@ export function createWorkspace(host) {
     const room = state.room
     if (ctx.ws.sessionsAvailable && (s.kind === 'person' || s.kind === 'group') && room?.session !== s) {
       throw Error(t('session_missing'))
+    }
+    if (room) room.settled = undefined
+    if (action === 'settle') {
+      const { key, refused, putBack } = await settleSend(ctx, s, payload.send, payload.choice)
+      if (putBack) {
+        room.reply = [putBack, room.reply?.trim()].filter(Boolean).join('\n')
+        room.privateMode = false
+      }
+      if (!refused) room.settled = key
+      await reloadSession()
+      if (refused) host.error(t(key))
+      return
     }
     if (s.delivery) {
       if (action === 'revise') {

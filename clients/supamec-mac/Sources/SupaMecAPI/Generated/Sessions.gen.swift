@@ -459,8 +459,10 @@ extension SessionDetail {
     public var lines: [Line]
     public var readingLines: [ReadingLine]?
     public var note: Note?
+    /// The message a notice about an unconfirmed send is about.
+    public var unconfirmedSend: UnconfirmedSend?
 
-    public init(id: String, routineId: String, agentSpecId: String, sessionId: String, title: String, text: String, at: Int, session: Bool, briefing: Bool, kind: Kind, lines: [Line], readingLines: [ReadingLine]? = nil, note: Note? = nil) {
+    public init(id: String, routineId: String, agentSpecId: String, sessionId: String, title: String, text: String, at: Int, session: Bool, briefing: Bool, kind: Kind, lines: [Line], readingLines: [ReadingLine]? = nil, note: Note? = nil, unconfirmedSend: UnconfirmedSend? = nil) {
       self.id = id
       self.routineId = routineId
       self.agentSpecId = agentSpecId
@@ -474,6 +476,7 @@ extension SessionDetail {
       self.lines = lines
       self.readingLines = readingLines
       self.note = note
+      self.unconfirmedSend = unconfirmedSend
     }
   }
 }
@@ -1151,6 +1154,21 @@ extension SessionDetail.ResultValue.Note.Limit {
       (.history, "history"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension SessionDetail.ResultValue {
+  /// The message a notice about an unconfirmed send is about.
+  public struct UnconfirmedSend: Codable, Hashable, Sendable {
+    public var id: String
+    public var text: String
+    public var accepted: Bool
+
+    public init(id: String, text: String, accepted: Bool) {
+      self.id = id
+      self.text = text
+      self.accepted = accepted
+    }
   }
 }
 
