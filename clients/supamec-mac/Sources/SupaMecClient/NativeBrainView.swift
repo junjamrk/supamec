@@ -55,7 +55,7 @@ private struct NativeBrainWorkspace: View {
                     inspector
                   }.font(.callout.weight(.medium))
                 }
-                tabContent
+                tabContent(wide: geometry.size.width >= 720)
               }
               .frame(maxWidth: 900, alignment: .leading).padding(18)
               .frame(maxWidth: .infinity)
@@ -195,14 +195,15 @@ private struct NativeBrainWorkspace: View {
     }
   }
 
-  @ViewBuilder private var tabContent: some View {
+  @ViewBuilder private func tabContent(wide: Bool) -> some View {
     switch navigation.brainTab {
-    case .you: NativeBrainAbout(model: model)
+    case .you: NativeBrainAbout(model: model, wide: wide)
     case .knowledge:
       if model.data.failed.contains(.knowledge) {
         failure(.knowledge)
       } else if let pages = model.data.pages {
         NativeBrainKnowledge(
+          model: model,
           pages: pages,
           navigation: navigation,
           owner: model.owner.id,

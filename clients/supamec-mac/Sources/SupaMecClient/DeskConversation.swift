@@ -35,6 +35,7 @@ public struct PersonalDeskConversation: View {
 
   @State var drawer: DeskDrawerContent?
   @State var inlinePrompt = ""
+  @State var timelineExpanded = false
 
   public init(
     inbox: CoreInbox,
@@ -58,7 +59,7 @@ public struct PersonalDeskConversation: View {
   public var body: some View {
     ZStack {
       VStack(spacing: 0) {
-        if desk.subView == .queue, let redLinePending = desk.currentRedLineApproval {
+        if let redLinePending = desk.currentRedLineApproval {
           DeskRedLineApprovalBanner(desk: desk, pending: redLinePending)
             .id(redLinePending.id)
         }
@@ -95,6 +96,9 @@ public struct PersonalDeskConversation: View {
               },
               onOpenRuleEditor: { itemId in
                 drawer = .ruleEditor(itemId: itemId)
+              },
+              onInspectEvidence: { content in
+                drawer = content
               }
             )
           }
@@ -131,8 +135,12 @@ public struct PersonalDeskConversation: View {
     .foregroundStyle(Theme.ink)
     .buttonStyle(.plain)
     .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: drawer != nil)
+    .onAppear {
+      timelineExpanded = desk.selectedEpisode?.status != .pending
+    }
     .onChange(of: desk.selectedId) { _ in
       inlinePrompt = ""
+      timelineExpanded = desk.selectedEpisode?.status != .pending
     }
     .onChange(of: desk.subView == .queue) { visible in
       if !visible { desk.dismissPendingRedLineApproval() }

@@ -29,6 +29,7 @@ public final class SuperAgentStore: ObservableObject {
   @Published public var settingsTab: SuperSettingsTab = .general
   @Published public var profileOpen: Bool = false
   @Published public var profileTab: SuperProfileTab = .me
+  @Published public var themePickerOpen: Bool = false
   @Published public var addCliOpen: Bool = false
   @Published public var pendingDispatch: PendingEpisodeDispatch?
   @Published public var toastMessage: String?

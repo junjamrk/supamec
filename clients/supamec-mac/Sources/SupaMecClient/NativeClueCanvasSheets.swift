@@ -10,6 +10,8 @@ struct NativeClueCanvasSheetView: View {
   let target: NativeClueCanvasModel.SheetTarget
   let assistants: [(id: String, title: String)]
   let client: CoreClient
+  var asDrawer: Bool = false
+  var onEditInList: (() -> Void)? = nil
   let onOpenSession: (String) -> Void
 
   @State private var selectedTargetCard = ""
@@ -37,8 +39,8 @@ struct NativeClueCanvasSheetView: View {
         NativeMarketFailure(message: err)
       }
     }
-    .padding(20)
-    .frame(width: 460)
+    .padding(asDrawer ? 16 : 20)
+    .frame(width: asDrawer ? 352 : 460)
     .disabled(model.mutating)
   }
 
@@ -52,10 +54,17 @@ struct NativeClueCanvasSheetView: View {
     let conflictLines = model.activeConflictLines(for: card.id, in: board)
     let holdReasons = model.nonWaitHoldReasons(for: card, in: board)
 
-    HStack {
-      Text(verbatim: card.title).font(.title3.bold())
-      Spacer()
+    HStack(alignment: .top, spacing: 8) {
+      Text(verbatim: card.title).font(asDrawer ? .headline : .title3.bold())
+        .fixedSize(horizontal: false, vertical: true)
+      Spacer(minLength: 4)
+      if let onEditInList {
+        Button(L10n.text("在列表中编辑 ->", "Edit in list ->"), action: onEditInList)
+          .buttonStyle(.link)
+          .font(.caption.weight(.semibold))
+      }
       Button(sessionText("settings_close")) { model.sheet = nil }
+        .controlSize(asDrawer ? .small : .regular)
     }
     Text(verbatim: "\(model.personName(for: card)) · \(card.project) · \(card.source)")
       .font(.callout).foregroundStyle(.secondary)

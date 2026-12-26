@@ -68,6 +68,37 @@ struct NativeClueCanvasView: View {
         bottomAssistantDock
           .padding(.bottom, 12)
       }
+      .overlay(alignment: .topTrailing) {
+        if let board = model.canvas, let client = store.transport.client, let card = inspectingCard(in: board) {
+          let matchedEpisodeId = desk.episodes.first {
+            $0.id == card.id || $0.members.contains(where: { $0.id == card.id })
+          }?.id
+          ScrollView {
+            NativeClueCanvasSheetView(
+              model: model,
+              board: board,
+              target: .cardDetail(card),
+              assistants: readyAssistants,
+              client: client,
+              asDrawer: true,
+              onEditInList: matchedEpisodeId.map { id in { onOpenEpisode(id) } }
+            ) { sessionID in
+              navigation.showExecution(sessionID)
+            }
+          }
+          .frame(width: 352)
+          .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Theme.line, lineWidth: 1))
+          .shadow(color: .black.opacity(0.11), radius: 18, y: 6)
+          .padding(.top, 12)
+          .padding(.trailing, 14)
+          .padding(.bottom, 68)
+          .transition(.move(edge: .trailing).combined(with: .opacity))
+          .accessibilityElement(children: .contain)
+          .accessibilityIdentifier("canvas.inspector")
+        }
+      }
+      .animation(.easeOut(duration: 0.18), value: inspectingCardId)
       .background(DeskColors.isDark ? Theme.bg : Color(rgb: 0xfff8f0))
       footerBar
     }
@@ -78,7 +109,7 @@ struct NativeClueCanvasView: View {
         await model.load(using: client, owner: navigation.chief?.owner ?? "local")
       }
     }
-    .sheet(item: $model.sheet) { sheet in
+    .sheet(item: modalSheetBinding) { sheet in
       if let board = model.canvas, let client = store.transport.client {
         NativeClueCanvasSheetView(
           model: model,
@@ -91,6 +122,26 @@ struct NativeClueCanvasView: View {
         }
       }
     }
+  }
+
+  private var inspectingCardId: String? {
+    if case .cardDetail(let card) = model.sheet { return card.id }
+    return nil
+  }
+
+  private func inspectingCard(in board: TaskCanvas) -> TaskCanvas.Card? {
+    guard case .cardDetail(let card) = model.sheet else { return nil }
+    return board.cards.first(where: { $0.id == card.id }) ?? card
+  }
+
+  private var modalSheetBinding: Binding<NativeClueCanvasModel.SheetTarget?> {
+    Binding(
+      get: {
+        if case .cardDetail = model.sheet { return nil }
+        return model.sheet
+      },
+      set: { model.sheet = $0 }
+    )
   }
 
   private var readyAssistants: [(id: String, title: String)] {
@@ -253,10 +304,20 @@ struct NativeClueCanvasView: View {
   private func canvasScene(board: TaskCanvas, snapshot: NativeClueCanvasModel.LayoutSnapshot) -> some View {
     let activeDrag = draggingCardId
     let incidentLines = activeDrag.flatMap { snapshot.incidentLinesByCard[$0] } ?? []
+    let activeInspectId = inspectingCardId
+    let connectedIds: Set<String> = activeInspectId.map { id in
+      Set(snapshot.visibleLines.compactMap { $0.from == id ? $0.to : ($0.to == id ? $0.from : nil) }).union([id])
+    } ?? []
 
     return ZStack(alignment: .topLeading) {
+      Color.clear
+        .contentShape(Rectangle())
+        .onTapGesture {
+          if activeInspectId != nil { model.sheet = nil }
+        }
+
       // Static background grid + non-incident lines drawn in one pass; during drag only incident edges redraw.
-      staticCanvasBackdrop(snapshot: snapshot, excludingCardId: activeDrag)
+      staticCanvasBackdrop(snapshot: snapshot, excludingCardId: activeDrag, inspectingId: activeInspectId)
 
       // 1. Dashed Clue Frames
       ForEach(snapshot.frames) { frame in
@@ -268,7 +329,9 @@ struct NativeClueCanvasView: View {
         if activeDrag == nil || (line.from != activeDrag && line.to != activeDrag),
            let a = snapshot.origins[line.from],
            let b = snapshot.origins[line.to] {
+          let dimmed = activeInspectId != nil && line.from != activeInspectId && line.to != activeInspectId
           causalLinePill(line: line, from: a, to: b)
+            .opacity(dimmed ? 0.22 : 1.0)
         }
       }
 
@@ -283,8 +346,18 @@ struct NativeClueCanvasView: View {
       // 3. Matter / Task Cards
       ForEach(snapshot.visibleCards, id: \.id) { card in
         if let origin = liveOrigin(for: card.id, base: snapshot.origins), let resting = snapshot.origins[card.id] {
-          matterCardView(board: board, card: card, origin: origin, resting: resting, frames: snapshot.frames)
-            .zIndex(draggingCardId == card.id ? 40 : 10)
+          let isInspected = activeInspectId == card.id
+          let isDimmed = activeInspectId != nil && !connectedIds.contains(card.id)
+          matterCardView(
+            board: board,
+            card: card,
+            origin: origin,
+            resting: resting,
+            frames: snapshot.frames,
+            isInspected: isInspected,
+            isDimmed: isDimmed
+          )
+          .zIndex(draggingCardId == card.id ? 40 : (isInspected ? 25 : 10))
         }
       }
     }
@@ -301,7 +374,11 @@ struct NativeClueCanvasView: View {
     return pt
   }
 
-  private func staticCanvasBackdrop(snapshot: NativeClueCanvasModel.LayoutSnapshot, excludingCardId: String?) -> some View {
+  private func staticCanvasBackdrop(
+    snapshot: NativeClueCanvasModel.LayoutSnapshot,
+    excludingCardId: String?,
+    inspectingId: String? = nil
+  ) -> some View {
     Canvas { ctx, canvasSize in
       let dot = (DeskColors.isDark ? Theme.ink : Color.black).opacity(0.09)
       let step: CGFloat = 24
@@ -317,8 +394,12 @@ struct NativeClueCanvasView: View {
 
       for line in snapshot.visibleLines where line.from != excludingCardId && line.to != excludingCardId {
         guard let a = snapshot.origins[line.from], let b = snapshot.origins[line.to] else { continue }
-        let (path, color, style) = Self.lineStroke(line: line, from: a, to: b)
-        ctx.stroke(path, with: .color(color), style: style)
+        let lit = inspectingId != nil && (line.from == inspectingId || line.to == inspectingId)
+        let dimmed = inspectingId != nil && !lit
+        let (path, color, baseStyle) = Self.lineStroke(line: line, from: a, to: b)
+        var style = baseStyle
+        if lit { style.lineWidth = 3.2 }
+        ctx.stroke(path, with: .color(color.opacity(dimmed ? 0.22 : 1.0)), style: style)
       }
     }
     .frame(width: snapshot.worldSize.width, height: snapshot.worldSize.height)
@@ -434,7 +515,9 @@ struct NativeClueCanvasView: View {
     card: TaskCanvas.Card,
     origin: CGPoint,
     resting: CGPoint,
-    frames: [NativeClueCanvasModel.FrameLayout]
+    frames: [NativeClueCanvasModel.FrameLayout],
+    isInspected: Bool = false,
+    isDimmed: Bool = false
   ) -> some View {
     let isSelected = model.selectedCardIds.contains(card.id)
     let firstBlocker = card.waitingFor.first
@@ -444,7 +527,8 @@ struct NativeClueCanvasView: View {
     let holdReasons = model.nonWaitHoldReasons(for: card, in: board)
     let hasConflict = !conflictLines.isEmpty || (board.needsOwner.contains(card.id) && !holdReasons.isEmpty)
 
-    let borderTint: Color = hasConflict ? Self.conflictColor
+    let borderTint: Color = isInspected ? Theme.agent
+      : hasConflict ? Self.conflictColor
       : card.readiness == .waiting ? Self.waitColor
       : isSelected ? Theme.ink
       : Theme.ink.opacity(0.65)
@@ -461,17 +545,17 @@ struct NativeClueCanvasView: View {
       resched: resched
     )
 
-    let lineW: CGFloat = isSelected ? 2.4 : 1.5
-    let shadowRadius: CGFloat = draggingCardId == card.id ? 12.0 : 3.0
+    let lineW: CGFloat = (isSelected || isInspected) ? 2.4 : 1.5
+    let shadowRadius: CGFloat = draggingCardId == card.id ? 12.0 : (isInspected ? 9.0 : 3.0)
 
     return inner
       .padding(11)
       .frame(width: NativeClueCanvasModel.cardWidth, height: NativeClueCanvasModel.cardHeight, alignment: .topLeading)
       .background(Theme.surface, in: RoundedRectangle(cornerRadius: 13))
       .overlay(RoundedRectangle(cornerRadius: 13).stroke(borderTint, lineWidth: lineW))
-      .shadow(color: Color.black.opacity(0.08), radius: shadowRadius, x: 0, y: 2)
+      .shadow(color: Color.black.opacity(isInspected ? 0.12 : 0.08), radius: shadowRadius, x: 0, y: 2)
       .gesture(cardDragGesture(card: card, resting: resting, frames: frames))
-      .opacity(card.state == .done ? 0.6 : 1.0)
+      .opacity(isDimmed ? 0.36 : (card.state == .done ? 0.6 : 1.0))
       .position(
         x: origin.x + NativeClueCanvasModel.cardWidth / 2.0,
         y: origin.y + NativeClueCanvasModel.cardHeight / 2.0
@@ -556,7 +640,8 @@ struct NativeClueCanvasView: View {
       }
 
       Button {
-        model.sheet = .cardDetail(card)
+        if inspectingCardId == card.id { model.sheet = nil }
+        else { model.sheet = .cardDetail(card) }
       } label: {
         Text(verbatim: card.title)
           .font(Theme.font(13, .bold))
