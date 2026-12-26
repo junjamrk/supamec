@@ -109,14 +109,17 @@ struct NativeBrainMessage: View {
 @MainActor
 struct NativeBrainCard<Content: View>: View {
   var tint: Color = .secondary
+  var background: Color? = nil
   @ViewBuilder let content: Content
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) { content }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(14)
-      .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-      .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(tint.opacity(0.20)))
+      .background(background ?? Theme.surface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous)
+        .strokeBorder(tint == .secondary ? Theme.line : tint.opacity(0.32), lineWidth: tint == .secondary ? 0.5 : 1))
+      .shadow(color: .black.opacity(0.035), radius: 6, y: 2)
       .accessibilityElement(children: .contain)
   }
 }

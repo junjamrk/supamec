@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 struct NativeBrainAbout: View {
   @ObservedObject var model: NativeBrainModel
+  var wide: Bool = true
 
   var body: some View {
     let data = model.data
@@ -18,9 +19,9 @@ struct NativeBrainAbout: View {
       NativeBrainMessage(text: NativeBrainPart.memory.failure, retry: { model.start(.reload) })
       if anyLearned { learned(preferences, styles, failed: preferenceFailed) }
     } else if data.memory != nil {
-      NativeBrainCard(tint: .accentColor) {
+      NativeBrainCard(tint: Theme.agent) {
         HStack(spacing: 8) {
-          NativeBrainTag(text: sessionText("brain_identity"), tint: .accentColor)
+          NativeBrainTag(text: sessionText("brain_identity"), tint: Theme.agent)
           Text(sessionText("brain_who")).font(.headline).accessibilityAddTraits(.isHeader)
           Spacer()
           Button(sessionText("brain_edit_identity")) { model.present(.edit(.identity(identity))) }
@@ -28,19 +29,42 @@ struct NativeBrainAbout: View {
             .accessibilityLabel(sessionText("mac_brain_editIdentity"))
             .accessibilityIdentifier("native.brain.identity.edit")
         }
-        Text(identity?.value ?? sessionText("brain_empty")).textSelection(.enabled).lineSpacing(3)
-        Text(sessionText("brain_owner_only")).font(.callout).foregroundStyle(.secondary)
+        Text(identity?.value ?? sessionText("brain_empty"))
+          .textSelection(.enabled).lineSpacing(3)
+          .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+          .background(DeskColors.inset, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+          .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(Theme.line, lineWidth: 0.5))
+        Label(sessionText("brain_owner_only"), systemImage: "lock.shield")
+          .font(.callout).foregroundStyle(.secondary)
       }
-      learned(preferences, styles, failed: preferenceFailed)
-      NativeBrainSection(title: sessionText("brain_told"))
-      ForEach(told, id: \.id) { record in
-        NativeBrainMemoryCard(model: model, row: record)
+      if wide {
+        HStack(alignment: .top, spacing: 12) {
+          VStack(alignment: .leading, spacing: 10) {
+            learned(preferences, styles, failed: preferenceFailed)
+          }
+          .frame(maxWidth: .infinity, alignment: .topLeading)
+          VStack(alignment: .leading, spacing: 10) {
+            toldColumn(told)
+          }
+          .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+      } else {
+        learned(preferences, styles, failed: preferenceFailed)
+        toldColumn(told)
       }
       // Core's outbound red lines are fixed code, not memory, so they show as one constant row.
-      NativeBrainCard {
+      NativeBrainCard(tint: .orange, background: DeskColors.warningBackground) {
         NativeBrainItem(badge: sessionText("brain_rule"), tint: .orange, title: sessionText("settings_rule_title"),
                         meta: sessionText("brain_rule_meta")) { EmptyView() }
       }
+    }
+  }
+
+  @ViewBuilder
+  private func toldColumn(_ told: [MemoryRecord]) -> some View {
+    NativeBrainSection(title: sessionText("brain_told"))
+    ForEach(told, id: \.id) { record in
+      NativeBrainMemoryCard(model: model, row: record)
     }
   }
 
@@ -79,18 +103,37 @@ private struct NativeBrainMemoryCard: View {
     let kind = row.section.undocumentedValue ?? sessionText("memory_section_" + row.section.rawValue)
     let origin = nativeBrainSource(row.sourceRef)
     let readonly = editable ? "" : sessionText("brain_readonly")
+    let isPrivate = row.brain == .private || row.sourceRef.hasPrefix("private:")
     NativeBrainCard {
-      NativeBrainItem(badge: kind, tint: learned ? .green : .secondary, title: row.value, meta: origin) {
-        if !learned {
-          Button(sessionText("brain_edit")) { model.present(.edit(.record(row))) }
-            .disabled(model.busy || !editable).help(readonly)
+      HStack(alignment: .center, spacing: 12) {
+        VStack(alignment: .leading, spacing: 6) {
+          HStack(spacing: 6) {
+            NativeBrainTag(text: kind, tint: learned ? .green : .secondary)
+            if isPrivate {
+              NativeBrainTag(text: L10n.text("本机加密隔离", "Local Vault Only"), tint: .purple)
+            }
+          }
+          Text(row.value).font(.body.weight(.semibold))
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          if let origin, !origin.isEmpty {
+            Text(origin).font(.callout).foregroundStyle(.secondary)
+              .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          }
         }
-        Button(sessionText(learned ? "brain_incorrect" : "brain_forget")) { confirm = true }
-          .disabled(model.busy || !editable).help(readonly)
-          .confirmationDialog(sessionText("brain_confirm_forget"), isPresented: $confirm, titleVisibility: .visible) {
-            Button(sessionText("brain_forget"), role: .destructive) { model.start(.forget(row)) }
-            Button(sessionText("brain_cancel"), role: .cancel) {}
-          } message: { Text(row.value) }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: 12) {
+          if !learned {
+            Button(sessionText("brain_edit")) { model.present(.edit(.record(row))) }
+              .disabled(model.busy || !editable).help(readonly)
+          }
+          Button(sessionText(learned ? "brain_incorrect" : "brain_forget")) { confirm = true }
+            .disabled(model.busy || !editable).help(readonly)
+            .confirmationDialog(sessionText("brain_confirm_forget"), isPresented: $confirm, titleVisibility: .visible) {
+              Button(sessionText("brain_forget"), role: .destructive) { model.start(.forget(row)) }
+              Button(sessionText("brain_cancel"), role: .cancel) {}
+            } message: { Text(row.value) }
+        }
+        .buttonStyle(.link).fixedSize()
       }
     }
   }

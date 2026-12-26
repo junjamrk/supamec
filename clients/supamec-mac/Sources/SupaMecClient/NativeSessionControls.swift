@@ -66,15 +66,18 @@ struct NativeSessionControls: View {
   let row: SessionRecord?
   let title: String?
   let tools: [NativeSessionTool]
+  let compact: Bool
   @ObservedObject private var navigation: SessionNavigation
   @State private var saving = false
   @State private var notice: String?
 
-  init(context: SessionContext, row: SessionRecord? = nil, title: String? = nil, tools: [NativeSessionTool] = []) {
+  init(context: SessionContext, row: SessionRecord? = nil, title: String? = nil,
+       tools: [NativeSessionTool] = [], compact: Bool = false) {
     self.context = context
     self.row = row
     self.title = title
     self.tools = tools
+    self.compact = compact
     _navigation = ObservedObject(wrappedValue: context.navigation)
   }
 
@@ -110,7 +113,7 @@ struct NativeSessionControls: View {
         }.buttonStyle(.link)
       }
       if saving { ProgressView().controlSize(.small) }
-      Spacer(minLength: 0)
+      if !compact { Spacer(minLength: 0) }
       if let row {
         ForEach(tools, id: \.self) { tool in
           switch tool {
@@ -130,7 +133,7 @@ struct NativeSessionControls: View {
     }
     .disabled(saving)
     .font(Theme.font(12, .medium))
-    .padding(.horizontal, 20).padding(.vertical, 10)
+    .padding(.horizontal, compact ? 4 : 20).padding(.vertical, compact ? 0 : 10)
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier(row == nil ? "chief.default" : "session.controls")
     if let notice {

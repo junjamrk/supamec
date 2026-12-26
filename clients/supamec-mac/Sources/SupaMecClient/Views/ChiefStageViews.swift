@@ -15,9 +15,11 @@ struct PersonalAgentChatView: View {
   @ObservedObject private var chief: ChiefSessionStore
   @ObservedObject private var navigation: SessionNavigation
   @ObservedObject private var input: ChiefDraft
+  @AppStorage(L10n.languageKey) private var appLanguage: String = "system"
   @State private var intake: NativeIntakeSummary?
   @State private var reviewing: EpisodeReply?
   @State private var expanded: String?
+  @State private var bentoOpen = false
   @FocusState private var composing: Bool
 
   private struct HistoryKey: Equatable {
@@ -124,11 +126,32 @@ struct PersonalAgentChatView: View {
   }
 
   @ViewBuilder private var actions: some View {
-    DeskLanguageButton()
-    Button { superAgent.openSettings(tab: .remote) } label: {
-      Label(sessionText("btn_mobile_ui"), systemImage: "iphone").modifier(DeskPillStyle())
+    Menu {
+      Button {
+        appLanguage = L10n.isEnglish(language: appLanguage) ? "zh" : "en"
+      } label: {
+        Label(sessionText("mobile_switch_language"), systemImage: "globe")
+      }
+      Button {
+        superAgent.themePickerOpen = true
+      } label: {
+        Label(sessionText("profile_themes"), systemImage: "paintpalette")
+      }
+      Button {
+        superAgent.openSettings(tab: .remote)
+      } label: {
+        Label(sessionText("btn_mobile_ui"), systemImage: "iphone")
+      }
+    } label: {
+      Text(L10n.text("外观 ▾", "Appearance ▾")).modifier(DeskPillStyle())
     }
-    .buttonStyle(.plain).help(sessionText("btn_mobile_tip"))
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .popover(isPresented: $superAgent.themePickerOpen, arrowEdge: .bottom) {
+      WorkbenchThemePicker(store: WorkbenchThemeStore.shared).padding(16).frame(width: 360)
+    }
+    .accessibilityIdentifier("header.appearance")
     if let spec = session.specId {
       Button { navigation.sheet = .setup(spec) } label: {
         Label(sessionText("setup_title"), systemImage: "gearshape").modifier(DeskPillStyle())
@@ -148,25 +171,87 @@ struct PersonalAgentChatView: View {
 
   private var hud: some View {
     let pending = desk.rankedPending.count
-    return HStack(alignment: .center, spacing: 10) {
-      DeskFlowLayout(spacing: 8, lineSpacing: 6) {
-        hudPill("hud_filter", n: desk.mergedSaved, dot: Theme.green)
-        hudPill("hud_sandbox", n: harness.activeExecutions.count, dot: Theme.agent)
-        hudPill("hud_memory", n: memory.memorySentences.count, dot: nil)
-        VStack(spacing: 0) {
-          NativeSessionControls(context: context, title: sessionText("level_title"))
+    let sourceCount = Set(navigation.rows.compactMap { $0.source?.id }).count
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack(alignment: .center, spacing: 8) {
+        DeskFlowLayout(spacing: 7, lineSpacing: 6) {
+          hudPill("hud_filter", n: desk.mergedSaved, dot: Theme.green)
+          hudPill("hud_sandbox", n: harness.activeExecutions.count, dot: Theme.agent)
+          hudPill("hud_memory", n: memory.memorySentences.count, dot: nil)
+          VStack(spacing: 0) {
+            NativeSessionControls(context: context, title: sessionText("level_title"), compact: true)
+          }
+          .fixedSize()
+          .accessibilityElement(children: .contain)
+          .accessibilityIdentifier("eager.global")
         }
+        Spacer(minLength: 4)
+        Button {
+          withAnimation(.easeOut(duration: 0.16)) { bentoOpen.toggle() }
+        } label: {
+          Text(L10n.text(bentoOpen ? "收起遥测 ▴" : "展开实时遥测 ▾",
+                         bentoOpen ? "Hide Telemetry ▴" : "Live Telemetry ▾"))
+            .font(Theme.font(11.5, .semibold))
+            .foregroundStyle(bentoOpen ? Theme.agent : Theme.muted)
+            .padding(.horizontal, 10).frame(height: 26)
+            .background(bentoOpen ? Theme.purple : DeskColors.control(), in: Capsule())
+        }
+        .buttonStyle(.plain)
         .fixedSize()
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("eager.global")
+        .accessibilityIdentifier("hud.bento.toggle")
+        if pending > 0 {
+          Button(sessionText("hud_go_tasks", ["n": String(pending)])) { openTasks() }
+            .buttonStyle(.link).font(Theme.font(12, .semibold)).fixedSize()
+        }
       }
-      Spacer(minLength: 0)
-      if pending > 0 {
-        Button(sessionText("hud_go_tasks", ["n": String(pending)])) { openTasks() }
-          .buttonStyle(.link).font(Theme.font(12, .semibold))
+      if bentoOpen {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+          bentoTile(
+            title: L10n.text("数据源", "Sources"),
+            metric: Text(verbatim: L10n.text("\(sourceCount) 个活跃源", "\(sourceCount) connected")),
+            actionLabel: L10n.text("管理 →", "Manage →")
+          ) { navigation.showSettings(.sources) }
+          bentoTile(
+            title: L10n.text("四段感知", "4-Stage Perception"),
+            metric: strong(sessionText("hud_filter", ["n": String(desk.mergedSaved)])),
+            actionLabel: L10n.text("模型 →", "Models →")
+          ) { navigation.showSettings(.models) }
+          bentoTile(
+            title: L10n.text("线索与沙箱", "Clues & Sandbox"),
+            metric: Text(verbatim: L10n.text("\(pending) 待办 · \(harness.activeExecutions.count) 运行",
+                                             "\(pending) pending · \(harness.activeExecutions.count) active")),
+            actionLabel: L10n.text("看板 →", "Board →"),
+            action: openTasks
+          )
+          bentoTile(
+            title: L10n.text("大脑与主动度", "Brain & Autonomy"),
+            metric: Text(verbatim: L10n.text("\(memory.memorySentences.count) 条记忆",
+                                             "\(memory.memorySentences.count) memories")),
+            actionLabel: L10n.text("大脑 →", "Brain →")
+          ) { navigation.showBrain(.you) }
+        }
       }
     }
-    .padding(.horizontal, 20).padding(.bottom, 6)
+    .padding(.horizontal, 20).padding(.bottom, 8)
+  }
+
+  private func bentoTile(title: String, metric: Text, actionLabel: String, action: @escaping () -> Void) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 4) {
+        Text(verbatim: title).font(Theme.font(11, .semibold)).foregroundStyle(Theme.muted).lineLimit(1)
+        Spacer(minLength: 2)
+        Button(actionLabel, action: action)
+          .buttonStyle(.plain)
+          .font(Theme.font(11, .semibold)).foregroundStyle(Theme.agent)
+      }
+      metric
+        .font(Theme.font(12.5, .bold)).monospacedDigit()
+        .foregroundStyle(Theme.ink).lineLimit(1)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(DeskColors.inset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.line, lineWidth: 0.8))
   }
 
   private func hudPill(_ key: String, n: Int, dot: Color?) -> some View {
@@ -285,8 +370,9 @@ struct PersonalAgentChatView: View {
         Text(sessionText("btn_expand_inline")).font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
       }
       .padding(.horizontal, 14).padding(.vertical, 11)
-      .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
-      .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.line, lineWidth: 1))
+      .background(Theme.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.line, lineWidth: 1))
+      .shadow(color: .black.opacity(0.025), radius: 5, y: 1.5)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -300,7 +386,7 @@ struct PersonalAgentChatView: View {
       ?? (item.walReceipt == nil ? nil : "desk_reply_delivered")
     let draft = reply.map(\.text) ?? ""
     let helper = navigation.suggestedAssistant
-    return VStack(alignment: .leading, spacing: 10) {
+    return VStack(alignment: .leading, spacing: 11) {
       HStack(spacing: 8) {
         Badge(text: sessionText(slot == 0 ? "prio_01" : "prio_02"), foreground: Theme.agent, background: Theme.purple)
         Text(verbatim: item.title).font(Theme.font(14.5, .bold)).lineLimit(2)
@@ -319,7 +405,7 @@ struct PersonalAgentChatView: View {
       Text(sessionText("card_default_desc")).font(Theme.font(12)).foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
       if let reply, !draft.isEmpty {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
           HStack {
             Text(verbatim: reply.targetLabel).font(Theme.font(12, .bold)).foregroundStyle(Theme.agent)
             Spacer(minLength: 6)
@@ -329,7 +415,8 @@ struct PersonalAgentChatView: View {
             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
         }
         .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.purple.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+        .background(DeskColors.inset, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.line, lineWidth: 0.8))
       }
       HStack(spacing: 6) {
         if let helper, let spec = helper.specId {
@@ -365,8 +452,9 @@ struct PersonalAgentChatView: View {
       }
     }
     .padding(16)
-    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 15))
-    .overlay(RoundedRectangle(cornerRadius: 15).stroke(Theme.agent.opacity(0.24), lineWidth: 1))
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Theme.line, lineWidth: 1))
+    .shadow(color: .black.opacity(0.045), radius: 8, y: 2)
     .deskEpisodeDrag(item)
     .onDisappear { stopPriorityReview(for: item.id) }
     .onChange(of: reply) { value in
@@ -469,23 +557,29 @@ struct PersonalAgentChatView: View {
   // MARK: Composer
 
   private var composer: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      DeskFlowLayout(spacing: 6, lineSpacing: 6) {
-        ForEach(Array(chips.enumerated()), id: \.offset) { index, chip in
-          Button(chip.label, action: chip.run)
-            .buttonStyle(.plain)
-            .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.ink)
-            .padding(.horizontal, 10).frame(height: 26)
-            .background(Theme.ink.opacity(0.06), in: Capsule())
-            .disabled(!ready)
-            .accessibilityIdentifier("chief.chip.\(index)")
+    let expanded = composing || !input.text.isEmpty
+    let radius: CGFloat = expanded ? 20 : 24
+    return VStack(alignment: .leading, spacing: expanded ? 8 : 0) {
+      if expanded {
+        DeskFlowLayout(spacing: 6, lineSpacing: 6) {
+          ForEach(Array(chips.enumerated()), id: \.offset) { index, chip in
+            Button(chip.label, action: chip.run)
+              .buttonStyle(.plain)
+              .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.ink)
+              .padding(.horizontal, 10).frame(height: 26)
+              .background(DeskColors.control(), in: Capsule())
+              .disabled(!ready)
+              .accessibilityIdentifier("chief.chip.\(index)")
+          }
         }
+        .padding(.horizontal, 2).padding(.top, 2)
       }
       HStack(spacing: 10) {
+        NativeLivingMecAvatar(memory: memory, size: 24)
         ZStack(alignment: .leading) {
           Text(verbatim: placeholder)
             .foregroundStyle(Theme.muted)
-            .lineLimit(2)
+            .lineLimit(1)
             .opacity(input.text.isEmpty ? 1 : 0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -502,7 +596,7 @@ struct PersonalAgentChatView: View {
         }
         Button { submit(input.text) } label: {
           Image(systemName: input.thinking ? "ellipsis" : "arrow.up").font(.system(size: 13, weight: .bold))
-            .foregroundStyle(sendEnabled ? Theme.surface : .white).frame(width: 31, height: 31)
+            .foregroundStyle(sendEnabled ? Theme.surface : .white).frame(width: 30, height: 30)
             .background(sendEnabled ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
         }
         .buttonStyle(.plain)
@@ -510,11 +604,13 @@ struct PersonalAgentChatView: View {
         .accessibilityLabel(sessionText("session_send"))
         .accessibilityIdentifier("chief.send")
       }
-      .padding(.horizontal, 14).padding(.vertical, 10)
-      .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, lineWidth: 1.2))
     }
-    .padding(12)
-    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Theme.ink.opacity(0.7), lineWidth: 1))
+    .padding(.leading, 13).padding(.trailing, 9).padding(.vertical, 9)
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+      .stroke(composing ? Theme.agent : Theme.line, lineWidth: composing ? 1.4 : 1))
+    .shadow(color: .black.opacity(0.045), radius: 8, y: 2)
+    .animation(.easeOut(duration: 0.16), value: expanded)
     .frame(maxWidth: 780)
     .padding(.horizontal, 22).padding(.vertical, 12)
     .frame(maxWidth: .infinity)

@@ -24,7 +24,7 @@ struct DeskPinnedRows: View {
   }
 
   var body: some View {
-    VStack(spacing: 8) {
+    VStack(spacing: 6) {
       if let chief = navigation.chief { mecCard(chief) }
       tasksCard
       if let brain = navigation.rows.first(where: { $0.kind == .brain }) { brainCard(brain) }
@@ -136,7 +136,7 @@ struct DeskPinnedRows: View {
     let running = executions.count - blocked
     let subtitle = blocked > 0 ? sessionText("tasks_sub_blocked", ["n": String(blocked)])
       : running > 0 ? sessionText("tasks_sub_running", ["n": String(running)]) : sessionText("tasks_sub_default")
-    return pinned(sessionText("clues_tasks"), symbol: "point.3.connected.trianglepath.dotted", subtitle: subtitle,
+    return pinned(sessionText("clues_tasks"), symbol: "point.3.connected.trianglepath.dotted", helpText: subtitle,
                   active: active) {
       if desk.pendingCount > 0 {
         NativeAttentionCount(count: desk.pendingCount)
@@ -150,7 +150,7 @@ struct DeskPinnedRows: View {
   }
 
   private func brainCard(_ brain: SessionRecord) -> some View {
-    pinned(sessionText("brain_home"), symbol: "brain", subtitle: sessionText("brain_home_about"),
+    pinned(sessionText("brain_home"), symbol: "brain", helpText: sessionText("brain_home_about"),
            active: navigation.current?.id == brain.id) {
       if !brain.muted && brain.attention != .quiet {
         NativeAttention(row: brain)
@@ -172,25 +172,32 @@ struct DeskPinnedRows: View {
       .reduce(0) { $0 + ($1.pagesUpdated ?? 0) }
   }
 
-  private func pinned<Mark: View>(_ title: String, symbol: String, subtitle: String, active: Bool,
+  private func pinned<Mark: View>(_ title: String, symbol: String, helpText: String, active: Bool,
                                   @ViewBuilder mark: () -> Mark, open: @escaping () -> Void) -> some View {
     Button(action: open) {
-      HStack(spacing: 10) {
-        Image(systemName: symbol).font(.system(size: 17, weight: .semibold))
-          .foregroundStyle(Theme.agent).frame(width: 35, height: 35).background(Theme.purple, in: Circle())
-        VStack(alignment: .leading, spacing: 3) {
-          HStack {
-            Text(verbatim: title).font(Theme.font(13.5, .bold)).lineLimit(1)
-            Spacer(minLength: 2)
-            mark()
-          }
-          Text(verbatim: subtitle).font(Theme.font(11.5)).foregroundStyle(.secondary).lineLimit(1)
-        }
-      }.padding(.horizontal, 12).padding(.vertical, 10).contentShape(Rectangle())
+      HStack(spacing: 9) {
+        Image(systemName: symbol).font(.system(size: 16, weight: .semibold))
+          .foregroundStyle(active ? Theme.agent : Theme.ink.opacity(0.78))
+          .frame(width: 26, height: 26)
+          .background(active ? Theme.purple : Theme.ink.opacity(0.055),
+                      in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        Text(verbatim: title).font(Theme.font(13, .bold)).lineLimit(1)
+        Spacer(minLength: 4)
+        mark()
+      }
+      .padding(.horizontal, 10)
+      .frame(maxWidth: .infinity, minHeight: 38, maxHeight: 38)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .background(active ? Theme.agent.opacity(0.09) : Theme.surface, in: RoundedRectangle(cornerRadius: 13))
-    .overlay(border(active, 13))
+    .help(helpText)
+    .background(active ? Theme.agent.opacity(0.10) : Theme.surface.opacity(0.75),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
+      .stroke(active ? Theme.agent.opacity(0.32) : Theme.line.opacity(0.8), lineWidth: 1))
+    .overlay(alignment: .leading) {
+      if active { Capsule().fill(Theme.agent).frame(width: 3, height: 20) }
+    }
     .accessibilityAddTraits(active ? .isSelected : [])
   }
 

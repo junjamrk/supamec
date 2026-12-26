@@ -141,7 +141,7 @@ private struct NativeBrainLearningRow: View {
         badge: upkeepDone ? nativeBrainDayTime(row.at) : label, tint: upkeepDone ? .secondary : tint,
         title: title, mono: skill,
         desc: candidate ? sessionText("learning_candidate_note") : row.kind == .preference || row.kind == .task ? nil : row.summary,
-        meta: candidate ? nativeBrainReplay(row.replay) : history ? when : nil
+        meta: history ? when : nil
       ) {
         if row.state == .applied && skill {
           Button(sessionText("brain_see_skill")) {
@@ -163,8 +163,49 @@ private struct NativeBrainLearningRow: View {
             }
         }
       }
+      if let replay = row.replay {
+        sprtScorecard(replay)
+      }
+      if !expanded && !diff.isEmpty {
+        diffPreview(diff)
+      }
       if expanded { details(diff) }
     }
+  }
+
+  private func sprtScorecard(_ replay: LearningFeedItem.Replay) -> some View {
+    let wins = replay.sprt.wins
+    let losses = replay.sprt.losses
+    let total = max(1, wins + losses)
+    let winPct = Int((Double(wins) / Double(total) * 100.0).rounded())
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        if let summary = nativeBrainReplay(replay) {
+          Text(verbatim: summary).font(.caption).foregroundStyle(.secondary)
+        }
+        Spacer(minLength: 6)
+        Text(verbatim: "\(wins)W / \(losses)L · \(winPct)%")
+          .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+          .foregroundStyle(Theme.green)
+      }
+      DeskProgressBar(value: Double(winPct) / 100.0, tint: Theme.green)
+    }
+    .padding(10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(DeskColors.inset, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Theme.line, lineWidth: 0.6))
+  }
+
+  private func diffPreview(_ diff: String) -> some View {
+    let lines = diff.split(separator: "\n", omittingEmptySubsequences: false).prefix(5).joined(separator: "\n")
+    return Text(verbatim: lines)
+      .font(.system(size: 11.5, design: .monospaced))
+      .foregroundStyle(.secondary)
+      .lineLimit(5)
+      .padding(9)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(DeskColors.inset, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Theme.line, lineWidth: 0.5))
   }
 
   private func details(_ diff: String) -> some View {

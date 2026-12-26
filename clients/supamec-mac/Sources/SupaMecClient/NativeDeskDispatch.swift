@@ -20,20 +20,22 @@ struct NativeDeskDispatch: View {
         let suggested = navigation.suggestedAssistant?.specId
         ForEach(navigation.assistants, id: \.id) { row in
           if let specId = row.specId {
+            let isPrimary = specId == suggested
             let name = sessionCatalogLabel(row.title)
             Button {
               store.requestDispatch(specId: specId, episodeId: episodeId)
             } label: {
-              HStack(spacing: 6) {
-                NativeSessionIcon(row: row, size: 18)
-                Text(verbatim: sessionText(specId == suggested ? "desk_detail_ask_suggested" : "desk_detail_ask",
+              HStack(spacing: isPrimary ? 6 : 5) {
+                NativeSessionIcon(row: row, size: isPrimary ? 18 : 15)
+                Text(verbatim: sessionText(isPrimary ? "desk_detail_ask_suggested" : "desk_detail_ask",
                                            ["name": name]))
               }
-              .font(Theme.font(12, .semibold))
-              .foregroundStyle(specId == suggested ? Theme.agent : Theme.ink)
-              .padding(.horizontal, 10).frame(height: 30)
-              .background(specId == suggested ? Theme.purple : DeskColors.control(), in: Capsule())
-              .overlay(Capsule().stroke(specId == suggested ? Theme.agent.opacity(0.4) : .clear, lineWidth: 1))
+              .font(Theme.font(isPrimary ? 12 : 11.5, isPrimary ? .semibold : .medium))
+              .foregroundStyle(isPrimary ? Theme.agent : Theme.muted)
+              .padding(.horizontal, isPrimary ? 11 : 9).frame(height: isPrimary ? 30 : 27)
+              .background(isPrimary ? Theme.purple : Theme.ink.opacity(0.045), in: Capsule())
+              .overlay(Capsule().stroke(isPrimary ? Theme.agent.opacity(0.42) : Theme.line.opacity(0.75),
+                                        lineWidth: isPrimary ? 1 : 0.6))
             }
             .accessibilityIdentifier("detail.assign." + specId)
           }

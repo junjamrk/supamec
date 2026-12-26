@@ -108,10 +108,13 @@ struct NativeSkillCatalog: View {
     .padding(.vertical, 3)
     if visible.isEmpty {
       Text(sessionText("brain_empty")).foregroundStyle(.secondary)
-    }
-    ForEach(visible, id: \.name) { skill in
-      NativeSkillCard(model: model, skill: skill, place: places[skill.name])
-        .id(skill.revision)
+    } else {
+      LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+        ForEach(visible, id: \.name) { skill in
+          NativeSkillCard(model: model, skill: skill, place: places[skill.name])
+            .id(skill.revision)
+        }
+      }
     }
   }
 
@@ -143,22 +146,53 @@ private struct NativeSkillCard: View {
          publication?.canUndo == true ? sessionText("brain_undoable") : nil].compactMap { $0 }.joined(separator: " · ")
       : nil
     NativeBrainCard {
-      NativeBrainItem(badge: source?.label ?? skill.source.rawValue, tint: source?.tint ?? .secondary,
-                      title: skill.name, mono: true, desc: skill.description,
-                      meta: [usage, proof].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")) {
-        if skill.source == .cli {
-          Button(sessionText("brain_share")) {}.disabled(true).help(sessionText("brain_skill_readonly"))
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(verbatim: skill.name)
+          .font(.system(size: 13.5, weight: .bold, design: .monospaced))
+          .textSelection(.enabled)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        NativeBrainTag(text: source?.label ?? skill.source.rawValue, tint: source?.tint ?? .secondary)
+      }
+      if !skill.description.isEmpty {
+        Text(verbatim: skill.description)
+          .font(Theme.font(12.5))
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      if let proof, !proof.isEmpty {
+        Text(verbatim: "✓ " + proof)
+          .font(Theme.font(11.5, .semibold))
+          .foregroundStyle(Theme.green)
+          .padding(.horizontal, 8).padding(.vertical, 4)
+          .background(Theme.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+      }
+      Divider().opacity(0.55)
+      HStack(alignment: .center, spacing: 8) {
+        if !usage.isEmpty {
+          Text(verbatim: usage)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        if learned && (publication?.canUndo == true || canLookUp) {
-          Button(sessionText("brain_undo")) { confirm = true }
-            .disabled(model.busy)
-            .confirmationDialog(sessionText("learning_undo_pair"), isPresented: $confirm, titleVisibility: .visible) {
-              Button(sessionText("brain_undo"), role: .destructive) { model.start(.rollback(skill)) }
-              Button(sessionText("brain_cancel"), role: .cancel) {}
-            } message: { Text(skill.name) }
+        Spacer(minLength: 4)
+        HStack(spacing: 10) {
+          if skill.source == .cli {
+            Button(sessionText("brain_share")) {}.disabled(true).help(sessionText("brain_skill_readonly"))
+          }
+          if learned && (publication?.canUndo == true || canLookUp) {
+            Button(sessionText("brain_undo")) { confirm = true }
+              .disabled(model.busy)
+              .confirmationDialog(sessionText("learning_undo_pair"), isPresented: $confirm, titleVisibility: .visible) {
+                Button(sessionText("brain_undo"), role: .destructive) { model.start(.rollback(skill)) }
+                Button(sessionText("brain_cancel"), role: .cancel) {}
+              } message: { Text(skill.name) }
+          }
+          Button(sessionText("brain_view")) { expanded.toggle() }
+            .accessibilityAddTraits(expanded ? .isSelected : [])
         }
-        Button(sessionText("brain_view")) { expanded.toggle() }
-          .accessibilityAddTraits(expanded ? .isSelected : [])
+        .buttonStyle(.link).fixedSize()
       }
       if expanded {
         VStack(alignment: .leading, spacing: 6) {
@@ -169,6 +203,7 @@ private struct NativeSkillCard: View {
         .font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
       }
     }
+    .frame(maxHeight: .infinity, alignment: .topLeading)
     .accessibilityIdentifier("native.skills.item." + skill.name)
   }
 }

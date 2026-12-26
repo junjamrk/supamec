@@ -441,41 +441,49 @@ extension PersonalDeskConversation {
     .overlay(RoundedRectangle(cornerRadius: 16).stroke(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
   }
 
-  @ViewBuilder private func timelineSection(_ ep: DeskEpisode) -> some View {
-    HStack {
-      Text(sessionText("desk_detail_history", ["n": String(ep.timeline.count)])).font(Theme.font(12, .bold))
-      Spacer()
-      Text(sessionText("desk_detail_synced")).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
-    }
-    VStack(alignment: .leading, spacing: 14) {
-      ForEach(ep.timeline) { row in
-        HStack(alignment: .top, spacing: 12) {
-          Circle().stroke(Theme.agent, lineWidth: 2).background(Circle().fill(Theme.surface))
-            .frame(width: 9, height: 9).padding(.top, 4)
-          VStack(alignment: .leading, spacing: 3) {
-            DeskFlowLayout(spacing: 7, lineSpacing: 4) {
-              Text(verbatim: DeskProjection.shortTime(row.at))
-                .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.muted)
-              Text(verbatim: row.actor).font(Theme.font(12, .semibold))
-              neutralPill(row.kind)
-              if let item = row.item, let entry = row.entry, let obs = row.observationRef {
-                Button(sessionText("desk_detail_view_observation")) { drawer = .observation(item: item, entry: entry, ref: obs) }
-                  .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+  private func timelineSection(_ ep: DeskEpisode) -> some View {
+    DisclosureGroup(isExpanded: $timelineExpanded) {
+      VStack(alignment: .leading, spacing: 14) {
+        ForEach(ep.timeline) { row in
+          HStack(alignment: .top, spacing: 12) {
+            Circle().stroke(Theme.agent, lineWidth: 2).background(Circle().fill(Theme.surface))
+              .frame(width: 9, height: 9).padding(.top, 4)
+            VStack(alignment: .leading, spacing: 3) {
+              DeskFlowLayout(spacing: 7, lineSpacing: 4) {
+                Text(verbatim: DeskProjection.shortTime(row.at))
+                  .font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Theme.muted)
+                Text(verbatim: row.actor).font(Theme.font(12, .semibold))
+                neutralPill(row.kind)
+                if let item = row.item, let entry = row.entry, let obs = row.observationRef {
+                  Button(sessionText("desk_detail_view_observation")) { drawer = .observation(item: item, entry: entry, ref: obs) }
+                    .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+                }
+                if let item = row.item, let msg = row.messageRef {
+                  Button(sessionText("desk_detail_view_thread")) { drawer = .message(item: item, ref: msg) }
+                    .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
+                }
               }
-              if let item = row.item, let msg = row.messageRef {
-                Button(sessionText("desk_detail_view_thread")) { drawer = .message(item: item, ref: msg) }
-                  .font(Theme.font(12, .semibold)).foregroundStyle(Theme.agent)
-              }
+              Text(verbatim: row.text).font(Theme.font(13.5)).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            Text(verbatim: row.text).font(Theme.font(13.5)).textSelection(.enabled)
-              .fixedSize(horizontal: false, vertical: true)
           }
         }
       }
+      .padding(.leading, 4)
+      .padding(.top, 12)
+      .overlay(alignment: .leading) {
+        Rectangle().fill(Theme.line).frame(width: 2).padding(.leading, 7.5).padding(.top, 18).padding(.bottom, 6)
+      }
+    } label: {
+      HStack {
+        Text(sessionText("desk_detail_history", ["n": String(ep.timeline.count)])).font(Theme.font(12, .bold))
+        Spacer()
+        Text(sessionText("desk_detail_synced")).font(Theme.font(11.5)).foregroundStyle(Theme.muted)
+      }
+      .contentShape(Rectangle())
     }
-    .padding(.leading, 4)
-    .overlay(alignment: .leading) {
-      Rectangle().fill(Theme.line).frame(width: 2).padding(.leading, 7.5).padding(.vertical, 6)
-    }
+    .padding(14)
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Theme.line, lineWidth: 1))
   }
 }

@@ -79,6 +79,7 @@ struct DeskCanvasView: View {
   @Binding var zoom: CGFloat
   let onOpenEpisode: (String) -> Void
   let onOpenRuleEditor: (String) -> Void
+  var onInspectEvidence: ((DeskDrawerContent) -> Void)? = nil
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var dragId: String?
@@ -87,6 +88,7 @@ struct DeskCanvasView: View {
   @State private var dropFrames: [CanvasDrop: CGRect] = [:]
   @State private var pinchStart: CGFloat?
   @State private var activeEdge: DeskEdge?
+  @State private var inspectingId: String?
 
   private let cardW: CGFloat = 244
   private let cardH: CGFloat = 150
@@ -133,6 +135,16 @@ struct DeskCanvasView: View {
         }
         .padding(.bottom, 12)
       }
+      .overlay(alignment: .topTrailing) {
+        if let selected = selectedEpisode {
+          canvasInspector(selected)
+            .padding(.top, 12)
+            .padding(.trailing, 14)
+            .padding(.bottom, 76)
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        }
+      }
+      .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: selectedEpisode?.id)
       .background(DeskColors.isDark ? Theme.bg : Color(rgb: 0xfaf9fe))
       .coordinateSpace(name: "deskCanvasRoot")
       .onPreferenceChange(DropFrameKey.self) { dropFrames = $0 }
@@ -143,9 +155,22 @@ struct DeskCanvasView: View {
     min(zoomRange.upperBound, max(zoomRange.lowerBound, (value * 100).rounded() / 100))
   }
 
+  private var selectedEpisode: DeskEpisode? {
+    guard let inspectingId else { return nil }
+    return desk.episodes.first { $0.id == inspectingId }
+  }
+
+  private func toggleInspect(_ id: String) {
+    inspectingId = inspectingId == id ? nil : id
+  }
+
   private var board: some View {
     let layout = computeLayout()
     let zoneBorder = DeskColors.isDark ? Theme.muted.opacity(0.35) : Color(rgb: 0xd6d3e2)
+    let selected = selectedEpisode
+    let connectedIds: Set<String> = selected.map { sel in
+      Set(desk.edges.compactMap { $0.from == sel.id ? $0.to : ($0.to == sel.id ? $0.from : nil) }).union([sel.id])
+    } ?? []
     return ZStack(alignment: .topLeading) {
       dotGrid(width: layout.size.width, height: layout.size.height)
       ForEach(layout.zones) { zone in
@@ -163,19 +188,22 @@ struct DeskCanvasView: View {
       ForEach(desk.edges) { edge in
         if let a = liveOrigin(for: edge.from, base: layout.origins),
            let b = liveOrigin(for: edge.to, base: layout.origins) {
-          edgePath(from: a, to: b, kind: edge.kind)
+          let touches = selected.map { edge.from == $0.id || edge.to == $0.id }
+          edgePath(from: a, to: b, kind: edge.kind, highlighted: touches == true, dimmed: touches == false)
           if edge.kind != .solid {
-            edgePill(edge)
+            edgePill(edge, highlighted: touches == true, dimmed: touches == false)
               .position(edgeMidpoint(from: a, to: b, kind: edge.kind))
-              .zIndex(15)
+              .zIndex(touches == true ? 30 : 15)
           }
         }
       }
 
       ForEach(desk.episodes) { ep in
         if let origin = liveOrigin(for: ep.id, base: layout.origins) {
-          nodeCard(ep, origin: origin, baseOrigins: layout.origins)
-            .zIndex(dragId == ep.id ? 40 : 10)
+          let isSelected = selected?.id == ep.id
+          let isDimmed = selected != nil && !connectedIds.contains(ep.id)
+          nodeCard(ep, origin: origin, baseOrigins: layout.origins, isSelected: isSelected, isDimmed: isDimmed)
+            .zIndex(dragId == ep.id ? 40 : (isSelected ? 25 : 10))
         }
       }
     }
@@ -225,6 +253,7 @@ struct DeskCanvasView: View {
       Button {
         pins.removeAll()
         zoom = 1
+        inspectingId = nil
       } label: {
         Text(sessionText("desk_detail_reset_layout")).font(Theme.font(12, .semibold))
           .padding(.horizontal, 11).frame(height: 28)
@@ -271,26 +300,33 @@ struct DeskCanvasView: View {
   private static let watchColor = Color(rgb: 0x0f766e)
   private static let dashedColor = Color(rgb: 0xe04f33)
 
-  private func edgePath(from a: CGPoint, to b: CGPoint, kind: DeskEdge.Kind) -> some View {
+  private func edgePath(from a: CGPoint, to b: CGPoint, kind: DeskEdge.Kind,
+                        highlighted: Bool = false, dimmed: Bool = false) -> some View {
     let (p1, c, p2) = curve(from: a, to: b, kind: kind)
     let solid = (DeskColors.isDark ? Theme.ink : Color(rgb: 0x18181b)).opacity(0.22)
-    let color = kind == .watch ? Self.watchColor : kind == .dashed ? Self.dashedColor : solid
-    let style = kind == .dashed ? StrokeStyle(lineWidth: 2.4, dash: [6, 5]) : StrokeStyle(lineWidth: kind == .solid ? 1.5 : 2.4)
+    let baseColor = kind == .watch ? Self.watchColor : kind == .dashed ? Self.dashedColor : solid
+    let color = highlighted ? Theme.agent : baseColor
+    let width: CGFloat = highlighted ? 3 : (kind == .solid ? 1.5 : 2.4)
+    let style = kind == .dashed ? StrokeStyle(lineWidth: width, dash: [6, 5]) : StrokeStyle(lineWidth: width)
     return Path { path in
       path.move(to: p1)
       path.addQuadCurve(to: p2, control: c)
-    }.stroke(color, style: style).allowsHitTesting(false)
+    }
+    .stroke(color, style: style)
+    .opacity(dimmed ? 0.22 : 1)
+    .allowsHitTesting(false)
   }
 
   /// Text pills on dashed and watch edges; a dashed one explains why the two tasks are linked (web openEdgePop).
-  private func edgePill(_ edge: DeskEdge) -> some View {
-    let tint = edge.kind == .watch ? Self.watchColor : Theme.agent
+  private func edgePill(_ edge: DeskEdge, highlighted: Bool = false, dimmed: Bool = false) -> some View {
+    let tint = highlighted ? Theme.agent : (edge.kind == .watch ? Self.watchColor : Theme.agent)
     return Button { if edge.kind == .dashed { activeEdge = edge } } label: {
       Text(verbatim: edge.label).font(Theme.font(11, .semibold)).foregroundStyle(tint).lineLimit(1)
         .padding(.horizontal, 8).padding(.vertical, 3)
         .background(Theme.surface, in: Capsule())
-        .overlay(Capsule().stroke(tint, style: StrokeStyle(lineWidth: 1.25, dash: edge.kind == .dashed ? [3, 2] : [])))
+        .overlay(Capsule().stroke(tint, style: StrokeStyle(lineWidth: highlighted ? 1.8 : 1.25, dash: edge.kind == .dashed ? [3, 2] : [])))
     }
+    .opacity(dimmed ? 0.22 : 1)
     .fixedSize()
     .popover(isPresented: Binding(
       get: { activeEdge?.id == edge.id },
@@ -309,7 +345,8 @@ struct DeskCanvasView: View {
     navigation.assistants.first { $0.specId == specId }
   }
 
-  private func nodeCard(_ ep: DeskEpisode, origin: CGPoint, baseOrigins: [String: CGPoint]) -> some View {
+  private func nodeCard(_ ep: DeskEpisode, origin: CGPoint, baseOrigins: [String: CGPoint],
+                        isSelected: Bool = false, isDimmed: Bool = false) -> some View {
     let isDragging = dragId == ep.id
     let isPulsing = desk.pulseNodeId == ep.id
     let tint = ep.status == .pending ? Theme.agent : ep.status == .done ? Theme.green : Theme.muted
@@ -357,7 +394,7 @@ struct DeskCanvasView: View {
       HStack {
         Text(verbatim: "\(ep.person) · \(ep.ageHours)h").font(Theme.font(11.5)).foregroundStyle(Theme.muted).lineLimit(1)
         Spacer(minLength: 4)
-        Button(sessionText("desk_detail_open_task")) { onOpenEpisode(ep.id) }
+        Button(sessionText("desk_detail_open_task")) { toggleInspect(ep.id) }
           .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
       }
       .padding(.top, 7)
@@ -365,18 +402,156 @@ struct DeskCanvasView: View {
     .padding(13)
     .frame(width: cardW, height: cardH, alignment: .topLeading)
     .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16))
-    .overlay(RoundedRectangle(cornerRadius: 16).stroke(isPulsing ? Theme.agent : Theme.line,
-                                                       lineWidth: isPulsing ? 2.4 : 1))
-    .shadow(color: .black.opacity(isDragging ? 0.14 : 0.04), radius: isDragging ? 18 : 4, y: isDragging ? 9 : 2)
+    .overlay(RoundedRectangle(cornerRadius: 16).stroke(isSelected || isPulsing ? Theme.agent : Theme.line,
+                                                       lineWidth: isSelected ? 2 : (isPulsing ? 2.4 : 1)))
+    .shadow(color: .black.opacity(isDragging ? 0.14 : (isSelected ? 0.08 : 0.04)),
+            radius: isDragging ? 18 : (isSelected ? 10 : 4), y: isDragging ? 9 : 2)
     .contentShape(RoundedRectangle(cornerRadius: 16))
+    .onTapGesture { toggleInspect(ep.id) }
     .gesture(moveCard(ep, origins: baseOrigins))
     .scaleEffect(reduceMotion ? 1 : isDragging ? 1.025 : 1)
-    .opacity(desk.fadingOutIds.contains(ep.id) ? 0 : ep.status == .done && !isDragging ? 0.66 : 1)
+    .opacity(desk.fadingOutIds.contains(ep.id) ? 0 : isDimmed ? 0.42 : (ep.status == .done && !isDragging ? 0.66 : 1))
     .accessibilityElement(children: .contain)
     .accessibilityLabel(ep.title)
     .accessibilityIdentifier("canvas.node." + ep.id)
     .id(ep.id)
     .position(x: origin.x + cardW / 2, y: origin.y + cardH / 2)
+  }
+
+  private func canvasInspector(_ selected: DeskEpisode) -> some View {
+    let tint = selected.status == .pending ? Theme.agent : selected.status == .done ? Theme.green : Theme.muted
+    let receiptKey = navigation.rows.lazy.compactMap { $0.taskReceiptKey(for: selected) }.first
+    let hasReply = receiptKey == nil && desk.episodeReply(for: selected) != nil
+    let canSend = hasReply && !desk.episodeReplyBusy && desk.currentRedLineApproval == nil &&
+      desk.pendingUndo == nil && desk.pause != .paused
+    let sendLabel = receiptKey.map { sessionText($0) } ??
+      (hasReply ? sessionText("btn_confirm_send_short") :
+        sessionText(desk.pause == .paused ? "btn_stopped" : "desk_action_unavailable"))
+    let draftText = selected.plainDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    return VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 6) {
+        Text(verbatim: selected.stageLabel)
+          .font(Theme.font(11, .semibold)).foregroundStyle(tint).lineLimit(1)
+          .padding(.horizontal, 8).padding(.vertical, 3)
+          .background(tint.opacity(0.12), in: Capsule())
+        Spacer(minLength: 4)
+        Button(L10n.text("在列表中编辑 ->", "Edit in list ->")) {
+          onOpenEpisode(selected.id)
+        }
+        .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
+        .accessibilityIdentifier("canvas.inspector.edit")
+        Button(L10n.text("收起", "Close")) {
+          inspectingId = nil
+        }
+        .font(Theme.font(11.5, .medium)).foregroundStyle(Theme.muted)
+        .padding(.horizontal, 8).frame(height: 24)
+        .background(DeskColors.control(), in: Capsule())
+        .accessibilityIdentifier("canvas.inspector.close")
+      }
+      .padding(.horizontal, 14).padding(.top, 13).padding(.bottom, 10)
+
+      Divider()
+
+      ScrollView {
+        VStack(alignment: .leading, spacing: 11) {
+          VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: selected.title).font(Theme.font(15.5, .bold)).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: "\(selected.person) · \(selected.ageHours)h")
+              .font(Theme.font(12)).foregroundStyle(Theme.muted)
+          }
+
+          if let stale = selected.staleReason {
+            Label(stale, systemImage: "exclamationmark.triangle")
+              .font(Theme.font(11.5, .medium)).foregroundStyle(DeskColors.warning)
+              .fixedSize(horizontal: false, vertical: true)
+              .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+              .background(DeskColors.warningBackground, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+          }
+
+          if !selected.wiki.isEmpty {
+            VStack(alignment: .leading, spacing: 7) {
+              Text(sessionText("desk_detail_context")).font(Theme.font(11.5, .bold)).foregroundStyle(Theme.muted)
+              ForEach(Array(selected.wiki.enumerated()), id: \.element.id) { idx, line in
+                DeskFlowLayout(spacing: 5, lineSpacing: 4) {
+                  Text(verbatim: line.text).font(Theme.font(12.5)).fixedSize(horizontal: false, vertical: true)
+                  if let item = line.item, let entry = line.entry, let obs = line.observationRef {
+                    Button("[\(idx + 1)] \(line.refLabel)") {
+                      onInspectEvidence?(.observation(item: item, entry: entry, ref: obs))
+                    }.modifier(DeskRefButtonStyle())
+                  } else if let item = line.item, let msg = line.messageRef {
+                    Button("[\(idx + 1)] \(line.refLabel)") {
+                      onInspectEvidence?(.message(item: item, ref: msg))
+                    }.modifier(DeskRefButtonStyle())
+                  } else {
+                    Text(verbatim: "[\(idx + 1)] \(line.refLabel)").modifier(DeskRefButtonStyle())
+                  }
+                }
+              }
+            }
+            .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+            .background(DeskColors.inset.opacity(0.8), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.line, lineWidth: 0.8))
+          }
+
+          if !draftText.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+              HStack {
+                Text(sessionText("conv_draft")).font(Theme.font(11.5, .bold))
+                Spacer(minLength: 4)
+                Text(verbatim: selected.targetLabel).font(Theme.font(11)).foregroundStyle(Theme.muted).lineLimit(1)
+              }
+              Text(verbatim: draftText).font(Theme.font(12.5)).lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(11).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.line, lineWidth: 1))
+          }
+        }
+        .padding(14)
+      }
+
+      if selected.status == .pending {
+        Divider()
+        HStack(spacing: 8) {
+          if let helper = navigation.suggestedAssistant, let spec = helper.specId {
+            Button {
+              store.requestDispatch(specId: spec, episodeId: selected.id)
+            } label: {
+              HStack(spacing: 5) {
+                NativeSessionIcon(row: helper, size: 16)
+                Text(verbatim: sessionText("desk_detail_ask_suggested", ["name": sessionCatalogLabel(helper.title)]))
+                  .lineLimit(1)
+              }
+              .font(Theme.font(11.5, .semibold)).foregroundStyle(Theme.agent)
+              .padding(.horizontal, 10).frame(height: 30)
+              .background(Theme.purple, in: Capsule())
+            }
+          }
+          Spacer(minLength: 4)
+          Button {
+            desk.startApproveBuffer(for: selected)
+          } label: {
+            Text(verbatim: sendLabel)
+              .font(Theme.font(11.5, .semibold))
+              .foregroundStyle(canSend ? Theme.surface : Theme.muted)
+              .padding(.horizontal, 13).frame(height: 30)
+              .background(canSend ? Theme.ink : DeskColors.control(light: 0xf0f0f2), in: Capsule())
+          }
+          .disabled(!canSend)
+          .accessibilityIdentifier("canvas.inspector.send")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+      }
+    }
+    .frame(width: 352)
+    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Theme.line, lineWidth: 1))
+    .shadow(color: .black.opacity(0.11), radius: 18, y: 6)
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("canvas.inspector")
   }
 
   private func perform(_ drop: CanvasDrop, on ep: DeskEpisode) {

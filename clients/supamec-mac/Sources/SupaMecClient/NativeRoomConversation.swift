@@ -500,45 +500,65 @@ struct NativeRoomConversation: View {
     let mode = whisper ? "ask" : revise == nil ? "reply" : "revise"
     let blocked = !whisper && revise == nil && !room.canSend
     let chips = chips
-    return VStack(alignment: .leading, spacing: 10) {
-      if !chips.isEmpty {
+    let expanded = composing || room.privateMode || !field.wrappedValue.isEmpty
+    let radius: CGFloat = expanded ? 18 : 24
+    let sendEnabled = !field.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !blocked
+    return VStack(alignment: .leading, spacing: expanded && !chips.isEmpty ? 8 : 0) {
+      if expanded && !chips.isEmpty {
         NativeRoomActions {
           ForEach(chips, id: \.self) { chip($0, whisper: room.privateMode) }
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
+        .padding(.top, 2)
       }
       HStack(alignment: .bottom, spacing: 10) {
+        if room.privateMode {
+          Image(systemName: "lock.fill")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(DeskColors.warning)
+            .padding(.bottom, 6)
+            .accessibilityHidden(true)
+        }
         TextField(placeholder, text: field, axis: .vertical)
           .id(mode)
           .lineLimit(1...5)
           .textFieldStyle(.plain)
+          .font(Theme.font(13.5))
           .focused($composing)
           .accessibilityLabel(placeholder)
           .accessibilityIdentifier("conv.input")
-          .padding(.bottom, 5)
+          .padding(.bottom, 4)
         Button {
           if whisper || revise != nil { room.askChief(revise: revise) }
           else { room.prepare(room.reply, suggestion: detail.delivery) }
         } label: {
           Image(systemName: "arrow.up")
-            .font(.system(size: 13, weight: .bold))
-            .foregroundStyle(Color(nsColor: .textBackgroundColor))
+            .font(.system(size: 12.5, weight: .bold))
+            .foregroundStyle(sendEnabled ? Theme.surface : .white)
             .frame(width: 28, height: 28)
-            .background(Color.primary, in: Circle())
+            .background(sendEnabled ? (room.privateMode ? DeskColors.warning : Theme.ink) : Theme.muted.opacity(0.35),
+                        in: Circle())
         }
         .buttonStyle(.plain)
-        .opacity(field.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || blocked ? 0.4 : 1)
-        .disabled(field.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || blocked)
+        .disabled(!sendEnabled)
         .help(blocked ? sessionText("conv_blocked") : sessionText("conv_submit"))
         .accessibilityLabel(sessionText("conv_submit"))
         .accessibilityIdentifier("conv.send")
       }
-      .padding(11)
-      .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 13))
-      .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(composing ? Color.accentColor : Color.secondary.opacity(0.25)))
     }
-    .padding(14)
-    .background(.regularMaterial)
+    .padding(.leading, 14).padding(.trailing, 9).padding(.vertical, 8)
+    .background(room.privateMode ? DeskColors.warningBackground : Theme.surface,
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: radius, style: .continuous)
+        .strokeBorder(room.privateMode ? DeskColors.warningBorder : (composing ? Theme.agent : Theme.line),
+                      lineWidth: composing || room.privateMode ? 1.4 : 1)
+    )
+    .shadow(color: .black.opacity(0.04), radius: 7, y: 2)
+    .animation(.easeOut(duration: 0.16), value: expanded)
+    .frame(maxWidth: 790)
+    .padding(.horizontal, 18).padding(.vertical, 10)
+    .frame(maxWidth: .infinity)
   }
 }

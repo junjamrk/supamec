@@ -38,8 +38,11 @@ struct NativeSessionSidebar: View {
     VStack(spacing: 0) {
       header
       ScrollView {
-        LazyVStack(spacing: 4) {
-          DeskPinnedRows(context: context, reduced: reduced).padding(.bottom, 5)
+        LazyVStack(spacing: 3) {
+          DeskPinnedRows(context: context, reduced: reduced).padding(.bottom, 4)
+          if !urgentRows.isEmpty {
+            focusGroup(urgentRows).padding(.bottom, 3)
+          }
           if navigation.failed {
             Button(sessionText("macIndexFailed") + " · " + sessionText("macRetry")) {
               Task { await context.refresh() }
@@ -70,6 +73,57 @@ struct NativeSessionSidebar: View {
     guard navigation.rows.contains(where: { $0.kind == .worktree }),
           let reply = try? await context.client.send(CoreAPI.listHarnessRuns()), !Task.isCancelled else { return }
     if executions != reply.sessions { executions = reply.sessions }
+  }
+
+  private var urgentRows: [SessionRecord] {
+    navigation.rows.filter { row in
+      !row.muted && (row.attention == .needs || row.attention == .undoable) &&
+        row.kind != .superagent && row.kind != .assistant && row.kind != .brain
+    }
+  }
+
+  private func focusGroup(_ rows: [SessionRecord]) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        Circle().fill(Theme.agent).frame(width: 6, height: 6)
+        Text(L10n.text("待你处理", "NEEDS ATTENTION"))
+          .font(Theme.font(10.5, .bold)).foregroundStyle(Theme.agent).tracking(0.3)
+        Spacer()
+        Text(verbatim: String(rows.count))
+          .font(Theme.font(10.5, .bold)).monospacedDigit().foregroundStyle(Theme.agent)
+      }
+      DeskFlowLayout(spacing: 5, lineSpacing: 5) {
+        ForEach(rows, id: \.id) { row in
+          let active = navigation.current?.id == row.id
+          Button { navigation.open(row.id) } label: {
+            HStack(spacing: 5) {
+              if row.attention == .undoable {
+                Circle().stroke(Color.orange, lineWidth: 1.6).frame(width: 7, height: 7)
+              } else {
+                Circle().fill(Theme.agent).frame(width: 6, height: 6)
+              }
+              Text(sessionCatalogLabel(row.title))
+                .font(Theme.font(11.5, .semibold)).lineLimit(1)
+              if row.attention == .needs {
+                Text(verbatim: String(max(1, row.attentionCount)))
+                  .font(Theme.font(10, .bold)).monospacedDigit().foregroundStyle(Theme.agent)
+              }
+            }
+            .padding(.horizontal, 8).frame(height: 25)
+            .background(active ? Theme.purple : Theme.surface, in: Capsule())
+            .overlay(Capsule().stroke(active ? Theme.agent : Theme.line, lineWidth: 1))
+            .contentShape(Capsule())
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("focus." + row.id)
+          .accessibilityAddTraits(active ? .isSelected : [])
+        }
+      }
+    }
+    .padding(8)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(Theme.agent.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Theme.agent.opacity(0.22), lineWidth: 1))
   }
 
   private var header: some View {
@@ -151,26 +205,20 @@ struct NativeSessionSidebar: View {
     let active = navigation.current?.id == row.id
     return Button { navigation.open(row.id) } label: {
       HStack(spacing: 10) {
-        NativeSessionIcon(row: row)
-        VStack(alignment: .leading, spacing: 4) {
+        NativeSessionIcon(row: row, size: 35)
+        VStack(alignment: .leading, spacing: 3) {
           HStack(spacing: 6) {
             Text(sessionCatalogLabel(row.title)).font(Theme.font(13.5, .semibold)).lineLimit(1)
             Spacer(minLength: 0)
             NativeAttention(row: row)
           }
-          HStack(spacing: 5) {
-            if let tag = sessionSourceBadge(row) {
-              Text(verbatim: tag).font(Theme.font(10, .semibold)).foregroundStyle(.secondary).lineLimit(1).fixedSize()
-                .padding(.horizontal, 5).frame(height: 16).background(Theme.ink.opacity(0.06), in: Capsule())
-            }
-            if let sub = row.subtitle {
-              Text(sessionCatalogLabel(sub)).font(Theme.font(11.5)).lineLimit(1)
-                .foregroundStyle(row.attention == .undoable && !row.muted ? DeskColors.warning : Color.secondary)
-            }
+          if let sub = row.subtitle {
+            Text(sessionCatalogLabel(sub)).font(Theme.font(11.5)).lineLimit(1)
+              .foregroundStyle(row.attention == .undoable && !row.muted ? DeskColors.warning : Color.secondary)
           }
         }
       }
-      .padding(.horizontal, 10).padding(.vertical, 8)
+      .padding(.horizontal, 10).padding(.vertical, 6)
       .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
       .background(active || dropTarget == row.id ? Theme.agent.opacity(0.1) : Color.clear,
                   in: RoundedRectangle(cornerRadius: 12))
@@ -271,7 +319,32 @@ struct NativeSessionIcon: View {
           initials(row.title)
         }
       }
-    }.accessibilityHidden(true)
+    }
+    .overlay(alignment: .bottomTrailing) {
+      if size >= 24, let badge = platformBadge {
+        Text(verbatim: badge.mark)
+          .font(.system(size: 8.5, weight: .bold))
+          .foregroundStyle(.white)
+          .frame(width: 15, height: 15)
+          .background(badge.color, in: Circle())
+          .overlay(Circle().stroke(Theme.sidebar, lineWidth: 1.5))
+          .offset(x: 2, y: 2)
+      }
+    }
+    .accessibilityHidden(true)
+  }
+
+  private var platformBadge: (mark: String, color: Color)? {
+    guard row.kind == .person || row.kind == .group, let raw = row.source?.id.lowercased(), !raw.isEmpty else {
+      return nil
+    }
+    if raw.contains("feishu") || raw.contains("lark") { return ("飞", Color(rgb: 0x2563eb)) }
+    if raw.contains("slack") { return ("S", Color(rgb: 0x7c3aed)) }
+    if raw.contains("github") { return ("G", Color(rgb: 0x18181b)) }
+    if raw.contains("telegram") { return ("T", Color(rgb: 0x0284c7)) }
+    if raw.contains("wechat") || raw.contains("wecom") { return ("微", Color(rgb: 0x16a34a)) }
+    if raw.contains("ding") { return ("钉", Color(rgb: 0x2563eb)) }
+    return ("✦", Color(rgb: 0x0f766e))
   }
 
   /// A name with no picture: its first two characters on a neutral tile (web session-view.js cliIconHtml).

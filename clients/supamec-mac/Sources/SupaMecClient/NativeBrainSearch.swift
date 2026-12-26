@@ -11,30 +11,51 @@ struct NativeBrainComposer: View {
 
   var body: some View {
     let person = model.data.pages?.people.first?.title
-    VStack(alignment: .leading, spacing: 9) {
-      DeskFlowLayout {
-        chip(sessionText("brain_remember_chip"), id: "remember") { fill(sessionText("brain_remember_chip"), sample: true) }
-        let question = person.map { sessionText("brain_question_chip", ["name": $0]) } ?? sessionText("brain_question")
-        chip(question, id: "question") { fill(question, sample: false) }
-        chip(sessionText("brain_import"), id: "import") { model.context.navigation.sheet = .knowledge(sessionID) }
+    let expanded = focused || !model.input.isEmpty
+    let radius: CGFloat = expanded ? 18 : 24
+    let sendEnabled = !model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !model.busy
+    VStack(alignment: .leading, spacing: expanded ? 8 : 0) {
+      if expanded {
+        DeskFlowLayout {
+          chip(sessionText("brain_remember_chip"), id: "remember") { fill(sessionText("brain_remember_chip"), sample: true) }
+          let question = person.map { sessionText("brain_question_chip", ["name": $0]) } ?? sessionText("brain_question")
+          chip(question, id: "question") { fill(question, sample: false) }
+          chip(sessionText("brain_import"), id: "import") { model.context.navigation.sheet = .knowledge(sessionID) }
+        }
+        .padding(.top, 2)
       }
       HStack(spacing: 10) {
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(focused ? Theme.agent : Theme.muted)
+          .accessibilityHidden(true)
         TextField(sessionText("brain_placeholder"), text: $model.input)
-          .textFieldStyle(.plain).focused($focused).help(sessionText("brain_input_help"))
+          .textFieldStyle(.plain).font(Theme.font(13.5)).focused($focused).help(sessionText("brain_input_help"))
           .accessibilityLabel(sessionText("brain_input_help")).accessibilityIdentifier("brain.input")
           .onSubmit(submit)
         Button(action: submit) {
-          Label(sessionText("brain_send"), systemImage: "arrow.up").labelStyle(.iconOnly)
+          Image(systemName: "arrow.up")
+            .font(.system(size: 12.5, weight: .bold))
+            .foregroundStyle(sendEnabled ? Theme.surface : .white)
+            .frame(width: 28, height: 28)
+            .background(sendEnabled ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
         }
-        .buttonStyle(.borderedProminent)
-        .disabled(model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        .help(sessionText("brain_send")).accessibilityIdentifier("brain.send")
+        .buttonStyle(.plain)
+        .disabled(!sendEnabled)
+        .help(sessionText("brain_send"))
+        .accessibilityLabel(sessionText("brain_send"))
+        .accessibilityIdentifier("brain.send")
       }
-      .padding(10)
-      .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-      .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(focused ? Color.accentColor : Color.secondary.opacity(0.3)))
     }
-    .padding(.horizontal, 18).padding(.vertical, 12)
+    .padding(.leading, 14).padding(.trailing, 9).padding(.vertical, 8)
+    .background(Theme.surface, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
+      .strokeBorder(focused ? Theme.agent : Theme.line, lineWidth: focused ? 1.4 : 1))
+    .shadow(color: .black.opacity(0.04), radius: 7, y: 2)
+    .animation(.easeOut(duration: 0.16), value: expanded)
+    .frame(maxWidth: 900)
+    .padding(.horizontal, 18).padding(.vertical, 10)
+    .frame(maxWidth: .infinity)
     .disabled(model.busy)
   }
 

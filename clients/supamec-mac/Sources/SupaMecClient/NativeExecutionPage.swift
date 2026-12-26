@@ -48,6 +48,7 @@ struct NativeExecutionPage: View {
   @State private var operation: Task<Void, Never>?
   @State private var draft = ""
   @State private var confirmingStop = false
+  @FocusState private var composing: Bool
 
   init(context: SessionContext, owner: String, sessionID: String) {
     self.context = context
@@ -400,19 +401,35 @@ struct NativeExecutionPage: View {
 
   private func composer(_ status: ExecutionStatus) -> some View {
     let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    return HStack(spacing: 8) {
+    let sendEnabled = !status.ended && !text.isEmpty && operation == nil
+    return HStack(spacing: 10) {
       TextField(sessionText(status.ended ? "rtui_ended" : "rtui_steer"), text: $draft)
-        .textFieldStyle(.roundedBorder)
+        .textFieldStyle(.plain)
+        .font(Theme.font(13.5))
+        .focused($composing)
         .onSubmit { if !status.ended { steer(text) } }
         .disabled(status.ended)
         .accessibilityIdentifier("execution.input")
-      Button(sessionText("session_send")) { steer(text) }
-        .buttonStyle(.borderedProminent)
-        .disabled(status.ended || text.isEmpty || operation != nil)
-        .accessibilityIdentifier("execution.send")
+      Button {
+        steer(text)
+      } label: {
+        Image(systemName: "arrow.up")
+          .font(.system(size: 13, weight: .bold))
+          .foregroundStyle(sendEnabled ? Theme.surface : .white)
+          .frame(width: 30, height: 30)
+          .background(sendEnabled ? Theme.ink : Theme.muted.opacity(0.35), in: Circle())
+      }
+      .buttonStyle(.plain)
+      .disabled(!sendEnabled)
+      .help(sessionText("session_send"))
+      .accessibilityLabel(sessionText("session_send"))
+      .accessibilityIdentifier("execution.send")
     }
-    .controlSize(.large)
-    .frame(maxWidth: 820)
+    .padding(.leading, 16).padding(.trailing, 9).padding(.vertical, 8)
+    .background(Theme.surface, in: Capsule())
+    .overlay(Capsule().strokeBorder(composing ? Theme.agent : Theme.line, lineWidth: composing ? 1.4 : 1))
+    .shadow(color: .black.opacity(0.04), radius: 7, y: 2)
+    .frame(maxWidth: 772)
     .padding(.horizontal, 20).padding(.vertical, 12)
     .frame(maxWidth: .infinity)
   }
