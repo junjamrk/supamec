@@ -55,6 +55,17 @@ describe('the nightly upkeep run', () => {
     assert.match(await brain.page(), /Tuesdays/u)
   })
 
+  it('only proposes changes to a page the owner wrote', async (t) => {
+    const brain = await upkeep(t, () => ['Launches need no review.'])
+    await brain.api('/api/memory/pages/work/projects/launch', { method: 'PUT', body: { title: 'Launch', compiledTruth: 'The launch needs a second reviewer.' } })
+    await brain.night('Morning.')
+    const { page } = await brain.api('/api/memory/pages/work/projects/launch')
+    const [written, proposed] = page.compiledTruth.split('<!-- proposals -->')
+    assert.equal(written.trim(), 'The launch needs a second reviewer.')
+    assert.match(proposed, /no review/u)
+    assert.equal(page.trustTag, 'owner_verified')
+  })
+
   it('does not bring back in other words what the owner undid', async (t) => {
     let note = 'The checkout gateway error threshold is set to 0.05%.'
     const brain = await upkeep(t, () => [note])
