@@ -230,8 +230,8 @@ export class HarnessFacade implements HarnessEngineLike {
     return Boolean(this.core.runtimeRegistry)
   }
 
-  canLaunchRuntime(runtimeId: string = DEFAULT_AGENT): boolean {
-    const agent = this.core.agentFor({ runtimeId, model: '' })
+  canLaunchRuntime(runtimeId: string = DEFAULT_AGENT, model = ''): boolean {
+    const agent = this.core.agentFor({ runtimeId, model })
     return Boolean(agent && this.core.resolveRuntimeAdapter(agent.runtimeId))
   }
 

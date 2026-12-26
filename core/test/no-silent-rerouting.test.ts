@@ -10,7 +10,10 @@ import { piUsesClaudeSubscription } from '../runtime/programs/pi.ts'
 
 it('a missing legacy connection is never silently replaced by a connected agent', async t => {
   const d = await bootAcpDaemon(t)
-  const specs = d.daemon.harness()!.store
+  const harness = d.daemon.harness()!
+  assert.equal(harness.canLaunchRuntime('acp:provider:removed'), false)
+  assert.equal(harness.canLaunchRuntime('acp:missing'), false)
+  const specs = harness.store
   const chief = specs.getAgentSpec(chiefSpecId(OWNER))!
   for (const saved of [
     { runtimeId: 'provider:removed', model: 'm' },

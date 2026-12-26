@@ -260,7 +260,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
     prompt?: string; autoStart?: boolean; waitForResultMs?: number; requestId?: string
   }> = {
     name: 'harness_spawn',
-    description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (by role or specId across internal, codex, claude, acp, pty, microvm) with I1-I7 guardrails.',
+    description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (by role or specId using a connected agent) with I1-I7 guardrails.',
     readOnly: false,
     inputSchema: z.object({
       runId: z.string().trim().min(1).optional(),

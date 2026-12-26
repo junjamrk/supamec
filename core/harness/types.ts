@@ -207,7 +207,7 @@ export interface HarnessEngineLike {
   ): Promise<HarnessSession>
   interruptSession(sessionId: string, reason?: string): Promise<HarnessSession>
   killSession(sessionId: string, opts?: { reason?: string; cascadeChildren?: boolean }): Promise<HarnessSession[]>
-  canLaunchRuntime?(runtimeId?: string): boolean
+  canLaunchRuntime?(runtimeId?: string, model?: string): boolean
   waitForSessionIdle?(sessionId: string, timeoutMs?: number): Promise<boolean>
   /** Waits for a child while holding back its completion wakeup, so the caller can take it inline. */
   waitForInlineResult?(sessionId: string, timeoutMs: number): Promise<void>

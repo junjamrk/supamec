@@ -110,7 +110,9 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
     // Reading automations choose their own source. "Run now" has the owner waiting for it.
     if (!routine.match?.builtin && !routine.lastOccurrenceKey?.startsWith('manual:')) {
       const spec = store.harness.getAgentSpec(routine.agentSpecId ?? chiefSpecId(routine.owner))
-      if (spec && store.context.services.connections?.allowsUnattended(spec.runtimeId) === false) {
+      const connections = store.context.services.connections
+      const agent = spec && agentFor(spec, routine.owner, store.harness, connections)
+      if (spec && agent && connections?.allowsUnattended(agent.runtimeId) === false) {
         throw Error(`${spec.name} runs on a subscription that is not enabled for unattended work. Turn it on in Connections`)
       }
     }
@@ -161,7 +163,7 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
         runId: run.runId,
         mode: 'single',
         ...(routine.agentSpecId ? { agentSpecId: routine.agentSpecId } : {}),
-        runtimeId: spec?.runtimeId ?? 'internal',
+        runtimeId: spec?.runtimeId,
         role: spec?.role ?? 'worker',
         prompt: promptText,
         autoStart: true,

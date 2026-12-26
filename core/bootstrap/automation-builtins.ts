@@ -9,6 +9,7 @@ import type { AttentionEngine } from '../proactivity/attention.ts'
 import { lastResultAt, pendingBriefingResults, type BriefingLine } from '../proactivity/automation-results.ts'
 import type { ScheduledAutomation } from '../proactivity/routines.ts'
 import type { UnavailableReason } from '../reading/models.ts'
+import { bindingOf } from '../runtime/default-agent.ts'
 import { agentReadCeiling } from '../reading/read-ceiling.ts'
 import { briefingItems } from '../notifications/briefing-lines.ts'
 import { TaskLines } from '../storage/task-lines.ts'
@@ -102,13 +103,11 @@ export function nightlyModels({ config, store }: Pick<BuiltinDependencies, 'opti
 function presentReader({ store, config }: Pick<BuiltinDependencies, 'store' | 'config'>, owner: string) {
   const { readingModels, connections } = store.context.services
   if (!readingModels || readingModels.describe()?.available) return
-  const spec = store.harness.getAgentSpec(chiefSpecId(owner))
-  const id = spec?.runtimeId.replace(/^acp:/u, '') ?? ''
-  if (!spec || id === 'internal') return
-  const models = readingModels.using(id.startsWith('provider:')
-    ? { kind: 'provider', id: id.slice('provider:'.length), model: spec.model } : { kind: 'program', id, model: spec.model })
+  const choice = connections?.owner === owner && connections.state().thinking
+  if (!choice) return
+  const models = readingModels.using(choice)
   if (!models.available()) { models.close(); return }
-  const chats = agentReadCeiling(connections, spec.runtimeId) !== 'normal'
+  const chats = agentReadCeiling(connections, bindingOf(choice).runtimeId) !== 'normal'
   const known = config?.chief?.streamSensitivity
   return { models, chats, streamSensitivity: (stream: Ref) => chats || known?.(stream) === 'normal' ? known?.(stream) ?? 'unknown' : 'l4' as const }
 }
