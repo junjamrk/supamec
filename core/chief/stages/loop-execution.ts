@@ -1,7 +1,7 @@
 import { requestedBriefing } from '../../reading/wake.ts'
 import type { ChatTurnUsage } from '../../ports.ts'
 import { executeChiefAcpTurn } from '../acp-turn.ts'
-import { shouldTriggerHardVerificationGate } from '../intent-router.ts'
+import { collectChiefHostFacts, shouldTriggerHardVerificationGate } from '../host-facts.ts'
 import type {
   ActiveSessionEntry,
   AdaptivePlanResult,
@@ -41,15 +41,14 @@ export class LoopExecutionStage {
 
     let acpOut = await executeChiefAcpTurn(params, turn.question)
 
-    const needsHardGate = () => shouldTriggerHardVerificationGate({
-      classification: turn.intentClassification,
+    const needsHardGate = () => shouldTriggerHardVerificationGate(collectChiefHostFacts({
       durableStore: turn.durableStore,
       runId: turn.runId,
       sessionId: turn.sessionId,
       toolCalls: turn.toolCalls,
       draftKeys: turn.draftKeys,
       enforceIndependentVerification: input.enforceIndependentVerification,
-    })
+    }))
 
     if (acpOut.loopRes.stoppedReason === 'completed' && !acpOut.aborted && needsHardGate()) {
       if (turn.hasLiveHarnessBackend) {
@@ -61,7 +60,7 @@ export class LoopExecutionStage {
           toolCalls: turn.toolCalls,
           citations: [...turn.citations],
           draftKeys: turn.draftKeys,
-          verifierRole: turn.intentClassification.verifierRole ?? 'verifier',
+          verifierRole: 'verifier',
           taintTags: [...turn.turnTaintTags],
           maxSensitivity: turn.getTurnSensitivity(),
           timeoutMs: Math.max(500, turn.timeoutMs - Math.max(0, now() - turn.startedAt)),
@@ -90,7 +89,7 @@ export class LoopExecutionStage {
             toolCalls: turn.toolCalls,
             citations: [...turn.citations],
             draftKeys: turn.draftKeys,
-            verifierRole: turn.intentClassification.verifierRole ?? 'verifier',
+            verifierRole: 'verifier',
             taintTags: [...turn.turnTaintTags],
             maxSensitivity: turn.getTurnSensitivity(),
             timeoutMs: Math.max(500, turn.timeoutMs - Math.max(0, now() - turn.startedAt)),

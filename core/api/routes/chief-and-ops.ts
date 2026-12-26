@@ -1,7 +1,7 @@
 import { handleReading } from './reading.ts'
 import { handleConnections } from './connections.ts'
 import { UsageLedger, usageQuery } from '../../model/usage.ts'
-import { hasIndependentVerificationReceipt } from '../../chief/intent-router.ts'
+import { hasIndependentVerificationReceipt } from '../../chief/host-facts.ts'
 import { mainSessionPrefix } from '../../chief/main-conversation.ts'
 import { ChiefSpecError } from '../../chief/dispatch.ts'
 import type { ChiefAskResult, ChiefStreamChunk } from '../../chief/stage-types.ts'

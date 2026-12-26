@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { WakeupQueueItem } from '../harness/store/types.ts'
 import {
-  ContextAssembler,
   createSanitizedChunkForwarder,
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
   stripLeakedToolCallXml,
@@ -9,7 +8,6 @@ import {
 } from './context-assembler.ts'
 import { ChiefSpecError } from './dispatch.ts'
 import { mainQuestion, postChildResults } from './main-conversation.ts'
-import { IntentRouter } from './intent-router.ts'
 import type {
   ActiveSessionEntry,
   ChiefAgentOptions,
@@ -74,7 +72,7 @@ export class ChiefAgent {
     this.now = now
     this.bootEpoch = bootEpoch ?? `chief_boot_${randomUUID()}`
     this.options = options
-    this.turnContextStage = new TurnContextStage(new ContextAssembler(), new IntentRouter())
+    this.turnContextStage = new TurnContextStage()
   }
 
   async steerSession(
@@ -197,7 +195,7 @@ export class ChiefAgent {
     baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
     requestId: string | undefined,
   ): Promise<ChiefAskResult> {
-    // Stage 1: TurnContextStage (idempotency, taint merging, MemoryRouter fast_path, IntentRouter)
+    // Stage 1: TurnContextStage (idempotency, taint merging, fast memory lookup)
     const stage1 = await this.turnContextStage.execute({
       input,
       baseCtx,

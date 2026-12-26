@@ -13,7 +13,7 @@ import type { PerceptionStatsSnapshot } from '../proactivity/perception-bridge.t
 import type { ToolRegistry, GroundingReceipt as ContractGroundingReceipt } from '../tools/registry.ts'
 import type { ChiefHostFacts } from './host-facts.ts'
 import type { ChiefDispatch } from './dispatch.ts'
-import type { ChiefIntentClassification } from './intent-router.ts'
+import type { ChiefExecutionMode } from './host-facts.ts'
 import type { ChiefToolContext, SensitivityLevel } from './tools.ts'
 
 export interface ChiefLimits {
@@ -62,7 +62,7 @@ export interface ChiefAskResult {
   stoppedReason: 'completed' | 'max_turns' | 'max_tokens' | 'timeout' | 'model_error'
   model: string
   validation?: ChiefAnswerValidation
-  intentMode?: ChiefIntentClassification['mode']
+  intentMode?: ChiefExecutionMode
   sessionId?: string
   runId?: string
   requestId?: string
@@ -150,7 +150,6 @@ export interface TurnContextState {
   policyGate?: UnifiedPolicyGate
   hookBus?: HookBus
   toolRegistry: ToolRegistry
-  intentClassification: ChiefIntentClassification
   perceptionStats?: PerceptionStatsSnapshot
   instructions: string
   modelContext: ModelPromptContext

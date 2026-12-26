@@ -21,7 +21,6 @@ import {
   resolveChiefTurnToolsAndIndexes,
   retrieveChiefTurnMemory,
 } from '../context-assembler.ts'
-import { buildChiefTurnContext, classifyChiefIntent, IntentRouter, type ChiefIntentClassification } from '../intent-router.ts'
 import { ChiefSpecError, chatNotice, chiefChatCeiling, memoryNotice, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
 import type { ChiefAskInput, ChiefAskResult, ChiefToolTrace, TurnContextState } from '../stage-types.ts'
 import {
@@ -55,13 +54,7 @@ export type TurnContextStageResult =
   | { state: TurnContextState }
 
 export class TurnContextStage {
-  private readonly contextAssembler: ContextAssembler
-  private readonly intentRouter: IntentRouter
-
-  constructor(contextAssembler = new ContextAssembler(), intentRouter = new IntentRouter()) {
-    this.contextAssembler = contextAssembler
-    this.intentRouter = intentRouter
-  }
+  private readonly contextAssembler = new ContextAssembler()
 
   async execute(params: TurnContextStageInput): Promise<TurnContextStageResult> {
     const tPerf0 = performance.now()
@@ -189,13 +182,10 @@ export class TurnContextStage {
     const kbMaxSens: SensitivityLevel =
       caller === 'external' ? 'normal' : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
 
-    const preliminaryIntent = classifyChiefIntent({ question, caller })
-    const originalSensitivity = maxSensitivityLevel(turnSensitivity, input.sensitivity ?? 'normal')
     const { memoryLines, rawMemoryContext, memoryConflicts, attributionTargets: retrievedAttributionTargets } = await retrieveChiefTurnMemory({
       question, caller, kbMaxSens, baseCtx, focus: chiefFocus(spec), citations, citedTrustTags,
       ownerQuerySession: baseCtx.origin === 'owner_local' && baseCtx.summarizingWakeup === undefined ? sessionId : undefined,
       citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordTurnTaint,
-      fastPath: preliminaryIntent.mode === 'fast_path' || !isSensitivityPermitted(originalSensitivity, kbMaxSens),
     })
 
     const toolRegistry = baseCtx.toolRegistry ?? params.toolRegistry ?? new ToolRegistry()
@@ -241,11 +231,6 @@ export class TurnContextStage {
     if (safeEvoRules.some(rule => isPrivateMemoryScope(rule.scopeKey))) recordTurnTaint('l4', ['memory:private'])
     enforceCeiling()
     const appliedRuleIds = safeEvoRules.map(r => r.ruleId)
-
-    const intentClassification: ChiefIntentClassification = baseCtx.summarizingWakeup ? {
-      status: 'planned', mode: 'fast_path', confidence: 1, reason: 'Summarize completed child work',
-      signals: [], requiresVerification: false, suggestedSubagentCount: 0,
-    } : this.intentRouter.classify({ question, caller })
 
     const policyGate = baseCtx.policyGate ?? params.policyGate
     const hookBus = baseCtx.hookBus ?? params.hookBus
@@ -368,7 +353,7 @@ export class TurnContextStage {
         stageTimingMs: Number((performance.now() - tPerf0).toFixed(3)),
         maxTurns, timeoutMs, maxTotalTokens, maxToolChars, effectiveModel, dispatch, caller, onThisMac,
         hasLiveHarnessBackend,
-        durableStore, harness, policyGate, hookBus, toolRegistry, intentClassification,
+        durableStore, harness, policyGate, hookBus, toolRegistry,
         ...(perceptionStats ? { perceptionStats } : {}),
         instructions, modelContext, contextNonce: assembled.nonce, resolvedCtx, citations, retrievedAttributionTargets,
         draftKeys, toolCalls, groundingReceipts, citedTrustTags, citedObligations, citedEntityKeys, citedEventRefs,
@@ -376,5 +361,95 @@ export class TurnContextStage {
         turnTaintTags, evolutionScopeKey, appliedRuleIds, getTurnSensitivity: () => turnSensitivity, recordTurnTaint,
       },
     }
+  }
+}
+
+function buildChiefTurnContext(params: {
+  baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>
+  runId: string
+  sessionId: string
+  harness: HarnessFacade
+  policyGate?: UnifiedPolicyGate
+  hookBus?: HookBus
+  toolRegistry: ToolRegistry
+  workspaceSensor?: { getLatest(owner: string): unknown }
+  citations: Set<string>
+  retrievedAttributionTargets?: Array<{ brain: 'work' | 'private'; sourceKind: 'claim' | 'page'; sourceId: string; evidenceSnippet?: string }>
+  draftKeys: string[]
+  citedTrustTags: Set<TrustTag>
+  citedEntityKeys: Set<string>
+  citedEventRefs: Set<string>
+  citedDecisionRefs: Set<string>
+  citedKnowledgeRevisions: Set<string>
+  citedClaimRevisions: Set<string>
+  citedKbPageShas: Set<string>
+  turnTaintTags: ReadonlySet<string>
+  getTurnSensitivity: () => SensitivityLevel
+  recordTurnTaint: (level: SensitivityLevel, tags?: readonly string[]) => void
+}): ChiefToolContext {
+  const { baseCtx, runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor } = params
+  return {
+    ...baseCtx,
+    runId,
+    sessionId,
+    harness,
+    policyGate,
+    hookBus,
+    toolRegistry,
+    ...(workspaceSensor ? { workspaceSensor } : {}),
+    onMemoryCitation: citation => {
+      params.citedTrustTags.add(citation.trustTag)
+      const brain: 'work' | 'private' = citation.brain === 'private' ? 'private' : 'work'
+      if (citation.sourceRef?.startsWith('claim:') && citation.slug) {
+        params.retrievedAttributionTargets?.push({ brain, sourceKind: 'claim', sourceId: citation.slug })
+      } else if (citation.brain && citation.slug) {
+        params.citedKnowledgeRevisions.add(`${citation.brain}:${citation.slug}`)
+        params.retrievedAttributionTargets?.push({ brain, sourceKind: 'page', sourceId: `${citation.brain}:${citation.slug}` })
+      }
+      if (citation.brain === 'private' || citation.sensitivity === 'l4') {
+        params.recordTurnTaint('l4', [citation.brain ? `kb:${citation.brain}` : 'memory:l4'])
+      } else if (citation.sensitivity === 'unknown') {
+        params.recordTurnTaint('unknown')
+      }
+      baseCtx.onMemoryCitation?.(citation)
+    },
+    onKnowledgeRef: ref => {
+      if (ref.knowledgeRevision) params.citedKnowledgeRevisions.add(ref.knowledgeRevision)
+      if (ref.claimRevision) params.citedClaimRevisions.add(ref.claimRevision)
+      if (ref.kbPageSha) params.citedKbPageShas.add(ref.kbPageSha)
+      baseCtx.onKnowledgeRef?.(ref)
+    },
+    getCitedKnowledgeRefs: () => {
+      const parent = baseCtx.getCitedKnowledgeRefs?.()
+      return {
+        knowledgeRevisions: [...new Set([...params.citedKnowledgeRevisions, ...(parent?.knowledgeRevisions ?? [])])].sort(),
+        claimRevisions: [...new Set([...params.citedClaimRevisions, ...(parent?.claimRevisions ?? [])])].sort(),
+        kbPageShas: [...new Set([...params.citedKbPageShas, ...(parent?.kbPageShas ?? [])])].sort(),
+      }
+    },
+    onTaintObserved: (level, tags) => {
+      params.recordTurnTaint(level, tags)
+      baseCtx.onTaintObserved?.(level, tags)
+    },
+    getTurnTaint: () => {
+      const parentTaint = baseCtx.getTurnTaint?.()
+      const ts = params.getTurnSensitivity()
+      return {
+        maxSensitivity: parentTaint ? maxSensitivityLevel(ts, parentTaint.maxSensitivity) : ts,
+        taintTags: [...new Set([...params.turnTaintTags, ...(parentTaint?.taintTags ?? [])])].sort(),
+      }
+    },
+    getCitedMemoryTrustTags: () => [...new Set([...params.citedTrustTags, ...(baseCtx.getCitedMemoryTrustTags?.() ?? [])])],
+    citedEventRefs: params.citedEventRefs,
+    onCitation: ref => {
+      if (!ref) return
+      params.citations.add(ref)
+      if (baseCtx.store.entity(ref)) params.citedEntityKeys.add(ref)
+      else if (ref.startsWith('ref:')) params.citedEventRefs.add(ref)
+      else if (ref.startsWith('decision:')) params.citedDecisionRefs.add(ref)
+    },
+    onDraftCreated: key => {
+      if (key && !params.draftKeys.includes(key)) params.draftKeys.push(key)
+    },
   }
 }

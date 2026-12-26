@@ -491,9 +491,8 @@ export async function retrieveChiefTurnMemory(params: {
   citedClaimRevisions: Set<string>
   citedKbPageShas: Set<string>
   recordTurnTaint: (level: SensitivityLevel, tags?: readonly string[]) => void
-  fastPath?: boolean
 }): Promise<RetrieveChiefTurnMemoryResult> {
-  const { question, caller, kbMaxSens, baseCtx, citations, citedTrustTags, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordTurnTaint, fastPath } = params
+  const { question, caller, kbMaxSens, baseCtx, citations, citedTrustTags, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordTurnTaint } = params
   const memoryLines: string[] = []
   let rawMemoryContext = ''
   let memoryConflicts: readonly MemoryConflictGroup[] = []
@@ -548,7 +547,7 @@ export async function retrieveChiefTurnMemory(params: {
         query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens, focus: params.focus,
         ownerQuerySession: params.ownerQuerySession,
         ...(appliesTo ? { appliesTo } : {}), ...(baseCtx.workspaceRoot ? { workspaceRoot: baseCtx.workspaceRoot } : {}),
-        ...(fastPath ? { fastPath: true, disableQueryExpansion: true, mode: 'fast' as const } : {}),
+        fastPath: true, disableQueryExpansion: true, mode: 'fast',
         limit: 4,
         // The fixed context of the same turn lists them.
         mattersAttached: true,
@@ -565,7 +564,7 @@ export async function retrieveChiefTurnMemory(params: {
       const retrieved = await baseCtx.memoryRouter.retrieve({
         query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens, focus: params.focus, appliesTo,
         ownerQuerySession: params.ownerQuerySession,
-        ...(fastPath ? { fastPath: true, disableQueryExpansion: true, mode: 'fast' as const } : {}),
+        fastPath: true, disableQueryExpansion: true, mode: 'fast',
         limit: 4,
       })
       memoryConflicts = retrieved.conflicts ?? []
