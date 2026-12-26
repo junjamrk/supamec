@@ -3,7 +3,7 @@ import { writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { defaultInstall, installApp, until } from './default-install.ts'
+import { defaultInstall, installApp, runAppAction, until } from './default-install.ts'
 
 const AGENT = resolve(import.meta.dirname, 'app-coding-agent.mjs')
 const worker = `
@@ -33,7 +33,7 @@ test('an alert the app declared reaches the chief, who uses the app by name and 
       },
     ],
   }, { 'worker/index.mjs': worker })
-  const tick = (eventName: string, summary: string) => core.post('/api/apps/v2/desk/actions/invoke', { actionId: 'tick', args: { eventName, summary } })
+  const tick = (eventName: string, summary: string) => runAppAction(core, 'desk', 'tick', { eventName, summary })
   const said = async (): Promise<string[]> => {
     const { sessions } = (await core.get('/api/sessions')).body
     const { id } = sessions.find((s: { kind: string }) => s.kind === 'superagent')

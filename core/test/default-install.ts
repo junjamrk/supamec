@@ -70,6 +70,16 @@ export async function installApp(t: TestContext, core: InstalledCore, id: string
   assert.equal(receipt.status, 201, JSON.stringify(receipt.body))
 }
 
+/**
+ * Runs an action that needs no approval. About one random installation id in 300 reads as a card number, and then Core
+ * asks for every action of that app; the owner says yes here, so that a test does not depend on the id.
+ */
+export async function runAppAction(core: InstalledCore, app: string, actionId: string, args: object): Promise<Reply> {
+  const path = `/api/apps/v2/${app}/actions/`
+  const first = await core.post(path + 'invoke', { actionId, args })
+  return first.body.outcome === 'pending_owner_approval' ? core.post(path + first.body.actionLogId + '/decision', { decision: 'approve' }) : first
+}
+
 export const newSigningKey = () => generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
 
 export async function tryInstallApp(
