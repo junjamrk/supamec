@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
+import type { ChannelWriter, BuiltinScenarioPack } from '../../core/sdk/pack.ts'
 import { createCodingTools, type CreateCodingToolsOptions } from './code-tools.ts'
 import {
   createCodeIntelTools,

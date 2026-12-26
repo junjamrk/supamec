@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { it, type TestContext } from 'node:test'
-import { EvolutionService } from '../knowledge/evolution/index.ts'
+import { EvolutionService } from '../knowledge/evolution/service.ts'
 import { Store } from '../storage/store.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 

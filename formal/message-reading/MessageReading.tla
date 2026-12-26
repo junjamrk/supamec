@@ -14,6 +14,10 @@ CONSTANTS
   Private,       \* the conversation is kept on this Mac and the reader is not local
   DuringScan,    \* messages may be written while the source is still going through its history
   Crashes, Drops, Slow, Failures, Changes, Edits, Late,   \* how often each of these may happen
+  LevelChanges,  \* the owner changes how far the agent may go while a reply is being handed over
+  SignIns,       \* the installed account signs in under another grant
+  ArrivalFailures, \* how often handling an inbox receipt throws before it has a reading row
+  ReplayWindows, \* zero or more hours of delayed arrivals, the first of them checked every other pass
   Retries,       \* how often a failed call is tried again by time (retryWaits)
   Break          \* checks taken out of the code, to see a rule fail. {} is the code as it is
 
@@ -22,6 +26,7 @@ VARIABLES
   \*   at the source:
   \*     at        "unsent", "hidden" (written, the source does not show it yet), "out" (shown, not in Core), "in" (stored)
   \*     fresh     written while the source was connected, and that connection has lasted since
+  \*     window    0 inside the forward overlap, then the number of the hour a replay can find it in
   \*     old       its time is before the start of the last finished poll
   \*     gap       a recorded gap covers its time, so repairKnownGap asks for it
   \*     passed    the saved position is past it although it is not stored, so nothing asks for it again
@@ -29,9 +34,10 @@ VARIABLES
   \*   in the database:
   \*     tag       receipt.live in its inbox entry: Core stored it as arriving live
   \*     inbox     inbox_entries.status: "none", "queued", "leased" (what it leads to is written, the entry not yet), "done"
+  \*     errors    failure_count for the receipt. Waiting for the source never adds to this count
   \*     lane      reading_items.lane, "none" without a row
   \*     judged    judged_at is set
-  \*     reads     how often this text was judged, for the rules
+  \*     reads     how often this text was judged under this grant, for the rules
   \*     deep      deep_at is set
   \*     wait      judge_wait or deep_wait of the stage it is in: "none", "permission", "failed", "privacy"
   \*     replies   drafts handed to the outbound gate for this message
@@ -52,14 +58,14 @@ VARIABLES
 
 vars == <<m, blind, conn, managed, worker, refused, job, left, offence>>
 
-New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none",
+New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, window |-> 0, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none", errors |-> 0,
         lane |-> "none", judged |-> FALSE, reads |-> 0, deep |-> FALSE, wait |-> "none", replies |-> 0, tries |-> 0, failed |-> 0, retry |-> FALSE]
-Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, gone |-> FALSE]
+Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, level |-> FALSE, gone |-> FALSE]
 
 Init ==
   /\ m = [i \in Msgs |-> New]
   /\ blind = FALSE /\ conn = "off" /\ managed = FALSE /\ worker = "idle" /\ refused = FALSE /\ job = Free
-  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late]
+  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1, arrival |-> ArrivalFailures, signIn |-> SignIns, level |-> LevelChanges]
   /\ offence = {}
 
 Spend(what) == left[what] > 0 /\ left' = [left EXCEPT ![what] = @ - 1]
@@ -84,7 +90,7 @@ Write(i) ==
      \/ Poll /\ Spend("late") /\ Set(i, [m[i] EXCEPT !.at = "hidden", !.fresh = conn # "off"])
   /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
-\* The source shows a message it did not show before. This takes less than the minute by which polls overlap.
+\* The source shows a message it did not show before.
 Appears(i) ==
   /\ Quiet /\ m[i].at = "hidden"
   /\ Set(i, [m[i] EXCEPT !.at = "out"])
@@ -99,7 +105,7 @@ Edit(i) ==
 (* SourceRunner *)
 
 \* Store.ingest, ChatQueue.put and the inbox entry, in one transaction.
-Stored(r, live) == [r EXCEPT !.at = "in", !.tag = live, !.inbox = "queued"]
+Stored(r, live) == [r EXCEPT !.at = "in", !.tag = live, !.inbox = "queued", !.errors = 0]
 
 \* ChatWorker.registered: takeLiveArrivals, ReadingWork.register and wake. Every stored message without a row gets one. What
 \* arrived live and is still in the inbox gets it as live, the rest as history.
@@ -126,12 +132,26 @@ Unseen(r) == [r EXCEPT !.old = TRUE, !.passed = "overlap" \in Break]
 \* The scan has stored what was written before this connection, as history. Then ready(), which clears "permission", and
 \* on the first connection SourceService sets entry.mounted and resumeProjections registers, in one stretch.
 ScanEnds ==
-  LET read == [i \in Msgs |-> IF m[i].fresh \/ m[i].passed THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], FALSE)
+  LET read == [i \in Msgs |-> IF m[i].fresh \/ m[i].passed \/ m[i].window > 0 THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], FALSE)
                                ELSE IF m[i].at = "hidden" THEN Unseen(m[i]) ELSE m[i]]
       ready == [i \in Msgs |-> IF read[i].wait = "permission" THEN [read[i] EXCEPT !.wait = "none", !.retry = FALSE] ELSE read[i]]
   IN /\ Quiet /\ conn = "scan" /\ conn' = "on" /\ managed' = TRUE
      /\ m' = IF managed THEN Armed(ready, refused) ELSE Registered(read, TRUE)
      /\ UNCHANGED <<blind, worker, refused, job, left, offence>>
+
+\* A new grant for the same account. Work.renew transfers only the unfinished
+\* arrivals. The new reader must check the evidence and judge again. A reply
+\* that already exists still counts. Registered places those still in the inbox.
+Renewed(r) ==
+  IF r.at # "in" \/ ~r.tag \/ r.deep THEN r ELSE
+    [r EXCEPT !.lane = IF (IF @ = "none" THEN "grant-inbox" ELSE "grant-work") \in Break THEN "history" ELSE @,
+              !.judged = FALSE, !.reads = 0, !.tries = 0, !.failed = 0, !.retry = FALSE, !.wait = "none"]
+
+SignIn ==
+  /\ Quiet /\ conn = "on" /\ Spend("signIn")
+  /\ m' = Armed(Registered([i \in Msgs |-> Renewed(m[i])], TRUE), refused)
+  /\ job' = Free
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, offence>>
 
 \* live(): a pushed message. A source that catches up from history does not move that stream's saved position.
 Push(i) ==
@@ -142,10 +162,27 @@ Push(i) ==
 
 \* pollSync: everything the source shows. What was not there in the scan before is live, whatever its time (`continues`).
 PollPass ==
-  /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at \in {"out", "hidden"} /\ ~m[i].passed
-  /\ m' = [i \in Msgs |-> IF m[i].passed THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], ~m[i].old \/ "late" \notin Break)
+  /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at \in {"out", "hidden"} /\ ~m[i].passed /\ m[i].window = 0
+  /\ m' = [i \in Msgs |-> IF m[i].passed \/ m[i].window > 0 THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], ~m[i].old \/ "late" \notin Break)
                           ELSE IF m[i].at = "hidden" THEN Unseen(m[i]) ELSE m[i]]
   /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
+
+\* A delayed message can move beyond overlapMs and beyond the most recent replay window before the source shows it.
+Age(i) ==
+  /\ Quiet /\ Poll /\ m[i].at = "hidden" /\ m[i].old /\ m[i].window < ReplayWindows
+  /\ m[i].fresh \/ m[i].window > 0   \* only the live interval since the first poll is revisited
+  /\ Set(i, [m[i] EXCEPT !.window = @ + 1])
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
+
+\* replayLate reads one complete range and only then advances its cursor. With three windows the order is 1, 2, 1, 3.
+\* An interruption before the cursor write simply revisits a range whose events already have immutable ids.
+ReplayPass ==
+  LET window == IF left.turn % 2 = 1 THEN 1 ELSE 1 + left.turn \div 2
+      last == IF "replay" \in Break THEN 2 ELSE 2 * (ReplayWindows - 1)
+  IN /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at = "out" /\ m[i].window > 0
+     /\ m' = [i \in Msgs |-> IF m[i].at = "out" /\ m[i].window = window THEN Stored(m[i], m[i].fresh \/ "replay-lane" \notin Break) ELSE m[i]]
+     /\ left' = [left EXCEPT !.turn = IF @ >= last THEN 1 ELSE @ + 1]
+     /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
 \* The new text is stored: the old row is excluded and the edit takes its place (withdrawn, replaceRevision, received).
 \* An edit the source reports arrives like a message. One found because the text differs keeps the lane of what it replaces.
@@ -188,6 +225,14 @@ Handle(i) ==
      /\ m' = LET t == [m EXCEPT ![i] = [IF managed THEN row ELSE r EXCEPT !.inbox = "leased"]] IN IF managed THEN Armed(t, refused) ELSE t
      /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
+\* The handler throws. commitBatchFenced records the count and the next eligible time under this lease in one write.
+\* After five failures, the entry stays queued at a slower cadence and the owner sees why the message has no answer.
+ArrivalFails(i) ==
+  LET r == m[i] IN
+  /\ Quiet /\ managed /\ worker = "idle" /\ r.inbox = "queued" /\ r.tag /\ r.lane = "none" /\ Spend("arrival")
+  /\ Set(i, [r EXCEPT !.errors = @ + 1, !.inbox = IF r.errors >= 4 /\ "abandon" \in Break THEN "failed" ELSE "queued"])
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
+
 \* commitBatchFenced
 Commit(i) ==
   /\ m[i].inbox = "leased" /\ Set(i, [m[i] EXCEPT !.inbox = "done"])
@@ -208,6 +253,15 @@ MaterialChanges ==
   /\ Quiet /\ job.m # 0 /\ ~job.stale /\ Spend("change")
   /\ job' = [job EXCEPT !.stale = TRUE]
   /\ UNCHANGED <<m, blind, conn, managed, worker, refused, offence>>
+
+\* A change to the session level invalidates both the outgoing draft and
+\* the snapshot given to the reader (pagesHold). Only the latter causes a retry.
+LevelChanged ==
+  /\ Quiet /\ job.step \in {"handing", "handed"} /\ ~job.stale /\ Spend("level")
+  /\ job' = [job EXCEPT !.stale = TRUE, !.level = TRUE]
+  /\ UNCHANGED <<m, blind, conn, managed, worker, refused, offence>>
+
+Reask == "dropped" \notin Break /\ (~job.level \/ "level" \notin Break)
 
 \* ReadingWork.outdated: asked again at once, and the third time it waits, with no time set to try again.
 Outdated(r) == IF r.tries >= 2 /\ "bound" \notin Break THEN [r EXCEPT !.tries = 0, !.wait = "permission"] ELSE [r EXCEPT !.tries = @ + 1]
@@ -241,7 +295,7 @@ HandedOver ==
   /\ IF job.gone THEN job' = Free /\ UNCHANGED <<m, offence>>
      ELSE IF ~Newest(i) \/ (r.replies > 0 /\ "previous" \notin Break) THEN over /\ UNCHANGED offence
      ELSE IF job.stale /\ "handover" \notin Break
-     THEN IF "dropped" \notin Break THEN job' = Free /\ Set(i, Outdated(r)) /\ UNCHANGED offence
+     THEN IF Reask THEN job' = Free /\ Set(i, Outdated(r)) /\ UNCHANGED offence
           ELSE over /\ offence' = offence \cup {"reply dropped"}
      ELSE /\ Set(i, [r EXCEPT !.replies = @ + 1]) /\ job' = [job EXCEPT !.step = "handed"]
           /\ offence' = offence \cup (IF job.stale THEN {"reply from old material"} ELSE {})
@@ -258,7 +312,7 @@ StageEnds ==
 TakenBack ==
   LET i == job.m IN
   /\ Quiet /\ job.step = "handed" /\ job.stale /\ ~job.gone /\ job' = Free
-  /\ IF "dropped" \notin Break THEN Set(i, Outdated([m[i] EXCEPT !.replies = @ - 1])) /\ UNCHANGED offence
+  /\ IF Reask THEN Set(i, Outdated([m[i] EXCEPT !.replies = @ - 1])) /\ UNCHANGED offence
      ELSE Set(i, [m[i] EXCEPT !.replies = @ - 1, !.deep = TRUE]) /\ offence' = offence \cup {"reply dropped"}
   /\ UNCHANGED <<blind, conn, managed, worker, refused, left>>
 
@@ -297,14 +351,16 @@ Next ==
   \/ \E i \in Msgs : Write(i)
   \/ \E i \in Msgs : Appears(i)
   \/ \E i \in Msgs : Edit(i)
-  \/ Connect \/ ScanEnds \/ PollPass \/ Drop
+  \/ \E i \in Msgs : Age(i)
+  \/ Connect \/ ScanEnds \/ SignIn \/ PollPass \/ ReplayPass \/ Drop
   \/ \E i \in Msgs : Push(i)
   \/ \E i \in Msgs : EditStored(i)
   \/ WorkerWaits \/ WorkerGoesOn
+  \/ \E i \in Msgs : ArrivalFails(i)
   \/ \E i \in Msgs : Handle(i)
   \/ \E i \in Msgs : Commit(i)
   \/ \E i \in Msgs : Start(i)
-  \/ MaterialChanges \/ Answered \/ HandedOver \/ StageEnds \/ TakenBack \/ Fails
+  \/ MaterialChanges \/ LevelChanged \/ Answered \/ HandedOver \/ StageEnds \/ TakenBack \/ Fails
   \/ \E i \in Msgs : ReadHistory(i)
   \/ \E i \in Msgs : TriedAgain(i)
   \/ Crash
@@ -313,7 +369,7 @@ Spec == Init /\ [][Next]_vars
 
 (* What the source, Core and the agent do without the owner. *)
 FairSpec ==
-  /\ Spec /\ WF_vars(Connect) /\ WF_vars(ScanEnds) /\ WF_vars(PollPass) /\ WF_vars(WorkerGoesOn)
+  /\ Spec /\ WF_vars(Connect) /\ WF_vars(ScanEnds) /\ WF_vars(PollPass) /\ WF_vars(ReplayPass) /\ WF_vars(WorkerGoesOn)
   /\ WF_vars(Answered) /\ WF_vars(HandedOver) /\ WF_vars(StageEnds)
   /\ \A i \in Msgs : /\ WF_vars(Appears(i)) /\ WF_vars(Push(i)) /\ WF_vars(EditStored(i)) /\ WF_vars(Handle(i)) /\ WF_vars(Commit(i))
                      /\ SF_vars(Start(i)) /\ WF_vars(ReadHistory(i)) /\ WF_vars(TriedAgain(i))
@@ -322,7 +378,11 @@ FairSpec ==
 (* The rules *)
 
 \* readingNotices: live, and one of the reasons it has words for.
-Shown(i) == m[i].lane = "live" /\ m[i].wait \in {"failed", "permission", "privacy"}
+Shown(i) ==
+  \/ m[i].lane = "live" /\ m[i].wait \in {"failed", "permission", "privacy"}
+  \/ m[i].lane = "none" /\ m[i].tag /\ m[i].errors >= 5 /\ m[i].inbox = "queued" /\ "notice" \notin Break
+
+ArrivalWaitIsShown == \A i \in Msgs : m[i].errors >= 5 /\ m[i].lane = "none" /\ conn = "on" => Shown(i)
 
 NothingSkipped == \A i \in Msgs : ~m[i].passed
 ReadOnce == \A i \in Msgs : m[i].reads <= 1
@@ -339,7 +399,7 @@ AskedAtMostThreeTimes == \A i \in Msgs : m[i].tries <= 2
 RetriesEnd == \A i \in Msgs : m[i].failed <= Retries + 1
 
 LiveStaysLive == \A i \in Msgs : m[i].at = "in" /\ m[i].tag => m[i].lane # "history"
-ConnectedMeansLive == \A i \in Msgs : m[i].at = "in" /\ m[i].fresh /\ m[i].edit = "none" => m[i].tag
+ConnectedMeansLive == \A i \in Msgs : m[i].at = "in" /\ (m[i].fresh \/ m[i].window > 0) /\ m[i].edit = "none" => m[i].tag
 EditKeepsLane == "edit became history" \notin offence
 NoReplyDropped == "reply dropped" \notin offence
 

@@ -1,7 +1,6 @@
 import { ABOUT_YOU_SLUG } from '../knowledge/about-you.ts'
-import type { DreamEngine } from '../knowledge/dream.ts'
-import { DreamConflictError } from '../knowledge/dream-lifecycle.ts'
-import { inferBrainFromBranch } from '../knowledge/dream-types.ts'
+import { type DreamEngine, DreamConflictError } from '../knowledge/dream.ts'
+import { inferBrainFromBranch } from '../knowledge/dream-worktree.ts'
 import { toEvolutionRuleApiView } from '../knowledge/evolution/helpers.ts'
 import type { EvolutionService } from '../knowledge/evolution/service.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -23,7 +22,7 @@ interface FeedPorts {
   store: Store
   learning?: LearningService
   evolution: EvolutionService
-  policyGate?: Pick<UnifiedPolicyGate, 'dismissLearningProposal'>
+  policyGate?: Pick<UnifiedPolicyGate, 'resolveLearningProposal'>
   dreamEngine?: Pick<DreamEngine, 'getDreamDiff' | 'canRevertDreamRun' | 'revertDreamRun'>
 }
 
@@ -64,6 +63,17 @@ export class LearningFeed {
       const keys = activityKeys(store.rawDb, owner, limit + 1, cursor)
       const items = keys.slice(0, limit).map(key => this.entry(key, nowMs).item)
       return { items, nextCursor: keys.length > limit ? items.at(-1)?.id ?? null : null }
+    })
+  }
+
+  confirm(id: string, nowMs: number): void {
+    const { owner, store, policyGate } = this.ports
+    withStoreSavepoint(store.rawDb, () => {
+      const key = currentKey(store.rawDb, owner, id)
+      if (key.source !== 'proposal' || !policyGate) throw new LearningFeedError('conflict')
+      const { item } = this.entry(key, nowMs)
+      if (item.id !== id || item.state !== 'proposed') throw new LearningFeedError('conflict')
+      policyGate.resolveLearningProposal(owner, key.sourceId, 'accepted', nowMs)
     })
   }
 
@@ -114,11 +124,12 @@ export class LearningFeed {
         const slug = kind === 'skill_promote' ? text(payload.slug) : undefined
         return describe(proposal, {
           kind: 'proposal', scopeKey, status, skillSlug: slug,
-          state: status === 'open' ? 'proposed' : status === 'dismissed' ? 'undone' : 'applied',
+          state: status === 'open' ? 'proposed' : status === 'dismissed' ? 'undone'
+            : kind === 'initiative_demotion' && payload.nextLevel !== undefined ? 'applied' : 'confirmed',
           title: text(payload.title, slug, payload.label, kind),
           summary: text(payload.summary, payload.description, payload.proposedChange, payload.reason, scopeKey),
         }, status === 'open' && policyGate ? {
-          action: 'dismiss', apply: () => policyGate.dismissLearningProposal(owner, sourceId, nowMs).status === 'dismissed',
+          action: 'dismiss', apply: () => policyGate.resolveLearningProposal(owner, sourceId, 'dismissed', nowMs).status === 'dismissed',
         } : undefined)
       }
       case 'preference': {

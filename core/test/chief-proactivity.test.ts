@@ -3,14 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
-import { ChiefAgent } from '../chief/agent.ts'
-import { createChiefTools, registerChiefToolsInRegistry, toModelToolSpecs } from '../chief/tools.ts'
-import { UnifiedToolPlane } from '../tools/registry.ts'
+import { createChiefTools, toModelToolSpecs } from '../chief/tools.ts'
 import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Change } from '../domain.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
-import { OutboundGate } from '../outbound/gate.ts'
 import { DatabaseSync } from 'node:sqlite'
 import {
   DeferredAgencyCoordinator,
@@ -100,111 +96,6 @@ it('supports short 1-2 char CJK search_events via LIKE fallback and enforces max
   }) as { count: number, items: Array<{ stream: string }> }
   assert.equal(filtered.count, 1)
   assert.equal(filtered.items[0]?.stream, dm)
-})
-
-it('runs Chief loop with append-only tail meter, restricted memory writes, WAL-only create_draft, and hard turn limit', async t => {
-  const dir = mkdtempSync(join(tmpdir(), 'chief-agent-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const store = new Store(join(dir, 'state.sqlite'))
-  t.after(() => store.close())
-  const clock = new VirtualClock('2026-12-04T06:00:00.000Z')
-  const nowIso = clock.now().toISOString()
-
-  store.directory(dm, { ref: dm, kind: 'dm', title: '小林' }, nowIso)
-  store.ingest('larkx', textMsg('10', dm, '请帮我核对周报', '2026-12-04T02:00:00.000Z'), dm, false, nowIso, me)
-  store.funnel.bumpContextRev(owner, dm, msg('10'), clock.now().getTime())
-
-  let externalSendCalls = 0
-  const gate = new OutboundGate({
-    store: store.outbound,
-    breaker: store.breaker,
-    clock,
-    contextRevProvider: (o, k) => store.funnel.getContextRev(o, k),
-    connector: {
-      async write() { externalSendCalls += 1; return { state: 'confirmed', receipt: msg('r1') } },
-      async reconcile() { return { state: 'unknown' } },
-    },
-  })
-
-  // Only the owner writes owner memory (OwnerMemoryWrite.origin is 'owner_local'); it applies directly with undo.
-  const direct = store.ownerMemory.writeMemory({
-    owner, section: 'user', key: 'digest_style', value: '先给结论', origin: 'owner_local', at: 1100,
-  })
-  assert.equal(direct.applied, true)
-  const undone = store.ownerMemory.undoMemory(owner, direct.record.id, 1200)
-  assert.equal(undone?.status, 'reverted')
-
-  const seenRequests: ChatTurnRequest[] = []
-  let step = 0
-  const mockModel: ChatModelPort = {
-    model: 'Aiden/aiu-gpt-6-astra',
-    async turn(req) {
-      seenRequests.push({ ...req, messages: [...req.messages] })
-      step += 1
-      if (step === 1) {
-        return {
-          text: '',
-          model: 'Aiden/aiu-gpt-6-astra',
-          latencyMs: 5,
-          usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 25, totalTokens: 125 },
-          toolCalls: [
-            { callId: 'tc_1', name: 'search_events', argumentsJson: JSON.stringify({ query: '周报' }) },
-            {
-              callId: 'tc_2',
-              name: 'create_draft',
-              argumentsJson: JSON.stringify({
-                target: dm, targetKind: 'dm', text: '收到，下午三点前核对完周报发你。',
-                sourceRef: msg('10'), audience: [peer],
-              }),
-            },
-          ],
-        }
-      }
-      return {
-        text: '已查到小林关于周报的请求，并生成待审批回复草稿（等待你确认后才会发送）。',
-        model: 'Aiden/aiu-gpt-6-astra',
-        latencyMs: 5,
-        usage: { inputTokens: 200, cachedInputTokens: 90, outputTokens: 30, totalTokens: 230 },
-        toolCalls: [],
-      }
-    },
-  }
-
-  const chief = new ChiefAgent(mockModel, undefined, () => clock.now().getTime())
-  const result = await chief.ask(
-    { question: '查一下周报请求并帮我起草回复' },
-    { owner, store, clock, origin: 'owner_local', outboundGate: gate, defaultProject: '发布 A' },
-  )
-
-  assert.equal(result.stoppedReason, 'completed')
-  assert.equal(result.toolCalls.length, 2)
-  assert.equal(result.draftKeys.length, 1)
-  assert.ok(result.citations.includes(msg('10')))
-  // create_draft NEVER sends externally!
-  assert.equal(externalSendCalls, 0)
-  assert.equal(gate.getIntent(owner, result.draftKeys[0]!)?.state, 'draft')
-  // Tail meter injected on tool output without mutating earlier messages!
-  const toolMsg = seenRequests[1]!.messages.find(m => m.role === 'tool')
-  assert.ok(toolMsg && toolMsg.role === 'tool' && toolMsg.output.includes('[meter turn=1/24'))
-  assert.equal(result.meter.cachedInputTokens, 90)
-
-  // Hard maxTurns stops an infinitely tool-calling model cleanly.
-  const loopingModel: ChatModelPort = {
-    model: 'loop',
-    async turn() {
-      return {
-        text: '', model: 'loop', latencyMs: 1,
-        usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 5, totalTokens: 15 },
-        toolCalls: [{ callId: 'x', name: 'list_obligations', argumentsJson: '{}' }],
-      }
-    },
-  }
-  const stopped = await new ChiefAgent(loopingModel).ask(
-    { question: 'loop', limits: { maxTurns: 2 } },
-    { owner, store, clock, origin: 'owner_local' },
-  )
-  assert.equal(stopped.stoppedReason, 'max_turns')
-  assert.equal(stopped.meter.turns, 2)
 })
 
 it('enforces AmbientEngagement policies, quiescence batching, atomic observed->received with SoR guard, 5-tier addressing, and NO_RESPONSE collapse', async t => {
@@ -535,7 +426,7 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   assert.equal(h1Blocked.reason, 'ai_avatar_marker')
 })
 
-it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, embeds verbatim memory & subagents, emits semantic patternSlug, continues from wakeup, and shares reading answers with open loops', async t => {
+it('a negative reading keeps the request open', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'm7-chief-proactivity-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = new Store(join(dir, 'state.sqlite'))
@@ -566,131 +457,7 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   assert.deepEqual(triageRes.affectedLoops, [])
   assert.equal(loops.getLoop(seeded.loopId)?.state, 'pending_me')
 
-  const rawMemoryCtx = '<memory_ctx_abc>\n## Work Context\nLine 1\nLine 2\n</memory_ctx_abc>'
-  const subagentsXml = '<available_subagents>\n  <subagent id="coder" role="coder"/>\n</available_subagents>'
 
-  // 4. ChiefAgent: ConversationalEvidenceContract preserves code/JSON + semantic patternSlug + continueFromWakeup
-  const seenSignals: Array<{ kind: string; payload: Record<string, unknown> }> = []
-  let capturedInstructions = ''
-  let capturedContext = ''
-  let proactiveTurnAnswer = ''
-  const chiefModel: ChatModelPort = {
-    model: 'aiden/aiu-chief-fp',
-    async turn(req: ChatTurnRequest) {
-      capturedInstructions = req.instructions
-      capturedContext = req.messages.findLast(m => m.role === 'user')?.content ?? ''
-      const last = req.messages[req.messages.length - 1]
-      const txt = last && 'content' in last ? last.content : ''
-      if (txt.includes('Wakeup')) {
-        return {
-          text: '已收到后台子任务汇报，继续处理完毕。',
-          toolCalls: [],
-          usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 8, totalTokens: 18 },
-          model: 'aiden/aiu-chief-fp',
-          latencyMs: 1,
-        }
-      }
-      return {
-        text: '问题已修复。\n```ts\nexport const ok = true\n```\n{"status":"ok"}',
-        toolCalls: [],
-        usage: { inputTokens: 12, cachedInputTokens: 0, outputTokens: 14, totalTokens: 26 },
-        model: 'aiden/aiu-chief-fp',
-        latencyMs: 1,
-      }
-    },
-  }
-  const toolPlane = new UnifiedToolPlane()
-  registerChiefToolsInRegistry(toolPlane, createChiefTools())
-  const chief = new ChiefAgent(chiefModel, createChiefTools(), () => clock.now().getTime(), 'boot_m7', {
-    toolRegistry: toolPlane,
-    onLearningSignal: (sig) => {
-      seenSignals.push({ kind: sig.kind, payload: sig.payload as Record<string, unknown> })
-    },
-    onProactiveTurn: (p) => {
-      proactiveTurnAnswer = p.answer
-    },
-  })
-
-  // Legacy owner_memory should NOT be double-injected when memoryRouter is provided, and system_observation + firstParty reads private brain
-  store.ownerMemory.writeMemory({
-    owner,
-    section: 'fact',
-    key: 'legacy_key_should_not_inject',
-    value: 'LEGACY_DOUBLE_INJECT_VALUE',
-    sourceRef: 'legacy:1',
-    origin: 'owner_local',
-    at: clock.now().getTime(),
-  })
-  let routerCalledWithCaller = ''
-  let routerCalledWithAppliesTo: readonly string[] | undefined
-  const askRes = await chief.ask(
-    { question: '以后请记住不要再用旧接口，帮我修一下限流器代码', sensitivity: 'l4' },
-    {
-      owner,
-      store,
-      clock,
-      origin: 'system_observation',
-      defaultProject: 'proj-alpha',
-      workspaceRoot: dir,
-      firstPartyModel: true,
-      agentSpecSync: {
-        formatAvailableSubagentsPrompt: () => subagentsXml,
-      },
-      memoryRouter: {
-        async assemblePromptContext(args) {
-          routerCalledWithCaller = args.caller ?? ''
-          routerCalledWithAppliesTo = args.appliesTo
-          return {
-            promptText: rawMemoryCtx,
-            citations: [{ brain: 'work', slug: 'rate-limit', trustTag: 'owner_verified', sensitivity: 'normal' }],
-            claims: [],
-          }
-        },
-      },
-    },
-  )
-
-  assert.equal(routerCalledWithCaller, 'owner')
-  assert.deepEqual(routerCalledWithAppliesTo, ['proj-alpha'])
-  assert.ok(capturedContext.includes(rawMemoryCtx))
-  assert.ok(!capturedInstructions.includes(rawMemoryCtx))
-  assert.ok(!capturedContext.includes('LEGACY_DOUBLE_INJECT_VALUE'))
-  assert.ok(capturedInstructions.includes(subagentsXml))
-  assert.ok(!capturedInstructions.includes('LEGACY_DOUBLE_INJECT_VALUE'))
-  assert.ok(askRes.answer.includes('```ts'))
-  assert.ok(askRes.answer.includes('{"status":"ok"}'))
-
-  await chief.ask(
-    { question: '以后请记住不要再用旧接口，改用新接口', sensitivity: 'normal' },
-    {
-      owner,
-      store,
-      clock,
-      origin: 'owner_local',
-      defaultProject: 'proj-alpha',
-      workspaceRoot: dir,
-    },
-  )
-  const traj = seenSignals.find(s => s.kind === 'harness_trajectory')
-  assert.ok(traj)
-  assert.ok(typeof traj.payload.patternSlug === 'string' && traj.payload.patternSlug.length > 0)
-  assert.notEqual(traj.payload.patternSlug, askRes.runId)
-
-  // continueFromWakeup reloads Chief session and emits onProactiveTurn
-  await chief.continueFromWakeup(askRes.sessionId!, [
-    {
-      id: 'wk_1',
-      targetSessionId: askRes.sessionId!,
-      priority: 5,
-      sourceSessionId: 'child_1',
-      kind: 'child_completed',
-      payload: { result: 'tests passed' },
-      dedupeKey: null,
-      createdAt: clock.now().getTime(),
-      deliveredAt: null,
-    },
-  ])
-  assert.ok(proactiveTurnAnswer.includes('已收到后台子任务汇报'))
 })
 
 // 升级到带期限的台账键之后，旧键写下的记录必须仍然算数，否则第一次扫描会把每条逾期

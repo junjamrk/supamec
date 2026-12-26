@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, statSync, watch as watchFs, type FSWatcher } from 'node:fs'
-import type { NormalizedSourceItem, SourceDeclaration } from '../contracts/plan-to-nine.ts'
+import type { NormalizedSourceItem, SourceDeclaration } from './declarative-source-schema.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { sha256Hex } from '../security/webhook.ts'
 import { evaluateCronMatch, nextScheduledMinute } from '../proactivity/scheduler/cron.ts'

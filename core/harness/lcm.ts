@@ -2,7 +2,8 @@ import type { ChatModelPort } from '../ports.ts'
 import { estimateTokens } from '../model/tokens.ts'
 import type { ChatTurnMessage } from '../ports.ts'
 import type { DurableTranscriptMessage } from './schema.ts'
-import type { HarnessStore, SummaryNodeRecord } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
+import type { SummaryNodeRecord } from './store/types.ts'
 import {
   assembleInheritedLcmPrefix,
   resolveLcmForkAnchor,

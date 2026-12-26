@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { legacyHeaderPrefix } from '../bootstrap/legacy-compat.ts'
+import { legacyHeaderPrefix } from '../input-aliases.ts'
 import type { RemoteDevice } from './devices.ts'
 import { remoteRouteAllowed } from './route-policy.ts'
 import { serveStatic, type StaticSite } from './static-site.ts'

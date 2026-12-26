@@ -43,7 +43,7 @@ import {
   superAgentV4Migration,
   superAgentV5Migration,
 } from './migrations/index.ts'
-import { HarnessStore } from '../harness/store.ts'
+import { HarnessStore } from '../harness/store/harness-store.ts'
 import type { PackKVEntry, PackKVStore } from '../pack-ports.ts'
 import { OpsQueriesRepository } from './ops-queries.ts'
 import { EventMailboxStore } from './event-mailbox.ts'

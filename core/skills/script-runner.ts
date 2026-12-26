@@ -2,13 +2,9 @@ import { spawnSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import {
-  buildLinuxBwrapSandboxSpec,
-  buildSeatbeltProfile,
-  defaultBinaryResolver,
-  sanitizeChildEnv,
-  type SandboxBinaryResolver,
-} from '../runtime/sandbox.ts'
+import { buildLinuxBwrapSandboxSpec } from '../runtime/sandbox/srt-and-bwrap.ts'
+import { buildSeatbeltProfile } from '../runtime/sandbox/seatbelt.ts'
+import { defaultBinaryResolver, sanitizeChildEnv, type SandboxBinaryResolver } from '../runtime/sandbox/env.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import type { SkillScriptCommandRunner, SkillSummary } from './types.ts'
 

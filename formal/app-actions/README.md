@@ -34,7 +34,7 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `AnswerIsKept`, `OutsideWithinLimit` | A late answer of the server is recorded, and what really was spent in a day stays within the limit. | the owner can settle an order while its answer can still come (`broken-settle`, `broken-settle-limit`) |
 | `NoApprovalOverUnknown` | While one outcome is unknown, no further order can be approved. | that check is gone (`broken-unresolved`) |
 | `NothingSentOverUnknown` | An order that was already approved does not leave either. | the check before sending is gone (`broken-held`) |
-| `OnlySwitchingOffStopsAnOrder` | A running action is not cut off by the idle timer or by new files. Only switching the app off stops it. | the idle timer runs during an action (`broken-idle`), a restart does not wait for it (`broken-hold`) |
+| `OnlySwitchingOffStopsAnOrder` | Manual worker stops, permission restarts, idle timers and new files wait for a running action. Only switching the app off stops it. | the idle timer runs during an action (`broken-idle`), a restart does not wait for it (`broken-hold`) |
 | `PendingCanBeApproved` | An approval is not refused because the request has waited for long. | an expired draft is not replaced (`broken-renew`) |
 | `OwnerIsTold` | The owner gets a notice for every outcome that becomes unknown. | a start settles old rows in silence (`broken-told`) |
 | `ExecutingWillEnd`, `EveryExecutionEnds` | A row that says `executing` has somebody working on it, and ends. | a start does not settle old rows (`broken-recovery`), or takes any program with the old process number for the one that ran the action (`broken-pid`) |
@@ -66,8 +66,9 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `OwnerSettles` | `AppActionGate.resolveUnknown` |
 | `DraftExpires` | `UnifiedPolicyGate.expireUnattendedIntents` in `core/policy/gate.ts` |
 | `DraftIsRenewed` | `AppActionGate.dispatchThroughGate`, `renewDraft` |
+| `ChangeWorker` | `AppProcessHost.stopIdleAppProcess` and `notifyPermissionsUpdated` wait for an outstanding answer. `broken-manual` and `broken-permissions` each bypass that wait. |
 | `SwitchOff`, `StopEnds` | `DirectoryAppRuntime.disableApp` |
-| `GateRefuses`, `GatePasses` | `AppActionGate.dispatchThroughGate`, `runApproveAndSubmitFlow` in `core/outbound/gate-flows.ts`, the channel writer in `ensureGateChannel`, `AppActionExecutor.execute` up to its wait |
+| `GateRefuses`, `GatePasses` | `AppActionGate.dispatchThroughGate`, `runApproveAndSubmitFlow` in `core/outbound/gate-send.ts`, the channel writer in `ensureGateChannel`, `AppActionExecutor.execute` up to its wait |
 | `Wake`, `WorkerReady` | `AppProcessHost.wakeAppProcessUnlocked`, `spawnWorker`, the copy made in `buildAppWorkerSpawnSpec`, then `invokeWorkerAction` or `runScheduledSourcePoll`; `lifecycle/init` in `app-worker-bootstrap.mjs` |
 | `Holding` | `AppProcessHost.actionsEnded`, in `restartAppProcess` and `wakeAppProcessUnlocked` |
 | `StopStarts`, `StopEnds`, `WorkerDies` | `AppProcessHost.stopIdleAppProcessUnlocked`, `handleProcessExit` |
@@ -76,8 +77,8 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `WorkerSends`, `WorkerIsHeldBack`, `AnswerComes`, `AnswerLost` | `AppOutboundWrites.redeem`, `AppActionExecutor.settleLateAnswer`, `net.write` in `app-process-rpc.ts`, `forwardApprovedAppWrite` in `core/security/egress-broker/app-egress.ts` |
 | `WorkerReplies`, `ActionTimesOut` | `settleExecution` in `app-action-settlement.ts`, then `AppActionGate.runExecutingDispatch` |
 | `WorkerFileSaved`, `OtherFileSaved`, `Reload` | `AppHotReloader.watchApp`, `reconcile`, and `onWorkerChanged` in `directory-app-runtime.ts` |
-| `Restart` | the constructor of `AppActionGate`, `isBeingRun` in `app-action-helpers.ts`, `AppActionGate.settle`, `AppActionLedger.settleInterruptedAction` |
-| `Counted`, `Spent`, `UnknownOther`, `Drifted` | `getDailyMonetarySpend`, `findUnresolvedAction` in `app-action-ledger.ts`; `hasActionSnapshotDrifted` in `app-action-helpers.ts` |
+| `Restart` | the constructor of `AppActionGate`, `isBeingRun` in `app-action-gate.ts`, `AppActionGate.settle`, `AppActionLedger.settleInterruptedAction` |
+| `Counted`, `Spent`, `UnknownOther`, `Drifted` | `getDailyMonetarySpend`, `findUnresolvedAction` in `app-action-ledger.ts`; `hasActionSnapshotDrifted` in `app-action-gate.ts` |
 | `queue`, `Quiet` | `AppProcessHost.enqueueLifecycle`. A job that need not wait ends in the same turn of the event loop |
 
 ## Bounds and assumptions
@@ -90,4 +91,4 @@ One app, two actions that move money, of cost 1 each, and at most one of each: r
 - The proxy stops waiting for a server that sends nothing for 30 seconds, so the wait before the owner may settle an order ends.
 - A request that is out when Core stops is decided by the server before Core is back.
 
-**Left out:** a write that does not move money (only an unknown outcome of the same action holds it back), what an amount is and in which currency, a worker that reports a higher amount than was approved, limits and permissions that change with a new version, signed packages, an open page (it keeps the worker up), uninstalling, restarts after a permission change, the wait before a crashed worker starts again, two Core processes on one database, and a worker so stuck that it has to be killed with SIGKILL. The model does not count time, so it does not check that the undo window lasts 60 seconds.
+**Left out:** a write that does not move money (only an unknown outcome of the same action holds it back), what an amount is and in which currency, a worker that reports a higher amount than was approved, limits and permissions that change with a new version, signed packages, an open page (it keeps the worker up), uninstalling, the wait before a crashed worker starts again, two Core processes on one database, and a worker so stuck that it has to be killed with SIGKILL. The model does not count time, so it does not check that the undo window lasts 60 seconds.

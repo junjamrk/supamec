@@ -49,3 +49,7 @@ export function isForeignOwnerProtectedSlug(slug: string, owner: string): boolea
 }
 
 export const brainStoragePath = /(?:^|[/\\])(?:private|work)-(?:brain(?:[/\\]|$)|kb\.sqlite(?:-\w+)?$)/iu
+
+export function referencesScopedPage(text: string): boolean {
+  return /(?:^|[^\p{L}\p{N}_-])scoped[/\\]/iu.test(text)
+}

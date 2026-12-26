@@ -92,14 +92,14 @@ export function createLarkAgentSource(factory?: AgentFactory, local: Partial<Omi
         ...options, tenant, userId, region, roomIds, botIds, client,
         ...(factory ? { lease: () => () => {} } : {}),
       })
-      return officeSession({ reader, active, deliver: !ctx.writeEnabled ? undefined : async (target, text, _key, signal) => {
+      return officeSession({ reader, active, deliver: !ctx.writeEnabled ? undefined : async (target, text, _key, signal, canWrite) => {
         const chat = parseRef(target).nativeId
         const writer = await (factory ?? loadAccountClient)(options)
         let messageId: string
         try {
           const fresh = await writer.me()
           if (signal.aborted || !active() || !fresh.hasLogin || fresh.account !== account ||
-              fresh.userId !== userId || fresh.region !== region) return null
+              fresh.userId !== userId || fresh.region !== region || canWrite?.() === false) return null
           const sent = await writer.send(chat, { markdown: text })
           messageId = feedConfig.shape.userId.parse(sent.messageId)
         } finally {

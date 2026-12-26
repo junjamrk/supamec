@@ -3,8 +3,7 @@ import { cancelBlocked, resumeTasks } from '../reading/task-gate.ts'
 import type { Store } from '../storage/store.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import { recordResponsibility } from './matter-obligations.ts'
-import { isTerminalMatterStatus } from './matters-types.ts'
-import { UnifiedMatterLedger } from './matters.ts'
+import { isTerminalMatterStatus, UnifiedMatterLedger } from './matters.ts'
 
 interface Closure {
   store: Store
@@ -17,7 +16,7 @@ export function closeByOwner({ store, chats }: Closure, owner: string, id: strin
   if (!ledger.getMatter(owner, id)) throw new CorrectionError(404, 'Not found')
   const closed = ledger.resolveMatter({ owner, matterId: id, reason: 'completed', nowMs })
   if (chats) chats.resumeTasks(owner)
-  else resumeTasks(store, owner)
+  else resumeTasks(store, owner, nowMs)
   return closed
 }
 

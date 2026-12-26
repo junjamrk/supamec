@@ -2,7 +2,7 @@ import type { z } from 'zod'
 import type { SensitivityLevel } from '../../chief/tools.ts'
 import type { Ref } from '../../domain.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../../knowledge/memory/router.ts'
 import type {
   MemoryCitation,
   MemoryCitationLike,
@@ -16,10 +16,10 @@ import type {
   ToolSandboxRequirement,
   ToolSourceTag,
 } from '../../tools/registry.ts'
-import type { HarnessLoopTool, ToolReplayPolicy } from '../agent-loop.ts'
+import type { ToolReplayPolicy, HarnessSession, SpawnSource } from '../schema.ts'
 import { delegationActor, refuseDispatch, refuseTextDelivery } from '../delegation-guard.ts'
-import { HarnessPolicyError, type HarnessEngine, type RegisteredEngineTool } from '../engine.ts'
-import type { HarnessSession, SpawnSource } from '../schema.ts'
+import { HarnessPolicyError, type RegisteredEngineTool } from '../types.ts'
+import { type HarnessFacade } from '../facade.ts'
 
 export interface HarnessToolContext {
   readonly runId: string
@@ -56,7 +56,6 @@ export interface HarnessToolset {
   readonly tools: readonly HarnessTool[]
   readonly byName: ReadonlyMap<string, HarnessTool>
   invoke(name: string, rawArgs: unknown, ctx: HarnessToolContext): Promise<unknown>
-  toLoopTools(ctx: HarnessToolContext): HarnessLoopTool[]
 }
 
 export const HARNESS_TOOL_DESCRIPTORS: Record<
@@ -107,7 +106,7 @@ export function enrichHarnessToolDescriptor(tool: HarnessTool): HarnessTool {
 }
 
 export function registerAsEngineTool<I, O>(
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   tool: HarnessTool<I, O>,
   defaultOwner: string,
 ): void {
@@ -141,7 +140,7 @@ export function requireBoundSessionId(ctx: HarnessToolContext, toolName: string)
 }
 
 export function assertControlAuthorization(
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   ctx: HarnessToolContext,
   targetSessionId: string,
   toolName: 'steer' | 'interrupt' | 'kill' | 'resume' | 'switch_model',
@@ -173,7 +172,7 @@ export function assertControlAuthorization(
 }
 
 export function enforceSteerTaintPolicy(
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   caller: HarnessSession | null,
   target: HarnessSession,
 ): void {

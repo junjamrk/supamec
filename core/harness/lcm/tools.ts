@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import type { ToolDefinitionSpec } from '../../ports.ts'
 import { grepForkAwareTranscriptAndSummaries } from '../lcm-fork.ts'
-import type { HarnessStore, SummaryNodeRecord } from '../store.ts'
+import type { HarnessStore } from '../store/harness-store.ts'
+import type { SummaryNodeRecord } from '../store/types.ts'
 
 export const lcmGrepSchema = z.object({
   sessionId: z.string().trim().min(1).optional(),

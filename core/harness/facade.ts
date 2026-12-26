@@ -1,23 +1,24 @@
-import type { AgentSpecElevationCheck } from './facade/lifecycle.ts'
 import { randomUUID } from 'node:crypto'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import type { HookBus } from '../hooks/bus.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { RuntimeAdapter } from '../runtime/adapter.ts'
 import type { SkillLoader } from '../skills/loader.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import type { HarnessAgentLoop } from './agent-loop.ts'
 import { TaskDagScheduler } from './dag-scheduler.ts'
+import { DEFAULT_AGENT, type AgentBinding } from './agent-binding.ts'
 import { createHarnessCoreState, registerBuiltinLcmToolsOnFacade, type DeltaBufferEntry } from './facade/core-builder.ts'
 import {
+  type AgentSpecElevationCheck,
   defineAgentSpecWithSync,
+  runsOnThisMac,
   startRunWithRootSession,
 } from './facade/lifecycle.ts'
 import {
   configureSessionFinishContract,
-  createFinishContractLoopTool,
+  createFinishTool,
   getSessionFinishContract,
   getSessionFinishedOutput,
   type SessionFinishContractConfig,
@@ -37,20 +38,17 @@ import { waitForMcpApproval } from './runner/acp-permissions.ts'
 import { SessionRunner } from './runner/lifecycle.ts'
 import { settleClaimedSessionTasksOnSuccess, settleFinishedTurns } from './task-completion.ts'
 import {
-  extractCanonicalRuntimeId,
-  INTERNAL_RUNTIMES,
-  isExternalCliRuntime,
   type AgentSpec,
   type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
   type ProviderCeiling,
   type SharedTask,
-  type WorkflowMode,
 } from './schema.ts'
 import { SessionSpawner } from './spawner.ts'
 import type { AgentSpecSyncService } from './spec-sync.ts'
-import { HarnessStore, type WakeupQueueItem } from './store.ts'
+import { HarnessStore } from './store/harness-store.ts'
+import { type WakeupQueueItem } from './store/types.ts'
 import type { SharedTaskWithVerification, UpdateTaskWithVerificationResult } from './store/sessions-and-tasks.ts'
 import {
   FORBIDDEN_SHELL_TOOLS,
@@ -76,7 +74,6 @@ import {
   type StartRunInput,
   type WaitConditionInput,
   type WaitResult,
-  type WorkflowStepOutcome,
 } from './types.ts'
 import { WorkflowExecutor } from './workflow.ts'
 
@@ -226,24 +223,20 @@ export class HarnessFacade implements HarnessEngineLike {
   }
 
   hasExecutionBackend(): boolean {
-    return Boolean(this.core.modelPort)
+    return Boolean(this.core.runtimeRegistry)
   }
 
-  canLaunchRuntime(runtimeId = 'internal'): boolean {
-    const canonical = extractCanonicalRuntimeId(runtimeId)
-    const isInternal = INTERNAL_RUNTIMES.has(canonical) && !isExternalCliRuntime(runtimeId)
-    if (isInternal) {
-      return Boolean(this.core.modelPort || this.core.resolveRuntimeAdapter(runtimeId))
-    }
-    return Boolean(this.core.resolveRuntimeAdapter(runtimeId))
+  canLaunchRuntime(runtimeId: string = DEFAULT_AGENT, model = ''): boolean {
+    const agent = this.core.agentFor({ runtimeId, model })
+    return Boolean(agent && this.core.resolveRuntimeAdapter(agent.runtimeId))
   }
 
-  attachLoop(sessionId: string, loop: HarnessAgentLoop): void {
-    this.core.loops.set(sessionId, loop)
+  runsOnThisMac(spec: { runtimeId: string; model?: string | null }): boolean {
+    return runsOnThisMac(this.core, spec)
   }
 
-  detachLoop(sessionId: string): boolean {
-    return this.core.loops.delete(sessionId)
+  agentFor(stored: AgentBinding): AgentBinding | undefined {
+    return this.core.agentFor(stored)
   }
 
   registerChiefContinuation(fn: ChiefTurnContinuation): void {
@@ -292,7 +285,7 @@ export class HarnessFacade implements HarnessEngineLike {
   /** The tool that hands in the result this session owes, if it owes one. */
   sessionFinishTool(session: HarnessSession) {
     const contract = getSessionFinishContract(this.core, session.sessionId)
-    return contract && createFinishContractLoopTool({ core: this.core, session, contract })
+    return contract && createFinishTool({ core: this.core, session, contract })
   }
 
   getFinishedOutput<T = unknown>(sessionId: string): T | undefined {

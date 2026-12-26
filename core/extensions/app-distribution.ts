@@ -5,8 +5,8 @@ import {
 } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
-import type { DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
 import {
+  type DirectoryAppManifest,
   computeSnapshotSha256FromEntries,
   DIRECTORY_APP_MANIFEST_FILE,
   MAX_DIRECTORY_APP_BYTES,

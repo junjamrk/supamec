@@ -191,12 +191,18 @@ public final class SessionNavigation: ObservableObject {
   /// The assistant a pending to-do suggests ("让 工程师 先看"): the first assistant whose program can run
   /// (web data/bootstrap.js defaultAgent, data/desk-model.js suggestedAgent). It may be one that is not on the left.
   public var suggestedAssistant: SessionRecord? { assistants.first(where: isReady) }
-  /// Whether the assistant's program can run (web runtime-model.js auth): the probe's answer for its program, else
-  /// an `acp:` program the probe does not list cannot run. The built-in loop calls a model with a saved key, so it cannot run
-  /// on a subscription alone. Before the first probe answers, every program counts as ready.
+  /// A helper with no agent of its own follows the owner's current choice for Mec.
   func isReady(_ row: SessionRecord) -> Bool {
     guard let spec = row.specId, let program = programs[spec] else { return true }
-    if program == "internal" && !agents.hasKey { return false }
+    if NativeAssistantPrograms.followsMec(program) {
+      switch agents.status {
+      case .missing, .broken: return false
+      case .connected, .unknown: return true
+      }
+    }
+    if let id = NativeAssistantPrograms.providerID(program) {
+      return probed?.available("acp:provider:" + id) ?? true
+    }
     guard let ready = probed else { return true }
     return ready.available(program)
   }

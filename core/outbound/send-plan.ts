@@ -2,7 +2,7 @@ import { immutableSet } from '../sdk/collections.ts'
 import { createHash } from 'node:crypto'
 import type { ExtensibleSendChannel, InitiativeLevel, OutboundOp, SendChannel } from '../domain.ts'
 import { AUTO_UNDO_WINDOW_MS, isAutoLevel, stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
-import type { RedLineHit } from './intents.ts'
+import type { RedLineHit } from './intent-types.ts'
 import type { OutboundChannelRouter } from './router.ts'
 
 export type { ExtensibleSendChannel, SendChannel }

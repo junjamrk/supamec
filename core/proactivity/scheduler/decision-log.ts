@@ -1,15 +1,50 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type {
-  AutonomyLevel,
-  DecisionAuditEntry,
-  DecisionAuditKind,
-  DecisionLogPort,
-  DecisionWeeklyReport,
-  SessionAutonomyCalibration,
-} from '../../contracts/plan-to-nine.ts'
+import type { AutonomyLevel } from '../../policy/autonomy.ts'
 import { ensureUnifiedInboxTimersSourcesSchema } from '../../storage/migrations/098-unified-inbox-timers-sources.ts'
 import { withStoreSavepoint } from '../../storage/savepoint.ts'
+
+export type AppProcessState = 'idle_stopped' | 'spawning' | 'running' | 'crash_backoff' | 'disabled_repeated_crash'
+export interface AppPublishAuditReport { readonly passed: boolean; readonly embeddedSecretFindings: readonly string[]; readonly undeclaredEgressFindings: readonly string[]; readonly undeclaredPermissionFindings: readonly string[] }
+export interface AppDataSseFrame { readonly appId: string; readonly topic: string; readonly seq: number; readonly payload: unknown; readonly pushedAtMs: number }
+
+export type DecisionAuditKind =
+  | 'wake' | 'silence' | 'interrupt' | 'defer_to_briefing' | 'adoption' | 'edit'
+  | 'rejection' | 'undo' | 'auto_sent' | 'shadow_draft_match' | 'shadow_draft_mismatch' | 'missed_reply'
+
+export interface DecisionAuditEntry {
+  readonly auditId: string; readonly owner: string; readonly kind: DecisionAuditKind; readonly occurredAtMs: number
+  readonly sessionId?: string; readonly sourceId?: string; readonly matterId?: string; readonly inboxId?: string
+  readonly outboundIntentId?: string; readonly reviewId?: string; readonly sessionAutonomyLevel?: AutonomyLevel
+  readonly rubricSpecId?: string; readonly rubricVersion?: string; readonly citedRuleOrFactIds?: readonly string[]
+  readonly editDetail?: { readonly editDistanceRatio: number; readonly autoDowngraded: boolean }
+  readonly shadowDraftDetail?: { readonly similarityScore: number; readonly matchedOwnerSend: boolean }
+  readonly handledByOwnerBeforeAgent?: boolean; readonly tokensUsed?: number; readonly costUsd?: number; readonly note?: string
+}
+
+export interface SessionAutonomyCalibration {
+  readonly sessionId: string; readonly currentLevel: AutonomyLevel; readonly recommendedLevel: AutonomyLevel
+  readonly kind: 'suggest_one_click_upgrade' | 'applied_automatic_downgrade'
+  readonly trigger: 'sustained_shadow_match' | 'owner_undo' | 'heavy_owner_edit'
+  readonly comparedSampleCount: number; readonly shadowMatchRate?: number; readonly evaluatedAtMs: number
+}
+
+export interface DecisionWeeklyReport {
+  readonly owner: string; readonly periodStartMs: number; readonly periodEndMs: number
+  readonly countsByKind: Readonly<Record<DecisionAuditKind, number>>
+  readonly wakeCount: number; readonly silenceCount: number; readonly interruptCount: number
+  readonly adoptedCount: number; readonly editedCount: number; readonly rejectedCount: number
+  readonly undoCount: number; readonly missedReplyCount: number; readonly ownerHandledFirstCount: number
+  readonly shadowDraftMatchRate: number | null; readonly calibrations: readonly SessionAutonomyCalibration[]
+  readonly totalTokensUsed: number; readonly totalCostUsd: number
+}
+
+export interface DecisionLogPort {
+  append(entry: Omit<DecisionAuditEntry, 'auditId'> & { readonly auditId?: string }): DecisionAuditEntry
+  list(owner: string, filter?: { readonly sinceMs?: number; readonly untilMs?: number; readonly kinds?: readonly DecisionAuditKind[]; readonly sessionId?: string; readonly matterId?: string; readonly limit?: number }): readonly DecisionAuditEntry[]
+  buildWeeklyReport(owner: string, periodStartMs: number, periodEndMs: number): DecisionWeeklyReport
+  evaluateSessionCalibration(owner: string, sessionId: string, nowMs: number): SessionAutonomyCalibration | null
+}
 
 const ALL_DECISION_KINDS: readonly DecisionAuditKind[] = [
   'wake',

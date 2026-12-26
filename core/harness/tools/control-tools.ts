@@ -1,9 +1,10 @@
 import type { z } from 'zod'
 import { defineAgentToolSchema } from '../agent-spec.ts'
-import { HarnessPolicyError, type HarnessEngine } from '../engine.ts'
+import { HarnessPolicyError } from '../types.ts'
+import { type HarnessFacade } from '../facade.ts'
 import { createLcmTools, lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema } from '../lcm.ts'
 import { delegationActor, sessionReplyView } from '../delegation-guard.ts'
-import { isExternalCliRuntime, sensitivityFromTaintTags, type HarnessSession } from '../schema.ts'
+import { isSensitivityPermitted, sensitivityFromTaintTags, type HarnessSession } from '../schema.ts'
 import {
   handoffToAgentSchema,
   harnessControlSchema,
@@ -24,7 +25,7 @@ import {
 
 /** Every session record a control tool hands back goes through the shared read check. */
 async function replyView<T extends HarnessSession | readonly HarnessSession[]>(
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   ctx: HarnessToolContext,
   work: T | Promise<T>,
 ): Promise<T> {
@@ -36,7 +37,7 @@ async function replyView<T extends HarnessSession | readonly HarnessSession[]>(
   return view as T
 }
 
-export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTool[] {
+export function createControlAndLifecycleTools(engine: HarnessFacade): HarnessTool[] {
   const defineAgent: HarnessTool<z.infer<typeof defineAgentToolSchema>> = {
     name: 'define_agent',
     description: 'Register or update a reusable SuperAgentSpec/AgentSpec definition.',
@@ -252,7 +253,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
         const resumePrompt = input.prompt ?? input.message
         if (
           resumePrompt
-          || (caller && sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity) === 'l4' && isExternalCliRuntime(target.runtimeId))
+          || (caller && !isSensitivityPermitted(sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity), target.providerCeiling))
         ) {
           enforceSteerTaintPolicy(engine, caller, target)
         }

@@ -4,8 +4,8 @@ import type { ChatModelPort } from '../ports.ts'
 import type { UnavailableReason } from '../reading/models.ts'
 import type { Store } from '../storage/store.ts'
 import { aceReflectorOutputSchema } from './curator/schemas.ts'
-import { dreamEvidence } from './dream-helpers.ts'
-import { isFirstPartyDreamModel, type RunDreamInput } from './dream-types.ts'
+import { dreamEvidence, isFirstPartyDreamModel } from './dream-worktree.ts'
+import { type RunDreamInput } from './dream.ts'
 import type { DualBrainKB } from './dual-brain.ts'
 import { maintenanceKey, maintenanceReceipt } from './maintenance.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
@@ -47,7 +47,6 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
   const models = reader()
   const target = nightlyReading && models?.describe()
   const fallbackAgentPort = input.modelPort
-    ?? ((store.context.services as { modelRouter?: NightlyPort }).modelRouter)
   const attempt = maintenanceKey([key, target?.judge, target?.available, fallbackAgentPort?.model ?? null])
   if (report.blocked(attempt)) return skip()
   let blocked = false

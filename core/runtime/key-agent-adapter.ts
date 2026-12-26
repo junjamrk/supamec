@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { KeyAgent, ConnectionView } from '../model/connection-types.ts'
 import { isLocalEndpoint } from '../model/provider-catalog.ts'
-import { providerPricing, resolveModelPricing } from '../model/router/pricing.ts'
+import { ProviderOutput } from '../model/provider-output.ts'
+import { providerPricing, resolveModelPricing } from '../model/pricing.ts'
 import type { UsageLedger } from '../model/usage.ts'
 import { AcpRuntimeAdapter, type SpawnProcessFn } from './acp-adapter.ts'
 import {
@@ -55,6 +56,7 @@ interface ActiveKeySession {
   readonly adapter: AcpRuntimeAdapter
   readonly isolatedConfigDir: string
   readonly credentialFingerprint: string
+  readonly output?: ProviderOutput
 }
 
 function hashTargetCredentials(target: KeyInjectedTarget, proxyUrl?: string): string {
@@ -237,7 +239,10 @@ export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
       } else {
         handle.appliedEvidence = `key_injected_config:${exec.agent}`
       }
-      this.active.set(input.sessionId, { adapter, isolatedConfigDir, credentialFingerprint: fingerprint })
+      this.active.set(input.sessionId, {
+        adapter, isolatedConfigDir, credentialFingerprint: fingerprint,
+        output: secret ? new ProviderOutput(secret) : undefined,
+      })
       return handle
     } catch (error) {
       rmSync(isolatedConfigDir, { recursive: true, force: true })
@@ -294,8 +299,25 @@ export class KeyInjectedAgentAdapter implements WarmCapableRuntimeAdapter {
     }
   }
 
-  events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent> {
-    return this.requireActive(handle.sessionId).adapter.events(handle)
+  /** An agent may repeat its injected key, even across updates. Check before events reach the transcript or UI. */
+  async *events(handle: RuntimeSessionHandle): AsyncIterable<RuntimeEvent> {
+    const { adapter, output } = this.requireActive(handle.sessionId)
+    const frames = output?.frames<RuntimeEvent>()
+    for await (const event of adapter.events(handle)) {
+      if (!frames || !output) { yield event; continue }
+      try {
+        if (event.type === 'completed' || event.type === 'aborted' || event.type === 'error' || event.type === 'exited') {
+          output.check(event)
+          yield* frames.end()
+          yield event
+        } else {
+          yield* frames.push(event, event.type === 'delta' ? { channel: event.channel ?? 'output', text: event.text } : undefined)
+        }
+      } catch (error) {
+        await this.dispose(handle)
+        throw error
+      }
+    }
   }
 
   async switchModel(handle: RuntimeSessionHandle, model: string): Promise<RuntimeSwitchModelResult> {

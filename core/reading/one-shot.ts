@@ -7,11 +7,9 @@ import type { UsageContext, UsageLedger, UsageReading, UsageTicket } from '../mo
 import { programTable, type ProgramReader } from '../runtime/programs/catalog.ts'
 import { programLaunch } from '../runtime/programs/launch.ts'
 import { configureKey, type AgentKey } from '../runtime/programs/key.ts'
-import { meterTicket } from '../model/router/accounting.ts'
-import { beginRoutedAttempt } from '../model/router/budget.ts'
-import { checkProviderOutput } from '../model/router/provider-output.ts'
-import { usageCostUsd } from '../model/router/pricing.ts'
-import type { BudgetLimits, ModelPricing } from '../model/router/types.ts'
+import { meterTicket } from '../model/accounting.ts'
+import { checkProviderOutput } from '../model/provider-output.ts'
+import { usageCostUsd, type ModelPricing } from '../model/pricing.ts'
 import { piResult } from './pi-result.ts'
 import { ConnectionError } from '../model/connection-types.ts'
 import { extractJsonText } from '../model/structured.ts'
@@ -69,7 +67,7 @@ export function agentBound({ prompt, instruction, schema }: AgentPrompt, output 
 }
 
 interface SingleCall<T> extends AgentPrompt {
-  key?: AgentKey & { id: string; local: boolean; pricing?: ModelPricing; budget?: { limits: BudgetLimits; runId: string } }
+  key?: AgentKey & { id: string; local: boolean; pricing?: ModelPricing }
   outputBound?: number
   reader: ProgramReader
   program: string
@@ -151,8 +149,7 @@ export async function oneShot<T>(request: SingleCall<T>): Promise<T> {
           provider: key.id, model, program, context, bound: agentBound(request, request.outputBound),
           sourceKind: key.local ? 'local' as const : 'metered' as const,
         }
-        ticket = key.budget ? beginRoutedAttempt(request.ledger, key.budget.limits, key.budget.runId, attempt)
-          : request.ledger.begin(attempt)
+        ticket = request.ledger.begin(attempt)
       } else {
         ticket = request.ledger.begin({ provider: 'cli', program, model: billedAs, sourceKind: 'subscription', context })
       }

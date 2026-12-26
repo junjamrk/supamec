@@ -5,11 +5,12 @@ import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import type { Change, Ref } from '../domain.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { HookBus } from '../hooks/bus.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type CreateDraftInput } from '../outbound/gate.ts'
-import { bindingOf, type OutboundIntentRecord } from '../outbound/intents.ts'
+import { bindingOf } from '../outbound/intent-policy.ts'
+import { type OutboundIntentRecord } from '../outbound/intent-types.ts'
 import { PerceptionEngine } from '../perception/engine.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
@@ -201,7 +202,7 @@ it('approving never raises a level, refusing three times lowers initiative, and 
 
 it('stopping one run cancels its own drafts and no others', async t => {
   const { gate, store, sent, draft, approve } = desk(t)
-  const engine = new HarnessEngine({ store: store.harness, runCanaryProbeOnSpawn: false })
+  const engine = new HarnessFacade({ store: store.harness, runCanaryProbeOnSpawn: false })
   const [stopped, other] = ['a', 'b'].map(title => engine.startRun({ owner, title }).run.runId)
   const [first, second, mine] = [stopped, other, undefined].map(runId => gate.createDraft(draft('Hello', { runId })))
   await engine.stopRun(stopped!)
@@ -314,4 +315,77 @@ it('a draft built on a fact that has changed says so and leaves the words to the
   assert.deepEqual([row.driftWarning?.oldValue, row.driftWarning?.newValue], ['周四 14:00 全量发布', '周五 18:00 灰度发版'])
   assert.deepEqual(gate.getIntent(owner, row.idempotencyKey)?.op, { kind: 'send', text })
   assert.equal(gate.createDraft(draft('周五 18:00 灰度发版。', { situationId: 'release' })).driftWarning, undefined)
+})
+
+it('a non-source writer rechecks the owner’s contact level and action policy before posting', async t => {
+  for (const setting of ['contact', 'action']) {
+    let checked = false
+    let posted = false
+    const { gate, policy, automatic } = desk(t, {
+      autoSendConnector: {
+        async write(_target, _op, _key, _grant, _audience, canWrite) {
+          checked = true
+          if (setting === 'contact') policy.setDial(owner, contact, 'autonomyLevel', 'ask')
+          else policy.setAutonomy(owner, 'reply_1to1', 'known_1to1', 'ask')
+          if (canWrite?.() === false) return { state: 'denied' }
+          posted = true
+          return { state: 'confirmed', receipt: ref('message', 'posted') }
+        },
+        reconcile: async () => ({ state: 'unknown' }),
+      },
+    })
+    policy.setDial(owner, contact, 'autonomyLevel', 'silent_auto')
+    const { intent } = await gate.executeAutoSend(automatic('The blue one.'))
+    assert.equal(checked, true, setting)
+    assert.equal(posted, false, setting)
+    assert.equal(intent.autonomy, 'ask')
+  }
+})
+
+it('a second approval cannot settle a send while its channel is still answering', async t => {
+  const accepted = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  const { gate, policy, automatic, approve } = desk(t, {
+    autoSendConnector: {
+      async write() {
+        accepted.resolve()
+        await answer.promise
+        return { state: 'confirmed', receipt: ref('message', 'accepted') }
+      },
+      reconcile: async () => ({ state: 'unknown' }),
+    },
+  })
+  policy.setDial(owner, contact, 'autonomyLevel', 'silent_auto')
+  const send = gate.executeAutoSend(automatic('The blue one.'))
+  await accepted.promise
+  const pending = gate.listIntents(owner)[0]!
+  const again = await approve(gate, pending)
+  await gate.sweepAutoUndo(owner)
+  answer.resolve()
+  assert.equal((await send).intent.state, 'confirmed')
+  assert.equal(again.state, 'submitted')
+})
+
+it('the automatic channel can settle a lost receipt after a restart without sending again', async t => {
+  let written = 0
+  let connected = false
+  const { gate, policy, automatic, stop, boot } = desk(t, {
+    autoSendConnector: {
+      async write() { written++; return { state: 'unknown' } },
+      async reconcile() {
+        if (!connected) throw new Error('Offline')
+        return { state: 'confirmed', receipt: ref('message', 'received') }
+      },
+    },
+  })
+  policy.setDial(owner, contact, 'autonomyLevel', 'silent_auto')
+  const { intent } = await gate.executeAutoSend(automatic('The blue one.'))
+  assert.equal(intent.state, 'unknown')
+  stop()
+  const again = boot().gate
+  await again.recoverOnStartup(owner)
+  connected = true
+  await again.sweepAutoUndo(owner)
+  assert.equal(again.getIntent(owner, intent.idempotencyKey)?.receipt, ref('message', 'received'))
+  assert.equal(written, 1)
 })

@@ -39,8 +39,9 @@ interface Client {
   destroy(): Promise<void>
 }
 interface NodeModule {
+  MemoryStorage: new () => object
   TelegramClient: new (options: {
-    apiId: number, apiHash: string, storage: ':memory:', disableUpdates: boolean, floodSleepThreshold: number,
+    apiId: number, apiHash: string, storage: object, disableUpdates: boolean, floodSleepThreshold: number,
   }) => Client
   Long: { fromString(value: string): unknown }
   getMarkedPeerId(peer: unknown): number
@@ -153,11 +154,13 @@ function message(input: unknown, sdk: NodeModule, selfId: string): TelegramMessa
   }
 }
 
-async function open(credentials: TelegramCredentials, disableUpdates: boolean) {
+export async function openTelegramClient(credentials: TelegramCredentials, disableUpdates: boolean) {
   const packageName = '@mtcute/node'
   const sdk: NodeModule = await import(packageName).catch(() => { throw new TelegramApiError('MTCUTE_UNAVAILABLE') })
   const client = new sdk.TelegramClient({
-    apiId: credentials.apiId, apiHash: credentials.apiHash, storage: ':memory:', disableUpdates, floodSleepThreshold: 0,
+    // A string path, even ":memory:", selects the native SQLite driver. Core keeps
+    // the session in the vault and needs only a temporary store inside the client.
+    apiId: credentials.apiId, apiHash: credentials.apiHash, storage: new sdk.MemoryStorage(), disableUpdates, floodSleepThreshold: 0,
   })
   try {
     client.log.mgr.level = -1
@@ -170,13 +173,13 @@ async function open(credentials: TelegramCredentials, disableUpdates: boolean) {
 }
 
 function session(credentials: TelegramCredentials, disableUpdates: boolean) {
-  let opening: ReturnType<typeof open> | undefined
+  let opening: ReturnType<typeof openTelegramClient> | undefined
   let closed = false
   return {
     async run<T>(work: (client: Client, sdk: NodeModule) => Promise<T>): Promise<T> {
       try {
         if (closed) throw new TelegramApiError('SESSION_REVOKED')
-        const { client, sdk } = await (opening ??= open(credentials, disableUpdates))
+        const { client, sdk } = await (opening ??= openTelegramClient(credentials, disableUpdates))
         if (closed) throw new TelegramApiError('SESSION_REVOKED')
         return await work(client, sdk)
       } catch (error) { throw reduceTelegramError(error) }

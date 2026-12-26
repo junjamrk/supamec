@@ -1,19 +1,54 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type {
-  AutoReviewRedline,
-  EvidenceQuoteCitation,
-  IndependentReviewerPort,
-  IndependentReviewRequest,
-  IndependentReviewVerdict,
-  ScopedAutoAuthorityFact,
-} from '../contracts/plan-to-nine.ts'
+import type { IndependentReviewerPort } from '../harness/chief-spec.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 import { hasSensitiveText } from './intent-policy.ts'
-import { verifyEvidenceQuotes } from '../reading/decision.ts'
+import {
+  type EvidenceQuoteCitation,
+  verifyEvidenceQuotes,
+  type TypedDecisionAnswer,
+  type OwnerPlaintextRule,
+  type DecisionEvidenceItem,
+} from '../reading/decision.ts'
 import { sharedInConversation } from '../reading/shared-facts.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
+
+export interface TypedDecisionResult<QKey extends string = string> {
+  readonly specId: string; readonly rubricVersion: string
+  readonly answersByItem: Readonly<Record<string, Readonly<Record<QKey, TypedDecisionAnswer>>>>
+  readonly modelId: string; readonly latencyMs: number
+}
+
+export interface ScopedAutoAuthorityFact {
+  readonly factId: string
+  readonly scope: 'current_session' | 'matter_clue_frame' | 'about_owner' | 'shared_with_counterpart' | 'agent_consolidated' | 'host_hard_fact'
+  readonly content: string; readonly revision: string
+}
+
+export interface OutboundHardFacts {
+  readonly priorSentCountToCounterpart: number; readonly audienceSize: number; readonly hasExternalParticipants: boolean
+  readonly structuredMoneyAmount?: { readonly currency: string; readonly amount: number }
+  readonly touchedUntrustedSource: boolean; readonly requestedAutoLevel: 'auto_undo' | 'silent_auto'
+}
+
+export type AutoReviewRedline =
+  | 'money_or_financial_order' | 'new_commitment_or_promise' | 'sensitive_or_unshared_fact'
+  | 'first_contact' | 'untrusted_source_influence' | 'ungrounded_claim' | 'missing_rule_or_fact_citation'
+
+export interface IndependentReviewRequest {
+  readonly reviewId: string; readonly owner: string; readonly sessionId: string; readonly matterId?: string
+  readonly actionKind: string; readonly candidateDraftText: string; readonly drafterContextId: string
+  readonly hardFacts: OutboundHardFacts; readonly scopedFacts: readonly ScopedAutoAuthorityFact[]
+  readonly ownerRules: readonly OwnerPlaintextRule[]; readonly recentConversationEvidence: readonly DecisionEvidenceItem[]
+}
+
+export interface IndependentReviewVerdict {
+  readonly reviewId: string; readonly approved: boolean; readonly effectiveLevel: 'auto_undo' | 'silent_auto' | 'ask'
+  readonly redlines: readonly AutoReviewRedline[]; readonly citedRuleIds: readonly string[]; readonly citedFactIds: readonly string[]
+  readonly citations: readonly EvidenceQuoteCitation[]; readonly explanation: string
+  readonly reviewerModelId: string; readonly isolatedCleanContext: true; readonly reviewedAtMs: number
+}
 
 export interface CleanContextReviewEvaluation {
   /** Must NEVER equal `request.drafterContextId`. */

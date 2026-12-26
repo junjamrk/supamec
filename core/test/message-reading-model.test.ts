@@ -12,7 +12,7 @@ import { Store } from '../storage/store.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 
 // The model in formal/message-reading, played against the real Core. Only the source and the agent's answers are scripted.
-// Each named test is a defect the model found, now repaired. README.md there says how, and which check takes the repair out again.
+// README.md there maps each failure to the step that prevents it and the check that takes that step out again.
 
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms))
 function gate() { let open = () => {}; const opened = new Promise<void>(done => { open = done }); return { open, opened } }
@@ -108,9 +108,10 @@ async function desk(t: TestContext, delivery: 'push' | 'poll' = 'push') {
 
   let running = { daemon: core.daemon, stateDir: core.stateDir }
   /** Core dies here. Another one starts on the files as they are at this moment. */
-  async function crash() {
+  async function crash(release?: () => void) {
     const stateDir = mkdtempSync(join(tmpdir(), 'reading-crash-'))
     cpSync(running.stateDir, stateDir, { recursive: true, filter: path => !path.endsWith('.sock') })
+    release?.()
     await running.daemon.stop()
     const daemon = createSuperAgentDaemon({ config: { stateDir, apiPort: 0, observeOnly: false }, sourceAdapters: [conversation.adapter], clock })
     t.after(async () => { await daemon.stop(); rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
@@ -140,8 +141,7 @@ test('a reply the owner discarded is not written again when Core dies before the
   assert.ok(reply)
   core.store.outbound.discardDraft(core.owner, reply.idempotencyKey, core.clock.now().getTime(), 'owner_discarded')
   assert.equal(core.reading(row.id)!.deep_at, null)
-  setTimeout(hold.open, 50)
-  const after = await core.crash()
+  const after = await core.crash(hold.open)
   await after.eventually(() => after.reading(row.id)?.deep_at, 'the message to be read again')
   assert.equal(after.replies(row.id).length, 1)
 })
@@ -158,8 +158,7 @@ test('a message missed while Core was off is read, also when Core dies again dur
   const pushed = await core.writes('And the template?')
   await second.eventually(() => second.stored(pushed.id), 'the pushed message')
   assert.equal(second.stored(missed.id), false)
-  setTimeout(() => { core.source.scan = Promise.resolve(); scan.open() }, 50)
-  const third = await core.crash()
+  const third = await core.crash(() => { core.source.scan = Promise.resolve(); scan.open() })
   await third.eventually(() => third.reading(missed.id)?.judged_at, 'the missed message')
 })
 
@@ -186,8 +185,7 @@ test('restart: a live message is still live when Core dies before the inbox work
   const row = await core.writes('Where is the checklist?')
   await core.eventually(() => core.stored(row.id), 'the message')
   assert.deepEqual({ ...core.entry(row.id) }, { status: 'queued', live: 1 })
-  setTimeout(release, 50)
-  const after = await core.crash()
+  const after = await core.crash(release)
   await after.eventually(() => after.reading(row.id)?.judged_at, 'the message to be read')
   assert.equal(after.reading(row.id)!.lane, 'live', 'It was read as history')
 })
@@ -218,32 +216,37 @@ async function polled(t: TestContext, history: 'approved' | 'declined') {
   return core
 }
 
-test('late: a message a polled source shows one poll late is read as live', async t => {
+test('late: a message still hidden when its minute of overlap has passed is read as live', async t => {
   const core = await polled(t, 'approved')
   const row = await core.writes('Where is the checklist?'), hidden = core.source.rows.pop()!
+  await core.clock.advanceBy(2 * 3_600_000)
   await core.passes(10)
   core.source.rows.push(hidden)
   await core.eventually(() => core.reading(row.id)?.judged_at, 'the message to be read')
   assert.equal(core.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('lost: a message a polled source shows late is stored, or the missing time is recorded', async t => {
+test('lost: a late message is fetched even with history declined, including after a restart', async t => {
   const core = await polled(t, 'declined')
+  const before = await core.writes('Before permission')
+  before.occurredAt = '2026-12-24T08:59:59.000Z'
   const connected = await core.writes('Where is the checklist?')
   let hidden = core.source.rows.pop()!
-  await core.passes(10)
-  core.source.rows.push(hidden)
   await core.passes(90)
+  core.source.rows.push(hidden)
+  await core.passes(150)
   const restarted = await core.writes('And the template?')
   hidden = core.source.rows.pop()!
-  const after = await core.crash()
-  await core.passes(10)
-  core.source.rows.push(hidden)
   await core.passes(90)
+  const after = await core.crash()
+  await core.passes(90)
+  core.source.rows.push(hidden)
+  await core.passes(150)
   const later = await core.writes('Is this still read?')
   await after.eventually(() => after.reading(later.id)?.judged_at, 'a message shown at once')
-  const missing = after.store.allGaps().length ? [] : Object.entries({ connected, restarted }).filter(([, row]) => !after.stored(row.id)).map(([when]) => when)
-  assert.ok(!missing.length, 'never fetched: ' + missing.join(', '))
+  assert.equal(after.stored(before.id), false, 'read past the consent boundary')
+  assert.ok(after.stored(connected.id), 'never fetched while connected')
+  assert.equal(after.reading(restarted.id)?.lane, 'live', 'lost or treated as history after restart')
 })
 
 test('edited: a live message sent again with other text stays live', async t => {
@@ -328,4 +331,72 @@ test('wait-counts: an arrival that waited for its source survives one error', as
   t.after(() => worker.stop())
   for (let i = 0; i < 8; i++) { await worker.pump(); now += 6_000 }
   assert.equal(inbox.getEntry(inboxId)!.status, 'processed', 'It was given up at its first error')
+})
+
+test('arrival: after five failed handoffs the owner sees the wait and reading resumes without reconnecting', async t => {
+  const core = await desk(t)
+  await core.connect()
+  core.store.rawDb.exec(`CREATE TRIGGER fail_arrival BEFORE INSERT ON reading_items WHEN NEW.lane='live'
+    BEGIN SELECT RAISE(ABORT, 'reading queue unavailable'); END;`)
+  const row = await core.writes('Where is the checklist?')
+  await core.eventually(() => Number(core.store.rawDb.prepare('SELECT failure_count FROM inbox_entries WHERE external_id=?').get(row.id)?.failure_count) >= 5,
+    'five failed handoffs')
+  const { sessions } = await core.api('/api/sessions') as { sessions: { id: string; kind: string }[] }
+  const path = '/api/sessions/' + encodeURIComponent(sessions.find(s => s.kind === 'person')!.id)
+  assert.deepEqual((await core.api(path)).reading, [{ code: 'arrival_retry', count: 1 }])
+  core.store.rawDb.exec('DROP TRIGGER fail_arrival')
+  await core.eventually(() => core.reading(row.id)?.judged_at, 'the retry')
+  assert.equal(core.reading(row.id)!.lane, 'live')
+  assert.deepEqual((await core.api(path)).reading, [])
+})
+
+test('sign-in: the same account keeps its pending live work under the new grant', async t => {
+  const core = await desk(t)
+  await core.connect()
+  const { decide } = core.reader
+  Object.assign(core.reader, { decide: async () => ({ status: 'unavailable', reason: 'privacy' }) })
+  const waiting = await core.writes('Where is the checklist?')
+  await core.eventually(() => core.reading(waiting.id)?.judge_wait, 'a paused reading')
+  const release = core.holdWorker()
+  const queued = await core.writes('And the template?')
+  await core.eventually(() => core.entry(queued.id), 'the next message')
+  assert.equal(core.entry(queued.id)!.status, 'queued')
+  core.connector.me = async () => ({ owner: core.conversation.me, grantVersion: 'renewed' })
+  Object.assign(core.reader, { decide })
+  const confirm = core.connector.confirmMessages
+  core.connector.confirmMessages = async () => new Set()
+  const after = await core.crash(release)
+  const item = (id: string) => after.store.rawDb.prepare("SELECT * FROM reading_items WHERE event=? AND version='renewed'").get(id)
+  await after.eventually(() => item(queued.id)?.judge_wait === 'permission', 'a permission check under the new grant')
+  assert.equal(after.replies(queued.id).length, 0)
+  core.connector.confirmMessages = confirm
+  for (const row of [waiting, queued]) {
+    await after.eventually(() => item(row.id)?.judged_at, 'the new grant to read the message')
+    assert.equal(item(row.id)!.lane, 'live')
+  }
+  await after.eventually(() => after.replies(queued.id).length, 'a reply to the newest message')
+  assert.equal(after.replies(queued.id).length, 1)
+  assert.equal(after.replies(waiting.id).length, 0)
+})
+
+test('level: after an autonomy change a draft taken back after handover is replaced', async t => {
+  const core = await desk(t)
+  await core.connect()
+  const gate = core.daemon.outboundGate()!, send = gate.executeAutoSend.bind(gate)
+  let changed = false
+  gate.executeAutoSend = async input => {
+    const result = await send(input)
+    if (!changed) {
+      changed = true
+      const session = input.project.slice('session/'.length)
+      await core.api('/api/sessions/' + encodeURIComponent(session), { method: 'PATCH', body: { level: 'draft' } })
+    }
+    return result
+  }
+  const row = await core.writes('Where is the checklist?')
+  await core.eventually(() => core.reading(row.id)?.deep_at || core.reading(row.id)?.deep_wait, 'the handover')
+  assert.ok(changed)
+  const { delivery } = await core.api('/api/sessions/' + encodeURIComponent(String(core.reading(row.id)!.session)))
+  assert.equal(delivery?.state, 'draft')
+  assert.equal(core.replies(row.id).filter(intent => intent.state !== 'denied').length, 1)
 })

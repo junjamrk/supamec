@@ -1,4 +1,4 @@
-import type { AppDataSseFrame } from '../contracts/plan-to-nine.ts'
+import type { AppDataSseFrame } from '../proactivity/scheduler/decision-log.ts'
 import { APP_LIMITS } from './app-process-limits.ts'
 
 interface DataSubscriber {

@@ -1,9 +1,7 @@
-import type {
-  AppDataSseFrame,
-  AppPermissionManifest,
-  SourceItemLifecycleStatus,
-  TypedDecisionSpec,
-} from '../contracts/plan-to-nine.ts'
+import type { AppDataSseFrame } from '../proactivity/scheduler/decision-log.ts'
+import type { AppPermissionManifest } from './directory-app-manifest.ts'
+import type { SourceItemLifecycleStatus } from '../connectors/declarative-source-schema.ts'
+import type { TypedDecisionSpec } from '../reading/decision.ts'
 import { APP_LIMITS, type AppAllowance } from './app-process-limits.ts'
 import { assertSourceApproved, readApprovedSource } from './app-source-read.ts'
 import type { AppProcessHostDeps } from './app-process-spawn.ts'

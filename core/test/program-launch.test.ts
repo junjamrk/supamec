@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { AcpRuntimeAdapter, type AcpAgentConfig } from '../runtime/acp-adapter.ts'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
 import { ProgramDirectory } from '../runtime/programs.ts'
@@ -130,7 +130,7 @@ exec "${process.execPath}" "${fileURLToPath(new URL('./acp-stub-agent.mjs', impo
   assert.ok(codex, 'Codex was found')
   const registry = new RuntimeRegistry()
   registry.register(new AcpRuntimeAdapter({ ...codex, ...(mode && { mode }), env: { ...codex.env, STUB_LOG: log, STUB_MODES: 'read-only,agent' } }))
-  const engine = new HarnessEngine({ store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+  const engine = new HarnessFacade({ store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
   const { run } = engine.startRun({ owner: 'owner', title: 'codex' })
   const { sessions: [session] } = await engine.spawn({
     runId: run.runId, mode: 'single', runtimeId: 'acp:codex', sandboxTier: 'seatbelt_rw', cwd: join(root, 'work'), role: 'coder',

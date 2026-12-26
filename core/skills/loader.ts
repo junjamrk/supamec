@@ -1,6 +1,6 @@
 import { readdirSync, realpathSync, watch, type FSWatcher } from 'node:fs'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import type { SandboxBinaryResolver } from '../runtime/sandbox.ts'
+import type { SandboxBinaryResolver } from '../runtime/sandbox/env.ts'
 import { resolveMecPaths } from '../storage/paths.ts'
 import type { SkillLoaderPort } from '../tools/registry.ts'
 import { digest, entryAt, readSkillFile, skillDirectory, skillFiles } from './files.ts'

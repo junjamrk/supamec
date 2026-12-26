@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { normalizeMecHeaders, readMecFetchHeader } from '../../bootstrap/legacy-compat.ts'
+import { normalizeMecHeaders, readMecFetchHeader } from '../../input-aliases.ts'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'

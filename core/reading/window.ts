@@ -2,7 +2,7 @@ import { z } from 'zod'
 import type { Ref } from '../domain.ts'
 import { requestOf, type IntakeMemoryContext, type ChatItem, type ChatLine, type ChatScope } from '../derive/chat-intake.ts'
 import { CONCLUSION_MAX_CHARS } from '../contract/verdict.ts'
-import { validateVerdict } from '../contract/validate.ts'
+import { validateVerdict } from '../contract/verdict-validate.ts'
 import type { Store } from '../storage/store.ts'
 import type { Extraction } from './models.ts'
 

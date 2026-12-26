@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import type { HarnessFacade } from '../../harness/facade.ts'
 import { defineAgentToolSchema, type DefineAgentToolInput } from '../../harness/agent-spec.ts'
 import { defaultAssistantDescription, hasHelperBinding, listHelperSpecs } from '../../harness/helper-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../../harness/chief-spec.ts'
@@ -8,7 +7,6 @@ import {
   enforceAgentSpecElevation,
 } from '../../harness/facade/lifecycle.ts'
 import {
-  canReadSessionText,
   canReadTaggedText,
   coordinatesEveryAssistant,
   delegationActor,
@@ -23,7 +21,7 @@ import {
   workspaceModeV4Schema,
 } from '../../harness/schema.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
-import { createAntigravityDelegationTools } from './antigravity-delegation-tools.ts'
+import { createDelegationTools } from './delegation-tools.ts'
 import { collectInline, waitInline } from './inline-result.ts'
 
 export const READONLY_WORKER_TOOLS_DENY: readonly string[] = [
@@ -134,7 +132,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         sandboxTier: input.sandboxTier,
         model: input.model,
         maxSensitivity: input.maxSensitivity,
-        firstPartyModel: ctx.firstPartyModel,
+        onThisMac: ctx.harness?.runsOnThisMac(input) === true,
         requirePolicyGate: true,
       })
       const spec = ctx.harness
@@ -186,7 +184,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       autoStart: z.boolean().optional(),
     }).strict(),
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const run = ctx.harness.store.getRun(input.runId)
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
       const caller = callerOf(ctx)
@@ -241,7 +239,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       timeoutMs: z.number().int().min(0).max(30_000).default(5_000),
     }).strict(),
     execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       return ctx.harness.wait({
         runId: input.runId, forSessionId: ctx.sessionId, waitFor: input.waitFor,
         targetSessionId: input.targetSessionId, targetTaskId: input.targetTaskId,
@@ -260,7 +258,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
     prompt?: string; autoStart?: boolean; waitForResultMs?: number; requestId?: string
   }> = {
     name: 'harness_spawn',
-    description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (by role or specId across internal, codex, claude, acp, pty, microvm) with I1-I7 guardrails.',
+    description: 'Dynamically create (or reuse) a Harness run and spawn 1 or more subagent sessions (by role or specId using a connected agent) with I1-I7 guardrails.',
     readOnly: false,
     inputSchema: z.object({
       runId: z.string().trim().min(1).optional(),
@@ -291,7 +289,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       requestId: z.string().trim().min(1).max(160).optional(),
     }).strict(),
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const requestedSpecId = input.agentSpecId ?? input.specId
       const spec = requestedSpecId ? ctx.harness.store.getAgentSpec(requestedSpecId) : null
       if (requestedSpecId && (!spec || spec.owner !== ctx.owner)) {
@@ -323,7 +321,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
           title: input.runTitle ?? `Chief: ${effectiveRole}`,
           goal: input.prompt?.slice(0, 400) ?? effectiveRole,
           rootSession: {
-            runtimeId: 'internal', role: 'chief_coordinator',
+            role: 'chief_coordinator',
             maxSensitivity: turnTaint.maxSensitivity, taintTags: [...turnTaint.taintTags], autonomy: 'ask',
           },
         })
@@ -403,7 +401,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       limit: z.number().int().min(1).max(100).optional(),
     }).strict(),
     execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const run = ctx.harness.store.getRun(input.runId)
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
@@ -461,7 +459,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       cascadeChildren: z.boolean().optional(),
     }).strict(),
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const caller = callerOf(ctx)
       if (input.action === 'list_runs') {
         return {
@@ -523,7 +521,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
   }
 
   return [
-    ...createAntigravityDelegationTools(),
+    ...createDelegationTools(),
     listAgentSpecs as McpShapeTool,
     defineAgent as McpShapeTool,
     deleteAgentSpec as McpShapeTool,

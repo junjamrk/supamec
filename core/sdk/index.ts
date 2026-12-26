@@ -16,7 +16,7 @@ export {
   readWorkspaceSourceFile,
   type WorkspaceSourceReaderOptions,
 } from '../adapters/workspace-source.ts'
-export { canonicalMecEnv, readMecEnv } from '../bootstrap/legacy-compat.ts'
+export { canonicalMecEnv, readMecEnv } from '../input-aliases.ts'
 export type { McpShapeTool } from '../chief/tools.ts'
 export { truncateToTokenBudget } from '../model/tokens.ts'
 export { SystemClock } from '../clock.ts'
@@ -82,14 +82,8 @@ export { agreementSchema, signedAgreement } from '../knowledge/git-document.ts'
 export type { ProjectDocument } from '../knowledge/project-document.ts'
 export type { TrustTag } from '../knowledge/trust.ts'
 export type { OutboundConnector, OutboundGate } from '../outbound/gate.ts'
-export {
-  detectStructuredMoneyCues,
-  extractOpText,
-  hasMentionAllCue,
-  OutboundError,
-  type OutboundIntentRecord,
-  outboundKey,
-} from '../outbound/intents.ts'
+export { detectStructuredMoneyCues, extractOpText, hasMentionAllCue, outboundKey } from '../outbound/intent-policy.ts'
+export { OutboundError, type OutboundIntentRecord } from '../outbound/intent-types.ts'
 export {
   acquireSqliteFileLock,
   type CodeEdgeOrigin,
@@ -131,16 +125,15 @@ export {
 } from '../ports.ts'
 export type { SourceHooks } from '../connectors/source-hooks.ts'
 export { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
+export { buildLinuxBwrapSandboxSpec, runSandboxedCommand } from '../runtime/sandbox/srt-and-bwrap.ts'
+export { buildSeatbeltProfile } from '../runtime/sandbox/seatbelt.ts'
 export {
-  buildLinuxBwrapSandboxSpec,
-  buildSeatbeltProfile,
   defaultBinaryResolver,
   defaultSandboxCommandRunner,
-  runSandboxedCommand,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
   sanitizeChildEnv,
-} from '../runtime/sandbox.ts'
+} from '../runtime/sandbox/env.ts'
 export { buildScopedPackChildEnv, type EgressBroker, runScopedPackCommand } from '../security/egress-broker.ts'
 export type { SecretVault } from '../security/vault.ts'
 export { sha256Hex, WebhookDeduplicator } from '../security/webhook.ts'

@@ -12,7 +12,7 @@ import { sessionId } from '../sessions/model.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { sessionMessages, sessionStreams } from '../sessions/streams.ts'
 import type { Clock } from '../clock.ts'
-import { isTerminalMatterStatus } from '../personal/matters-types.ts'
+import { isTerminalMatterStatus } from '../personal/matters.ts'
 import type { Store } from '../storage/store.ts'
 import type { MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 

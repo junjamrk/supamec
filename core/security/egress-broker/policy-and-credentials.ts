@@ -1,4 +1,4 @@
-import { isLegacyCredentialPlaceholder, normalizeMecHeaders } from '../../bootstrap/legacy-compat.ts'
+import { isLegacyCredentialPlaceholder, normalizeMecHeaders } from '../../input-aliases.ts'
 import type { IncomingHttpHeaders } from 'node:http'
 import { isIP } from 'node:net'
 import { verifySessionToken, type SessionTokenClaims } from '../session-token.ts'

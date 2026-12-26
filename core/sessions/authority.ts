@@ -4,8 +4,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { messageRefSchema, parseRef } from '../domain.ts'
 import type { Clock } from '../clock.ts'
 import type { SourceService } from '../connectors/source-service.ts'
-import type { SessionCheck, SessionPermit } from '../outbound/gate-types.ts'
-import type { OutboundIntentRecord } from '../outbound/intents.ts'
+import type { SessionCheck, SessionPermit } from '../outbound/gate.ts'
+import type { OutboundIntentRecord } from '../outbound/intent-types.ts'
 import { isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, stricterLevel } from '../policy/autonomy.ts'
 import type { PersonalLedger } from '../personal/ledger.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -46,6 +46,18 @@ function settingsAllow(deps: Authority, owner: string, { record }: Conversation,
   const { level } = deps.policyGate.resolveAutonomy(owner, outboundAutonomyAction(intent.op, intent.targetKind),
     outboundAutonomyAudience(intent), { sessionLevel: record.level, actingModel: auto.inboundModel })
   return stricterLevel(level, intent.autonomy) === intent.autonomy
+}
+
+// A direct answer takes precedence over a timer. Once either claims the conversation head,
+// only an explicit owner approval or a new message can lead to another send.
+function competingReply(store: Store, intent: OutboundIntentRecord) {
+  const reply = intent.sourceReply
+  if (!reply) return false
+  return !!store.rawDb.prepare(`SELECT 1 FROM personal_outbound_intents
+    WHERE owner=? AND project=? AND idempotency_key<>? AND data->>'$.sourceReply.head'=?
+      AND (state IN ('submitted','confirmed','unknown')
+        OR (? AND state IN ('draft','approved') AND data->>'$.sourceReply.followUp' IS NULL))
+    LIMIT 1`).get(intent.owner, intent.project, intent.idempotencyKey, reply.head, Number(!!reply.followUp))
 }
 
 /** `settings` checks only what a settings change decides; it reads no source, so a settings request never waits on one. */
@@ -89,7 +101,7 @@ export async function sessionAllowed(
   const allowed = () => {
     if (ready && !ready.current() || items && !pending?.()) return false
     const prefs = new SessionPreferences(deps.store.rawDb).list(owner).get(entry.record.id)
-    if (mode === 'auto' && (quickMuted(deps, owner, intent) || !groupRosterFresh())) return false
+    if (mode === 'auto' && (quickMuted(deps, owner, intent) || !groupRosterFresh() || competingReply(deps.store, intent))) return false
     return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !!prefs && !prefs.muted && prefs.autonomyAt <= intent.createdAt) &&
       currentReply(deps.store, sources, entry, intent)
   }

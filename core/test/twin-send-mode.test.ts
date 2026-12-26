@@ -2,13 +2,13 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { it, type TestContext } from 'node:test'
+import { it } from 'node:test'
 import { createSuperAgentDaemon } from '../main.ts'
 import { parseCoreCliArgs } from '../bootstrap/main-config.ts'
 
 const token = 'twin-send-mode-token-123456'
 
-async function withCore(t: TestContext, stateDir: string, flag: string, body: (call: (path: string, init?: object) => Promise<{ status: number; json: Record<string, unknown> }>) => Promise<void>) {
+async function withCore(stateDir: string, flag: string, body: (call: (path: string, init?: object) => Promise<{ status: number; json: Record<string, unknown> }>) => Promise<void>) {
   const cli = parseCoreCliArgs([flag])
   const daemon = createSuperAgentDaemon({
     config: {
@@ -16,7 +16,7 @@ async function withCore(t: TestContext, stateDir: string, flag: string, body: (c
       ...(cli.observeOnly !== undefined ? { observeOnly: cli.observeOnly } : {}),
       ...(cli.observeByDefault !== undefined ? { observeByDefault: cli.observeByDefault } : {}),
     } as never,
-    token, hasModelCredentials: () => false,
+    token,
   })
   const url = await daemon.start()
   try {
@@ -34,20 +34,20 @@ it('keeps the in-app switch across restarts, and never lets it override an expli
   const stateDir = mkdtempSync(join(tmpdir(), 'twin-send-mode-'))
   t.after(() => rmSync(stateDir, { recursive: true, force: true }))
 
-  await withCore(t, stateDir, '--observe-default', async call => {
+  await withCore(stateDir, '--observe-default', async call => {
     assert.equal((await call('/api/outbound/mode')).json.liveWrites, false)
     assert.equal((await call('/api/outbound/mode', { mode: 'live', liveWrites: true })).json.liveWrites, true)
   })
-  await withCore(t, stateDir, '--observe-default', async call => {
+  await withCore(stateDir, '--observe-default', async call => {
     assert.equal((await call('/api/outbound/mode')).json.liveWrites, true)
   })
-  await withCore(t, stateDir, '--observe-only', async call => {
+  await withCore(stateDir, '--observe-only', async call => {
     assert.equal((await call('/api/outbound/mode')).json.liveWrites, false)
     assert.equal((await call('/api/outbound/mode', { mode: 'live' })).status, 409)
     assert.equal((await call('/api/outbound/mode', { maxConsecutiveFailures: 4 })).json.liveWrites, false)
     assert.equal((await call('/api/outbound/mode')).json.liveWrites, false)
   })
-  await withCore(t, stateDir, '--observe-default', async call => {
+  await withCore(stateDir, '--observe-default', async call => {
     const mode = (await call('/api/outbound/mode')).json
     assert.equal(mode.liveWrites, true, 'a locked run does not erase the owner\'s choice')
     assert.equal(mode.maxConsecutiveFailures, 4)

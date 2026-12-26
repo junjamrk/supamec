@@ -1,6 +1,6 @@
 ---
 name: verify-app-actions
-description: Check that an approved app action runs at most once, with the approved code, within the daily limit, and that an unknown outcome is neither repeated nor forgotten. Use before finishing any change to core/extensions/app-action-*.ts, app-outbound-writes.ts, app-process-host.ts, app-process-rpc.ts, app-hot-reloader.ts, disableApp in directory-app-runtime.ts, the approve flow in core/outbound/gate-flows.ts, or draft expiry in core/policy/gate.ts.
+description: Check that an approved app action runs at most once, with the approved code, within the daily limit, and that an unknown outcome is neither repeated nor forgotten. Use before finishing any change to core/extensions/app-action-*.ts, app-outbound-writes.ts, app-process-host.ts, app-process-rpc.ts, app-hot-reloader.ts, disableApp in directory-app-runtime.ts, the approve flow in core/outbound/gate-send.ts, or draft expiry in core/policy/gate.ts.
 ---
 
 # Verify app actions and money
@@ -12,25 +12,24 @@ The model does not read the code. If you change the code and only rerun the mode
 ## 1. Does the change touch verified code?
 
 ```sh
-git diff 760cb8dd -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-app-actions/SKILL.md)
+git diff d29152ba -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-app-actions/SKILL.md)
 ```
 
-Covered code, last confirmed against the model at **sync commit `760cb8dd`**:
+Covered code, last confirmed against the model at **sync commit `d29152ba`**:
 
-- `core/extensions/app-action-gate.ts`: all of `AppActionGate`
+- `core/extensions/app-action-gate.ts`: all of `AppActionGate`, `hasActionSnapshotDrifted`, `makeExecutionLease`, `isBeingRun`, `isStillProcess`, `resolveDraftConfirmation`
 - `core/extensions/app-action-executor.ts`: all of `AppActionExecutor`
 - `core/extensions/app-action-settlement.ts`: `settleExecution`
 - `core/extensions/app-action-ledger.ts`: `claimActionOutcome`, `updateActionOutcome`, `setOutboundIntent`, `settleInterruptedAction`, `findUnresolvedAction`, `getDailyMonetarySpend`
-- `core/extensions/app-action-helpers.ts`: `hasActionSnapshotDrifted`, `makeExecutionLease`, `isBeingRun`, `isStillProcess`, `resolveDraftConfirmation`
 - `core/extensions/app-action-policy.ts`: `leavesThisMac`, `resolveActionLevel`
 - `core/extensions/app-outbound-writes.ts`: `issue`, `redeem`, `refusedByServer`
-- `core/extensions/app-process-host.ts`: `enqueueLifecycle`, `runScheduledSourcePoll`, `wakeAppProcessUnlocked`, `spawnWorker`, `handleProcessExit`, `invokeWorkerAction`, `actionsEnded`, `restartAppProcess`, `stopIdleAppProcess`, `stopIdleAppProcessUnlocked`, `resetIdleTimer`, and the timeouts at the top
+- `core/extensions/app-process-host.ts`: `enqueueLifecycle`, `runScheduledSourcePoll`, `wakeAppProcessUnlocked`, `spawnWorker`, `handleProcessExit`, `invokeWorkerAction`, `actionsEnded`, `restartAppProcess`, `notifyPermissionsUpdated`, `shutdownAppProcess`, `stopIdleAppProcess`, `stopIdleAppProcessUnlocked`, `resetIdleTimer`, and the timeouts at the top
 - `core/extensions/app-process-rpc.ts`: the `enabled` check and `net.write`
 - `core/extensions/app-process-spawn.ts`: `inspectDiskSnapshotIntegrity`, the copy of the files in `buildAppWorkerSpawnSpec`
 - `core/extensions/app-worker-bootstrap.mjs`: `lifecycle/init`, `lifecycle/shutdown`, `worker/action`
 - `core/extensions/app-hot-reloader.ts`: `watchApp`, `reconcile`
 - `core/extensions/directory-app-runtime.ts`: `disableApp`, `onWorkerChanged`, `onUnknownOutcome`, `notify`
-- `core/outbound/gate-flows.ts`: `runApproveAndSubmitFlow`
+- `core/outbound/gate-send.ts`: `runApproveAndSubmitFlow`
 - `core/policy/gate.ts`: `expireUnattendedIntents`
 - `core/security/egress-broker/app-egress.ts`: `forwardApprovedAppWrite`
 

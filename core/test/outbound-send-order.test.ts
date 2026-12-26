@@ -7,9 +7,13 @@ import { VirtualClock } from '../clock.ts'
 import { SourceDelivery } from '../connectors/source-delivery.ts'
 import { parseRef, type Change, type Ref } from '../domain.ts'
 import { OutboundGate } from '../outbound/gate.ts'
-import type { OutboundIntentRecord } from '../outbound/intents.ts'
+import { bindingOf } from '../outbound/intent-policy.ts'
+import { type OutboundIntentRecord } from '../outbound/intent-types.ts'
 import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
+import { TimerService } from '../proactivity/scheduler/timers.ts'
+import type { FollowUp } from '../reading/follow-up.ts'
 import { AUTO_UNDO_WINDOW_MS, type AutonomyLevel } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { conversation, sessionAllowed } from '../sessions/authority.ts'
@@ -62,6 +66,7 @@ function lab(t: TestContext) {
     snapshot: undefined as undefined | (() => Promise<never>),
     pause: async (_ms: number) => {},
     delayMs: 0,
+    beforePost: async () => {},
   }
 
   /** One run of Core over the same database file. */
@@ -73,7 +78,11 @@ function lab(t: TestContext) {
     const connect = () => channelRouter.registerWriter({
       channelId: channel,
       autoSendDelayMs: () => step.delayMs,
-      write: intent => source.write(intent.idempotencyKey!, intent.op?.kind === 'send' ? intent.op.text : ''),
+      async write(intent, _grant, _audience, canWrite) {
+        await step.beforePost()
+        if (canWrite && !canWrite()) return { state: 'denied' }
+        return source.write(intent.idempotencyKey!, intent.op?.kind === 'send' ? intent.op.text : '')
+      },
       reconcile: async key => {
         source.asked.push(key)
         return source.shows && source.arrived.length ? { state: 'confirmed', receipt: ref('message', 'sent-1') } : { state: 'unknown' }
@@ -116,12 +125,21 @@ function lab(t: TestContext) {
       store, gate, connect, session, stop,
       setLevel: async (level: AutonomyLevel) => new SessionPreferences(store.rawDb).apply(await session(), { level }, now()),
       archive: (row: Change) => { assert.ok(store.transaction(() => store.ingest('slack', row, dm, true, row.occurredAt, member))) },
-      read: (row: Change) => handleInbound({
+      followUp: async () => {
+        const sessionId = (await session()).id
+        const matterId = 'delivery'
+        new UnifiedMatterLedger(store.rawDb).upsertMatter({ owner, matterId, title: 'Delivery', primarySessionId: sessionId, nowMs: now() })
+        const { timerId } = new TimerService(store.rawDb).schedule({ owner, kind: 'follow_up', matterId, sessionId, dueAtMs: now(), nowMs: now() })
+        store.context.services.readingLane = () => ({ scope: { session: sessionId, connector: 'slack', sessionOwner: member, stream: dm } } as never)
+        const row = history[1]!
+        return [row, { kind: 'reminder', scope: 'dm', version: 'fixture', event: row.id, matterId, timerId }] as const
+      },
+      read: (row: Change, followUp?: FollowUp) => handleInbound({
         ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
         verify: async () => true, changed() {},
       } as never, {
         owner, connector: 'slack', member, stream: dm, version: 'fixture', event: row.id, rev: undefined, receivedAt: now(),
-        replyText: 'The blue one.', replyRisk: 'clear', model: 'fixture', needsOwner: true, current: () => true, stillAllowed: () => true,
+        followUp, replyText: followUp ? 'Did it arrive?' : 'The blue one.', replyRisk: 'clear', model: 'fixture', needsOwner: true, current: () => true, stillAllowed: () => true,
       } as never),
       /** What a scheduled task leaves for the owner to post, as `reviewInChat` in bootstrap/execute-automation.ts does. */
       schedule: async () => {
@@ -177,6 +195,133 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 
 describe('the send flow keeps the order the model checks', () => {
   type Core = ReturnType<ReturnType<typeof lab>['boot']>
+  it('a chat message on a non-source channel waits visibly for its receipt, without another send', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    await room.asked(core, 'ask')
+    await room.clock.advanceBy(6000)
+    let calls = 0
+    let visible = false
+    const gate = new OutboundGate({
+      store: core.store.outbound, clock: room.clock, breaker: core.store.breaker,
+      connector: {
+        async write() { calls++; return { state: 'unknown' } },
+        async reconcile() { return visible ? { state: 'confirmed', receipt: ref('message', 'received') } : { state: 'unknown' } },
+      },
+    })
+    const draft = gate.createDraft({
+      owner, initiatedBy: 'owner', project: 'session/' + (await core.session()).id, sourceRef: 'manual',
+      target: dm, targetKind: 'dm', op: { kind: 'send', text: 'The blue one.' },
+      knowledgeRevisions: [], audience: [peer], grantVersion: 'manual', ownerHasSentToTarget: true,
+      provenance: [{ kind: 'conversation', ref: dm, sensitivity: 'normal' }],
+    })
+    const sent = await gate.approveAndSubmit(owner, draft.idempotencyKey, { ...bindingOf(draft), acknowledgedRedLines: true })
+    assert.equal(sent.state, 'unknown')
+    await gate.sweepAutoUndo(owner)
+    assert.equal((await core.told()).notices.length, 1)
+    visible = true
+    await room.clock.advanceBy(60_000)
+    await gate.sweepAutoUndo(owner)
+    assert.equal((await core.told()).notices.length, 0)
+    assert.equal(gate.getIntent(owner, draft.idempotencyKey)?.state, 'confirmed')
+    assert.equal(calls, 1)
+  })
+
+  it('a matter timer and an incoming question never send two answers to the same conversation head', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    const question = await room.asked(core, 'auto_undo')
+    const reminder = await core.followUp()
+    const [reply, follow] = await Promise.all([core.read(question), core.read(...reminder)])
+    assert.ok(reply)
+    assert.ok(follow)
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await Promise.all([follow, reply].map(key => core.gate.tryExecuteAutoUndo(owner, key)))
+    assert.equal(room.source.arrived.length, 1)
+    assert.match(room.source.arrived[0]!, /The blue one/)
+  })
+
+  it('a claimed reminder holds the answer for its owner until the conversation moves on', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    const question = await room.asked(core, 'auto_undo')
+    await core.read(...await core.followUp())
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await core.gate.sweepAutoUndo(owner)
+    assert.match(room.source.arrived[0]!, /Did it arrive/)
+    await core.read(question)
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await core.gate.sweepAutoUndo(owner)
+    assert.equal(room.source.arrived.length, 1)
+    assert.equal(core.onTheOwnersList(), 1)
+    const newer = room.says(peer, 'Is it green or blue?')
+    core.archive(newer)
+    await core.read(newer)
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await core.gate.sweepAutoUndo(owner)
+    assert.equal(room.source.arrived.length, 2)
+  })
+
+  it('sleep during channel checks hands back a claimed reply before the provider sees it', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    await core.read(await room.asked(core, 'auto_undo'))
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    room.step.beforePost = async () => {
+      assert.equal(core.draft().state, 'submitted')
+      await room.clock.advanceBy(UNATTENDED_EXPIRATION_MS)
+    }
+    await core.gate.sweepAutoUndo(owner)
+    assert.deepEqual(room.source.arrived, [])
+    assert.equal(core.onTheOwnersList(), 1)
+    await core.gate.sweepAutoUndo(owner)
+    assert.deepEqual(room.source.arrived, [])
+    assert.equal((await core.approve(core.draft())).state, 'confirmed')
+    assert.equal(room.source.arrived.length, 1)
+  })
+
+  for (const level of ['ask', 'auto_undo'] as const) it(`retires the ${level} reminder if its matter closes during channel checks`, async t => {
+    const room = lab(t)
+    const core = room.boot()
+    await room.asked(core, 'auto_undo')
+    await core.read(...await core.followUp())
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    if (level === 'ask') {
+      await core.setLevel(level)
+      await core.gate.sweepAutoUndo(owner)
+      assert.equal(core.draft().autonomy, 'ask')
+    }
+    room.step.beforePost = async () => {
+      assert.equal(core.draft().state, 'submitted')
+      new UnifiedMatterLedger(core.store.rawDb).resolveMatter({
+        owner, matterId: 'delivery', reason: 'completed', nowMs: room.now(),
+      })
+    }
+    if (level === 'ask') await core.approve(core.draft())
+    else await core.gate.sweepAutoUndo(owner)
+    assert.deepEqual(room.source.arrived, [])
+    assert.equal(core.onTheOwnersList(), 0)
+    assert.equal(core.draft().state, 'denied')
+  })
+
+  for (const change of ['level', 'initiative', 'message']) {
+    it(`the writer observes a change to the ${change} during channel checks`, async t => {
+      const room = lab(t)
+      const core = room.boot()
+      await core.read(await room.asked(core, 'auto_undo'))
+      await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+      room.step.beforePost = async () => {
+        assert.equal(core.draft().state, 'submitted')
+        if (change === 'level') await core.setLevel('ask')
+        else if (change === 'initiative') core.gate.getPolicyGate()!.setDial(owner, 'global', 'initiative', 0)
+        else core.archive(room.says(peer, 'Found it.'))
+      }
+      await core.gate.sweepAutoUndo(owner)
+      assert.deepEqual(room.source.arrived, [])
+      assert.equal(core.draft().autonomy, 'ask')
+    })
+  }
+
   const acts: Record<string, (core: Core, room: ReturnType<typeof lab>) => unknown> = {
     'cancels it': core => core.gate.rejectDraft(owner, core.draft().idempotencyKey),
     'stops all sending and resumes': core => { core.gate.setStop(owner, true); core.gate.setStop(owner, false) },
@@ -414,7 +559,15 @@ describe('a source answers for a message an earlier Core sent', () => {
       }
       const { writer: first, stream, grant } = await start()
       const sent = { target: stream, op: { kind: 'send' as const, text: 'The blue one.' }, grant, at: now }
-      void first.write({ channel: channelId, kind: 'send', target: stream, payload: {}, redLines: [], idempotencyKey: 'key-1', op: sent.op }, grant)
+      const message = { channel: channelId, kind: 'send', target: stream, payload: {}, redLines: [], idempotencyKey: 'key-1', op: sent.op }
+      let expired = false
+      const held = await first.write(message, grant, undefined, () => {
+        queueMicrotask(() => { expired = true })
+        return !expired
+      })
+      assert.equal(held.state, 'denied')
+      assert.equal(rows.length, 0, 'expired during the account or room check')
+      void first.write(message, grant)
       for (let i = 0; i < 20 && !rows.length; i++) await settle()
       assert.equal(rows.length, 1)
 

@@ -1,10 +1,11 @@
+import { handleQueuedLaunchFailure } from './launch-queue.ts'
+import { DEFAULT_AGENT, namesNoAgent } from './agent-binding.ts'
 import { isChiefSpec } from './chief-spec.ts'
 import { tighterLimit } from './turn-limits.ts'
 import { canonicalizePath, isPathInside } from '../runtime/sandbox/env.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { SandboxTier } from '../runtime/adapter.ts'
 import { isAcpAdapterId, type RuntimeSensitivity } from '../runtime/types.ts'
-import { sanitizeAndInjectStylePlaybook } from './agent-loop.ts'
 import { findHelperSpec, isHelperSpec, isWritableWorkspacePermission, listHelperSpecs } from './helper-spec.ts'
 import { computeRunCosts } from './run-controls.ts'
 import { enforcesTokenCap, setSessionStylePlaybookState } from './runner/shared.ts'
@@ -12,10 +13,8 @@ import {
   clampChildAutonomy,
   extractCanonicalRuntimeId,
   isExternalCliRuntime,
-  isFirstPartyModelPrefix,
   isSensitivityPermitted,
   mergeTaintTags,
-  resolveProviderSensitivityCeiling,
   SANDBOX_PRIVILEGE_RANK,
   sensitivityFromTaintTags,
   type AgentSpec,
@@ -155,24 +154,20 @@ export async function resolveAndValidateSpawnPolicy(params: {
   }
 
   const [preferred, fallback] = source === 'agent' ? [spec, input] : [input, spec]
-  const targetRuntimeId = preferred?.runtimeId ?? fallback?.runtimeId ?? parent?.runtimeId ?? 'internal'
-  core.assertKnownRuntimeId(targetRuntimeId)
+  const named = {
+    runtimeId: preferred?.runtimeId ?? fallback?.runtimeId ?? parent?.runtimeId ?? DEFAULT_AGENT,
+    model: preferred?.model?.trim() || fallback?.model?.trim() || '',
+  }
+  // With nothing connected the session is still recorded, and starting it says so.
+  const { runtimeId: targetRuntimeId, model: namedModel } = core.agentFor(named) ?? named
+  if (!namesNoAgent(targetRuntimeId)) core.assertKnownRuntimeId(targetRuntimeId)
   let workspaceMode: WorkspaceMode | WorkspaceModeV4 =
     input.workspaceMode ?? spec?.workspaceMode ?? 'inherit'
   core.validateWorkspaceMode(workspaceMode)
-  const defaultPortModel = core.modelPort?.model?.trim()
-  const defaultModel = defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes())
-    ? defaultPortModel : 'internal/default'
   const adapter = core.resolveRuntimeAdapter(targetRuntimeId)
   const adapterId = adapter?.id ?? extractCanonicalRuntimeId(targetRuntimeId)
-  const inherited = isAcpAdapterId(adapterId) ? '' : parent?.model?.trim() || defaultModel
-  const targetModel = preferred?.model?.trim() || fallback?.model?.trim() || inherited
-  const targetProviderCeiling = resolveProviderSensitivityCeiling(
-    targetModel,
-    targetRuntimeId,
-    input.providerCeiling ?? (isAcpAdapterId(adapterId) ? core.agentReadCeiling?.(targetRuntimeId) : undefined),
-    core.store.packRegistry?.allFirstPartyModelPrefixes(),
-  )
+  const targetModel = namedModel || (isAcpAdapterId(adapterId) ? '' : parent?.model?.trim() || 'internal/default')
+  const targetProviderCeiling = core.ceilingFor(targetRuntimeId, targetModel, input.providerCeiling)
 
   const isSpecExplicitReadOnly = spec?.workspacePermission === 'read_only'
   const isEphemeralReadOnlyHelper =
@@ -278,7 +273,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
       : (input.maxSensitivity ?? spec?.maxSensitivity ?? parent?.maxSensitivity ?? 'normal')
   const effectiveSensitivity = sensitivityFromTaintTags(combinedTaintTags, baseSensFloor)
 
-  if (isExternalCliRuntime(targetRuntimeId) && effectiveSensitivity === 'l4') {
+  if (effectiveSensitivity === 'l4' && targetProviderCeiling !== 'l4') {
     core.emitAndRecordEvent({
       runId: run.runId,
       sessionId: parent?.sessionId ?? null,
@@ -295,7 +290,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
     throw new HarnessPolicyError(
       'taint_violation',
       'I3',
-      `Loophole 2 blocked: cannot ${input.mode === 'fork' ? 'fork' : 'spawn'} L4-tainted context to external CLI runtime '${targetRuntimeId}'`,
+      `Loophole 2 blocked: cannot ${input.mode === 'fork' ? 'fork' : 'spawn'} L4-tainted context to '${targetRuntimeId}', which does not answer from this Mac`,
       'L2',
     )
   }
@@ -336,7 +331,7 @@ export async function resolveAndValidateSpawnPolicy(params: {
     if (perChildBudget !== undefined) {
       // An automatic share does not stop the program itself, so it must not stop the helpers it pays for.
       const parentSpec = parent.agentSpecId ? core.store.getAgentSpec(parent.agentSpecId) : null
-      const shareOnly = isExternalCliRuntime(parent.runtimeId) && !enforcesTokenCap(parentSpec, parentSliceSrc, true)
+      const shareOnly = isExternalCliRuntime(parent.runtimeId) && !enforcesTokenCap(parentSpec, parentSliceSrc)
       const allowance = shareOnly ? Math.max(parentRemaining, runRem) : parentRemaining
       if (perChildBudget * spawnCount > allowance) {
         throw new HarnessPolicyError(
@@ -459,14 +454,20 @@ export function buildChildLaunchRequest(params: {
   }
 }
 
-/** A helper whose program does not start is stopped, and `spawn` takes its batch back. */
-export async function launchSpawnedChildSession(core: HarnessCoreState, sessionId: string, start: () => Promise<HarnessSession>): Promise<HarnessSession> {
+export async function launchSpawnedChildSession(core: HarnessCoreState, sessionId: string, batchSize: number, start: () => Promise<HarnessSession>): Promise<HarnessSession> {
   const styled = core.sessionStyles.get(sessionId)?.stylePlaybook !== undefined
   if (styled) setSessionStylePlaybookState(core, sessionId, { launchedDirectlyBySpawner: true })
   try {
     return await start()
   } catch (launchErr) {
     if (core.closed) throw launchErr
+    if (batchSize > 1) {
+      const item = core.launchQueue.pending(sessionId)
+      if (item) handleQueuedLaunchFailure(core, item, launchErr)
+      const session = core.store.getSession(sessionId)
+      if (session && (session.state === 'blocked' || session.state === 'stopped')) return session
+      throw launchErr
+    }
     const failAt = core.nowMs()
     core.store.updateSession(
       sessionId,
@@ -483,4 +484,23 @@ export async function launchSpawnedChildSession(core: HarnessCoreState, sessionI
   } finally {
     if (styled) setSessionStylePlaybookState(core, sessionId, { launchedDirectlyBySpawner: false })
   }
+}
+
+function sanitizeAndInjectStylePlaybook(systemPrompt: string, rawPlaybook?: string | null): string {
+  if (!rawPlaybook) return systemPrompt
+  const clean = rawPlaybook
+    .replace(/<private_memory[^>]*>[\s\S]*?<\/private_memory>/giu, '')
+    .replace(/<private[^>]*>[\s\S]*?<\/private>/giu, '')
+    .replace(/^\s*\[private\].*$/gmu, '')
+    .trim()
+  if (!clean) return systemPrompt
+  if (
+    systemPrompt.includes('<style_playbook>') ||
+    systemPrompt.includes('</style_playbook>') ||
+    systemPrompt.includes(clean)
+  ) {
+    return systemPrompt
+  }
+  const block = `<style_playbook>\n${clean}\n</style_playbook>`
+  return systemPrompt.trim() ? `${systemPrompt.trim()}\n\n${block}` : block
 }

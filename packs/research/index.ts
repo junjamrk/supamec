@@ -14,7 +14,7 @@ import {
   type WriteResult,
   type WrittenPageResult,
 } from '../../core/sdk/index.ts'
-import type { WorkPagePublisher, ChannelWriter, PackKVStore, BuiltinScenarioPack } from '../types.ts'
+import type { WorkPagePublisher, ChannelWriter, PackKVStore, BuiltinScenarioPack } from '../../core/sdk/pack.ts'
 import {
   decodeHttpChunkedBody,
   fetchWebDocument,

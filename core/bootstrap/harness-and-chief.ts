@@ -8,11 +8,12 @@ import {
   type ChiefToolContext,
   type McpShapeTool,
 } from '../chief/tools.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { registerHarnessToolsInRegistry, type HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
-import { isFirstPartyDreamModel, type DreamConsolidator, type DreamEngine } from '../knowledge/dream.ts'
+import { agentFor } from '../runtime/default-agent.ts'
+import type { DreamConsolidator, DreamEngine } from '../knowledge/dream.ts'
 import {
   distillSemanticStyleFromCorrectionAsync,
   resumePendingStyle,
@@ -20,9 +21,8 @@ import {
 import { learningCodingHooks } from '../learning/coding-hooks.ts'
 import { LearningService } from '../learning/service.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DeferredAgencyCoordinator } from '../proactivity/engine.ts'
@@ -39,8 +39,23 @@ import { SessionPreferences } from '../sessions/state.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import { agentReadCeiling, sessionReadCeiling } from '../reading/read-ceiling.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
-import { wirePlan9RuntimeServices } from './plan9-services.ts'
+import { createAgentReviewer } from '../outbound/agent-reviewer.ts'
+import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
+import { wireInstalledApps } from './apps.ts'
+import { registerInboxTools } from './inbox-arrivals.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+
+const CHIEF_FREE_TOOLS = [
+  'list_matters',
+  'list_clue_frames',
+  // Both only save a proposal. The owner approves the source itself, whenever they get to it.
+  'propose_source_declaration', 'source_register_mcp',
+] as const
+
+// A build changes nothing outside its own folder, and the owner approves what the finished app may do.
+const APP_BUILD_TOOLS = ['create_app', 'modify_app', 'preview_app'] as const
+// Actions of installed apps. The app action gate decides about each call and asks the owner there.
+const APP_ACTION_TOOLS = 'app_*'
 
 export function wireHarnessAndChief(params: {
   resolveStreamSession: (owner: string, stream: string) => string | undefined
@@ -62,7 +77,6 @@ export function wireHarnessAndChief(params: {
   skillLoader: SkillLoader
   mcpClientHub: McpClientHub
   runtimeRegistry: RuntimeRegistry
-  triageChatModel: ChatModelPort | undefined
   deferredAgency: DeferredAgencyCoordinator
   delegationCoordinator?: import('../proactivity/delegation-coordinator.ts').DelegationCoordinator
   evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
@@ -70,11 +84,11 @@ export function wireHarnessAndChief(params: {
   workspaceSensor?: import('../proactivity/workspace-sensor.ts').ActiveWorkspaceSensor
   refs: MutableBootRefs
 }): {
-  harness: HarnessEngine
+  harness: HarnessFacade
   chief: ChiefAgent | undefined
   harnessTools: HarnessToolset
   learning: LearningService
-  disposePlan9Services: () => Promise<void>
+  closeRuntimeServices: () => Promise<void>
 } {
   const {
     options,
@@ -95,7 +109,6 @@ export function wireHarnessAndChief(params: {
     skillLoader,
     mcpClientHub,
     runtimeRegistry,
-    triageChatModel,
     deferredAgency,
     delegationCoordinator,
     evolutionService,
@@ -189,7 +202,7 @@ export function wireHarnessAndChief(params: {
   const learning = new LearningService({
     db: store.rawDb, nowMs: () => options.clock.now().getTime(), pagePort: dualBrain,
   })
-  const harness = new HarnessEngine({
+  const harness = new HarnessFacade({
     store: store.harness,
     appStore: store,
     workspace: {
@@ -200,8 +213,7 @@ export function wireHarnessAndChief(params: {
     resolveStreamSession: params.resolveStreamSession,
     dualBrain,
     runtimeRegistry,
-    modelPort: config?.chief?.model,
-    ...(triageChatModel ? { triageModel: triageChatModel } : {}),
+    agentFor: stored => agentFor(stored, ownerForKnowledge, store.harness, store.context.services.connections),
     workBrainDir: dualBrain.workBrainDir,
     memoryRouter,
     specSync,
@@ -219,16 +231,6 @@ export function wireHarnessAndChief(params: {
     agentReadCeiling: runtimeId => agentReadCeiling(store.context.services.connections, runtimeId),
     mcpDbPath: options.dbPath,
     mcpBrainsDir: dualBrain.baseDir,
-    defaultLoopTools: (session, run) =>
-      refs.harnessTools
-        ? refs.harnessTools.toLoopTools({
-            runId: run.runId,
-            owner: run.owner,
-            sessionId: session.sessionId,
-            source: 'agent',
-            isAgentTurn: true,
-          })
-        : [],
     outboundGate,
     onLearningSignal: () => {
       scheduleL0Dream()
@@ -251,7 +253,7 @@ export function wireHarnessAndChief(params: {
   })
 
   const readingAccess = (owner: string, scope: string, key?: string): ReadingContext | undefined => {
-    if (owner !== ownerForKnowledge) return
+    if (owner !== ownerForKnowledge || memoryRouter.isPaused(owner)) return
     const intent = key ? store.outbound.getIntent(owner, key) : undefined
     if (key && !intent) return
     const target = streamSchema.safeParse(intent?.target ?? scope)
@@ -272,63 +274,32 @@ export function wireHarnessAndChief(params: {
   })
   store.context.services.onReadingResume.add(async () => { if (!memoryRouter.isPaused(ownerForKnowledge)) await resumePendingStyle(ownerForKnowledge, styleOptions()) })
 
-  const handleStyleLearningSignal = (sig: {
-    signalId: string
-    owner: string
-    kind: string
-    scopeKey?: string | null
-    payload?: Record<string, unknown>
-    createdAt?: string
-  }) => {
-    if (sig.owner !== ownerForKnowledge || memoryRouter.isPaused(sig.owner)) return
-    if (sig.kind === 'draft_edited') {
-      const payload = sig.payload ?? {}
-      const originalText = typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null)
-      const editedText = typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null)
-      const signalNowMs = sig.createdAt ? Date.parse(sig.createdAt) || options.clock.now().getTime() : options.clock.now().getTime()
-      if (originalText !== editedText) {
-        queueMicrotask(() => {
-          void distillSemanticStyleFromCorrectionAsync({
-            ...styleOptions(), owner: sig.owner, signalId: sig.signalId, kind: 'draft_edited',
-            scopeKey: sig.scopeKey, originalText, editedText, nowMs: signalNowMs,
-          }).catch(err => config?.onError?.(err))
-        })
-      }
-    }
+  const handleStyleLearningSignal = (sig: { signalId: string; owner: string; kind: string }) => {
+    if (sig.kind !== 'draft_edited' || sig.owner !== ownerForKnowledge || memoryRouter.isPaused(sig.owner)) return
+    queueMicrotask(() => {
+      void distillSemanticStyleFromCorrectionAsync({
+        ...styleOptions(), owner: sig.owner, signalId: sig.signalId, kind: 'draft_edited',
+      }).catch(err => config?.onError?.(err))
+    })
   }
 
-  policyGate.setOnLearningSignal((sig) => {
+  policyGate.setOnLearningSignal(sig => {
     handleStyleLearningSignal(sig)
     scheduleL0Dream()
   })
-  memoryRouter.claims.setOnLearningSignal((sig) => {
-    handleStyleLearningSignal({
-      signalId: sig.signalId,
-      owner: sig.owner,
-      kind: sig.kind,
-      scopeKey: sig.scopeKey,
-      payload: (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>,
-      createdAt: sig.createdAt,
-    })
-  })
+  memoryRouter.claims.setOnLearningSignal(handleStyleLearningSignal)
 
-  const chiefFirstPartyModel = config?.chief?.model
-    ? isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes())
-    : false
   const chief = config?.chief
     ? new ChiefAgent(
-        config.chief.model,
         chiefTools,
         () => options.clock.now().getTime(),
         harness.bootEpoch,
         {
           configuredOwner: ownerForKnowledge,
-          modelRouter: options.modelRouters?.chief ?? options.modelRouter,
           policyGate,
           hookBus,
           harness,
           toolRegistry: toolPlane,
-          ...(triageChatModel ? { triageModel: triageChatModel } : {}),
           onProactiveTurn: (payload) => {
             refs.api?.publishCustom('chief.proactive_turn', payload)
             refs.api?.inboxEvents.changed(payload.owner)
@@ -338,7 +309,7 @@ export function wireHarnessAndChief(params: {
             store,
             clock: options.clock,
             origin: 'system_observation',
-            firstPartyModel: chiefFirstPartyModel,
+            firstPartyModel: false,
             policyGate,
             hookBus,
             toolRegistry: toolPlane,
@@ -489,37 +460,45 @@ export function wireHarnessAndChief(params: {
   })
   refs.harnessTools = harnessTools
 
-  const existingRules = new Map(
-    policyGate.listToolRules(ownerForKnowledge, 'tool').map(r => [r.targetPattern, r.effect]),
-  )
+  const defaults = new Map(toolPlane.policyDefaults().map(({ tool, defaultPolicy }) => [tool, defaultPolicy]))
+  if (options.computerFactory && refs.computer && 'observeTool' in refs.computer && typeof refs.computer.observeTool === 'function') {
+    const obsTool = refs.computer.observeTool()
+    if (!toolPlane.has(obsTool.name)) toolPlane.register(obsTool)
+  }
+  for (const tool of [...CHIEF_FREE_TOOLS, ...APP_BUILD_TOOLS, APP_ACTION_TOOLS]) {
+    if (!defaults.has(tool)) defaults.set(tool, 'always_allow')
+  }
   const seedNow = options.clock.now().getTime()
-  for (const entry of toolPlane.policyDefaults()) {
-    const prev = existingRules.get(entry.tool)
-    if (prev !== undefined) continue
+  const existingRules = new Set(policyGate.listToolRules(ownerForKnowledge, 'tool').map(r => r.targetPattern))
+  for (const [tool, effect] of defaults) {
+    if (existingRules.has(tool)) continue
     policyGate.upsertToolRule({
-      ruleId: `tr_seed_tool_${entry.tool}`,
+      ruleId: `tr_seed_tool_${tool}`,
       owner: ownerForKnowledge,
       scopeLevel: 'tool',
-      targetPattern: entry.tool,
-      effect: entry.defaultPolicy,
+      targetPattern: tool,
+      effect,
       priority: -10,
       nowMs: seedNow,
     })
   }
 
-  const disposePlan9Services = wirePlan9RuntimeServices({
-    options,
-    config,
-    store,
-    ownerForKnowledge,
-    packRegistry,
-    policyGate,
-    toolPlane,
-    outboundGate,
-    runtimeRegistry,
-    perceptionBridge,
-    refs,
+  const inboxRuntime = registerInboxTools({ store, options, config, owner: ownerForKnowledge, policyGate, toolPlane })
+  if (outboundGate) {
+    outboundGate.setIndependentReviewer(createAgentReviewer(store.context.services.judge, () => options.clock.now().getTime()), true)
+  }
+  const directoryAppRuntime = wireInstalledApps({
+    options, config, store, ownerForKnowledge, toolPlane, outboundGate, runtimeRegistry, perceptionBridge, refs, inboxRuntime,
   })
-
-  return { harness, chief, harnessTools, learning, disposePlan9Services }
+  const closeRuntimeServices = async () => {
+    await packRegistry.closeDynamicPacks().catch(() => undefined)
+    await directoryAppRuntime?.close().catch(() => undefined)
+    await inboxRuntime.stop().catch(() => undefined)
+    await defaultWarmAcpPool.disposeOwner(ownerForKnowledge).catch(() => undefined)
+    const services = store.context.services
+    delete services.directoryAppRuntime
+    delete services.appCodingAgentRunner
+    delete services.inboxSourceRuntime
+  }
+  return { harness, chief, harnessTools, learning, closeRuntimeServices }
 }

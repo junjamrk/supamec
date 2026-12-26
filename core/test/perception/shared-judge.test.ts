@@ -3,7 +3,7 @@ import test from 'node:test'
 import { VirtualClock } from '../../clock.ts'
 import { ChatWorker } from '../../derive/chat-worker.ts'
 import { formatRef, type Change, type Ref } from '../../domain.ts'
-import { HttpModel } from '../../model/structured.ts'
+import { ModelPolicyViolationError } from '../../model/structured.ts'
 import type { ModelPort, UserSessionConnector } from '../../ports.ts'
 import { AmbientEngagement } from '../../proactivity/ambient-engagement.ts'
 import { Store } from '../../storage/store.ts'
@@ -142,8 +142,10 @@ test('a reply to a verified forward waits for the stricter source grant and resu
   ingest(bridge, target, 1, {blocks: [{type: 'quote', ref: origin, text}]}, {forwardedFrom: origin, author: me, isSelf: true})
   await clock.advanceBy(1_000)
   ingest(reply, target, 2, {blocks: [{type: 'text', spans: [{type: 'text', text: extra}]}]}, {replyTo: bridge})
-  const third = new HttpModel({model: 'fixture', endpoint: 'https://fixture.invalid', firstParty: false},
-    async () => assert.fail('no transport before the policy check'))
+  const third: ModelPort = { model: 'fixture', async generate(request) {
+    assert.equal(request.sensitivity, 'l4')
+    throw new ModelPolicyViolationError('private request', { sensitivity: request.sensitivity })
+  } }
   assert.deepEqual(await run(third), {...original, reason: 'model_not_first_party'})
   assert.deepEqual(refused, ['model_not_first_party'])
   assert.deepEqual(failures, [])

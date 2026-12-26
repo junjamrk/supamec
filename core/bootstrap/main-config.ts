@@ -11,14 +11,12 @@ import { DEFAULT_TIME_ZONE } from '../derive/chat-intake.ts'
 import type { CardRouterOptions } from '../derive/card-router.ts'
 import type { Ref } from '../domain.ts'
 import type { EngineOptions } from './types.ts'
-import type { HarnessEngineOptions } from '../harness/engine.ts'
+import type { HarnessEngineOptions } from '../harness/types.ts'
 import type { Claim } from '../knowledge/select.ts'
-import type { ChatModelPort } from '../ports.ts'
-import { ModelFailure } from '../model/structured.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
 import type { DecisionInputs } from '../personal/agent.ts'
-import type { ModelPort, ModelRequest, UserSessionConnector } from '../ports.ts'
+import type { ModelPort, UserSessionConnector } from '../ports.ts'
 import type { MacOsNotifier } from '../proactivity/live.ts'
 import type { AcpAgentConfig } from '../runtime/acp-adapter.ts'
 import { acpLaunchSchema } from '../runtime/acp-launch.ts'
@@ -311,34 +309,6 @@ export function createSensitivityPolicy(
   }
 }
 
-export function wrapGracefulChiefModel(
-  base: ChatModelPort,
-  hasToken: () => boolean,
-  firstParty?: boolean,
-): ChatModelPort {
-  const effectiveFirstParty = firstParty ?? (base as { firstParty?: boolean }).firstParty
-  return {
-    model: base.model,
-    ...(effectiveFirstParty !== undefined ? { firstParty: effectiveFirstParty } : {}),
-    async turn(request) {
-      if (!hasToken()) {
-        throw new ModelFailure('transport')
-      }
-      return base.turn(request)
-    },
-    ...(typeof base.streamTurn === 'function'
-      ? {
-          async *streamTurn(request) {
-            if (!hasToken()) {
-              throw new ModelFailure('transport')
-            }
-            yield* base.streamTurn!(request)
-          },
-        }
-      : {}),
-  } as ChatModelPort
-}
-
 export class DaemonStartupError extends Error {
   readonly code: string
   readonly diagnostics: Record<string, unknown>
@@ -382,8 +352,6 @@ export interface BootCoreOptions {
   binaryProber?: (bin: string) => string | null
   workspaceContextManager?: WorkspaceContextManager
   triageModel?: ModelPort
-  chiefModel?: ChatModelPort
-  hasModelCredentials?: () => boolean
   notifier?: MacOsNotifier
   liveCliMode?: boolean
   versionBrainPages?: boolean

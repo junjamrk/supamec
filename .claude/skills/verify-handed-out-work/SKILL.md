@@ -12,10 +12,10 @@ The model does not read the code. If you change the code and only rerun the mode
 ## 1. Does the change touch verified code?
 
 ```sh
-git diff d0d77d9b -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-handed-out-work/SKILL.md)
+git diff d29152ba -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-handed-out-work/SKILL.md)
 ```
 
-Covered code, last confirmed against the model at **sync commit `d0d77d9b`**:
+Covered code, last confirmed against the model at **sync commit `d29152ba`**:
 
 - `core/harness/spawner.ts`: `executeSpawn`
 - `core/harness/spawner-policy.ts`: `launchSpawnedChildSession`, `buildChildLaunchRequest`

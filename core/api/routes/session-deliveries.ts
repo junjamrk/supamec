@@ -1,5 +1,5 @@
 import { ConnectorSetupError } from '../../connectors/manifest.ts'
-import { OutboundError } from '../../outbound/intents.ts'
+import { OutboundError } from '../../outbound/intent-types.ts'
 import * as deliveries from '../../sessions/delivery.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
 import { ApiError, readJson, respond, type ApiRouteContext } from '../context.ts'

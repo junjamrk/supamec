@@ -9,7 +9,13 @@ import type {
   TrustTag,
   WrittenPageResult,
 } from '../../core/sdk/index.ts'
-import type { LoopLedgerPort, PackKVStore, BuiltinScenarioPack, VoiceServiceFactoryDeps, VoiceIngestResult as VoiceResult } from '../types.ts'
+import type {
+  LoopLedgerPort,
+  PackKVStore,
+  BuiltinScenarioPack,
+  VoiceServiceFactoryDeps,
+  VoiceIngestResult as VoiceResult,
+} from '../../core/sdk/pack.ts'
 import { renderSegment, VoiceJudgments, type VoiceCommitment, type VoiceDecisions } from './reading.ts'
 
 export interface VoiceTranscriptSegment {

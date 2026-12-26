@@ -4,11 +4,11 @@ import { productSessionId } from './memory.ts'
 import { agentSeeds } from './runs.ts'
 import { SessionPreferences } from './state.ts'
 import type { Store } from '../storage/store.ts'
-import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
 import type { SessionRecord, SessionSeed } from './model.ts'
 
 export function canDelegate(
-  { store, harness }: { store: Store; harness?: HarnessEngine }, owner: string, session: HarnessSession,
+  { store, harness }: { store: Store; harness?: HarnessFacade }, owner: string, session: HarnessSession,
 ): boolean {
   if (!harness || !session.agentSpecId || session.depth || session.parentSessionId || session.abortIntent ||
       session.desiredPermission === 'read_only' || session.appliedPermission === 'read_only' ||
@@ -27,7 +27,7 @@ export function canDelegate(
 }
 
 export async function dispatchTree(
-  harness: HarnessEngine,
+  harness: HarnessFacade,
   record: SessionRecord,
   tree: Extract<SessionSeed, { kind: 'worktree' }>,
   assistant: string,

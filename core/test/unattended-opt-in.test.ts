@@ -52,19 +52,24 @@ it('a chief on a subscription is not woken for finished work until the owner ena
   await until(() => wakeups(d) === 1, 'the chief to be woken')
 })
 
-it('a scheduled task runs on a subscription only after the owner enables it, and "run now" always works', async t => {
+for (const assistant of [false, true]) it((assistant ? 'an assistant following Mec' : 'Mec') +
+  ' runs scheduled work on a subscription only after opt-in, while "run now" always works', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] })
   const clock = new VirtualClock('2026-12-24T08:00:00Z')
   const d = await subscriptionChief(t, { clock })
+  if (assistant) {
+    assert.equal((await d.api('PATCH', '/api/harness/specs/researcher', { runtime_id: 'default' })).status, 200)
+  }
   const created = await d.api('POST', '/api/routines', {
-    title: 'Morning check', agentSpecId: chiefSpecId(OWNER), kind: 'cron', scheduleExpr: '0 9 * * *', match: { timeZone: 'UTC' },
+    title: 'Morning check', agentSpecId: assistant ? 'researcher' : chiefSpecId(OWNER), kind: 'cron', scheduleExpr: '0 9 * * *', match: { timeZone: 'UTC' },
     plan: { instructions: 'scheduled words', runsIn: { kind: 'new' }, resultsTo: { session: true, briefing: false }, origin: 'owner' },
   })
   const id = created.body.routine?.routineId
   assert.ok(id, JSON.stringify(created.body))
   const ran = () => d.log().filter(e => e.prompt?.includes('scheduled words')).length
 
-  assert.equal((await d.api('POST', `/api/routines/${id}/run`, {})).status, 200)
+  const manual = await d.api('POST', `/api/routines/${id}/run`, {})
+  assert.equal(manual.status, 200, JSON.stringify(manual.body))
   assert.equal(ran(), 1)
 
   /** Lets the clock reach nine and the scheduler's own timer fire. */
@@ -96,7 +101,7 @@ it('private messages are read only by a source the owner chose or a saved key, n
     reader: () => ({}), keyReader: () => ({}),
   } as unknown as ProgramDirectory
   const access = { account: () => 'a'.repeat(64), has: () => true, get: () => undefined, change: () => {} } as unknown as ProviderAccess
-  const connections = new ProviderConnections({ store, owner: OWNER, stateDir: dir, access, now: () => 1, reload() {} })
+  const connections = new ProviderConnections({ store, owner: OWNER, stateDir: dir, access, now: () => 1 })
   const antigravity = { kind: 'program', id: 'antigravity', model: '' } as const
 
   assert.equal(connections.selection('reading'), undefined, 'an installed Antigravity was never enabled')

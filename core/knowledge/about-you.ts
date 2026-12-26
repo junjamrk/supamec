@@ -1,7 +1,7 @@
 import type { PeopleDirectory } from '../pack-ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { ClaimsStore, KbClaimRecord } from './claims-store.ts'
-import type { DreamPageConsolidation } from './dream-types.ts'
+import type { DreamPageConsolidation } from './dream.ts'
 import { type DualBrainKB, normalizePageSlug } from './dual-brain.ts'
 import { containsSecret } from './ingest/document.ts'
 import { detectL4OrSecretLeak } from './memfs-guards.ts'

@@ -1,7 +1,6 @@
 import { CheckpointConflict } from '../../harness/checkpoint-tree.ts'
 import { CheckpointBusy } from '../../harness/store/workspace-checkpoints.ts'
 import { checkedAgentSpecElevation } from '../../harness/facade/lifecycle.ts'
-import { chiefProviderModel } from '../../chief/dispatch.ts'
 import {
   harnessDiffNoteCreateRequest,
   harnessKillSessionRequest,
@@ -19,9 +18,6 @@ import {
 import { normalizeEgressInput, type AgentEffort, type AgentSpecEgress } from '../../harness/agent-spec.ts'
 import {
   extractCanonicalRuntimeId,
-  isExternalCliRuntime,
-  isFirstPartyModelPrefix,
-  resolveProviderSensitivityCeiling,
   type AgentSpec,
   type WorkspaceMode,
 } from '../../harness/schema.ts'
@@ -45,25 +41,6 @@ import {
   type SuperAgentApiDeps,
 } from '../context.ts'
 
-function isResolvedModelFirstParty(deps: SuperAgentApiDeps, rawModel: string, runtimeId: string): boolean {
-  const model = rawModel.trim()
-  if (isExternalCliRuntime(runtimeId)) return false
-  const router = deps.modelRouter ?? deps.modelRouters?.chief
-  if (router) {
-    try {
-      const candidate = router.resolveRouteChain(chiefProviderModel(runtimeId, model) || undefined, 'normal')[0]
-      if (!candidate || candidate.firstParty !== true) return false
-      return true
-    } catch {
-      return false
-    }
-  }
-  if (!model) return false
-  if (isFirstPartyModelPrefix(model, deps.store.context.packRegistry.allFirstPartyModelPrefixes())) return true
-  if (resolveProviderSensitivityCeiling(model, runtimeId, undefined, deps.store.context.packRegistry.allFirstPartyModelPrefixes()) === 'l4') return true
-  return false
-}
-
 function validateSpecSecurityAndElevation(
   ctx: ApiRouteContext,
   params: { specId?: string; runtimeId: string; model: string; maxSensitivity: string; needsL4Elevation: boolean; needsSshElevation: boolean },
@@ -73,7 +50,7 @@ function validateSpecSecurityAndElevation(
   if (existing && existing.owner !== owner) {
     return { ok: false, status: 404, error: 'Agent spec not found', code: 'not_found' }
   }
-  if (params.maxSensitivity === 'l4' && !isResolvedModelFirstParty(deps, params.model, params.runtimeId)) {
+  if (params.maxSensitivity === 'l4' && !deps.store.context.services.connections?.onThisMac(params.runtimeId)) {
     return {
       ok: false,
       status: 403,

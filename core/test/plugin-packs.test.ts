@@ -11,7 +11,7 @@ import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
 import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { buildCanonicalScenarioSigningPayload, computeScenarioDirectoryDigest } from '../../packs/scenario-loader-security.ts'
 import { ScenarioLoader } from '../../packs/scenario-loader.ts'
-import { ScenarioPackRegistry } from '../../packs/types.ts'
+import { HostPackRegistry } from '../sdk/host.ts'
 import { VirtualClock } from '../clock.ts'
 import { HookBus } from '../hooks/bus.ts'
 import { createEngine } from '../main.ts'
@@ -106,7 +106,7 @@ it('an unsigned plug-in runs in the sandbox, reaches only the hosts it was grant
       return { transport: client }
     },
   })
-  const toolPlane = new UnifiedToolPlane(), registry = new ScenarioPackRegistry()
+  const toolPlane = new UnifiedToolPlane(), registry = new HostPackRegistry()
   t.after(async () => { await registry.closeDynamicPacks(); await hub.close() })
   await registry.loadDynamicPacks(plugins, { mcpClientHub: hub, toolPlane, pluginGrants: {
     granted: { permissions: ['tools', 'fs', 'network'], allowedDomains: ['granted.example.test'], allowedMcpCommands: [process.execPath] },

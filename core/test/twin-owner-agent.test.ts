@@ -6,7 +6,8 @@ import { it, type TestContext } from 'node:test'
 import { Store } from '../storage/store.ts'
 import { createSuperAgentDaemon } from '../main.ts'
 import type { Change, Ref } from '../domain.ts'
-import type { ChatModelPort, ChatTurnRequest, UserSessionConnector } from '../ports.ts'
+import { bootAcpDaemon, script, OWNER } from './acp-daemon-fixture.ts'
+import type { UserSessionConnector } from '../ports.ts'
 
 const token = 'twin-owner-agent-token-1234'
 const ref = (kind: string, id: string) => `ref:slack/demo/${kind}/${id}` as Ref
@@ -66,7 +67,7 @@ function connector(sent: string[], incoming: Promise<Change[]>): UserSessionConn
   }
 }
 
-async function boot(t: TestContext, chiefModel?: ChatModelPort, sent: string[] = [], incoming: Promise<Change[]> = Promise.resolve([])) {
+async function boot(t: TestContext, sent: string[] = [], incoming: Promise<Change[]> = Promise.resolve([])) {
   const dir = mkdtempSync(join(tmpdir(), 'twin-agent-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const PATH = process.env.PATH
@@ -76,7 +77,7 @@ async function boot(t: TestContext, chiefModel?: ChatModelPort, sent: string[] =
   const daemon = createSuperAgentDaemon({
     config: { owner: 'owner', stateDir: join(dir, 'state'), apiPort: 0, packs: { enabled: ['work'], config: {} } } as never,
     connectors: { demo: connector(sent, incoming) },
-    token, hasModelCredentials: () => !!chiefModel, ...(chiefModel && { chiefModel }),
+    token,
   })
   const url = await daemon.start()
   t.after(() => daemon.stop())
@@ -105,7 +106,7 @@ async function useLogin(call: Awaited<ReturnType<typeof boot>>['call']) {
 
 it('reviews an automatic send with the logged-in program, without any API key', async t => {
   const sent: string[] = []
-  const { dir, daemon, call } = await boot(t, undefined, sent)
+  const { dir, daemon, call } = await boot(t, sent)
   await useLogin(call)
   const gate = daemon.outboundGate()!
   const peer = ref('participant', 'zhang'), dm = ref('conversation', 'dm')
@@ -143,23 +144,14 @@ it('reviews an automatic send with the logged-in program, without any API key', 
 })
 
 it('lets the owner state, list and remove a rule through the chief, and ignores words the owner did not say', async t => {
-  const turns: ChatTurnRequest[] = []
-  let act: { name: string; args: Record<string, unknown> } | undefined
-  const model: ChatModelPort = { model: 'stub', async turn(request) {
-    turns.push(request)
-    const last = request.messages.at(-1)
-    const toolCalls = act && last?.role === 'user' ? [{ callId: 'c' + turns.length, name: act.name, argumentsJson: JSON.stringify(act.args) }] : []
-    return { text: toolCalls.length ? '' : '好的。', toolCalls, model: 'stub', latencyMs: 1,
-      usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
-  } }
-  const { call, daemon } = await boot(t, model)
-  let n = 0
+  const { ask: questionToChief, daemon, root, api } = await bootAcpDaemon(t)
   const ask = async (question: string, tool: string, args: Record<string, unknown>) => {
-    act = { name: tool, args }
-    const response = await call('/api/chief/ask', { body: { question, mainConversation: true, requestId: 'req-' + n++ } })
-    assert.equal(response.status, 200, JSON.stringify(response.json).slice(0, 400))
+    const argsFile = join(root, 'tool.json')
+    writeFileSync(argsFile, JSON.stringify({ name: tool, arguments: args }))
+    const response = await questionToChief(question + script({ op: 'call', name: 'use_tool', argsFile }))
+    assert.equal(response.status, 200, JSON.stringify(response.body).slice(0, 400))
   }
-  const rules = () => daemon.outboundGate()!.ownerRules().listRules('owner')
+  const rules = () => daemon.outboundGate()!.ownerRules().listRules(OWNER)
 
   await ask('以后发货进度可以直接回，不用问我', 'owner_rules', { action: 'add', quote: '发货进度可以直接回', rule: '发货进度可以直接回复' })
   assert.deepEqual(rules().map(r => r.text), ['发货进度可以直接回复'])
@@ -168,7 +160,7 @@ it('lets the owner state, list and remove a rule through the chief, and ignores 
   await ask('那条发货的规则不要了', 'owner_rules', { action: 'remove', quote: '规则不要了', ruleId: rules()[0]!.ruleId })
   assert.deepEqual(rules(), [])
 
-  const frequency = async () => (await call('/api/policy/dials')).json.resolved.extra.alertFrequency?.value
+  const frequency = async () => (await api('GET', '/api/policy/dials')).body.resolved.extra.alertFrequency?.value
   await ask('最近别老弹提醒了', 'adjust_alerts', { frequency: 'less', quote: '别老弹提醒了' })
   assert.equal(await frequency(), 'less')
   await ask('今天天气怎么样', 'adjust_alerts', { frequency: 'more', quote: '多提醒我' })
@@ -205,7 +197,7 @@ it('has the agent read a card no recogniser knows, and turns it into a to-do onl
     content: { blocks: [{ type: 'card', title: '行政通知', body: [{ type: 'text', spans: [{ type: 'text', text: lines.join('\n') }] }], fields: [], links: [] }] },
   })
   const { promise: incoming, resolve: deliver } = Promise.withResolvers<Change[]>()
-  const { dir, call } = await boot(t, undefined, [], incoming)
+  const { dir, call } = await boot(t, [], incoming)
   const store = new Store(join(dir, 'state', 'super-agent.sqlite'))
   t.after(() => store.close())
   await useLogin(call)

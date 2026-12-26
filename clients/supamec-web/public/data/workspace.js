@@ -11,16 +11,16 @@ function programLabel(runtimeId, programs) {
 }
 
 function programName(runtimeId, programs, providers) {
-  if (runtimeId?.startsWith('provider:')) return providers?.find(item => item.id === runtimeId.slice(9))?.name || t('settings_provider')
-  if (runtimeId === 'internal') return t('setup_program_internal')
+  const provider = /^(?:acp:)?provider:(.+)$/u.exec(runtimeId)?.[1]
+  if (provider) return providers?.find(item => item.id === provider)?.name || t('settings_provider')
+  if (runtimeId === 'internal' || runtimeId === 'default') return t('setup_program_default')
   const label = programLabel(runtimeId, programs)
   return label ? t('setup_program_acp', { name: label }) : runtimeId
 }
 
-// The spec's model is one the owner bound; without one the program decides, and the built-in loop uses the main model.
 function modelName(spec) {
   if (spec.model) return t('setup_model_bound', { model: spec.model })
-  return t(spec.runtimeId === 'internal' ? 'setup_main_model' : 'setup_default_model')
+  return t(spec.runtimeId === 'internal' || spec.runtimeId === 'default' ? 'setup_main_model' : 'setup_default_model')
 }
 
 // The skills a spec may use, counted by where they live (07 §16.3). Without the catalog, their names.
@@ -128,7 +128,7 @@ export async function buildWorkspace({ core, connection, runtime, me, desk, spec
     })
   }
   const [packs, providers, policy, mcp, skillCatalog, learning, preferences, setupState, limits] = await Promise.all([
-    read('packs'), read('models/providers'), read('policy/autonomy'), read('mcp/servers'),
+    read('packs'), read('models/connections'), read('policy/autonomy'), read('mcp/servers'),
     read('skills', 'skills'), read('learning/feed', 'learning'), read('preferences', 'preferences'),
     read('setup'), read('models/reading/limits'),
   ])
@@ -158,7 +158,7 @@ export async function buildWorkspace({ core, connection, runtime, me, desk, spec
   }))
   const briefingAt = latest?.at ?? ledgerWindows[0]?.slot
   const settings = settingsData({
-    packs, providers: chief ? { providers: providers.providers } : providers,
+    packs, providers,
     policy, mcp, specs: { specs: assistantSpecs }, chiefId: chief?.specId,
   })
   const inherited = policy.sessionDefaults ?? {}

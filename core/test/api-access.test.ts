@@ -71,7 +71,9 @@ const AGENTS_MAY_WRITE = ['spawnHarnessAgent', 'writeMemory']
 it('no route answers without a valid credential, and no web page can write with the owner\'s', async t => {
   const d = await bootAcpDaemon(t)
   const routes = await everyRoute({ runId: 'x', sessionId: 'x', specId: 'x' })
-  assert.ok(routes.length > 150)
+  for (const name of ['connectWithKey', 'assignConnection', 'replaceConnection', 'askChief']) {
+    assert.ok(routes.some(route => route.operationId === name), name + ' is included in the credential checks')
+  }
   assert.deepEqual(AGENTS_MAY_WRITE.filter(name => !routes.some(route => route.operationId === name)), [], 'every exception is still a route')
   // These say that nothing is there rather than that access is refused.
   const refused = (path: string, status: number) => status === 403 || (status === 404 && /^\/api\/(?:rules|obligations|ledger)(?:\/|$)/u.test(path))

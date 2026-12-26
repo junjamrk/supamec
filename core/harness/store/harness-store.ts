@@ -5,8 +5,8 @@ import { isProcessAlive } from '../../runtime/adapter.ts'
 import type {
   AgentSpec, BoardMessage, DiffNote, DiffNoteStatus,
   DurableRequestRecord, DurableRequestScope, DurableRequestStatus, DurableToolCheckpoint, DurableToolStatus,
-  DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessRun, HarnessSession,
-  HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
+  DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessSession,
+  HarnessState, TaskStatus, ToolReplayPolicy,
 } from '../schema.ts'
 import { revokeToken } from '../../security/session-token.ts'
 import { ensureOrchestrationSchema } from '../../storage/migrations/066-orchestration.ts'
@@ -370,6 +370,10 @@ export class HarnessStore {
     return this.sessionsAndTasks.getSession(sessionId)
   }
 
+  bindSessionAgent(sessionId: string, agent: Parameters<SessionsAndTasksStore['bindSessionAgent']>[1], nowMs = Date.now()): HarnessSession | null {
+    return this.sessionsAndTasks.bindSessionAgent(sessionId, agent, nowMs)
+  }
+
   listSessions(opts: { runId?: string; state?: HarnessState; parentSessionId?: string } = {}): HarnessSession[] {
     return this.sessionsAndTasks.listSessions(opts)
   }
@@ -622,11 +626,15 @@ export class HarnessStore {
           if (told !== 'kill' && told !== 'stop_run' && canResume(sess)) {
             const helper = sess.kind !== 'chief' && sess.kind !== 'coordinator' && sess.role !== 'chief_coordinator'
             const failed = helper && sess.state === 'blocked' && sess.blockedReason !== null
-            if (helper && !failed && this.wasCutOff(sess)) this.orchestration.queueContinuation(sess, now)
+            const interrupted = helper && !failed && this.wasCutOff(sess)
+            const unassigned = interrupted && !this.listTasks(sess.runId, { status: 'claimed' }).some(task => task.claimedBySessionId === sess.sessionId)
+            if (interrupted && !unassigned) this.orchestration.queueContinuation(sess, now)
+            const state = failed || unassigned ? 'blocked' : 'waiting'
             this.updateSession(
               sess.sessionId,
               {
-                state: failed ? 'blocked' : 'waiting',
+                state,
+                ...(unassigned ? { blockedReason: 'interrupted_without_task' } : {}),
                 bootEpoch: opts.currentBootEpoch,
                 pid: null,
                 pgid: null,
@@ -643,7 +651,7 @@ export class HarnessStore {
               payload: {
                 previousBootEpoch: sess.bootEpoch,
                 currentBootEpoch: opts.currentBootEpoch,
-                state: failed ? 'blocked' : 'waiting',
+                state,
                 nativeSessionId: sess.nativeSessionId,
                 replayedSideEffects: false,
               },
@@ -705,7 +713,6 @@ export class HarnessStore {
 
   /** It worked on a task when Core died. One the owner had just interrupted waits, unless a pause did that. */
   private wasCutOff(session: HarnessSession): boolean {
-    if (!this.listTasks(session.runId, { status: 'claimed' }).some(task => task.claimedBySessionId === session.sessionId)) return false
     if (this.orchestration.hasPendingLaunch(session.sessionId)) return false
     if (session.abortIntent === 'interrupt' && !this.orchestration.isPaused(session.runId)) return false
     const { started, end } = this.lastTurn(session)

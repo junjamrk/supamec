@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { OutboundError } from '../outbound/intents.ts'
+import { OutboundError } from '../outbound/intent-types.ts'
 import {
   DEMOTION_CONSECUTIVE_REJECTIONS,
   type InitiativeLevel,

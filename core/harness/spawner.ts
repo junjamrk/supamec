@@ -502,12 +502,12 @@ export class SessionSpawner {
       const { tasks } = handedOut
       const sessions: HarnessSession[] = []
       for (const { sessionId } of handedOut.sessions) {
-        sessions.push(await launchSpawnedChildSession(this.core, sessionId, () => this.runner.startQueued(sessionId)))
+        sessions.push(await launchSpawnedChildSession(this.core, sessionId, handedOut.sessions.length, () => this.runner.startQueued(sessionId)))
       }
       return { sessions, tasks: tasks.map((t) => this.core.store.getTask(t.taskId) ?? t) }
     } catch (error) {
       // What was handed out is stored. Core takes it up again when it is back.
-      if (this.core.closed) throw error
+      if (this.core.closed || (handedOut && handedOut.sessions.length > 1)) throw error
       for (const pid of plannedSessionIds) {
         this.core.launchingSessions.delete(pid)
         this.core.launchQueue.remove(pid)

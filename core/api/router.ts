@@ -1,4 +1,4 @@
-import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
+import { normalizeMecHeaders } from '../input-aliases.ts'
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { ChatWorker } from '../derive/chat-worker.ts'
@@ -16,12 +16,8 @@ import type { SourceRunner } from '../connectors/source-runner.ts'
 import type { Store } from '../storage/store.ts'
 import type { MecPaths } from '../storage/paths.ts'
 import type { Clock } from '../clock.ts'
-import {
-  createCoreExtendedMcpTools,
-  createCoreMcpHttpHandler,
-  isLoopbackAddress,
-  type CoreMcpHttpHandler,
-} from '../mcp/server.ts'
+import { createCoreExtendedMcpTools, tighterSensitivity } from '../mcp/server/extended-tools.ts'
+import { createCoreMcpHttpHandler, isLoopbackAddress, type CoreMcpHttpHandler } from '../mcp/server/http-handler.ts'
 import { MessageContextAPI } from './message-context.ts'
 import { SessionEvents } from './session-events.ts'
 import { InboxEvents } from '../notifications/events.ts'
@@ -29,7 +25,6 @@ import { isValidCsrfOrigin, isValidLocalHostHeader } from '../security/http-csrf
 import { verifySessionToken, type SessionTokenClaims } from '../security/session-token.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { sessionReadCeiling } from '../reading/read-ceiling.ts'
-import { tighterSensitivity } from '../mcp/server/extended-tools.ts'
 import { handleSuperAgentRoute, type SuperAgentApiDeps } from './agent-routes.ts'
 
 export { handleSuperAgentRoute, type SuperAgentApiDeps }
@@ -159,7 +154,6 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       origin: 'agent_inferred',
       maxSensitivity,
       streamSensitivity: superDeps.streamSensitivity,
-      taintTags: claims.maxSensitivity === 'l4' ? ['l4'] : [],
       ...(scopedTools ? { tools: scopedTools } : {}),
       token: sessionBearerToken,
       sessionTokenSecret: superDeps.sessionTokenSecret,

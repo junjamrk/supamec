@@ -1,7 +1,7 @@
 import { constants, closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
 import { chiefSpecId, isChiefSpec } from '../harness/chief-spec.ts'
 import { migratedWorktreePath } from '../workspace/worktree-migration.ts'
 import { latestChiefMessage } from './chief-messages.ts'
@@ -50,7 +50,7 @@ function ownerActivity(db: DatabaseSync, owner: string) {
   }))
 }
 
-export function agentSeeds(db: DatabaseSync, harness: HarnessEngine | undefined, owner: string, pending: number,
+export function agentSeeds(db: DatabaseSync, harness: HarnessFacade | undefined, owner: string, pending: number,
   supplied: ReadonlySet<string> = new Set()): SessionSeed[] {
   const specs = harness?.store.listAgentSpecs(owner, { includeDisabled: false }) ?? []
   const chief = specs.find(isChiefSpec)

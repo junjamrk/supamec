@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
+import type { SourceDeclaration } from '../connectors/declarative-source-schema.ts'
 import type { SourceService } from '../connectors/source-service.ts'
 import type { ScenarioManifest } from '../extensions/scenario-manifest.ts'
 import { formatRef, parseRef, type Change } from '../domain.ts'

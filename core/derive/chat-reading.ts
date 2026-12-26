@@ -22,7 +22,8 @@ import { candidateAt, readJudgment, replyTracking } from '../reading/rubric.ts'
 import { hostTimeZone } from '../clock.ts'
 import { actionFrom, detailRequest, conversationRequest, decideConversation, embeddedDetail, extractQuoted, type Subject } from '../reading/conversation.ts'
 import type { Store } from '../storage/store.ts'
-import { CHAT_FALLBACK_TITLE, degradeChatTitle, validateVerdict } from '../contract/validate.ts'
+import { CHAT_FALLBACK_TITLE, degradeChatTitle } from '../contract/degrade.ts'
+import { validateVerdict } from '../contract/verdict-validate.ts'
 import type { LinkedSignal } from '../storage/chat-links.ts'
 import { ruleItem } from '../rules/facts.ts'
 import type { Change, Ref } from '../domain.ts'
@@ -651,7 +652,7 @@ export function createBatchReader(input: {
           saveRelation(store.rawDb, l.scope.owner, job, message, refs.get(id) ?? [], relation, now)
           if (relation?.type === 'choice' && relation.choice !== 'none') cancelBlocked(store, l.scope.owner, now)
         }
-        if (signal?.kind === 'resolution') resumeTasks(store, l.scope.owner)
+        if (signal?.kind === 'resolution') resumeTasks(store, l.scope.owner, now)
         if (signal?.progress) {
           if (!decisions.get(id)?.should_speak) work.resolved(job, id, now)
           continue

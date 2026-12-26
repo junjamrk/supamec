@@ -1,4 +1,4 @@
-import { readMecEnv } from '../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../input-aliases.ts'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'

@@ -1,7 +1,7 @@
 import type { CoreContext } from '../context.ts'
 import type { FSWatcher } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import type { PluginHostGrants, ScenarioPack, ScenarioPackRegistry, ChannelWriter, VoiceStreamPort } from '../pack-ports.ts'
+import type { PluginHostGrants, ScenarioPack, ScenarioPackRegistry, ChannelWriter } from '../pack-ports.ts'
 import type { Capabilities } from '../capabilities.ts'
 import type { ChiefAgent } from '../chief/agent.ts'
 import type { SensitivityLevel } from '../chief/tools.ts'
@@ -10,22 +10,18 @@ import type { CardRouter, CardRouterOptions } from '../derive/card-router.ts'
 import type { ChatIntakeConfig } from '../derive/chat-worker.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import type { DiffService } from '../harness/diff-service.ts'
-import type { HarnessEngine, HarnessEngineOptions, WorktreePreparer } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
+import type { HarnessEngineOptions, WorktreePreparer } from '../harness/types.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { createApi } from '../api/router.ts'
-import type {
-  DreamConsolidator,
-  DreamEngine,
-  DreamEvalRunner,
-} from '../knowledge/dream.ts'
+import type { DreamConsolidator, DreamEngine, DreamEvalRunner } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { ProjectDocuments } from '../knowledge/project-document.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../ports.ts'
-import type { LogicalRole, ModelRouter } from '../model/router.ts'
+import type { BudgetLimits } from '../model/budget.ts'
 import type { BriefingSchedule } from '../notifications/briefing-time.ts'
 import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate, OutboundConnector } from '../outbound/gate.ts'
@@ -85,7 +81,6 @@ export interface PersonalWorkerOptions {
   }
   /** Built-in Phase-1 Chief interactive Q&A & drafting loop (6 MCP-isomorphic pure TS tools). */
   chief?: {
-    model: ChatModelPort
     defaultProject?: string
     timeZone?: string
     streamSensitivity?: (stream: Ref) => SensitivityLevel
@@ -189,9 +184,8 @@ export interface EngineOptions {
   mcpToken?: string
   workspaceContextManager?: WorkspaceContextManager
   providerAccess?: import('../model/provider-access.ts').ProviderAccess
-  modelRouter?: ModelRouter
+  modelBudget?: BudgetLimits
   initialChiefModel?: string
-  modelRouters?: Partial<Record<LogicalRole, ModelRouter>>
 }
 
 export interface MutableBootRefs {
@@ -213,7 +207,7 @@ export interface MutableBootRefs {
   dualBrain: DualBrainKB | undefined
   tempBrainsDir: string | undefined
   tempAgentsDir: string | undefined
-  harness: HarnessEngine | undefined
+  harness: HarnessFacade | undefined
   harnessTools: HarnessToolset | undefined
   chief: ChiefAgent | undefined
   outboundGate: OutboundGate | undefined
@@ -241,7 +235,7 @@ export interface EngineActiveRefs {
   activePersonal: PersonalAgent | undefined
   activeOutboundGate: OutboundGate | undefined
   activeCardRouter: CardRouter | undefined
-  activeHarness: HarnessEngine | undefined
+  activeHarness: HarnessFacade | undefined
   activeDualBrain: DualBrainKB | undefined
   activeMemoryRouter: MemoryRouter | undefined
   activeDreamEngine: DreamEngine | undefined
@@ -267,5 +261,5 @@ export interface EngineActiveRefs {
   activeCodeIntelStore?: CodeIntelStore | undefined
   activeWorkspaceContextManager?: WorkspaceContextManager | undefined
   activePerceptionBridge?: import('../proactivity/perception-bridge.ts').PerceptionBridge | undefined
-  activeEvolutionService?: import('../knowledge/evolution/index.ts').EvolutionService | undefined
+  activeEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService | undefined
 }

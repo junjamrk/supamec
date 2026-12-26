@@ -1,6 +1,7 @@
 import { immutableSet } from '../sdk/collections.ts'
-import type { HarnessStore } from '../harness/store.ts'
-import type { ChiefExecutionMode, ChiefIntentClassification } from './intent-router.ts'
+import type { HarnessStore } from '../harness/store/harness-store.ts'
+
+export type ChiefExecutionMode = 'fast_path' | 'parallel_readonly_swarm' | 'generator_verifier_dag'
 
 const VERIFIER_ROLE_TOKENS = ['verif', 'review', 'auditor'] as const
 
@@ -132,7 +133,6 @@ export function collectChiefHostFacts(params: {
   toolCalls: ReadonlyArray<{ name: string; ok: boolean }>
   draftKeys?: readonly string[]
   enforceIndependentVerification?: boolean
-  hintMode?: ChiefExecutionMode
 }): ChiefHostFacts {
   const { durableStore, runId, toolCalls } = params
   const rootSessionId = params.sessionId ?? ''
@@ -206,14 +206,11 @@ export function collectChiefHostFacts(params: {
       (tc.name === 'harness_spawn' || tc.name === 'invoke_subagent' || tc.name === 'run_workflow'),
   )
 
-  let observedExecutionMode: ChiefExecutionMode = params.hintMode ?? 'fast_path'
+  let observedExecutionMode: ChiefExecutionMode = 'fast_path'
   if (requiresIndependentVerification || independentVerificationPassed) {
     observedExecutionMode = 'generator_verifier_dag'
   } else if (delegatedReadonlySessionIds.length >= 2 && hasDelegationToolUse) {
     observedExecutionMode = 'parallel_readonly_swarm'
-  } else if (observedExecutionMode === 'generator_verifier_dag') {
-    // Pure read/analytical execution with zero host-observed mutations never locks into generator_verifier_dag.
-    observedExecutionMode = 'fast_path'
   }
 
   return {
@@ -230,23 +227,6 @@ export function collectChiefHostFacts(params: {
   }
 }
 
-export function shouldTriggerHardVerificationGate(params: {
-  classification?: ChiefIntentClassification
-  durableStore: HarnessStore
-  runId: string
-  sessionId?: string
-  toolCalls: ReadonlyArray<{ name: string; ok: boolean }>
-  draftKeys?: readonly string[]
-  enforceIndependentVerification?: boolean
-}): boolean {
-  const facts = collectChiefHostFacts({
-    durableStore: params.durableStore,
-    runId: params.runId,
-    sessionId: params.sessionId,
-    toolCalls: params.toolCalls,
-    draftKeys: params.draftKeys,
-    enforceIndependentVerification: params.enforceIndependentVerification,
-    hintMode: params.classification?.mode,
-  })
+export function shouldTriggerHardVerificationGate(facts: ChiefHostFacts): boolean {
   return facts.requiresIndependentVerification && !facts.independentVerificationPassed
 }

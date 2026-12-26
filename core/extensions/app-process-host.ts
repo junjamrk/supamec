@@ -1,11 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
-import type {
-  AppDataSseFrame,
-  AppPermissionManifest,
-  AppProcessState,
-} from '../contracts/plan-to-nine.ts'
+import type { AppDataSseFrame, AppProcessState } from '../proactivity/scheduler/decision-log.ts'
+import type { AppPermissionManifest } from './directory-app-manifest.ts'
 import type { InstalledDirectoryAppRecord } from './app-storage.ts'
 import { AppDataTopics } from './app-data-topics.ts'
 import { APP_LIMITS, AppAllowance } from './app-process-limits.ts'
@@ -623,6 +620,7 @@ export class AppProcessHost {
     proc.desiredConfigRevision++
     if (forceRestart) proc.pendingForceRestart = true
     await this.enqueueLifecycle(proc, async () => {
+      await this.actionsEnded(proc)
       while (proc.appliedConfigRevision < proc.desiredConfigRevision) {
         const targetRev = proc.desiredConfigRevision
         const mustRestart = proc.pendingForceRestart
@@ -684,6 +682,15 @@ export class AppProcessHost {
   stopIdleAppProcess(appId: string): Promise<void> {
     const proc = this.procs.get(appId)
     if (!proc) return Promise.resolve()
+    return this.enqueueLifecycle(proc, async () => {
+      await this.actionsEnded(proc)
+      await this.stopIdleAppProcessUnlocked(proc)
+    })
+  }
+
+  shutdownAppProcess(appId: string): Promise<void> {
+    const proc = this.procs.get(appId)
+    if (!proc) return Promise.resolve()
     proc.stopsWanted += 1
     proc.onStopWanted?.()
     return this.enqueueLifecycle(proc, () => this.stopIdleAppProcessUnlocked(proc)).finally(() => { proc.stopsWanted -= 1 })
@@ -741,7 +748,7 @@ export class AppProcessHost {
   async close(): Promise<void> {
     this.closed = true
     for (const id of [...this.sourcePollTimers.keys()]) this.clearSourcePollSchedules(id)
-    await Promise.all([...this.procs.keys()].map((id) => this.stopIdleAppProcess(id)))
+    await Promise.all([...this.procs.keys()].map((id) => this.shutdownAppProcess(id)))
     this.procs.clear()
     this.topics.clear()
   }

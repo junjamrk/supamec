@@ -5,7 +5,7 @@ import {
   captureWindow, disablePack, enablePack, getDesk, getLatestDigest, listPacks,
   receiveWebhook, updatePresence,
 } from './desk.contract.ts'
-import { hasIndependentVerificationReceipt } from '../../chief/intent-router.ts'
+import { hasIndependentVerificationReceipt } from '../../chief/host-facts.ts'
 import { buildFunnelView } from '../../derive/funnel.ts'
 import type { ScenarioPack } from '../../pack-ports.ts'
 import { buildDeskView } from '../../personal/ledger.ts'

@@ -227,6 +227,13 @@ export class SessionsAndTasksStore {
     return Number(row?.count ?? 0)
   }
 
+  /** Moves a stored session to another program. Whatever native session it had belongs to the old one. */
+  bindSessionAgent(sessionId: string, agent: { runtimeId: string; model: string; providerCeiling: ProviderCeiling }, nowMs = Date.now()): HarnessSession | null {
+    this.db.prepare(`UPDATE sessions SET runtime_id = ?, model = ?, desired_model = NULL, applied_model = NULL, native_session_id = NULL,
+      provider_ceiling = ?, updated_at = ? WHERE session_id = ?`).run(agent.runtimeId, agent.model, agent.providerCeiling, nowMs, sessionId)
+    return this.getSession(sessionId)
+  }
+
   updateSession(
     sessionId: string,
     patch: Partial<{

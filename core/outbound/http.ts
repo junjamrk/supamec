@@ -1,4 +1,4 @@
-import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
+import { normalizeMecHeaders } from '../input-aliases.ts'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
@@ -9,7 +9,7 @@ import {
   markIntentVisible, resolveIntent, setOutboundStop, setPolicyDial,
   updateOutboundMode, updateOutboundSettings,
 } from './http.contract.ts'
-import { OutboundError } from './intents.ts'
+import { OutboundError } from './intent-types.ts'
 import { DEFAULT_RISK_AUTO_BAN_WARNING } from './send-plan.ts'
 
 const MAX_BODY_BYTES = 64 * 1024

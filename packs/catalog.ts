@@ -7,16 +7,16 @@ import { createGitHubPack, githubPack } from './github/index.ts'
 import { createPersonalOpsPack, personalOpsPack } from './personal-ops/index.ts'
 import { createResearchPack, researchPack } from './research/index.ts'
 import { workPack } from './work/index.ts'
-import { createVoicePack, voicePack } from './voice/index.ts'
 
 export const STANDALONE_DEFAULT_PACKS: readonly string[] = ['coding', 'research', 'github', 'work']
 /** Voice is frozen (docs/FROZEN.md): still built in and enabled by listing it in `packs.enabled`, but off by default. */
 export const DEFAULT_ENABLED_PACKS: readonly string[] = STANDALONE_DEFAULT_PACKS
 
 // The host catalog is synchronous. Node 24 loads these ESM extensions only on
-// request, so listing the built-in IDs never initializes messaging adapters.
+// request, so listing the built-in IDs never initializes messaging adapters or voice.
 const requireFromHere = createRequire(import.meta.url)
 const feishu = () => requireFromHere('./feishu/index.ts') as typeof import('./feishu/index.ts')
+const voice = () => requireFromHere('./voice/index.ts') as typeof import('./voice/index.ts')
 const ingress = () => requireFromHere('./im-ingress/index.ts') as typeof import('./im-ingress/index.ts')
 export { selectConfiguredPacks } from './optional-messaging.ts'
 
@@ -26,7 +26,7 @@ export const BUILTIN_PACKS: Readonly<Record<string, ScenarioPack>> = {
   coding: codingPack,
   research: researchPack,
   github: githubPack,
-  voice: voicePack,
+  get voice() { return voice().voicePack },
   'personal-ops': personalOpsPack,
   get feishu() { return feishu().feishuPack },
 }
@@ -37,7 +37,7 @@ const BUILTIN_PACK_FACTORIES: Readonly<Record<string, (cfg?: Record<string, unkn
   coding: (cfg) => createCodingPack(cfg as never),
   research: (cfg) => createResearchPack(cfg as never),
   github: (cfg) => createGitHubPack(cfg as never),
-  voice: (cfg) => createVoicePack(cfg as never),
+  voice: cfg => voice().createVoicePack(cfg),
   'personal-ops': (cfg) => createPersonalOpsPack(cfg as never),
   feishu: (cfg) => feishu().createFeishuPack(cfg),
 }
@@ -101,13 +101,4 @@ export function autoEnableDetectedPacks(
   }
 
   return [...enabled]
-}
-
-export {
-  codingPack,
-  createPersonalOpsPack,
-  githubPack,
-  personalOpsPack,
-  researchPack,
-  voicePack,
 }

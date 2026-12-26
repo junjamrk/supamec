@@ -5,7 +5,7 @@ import {
 
 type Reader = Omit<UserSessionConnector, 'write' | 'reconcile'>
 type ReadBack = () => Promise<Change | undefined>
-type Delivery = (target: Ref, text: string, key: string, signal: AbortSignal) => Promise<ReadBack | null>
+type Delivery = (target: Ref, text: string, key: string, signal: AbortSignal, canWrite?: () => boolean) => Promise<ReadBack | null>
 /** A claimed message is posted within seconds, unless the Mac slept in between. */
 const sendWindowMs = 3_600_000
 type Attempt = {
@@ -106,9 +106,9 @@ export function officeSession({ reader, active, deliver, events }: {
     return { state: 'unknown' }
   }
 
-  async function submit(entry: Attempt, text: string, key: string, post: Delivery): Promise<WriteResult> {
+  async function submit(entry: Attempt, text: string, key: string, post: Delivery, canWrite?: () => boolean): Promise<WriteResult> {
     try {
-      const readBack = await post(entry.target, text, key, stop.signal)
+      const readBack = await post(entry.target, text, key, stop.signal, canWrite)
       if (!readBack) return { state: 'denied' }
       entry.readBack = readBack
       return await inspect(entry)
@@ -201,7 +201,7 @@ export function officeSession({ reader, active, deliver, events }: {
         throw new Error('Message stream interrupted')
       }
     },
-    async write(target, op, key, grant) {
+    async write(target, op, key, grant, _audience, canWrite) {
       if (!deliver || stop.signal.aborted || !key?.trim() || !grant) return { state: 'denied' }
       if (op.kind !== 'send' || op.mentions?.length) return { state: 'unsupported' }
       const text = op.text
@@ -217,10 +217,13 @@ export function officeSession({ reader, active, deliver, events }: {
           return prior.hash === hash && prior.target === target && prior.grant === grant && prior.owner === member.owner
             ? prior.result : { state: 'denied' }
         }
+        if (canWrite?.() === false) return { state: 'denied' }
         const entry: Attempt = { target, grant, hash, owner: member.owner, result: Promise.resolve({ state: 'unknown' }) }
         attempts.set(key, entry)
-        entry.result = submit(entry, text, key, deliver)
-        return entry.result
+        entry.result = submit(entry, text, key, deliver, canWrite)
+        const result = await entry.result
+        if (result.state === 'denied') attempts.delete(key)
+        return result
       } catch { return { state: 'denied' } }
     },
     async reconcile(key, sent) {

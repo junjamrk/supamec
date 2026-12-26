@@ -1,9 +1,9 @@
-import type { HarnessEngine } from '../../harness/engine.ts'
+import type { HarnessFacade } from '../../harness/facade.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
 import { listSkills, readSkillText, setAssistantSkill } from './skills.contract.ts'
 
-function revision(harness: HarnessEngine, owner: string, specId: string) {
+function revision(harness: HarnessFacade, owner: string, specId: string) {
   return harness.store.specRevisions.latest(owner, specId)?.revision ?? 0
 }
 

@@ -21,14 +21,14 @@ import {
 } from '../../chief/tools.ts'
 import { SystemClock, type Clock } from '../../clock.ts'
 import type { Ref } from '../../domain.ts'
-import type { HarnessEngine } from '../../harness/engine.ts'
+import type { HarnessFacade } from '../../harness/facade.ts'
 import { shelveChiefTools } from '../../harness/chief-spec.ts'
 import { delegationActor, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/schema.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
 import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../../knowledge/trust.ts'
 import type { OutboundGate } from '../../outbound/gate.ts'
-import { OutboundError } from '../../outbound/intents.ts'
+import { OutboundError } from '../../outbound/intent-types.ts'
 import type { PersonalLedger } from '../../personal/ledger.ts'
 import type { PolicyGatePort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
@@ -47,6 +47,16 @@ import {
   isResourceSensitivityAllowed,
   toMcpToolSchema,
 } from './extended-tools.ts'
+
+export type ChiefToolCategory =
+  | 'draft' | 'matter' | 'clue_canvas' | 'archive_search' | 'memory'
+  | 'delegate' | 'author_assistant' | 'author_app' | 'author_source' | 'app_action'
+
+export interface ChiefMcpToolSpec {
+  readonly name: string; readonly category: ChiefToolCategory; readonly description: string; readonly readOnly: boolean
+  readonly requiresCanDelegate?: boolean; readonly appBinding?: { readonly appId: string; readonly actionId: string }
+  readonly inputJsonSchema: Readonly<Record<string, unknown>>
+}
 
 export interface CoreMcpServerOptions {
   binding?: { sessionId: string; runId: string }
@@ -67,7 +77,7 @@ export interface CoreMcpServerOptions {
   origin?: MemoryOrigin
   dualBrain?: DualBrainKB
   memoryRouter?: MemoryRouterPort
-  harness?: HarnessEngine
+  harness?: HarnessFacade
   skillLoader?: SkillLoaderPort
   toolPlane?: UnifiedToolPlane
   allowedTools?: readonly string[]
@@ -312,7 +322,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const finish = request.params.name === 'finish' ? finishTool() : undefined
     if (finish) {
-      const result = await finish.execute(request.params.arguments ?? {}, { toolCallId: String(extra.requestId), signal: extra.signal })
+      const result = await finish.execute(request.params.arguments ?? {})
       return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: (result as { ok?: boolean })?.ok === false }
     }
     if (request.params.name === FIND_TOOL) {

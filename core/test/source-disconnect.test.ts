@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
+import { publishResult } from '../proactivity/automation-results.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { agentConversation } from './agent-conversation-fixture.ts'
 import { defaultInstall, installApp, until } from './default-install.ts'
@@ -38,16 +39,41 @@ async function disconnected(t: TestContext) {
   return { pages, left: () => traces(store.rawDb, word) }
 }
 
-it('after the owner disconnects a source, no page shows what it delivered', async t => {
+it('disconnect clears source messages from the conversation list, person page and canvas', async t => {
   const { pages, left } = await disconnected(t)
   assert.equal(await pages(), false)
   const kept = left()
   assert.deepEqual(['events', 'events_fts', 'chat_signals', 'matters', 'matter_fts', 'situations', 'situation_episodes', 'reading_findings'].filter(table => kept.includes(table)), [])
 })
 
-it('after the owner disconnects a source, its messages are gone from the database', async t => {
+it('disconnect leaves no text in the database when nobody saved a copy', async t => {
   const { left } = await disconnected(t)
   assert.deepEqual(left(), [], 'the database still holds a message')
+})
+
+it('disconnect removes the original but keeps quotes in a separate agent chat, published result and saved page', async t => {
+  const { api, conversation, eventually, reading, store, owner, harness, daemon, clock } = await agentConversation(t)
+  const text = word + '的发布清单放哪儿了？'
+  const event = conversation.say('peer', text)
+  await eventually(() => !!reading(event)?.deep_at, 'the original to be read')
+  const { rootSession } = harness.startRun({ owner, title: 'Planning',
+    rootSession: { kind: 'chief', runtimeId: 'acp:claude-code', role: 'chief' } })
+  const sessionId = rootSession!.sessionId
+  store.harness.appendTranscriptMessage(sessionId, { role: 'user', content: 'Discuss: ' + text })
+  publishResult(store.rawDb, { owner, routineId: 'report', occurrenceKey: 'once' }, {
+    sessionId, agentSpecId: 'chief', title: 'Report', session: true, briefing: false, kind: 'result', lines: [],
+  }, 'Quoted: ' + text, clock.now().getTime())
+  const brain = daemon.dualBrain()!
+  await brain.writePage({ brain: 'work', slug: 'projects/list', title: 'List',
+    compiledTruth: 'Saved: ' + text, trustTag: 'owner_verified', sourceRef: event })
+
+  await api(`/api/sources/${conversation.adapter.id}/disconnect`, { body: {} })
+  assert.equal(reading(event), undefined)
+  assert.equal(store.harness.loadTranscript(sessionId).at(-1)?.content, 'Discuss: ' + text)
+  const { items } = await api('/api/routines/results')
+  assert.equal(items.find((item: { routineId: string }) => item.routineId === 'report')?.text, 'Quoted: ' + text)
+  assert.equal(brain.readPage('work', 'projects/list', 'owner')?.compiledTruth.trim(), 'Saved: ' + text)
+  assert.deepEqual(traces(store.rawDb, word).sort(), ['automation_results', 'durable_transcript'])
 })
 
 it('after the owner removes a declared source, its items, to-dos and reminders are gone from the database', async t => {

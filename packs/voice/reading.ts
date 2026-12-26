@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
-import type { PackKVStore, VoiceServiceFactoryDeps, VoiceIngestResult, VoiceMeetingTranscript } from '../types.ts'
+import type { PackKVStore, VoiceServiceFactoryDeps, VoiceIngestResult, VoiceMeetingTranscript } from '../../core/sdk/pack.ts'
 
 type Reason = NonNullable<VoiceIngestResult['waiting']>
 type Access = Pick<VoiceServiceFactoryDeps, 'getReadingModels' | 'readingAccess' | 'readTranscript'>

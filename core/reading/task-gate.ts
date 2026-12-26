@@ -1,5 +1,6 @@
 import { refSchema, type Change, type Ref } from '../domain.ts'
 import type { Store } from '../storage/store.ts'
+import { withStoreSavepoint } from '../storage/savepoint.ts'
 import { fingerprint, TaskLines } from '../storage/task-lines.ts'
 import { ReadingWork, type WorkKey } from './work.ts'
 
@@ -26,17 +27,26 @@ function heardLive(store: Store, owner: string, id: string, event: Ref) {
 
 function proof(store: Store, owner: string, parents: string[]) {
   if (!parents.length) return
-  return fingerprint(parents.map(id => [id, finished(store, owner, id) ?? null]))
+  // 未办结不能作为凭据。读账本期间发生一次办结再重开，前后两次未办结也会相等。
+  const rows = parents.map(id => [id, finished(store, owner, id)] as const)
+  return rows.every(([, done]) => done) ? fingerprint(rows) : null
+}
+
+function closed(store: Store, owner: string, id: string) {
+  return !!store.rawDb.prepare(`SELECT 1 FROM matters WHERE owner=? AND (matter_id=? OR legacy_id=?)
+    AND status IN ('resolved','cancelled','ignored')`).get(owner, id, id)
 }
 
 export function taskCurrent(store: Store, owner: string, ticket: Pick<TaskTicket, 'item' | 'proof'>) {
   const parents = new TaskLines(store.rawDb, owner).barriers(ticket.item)
-  return proof(store, owner, parents) === ticket.proof
+  return !closed(store, owner, ticket.item) && proof(store, owner, parents) === ticket.proof
 }
 
 export async function taskPermit<T extends Pick<TaskTicket, 'item' | 'completion'>>(store: Store, owner: string, task: T, now: number) {
   const parents = new TaskLines(store.rawDb, owner).barriers(task.item)
-  const ticket = { ...task, proof: proof(store, owner, parents) }
+  const snapshot = proof(store, owner, parents)
+  if (snapshot === null || closed(store, owner, task.item)) return
+  const ticket = { ...task, proof: snapshot }
   const completed = new Set<string>()
   const current = () => taskCurrent(store, owner, ticket)
   // 这条后件是在最后一个前件办结时才答得上的。办结在聊天之外（合并的改动、日程、本人自己改的那笔）
@@ -91,16 +101,21 @@ export function taskTrigger(store: Store, original: Change, ticket: TaskTicket, 
     ? row : original
 }
 
-// 只有进展落地、本人改线或恢复服务时，才把待处理原件放回同一个阅读队列。
-export function resumeTasks(store: Store, owner: string) {
+// 来源可以在阅读器停机时重开事项。每次唤醒先收回失效的稿件，再按最新的线决定能否重新拟稿。
+export function resumeTasks(store: Store, owner: string, now: number) {
+  cancelBlocked(store, owner, now)
   const holds = store.rawDb.prepare(`SELECT r.scope,r.version,r.event,c.item FROM reading_items r
     JOIN chat_signals c ON c.scope=r.scope AND c.version=r.version AND c.anchor=r.event
     WHERE r.owner=? AND r.deep_wait='prerequisite' AND r.rules IS NULL AND r.deep_at IS NULL AND r.resolved_at IS NULL`).all(owner)
   let changed = false
   for (const row of holds) {
     const itemId = String(row.item)
-    const ready = new TaskLines(store.rawDb, owner).barriers(itemId).every(id => finished(store, owner, id))
-    if (!ready) continue
+    if (closed(store, owner, itemId)) {
+      store.rawDb.prepare(`UPDATE reading_items SET deep_wait=NULL,resolved_at=?
+        WHERE scope=? AND version=? AND event=? AND deep_wait='prerequisite'`).run(now, row.scope!, row.version!, row.event!)
+      continue
+    }
+    if (proof(store, owner, new TaskLines(store.rawDb, owner).barriers(itemId)) === null) continue
     const result = store.rawDb.prepare(`UPDATE reading_items SET deep_wait=NULL
       WHERE scope=? AND version=? AND event=? AND deep_wait='prerequisite'`).run(row.scope!, row.version!, row.event!)
     if (result.changes) changed = true
@@ -112,14 +127,19 @@ export function cancelBlocked(store: Store, owner: string, now: number) {
   for (const intent of store.outbound.listIntents(owner, { state: 'draft' })) {
     const task = intent.sourceReply?.task
     if (!task || taskCurrent(store, owner, task)) continue
-    store.outbound.discardDraft(owner, intent.idempotencyKey, now, 'prerequisite_changed')
-    if (intent.sourceReply?.followUp) {
-      store.rawDb.prepare(`UPDATE reading_items SET draft=NULL,notified_at=NULL
-        WHERE scope=? AND version=? AND event=? AND draft=?`).run(task.scope, task.version, task.anchor, intent.idempotencyKey)
-    } else {
+    withStoreSavepoint(store.rawDb, () => {
+      const discarded = store.outbound.discardDraft(owner, intent.idempotencyKey, now, 'prerequisite_changed')
+      if (discarded.revertedReason !== 'prerequisite_changed') return
+      if (intent.sourceReply?.followUp) {
+        store.rawDb.prepare(`UPDATE reading_items SET draft=NULL,notified_at=NULL
+          WHERE scope=? AND version=? AND event=? AND draft=?`).run(task.scope, task.version, task.anchor, intent.idempotencyKey)
+        return
+      }
+      // 草稿先落盘，原话上的指针可能还没写。不覆盖后来已换过的稿件或本人已处理的原话。
       store.rawDb.prepare(`UPDATE reading_items SET draft=NULL,notified_at=NULL,deep_at=NULL,deep_wait='prerequisite'
-        WHERE scope=? AND version=? AND event=? AND draft=? AND rules IS NULL`)
-        .run(task.scope, task.version, task.anchor, intent.idempotencyKey)
-    }
+        WHERE owner=? AND scope=? AND version=? AND event=? AND (draft IS NULL OR draft=?)
+          AND rules IS NULL AND resolved_at IS NULL`)
+        .run(owner, task.scope, task.version, task.anchor, intent.idempotencyKey)
+    })
   }
 }

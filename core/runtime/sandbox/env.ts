@@ -1,5 +1,5 @@
 import { immutableSet } from '../../sdk/collections.ts'
-import { canonicalMecEnv, matchesOwnerCredential } from '../../bootstrap/legacy-compat.ts'
+import { canonicalMecEnv, matchesOwnerCredential } from '../../input-aliases.ts'
 import { spawn } from 'node:child_process'
 import { accessSync, constants as fsConstants, existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'

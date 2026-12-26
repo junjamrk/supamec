@@ -214,3 +214,26 @@ test('expired: an order shown as waiting for approval can be approved', async t 
   assert.equal(result.outcome, 'executed', `It was shown as waiting and cannot be approved: ${result.reason}`)
   assert.equal(seen.length, 1)
 })
+
+for (const change of ['stop', 'permissions'] as const) {
+  test(`${change}: the worker finishes the order before the lifecycle change`, async t => {
+    const { app, order, decide, server, seen, outcome } = await broker(t)
+    const sent = Promise.withResolvers<void>()
+    const response = Promise.withResolvers<{ statusCode: number; body: string }>()
+    server.answer = () => { sent.resolve(); return response.promise }
+    const id = await order('a')
+    const running = decide(id, 'approve')
+    await sent.promise
+    const changeDone = change === 'stop'
+      ? app.runtime.stopIdleAppProcess('trader')
+      : app.runtime.decidePermissionRequest({
+        owner: 'alice', appId: 'trader', approve: true,
+        permissions: { egressDomains: ['api.broker.test', 'reports.broker.test'] },
+      })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    response.resolve({ statusCode: 200, body: '' })
+    const [result] = await Promise.all([running, changeDone])
+    assert.deepEqual([result.outcome, outcome(id), seen.length], ['executed', 'executed', 1])
+    assert.equal(app.runtime.processHost.getStatus('trader').state, change === 'stop' ? 'idle_stopped' : 'running')
+  })
+}

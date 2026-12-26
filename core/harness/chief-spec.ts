@@ -1,12 +1,45 @@
 import { createHash } from 'node:crypto'
-import type { DecoupledAgentAuthority } from '../contracts/plan-to-nine.ts'
-import type { ProvidersStoreSnapshot } from '../model/router.ts'
-import { normalizeWorkspacePermission } from '../runtime/types.ts'
+import type { ProvidersStoreSnapshot } from '../model/provider-settings.ts'
+import { DEFAULT_AGENT } from './agent-binding.ts'
+import {
+  normalizeWorkspacePermission,
+  type WorkspacePermission,
+  type SandboxTier,
+  type RuntimeSensitivity,
+} from '../runtime/types.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import type { RegisteredTool } from '../tools/registry.ts'
 import type { AgentSpec } from './agent-spec.ts'
 import type { HarnessSession } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
+import type { IndependentReviewRequest, IndependentReviewVerdict } from '../outbound/reviewer.ts'
+import type { MatterStatus, MatterReadinessView } from '../personal/matters.ts'
+import type { Ref } from '../domain.ts'
+
+export interface IndependentReviewerPort {
+  reviewBeforeAutoSend(request: IndependentReviewRequest): Promise<IndependentReviewVerdict>
+}
+
+export interface DecoupledAgentAuthority {
+  readonly workspacePermission: WorkspacePermission
+  readonly canDelegate: boolean
+  readonly maxDelegatedWorkspacePermission: WorkspacePermission
+  readonly sandboxTier: SandboxTier
+  readonly maxSensitivity: RuntimeSensitivity
+}
+
+export interface ChiefSurfaceFocus {
+  readonly kind: 'session' | 'app' | 'clue_frame'; readonly targetId: string; readonly title: string
+  readonly activeTabId?: string; readonly editAppRequested?: boolean; readonly stateSummary?: string
+}
+
+export interface FixedTurnContextEnvelope {
+  readonly aboutOwnerMarkdown: string
+  readonly counterpartMarkdown: string | null
+  readonly mattersAndClues: readonly { readonly matterId: string; readonly title: string; readonly status: MatterStatus; readonly clueFrameId: string | null; readonly readiness: MatterReadinessView }[]
+  readonly recentMessages: readonly { readonly ref: Ref | string; readonly authorLabel: string; readonly isOwner: boolean; readonly occurredAtIso: string; readonly text: string }[]
+  readonly chiefFocus?: ChiefSurfaceFocus
+}
 
 /**
  * The tool list earlier versions wrote into the chief's spec when they created it. A saved list also hides
@@ -120,13 +153,7 @@ export function initialChiefModel(store: ProvidersStoreSnapshot | null): string 
   const role = store?.roleBindings?.chief?.primary ?? store?.roleOverrides?.chief
     ?? store?.roleOverrides?.chat ?? store?.roleOverrides?.deep
   if (role) return `${role.providerId}:${role.model}`
-  // A saved connection without a role is not authority to use it for the chief.
-  const providers = [...(store?.customProviders ?? []), ...(store?.sdkProviders ?? [])].filter(item => !item.revision)
-  const providerId = store?.activeProviderId?.trim() || providers.find(p => p.enabled !== false)?.id
-  const provider = providers.find(p => p.id === providerId)
-  if (provider?.enabled === false) return ''
-  const model = store?.activeModel?.trim() || provider?.defaultModel?.trim()
-  return providerId && model ? `${providerId}:${model}` : ''
+  return ''
 }
 
 export function seedChiefSpec(store: HarnessStore, owner: string, model: string, nowMs: number): AgentSpec {
@@ -135,7 +162,7 @@ export function seedChiefSpec(store: HarnessStore, owner: string, model: string,
     const existing = store.getAgentSpec(specId, { includeDeleted: true })
     if (existing && existing.owner !== owner) throw new Error('Chief spec belongs to another owner')
     return existing ?? store.upsertAgentSpec({
-      specId, owner, name: 'Mec', role: 'chief', runtimeId: 'internal', model: model.trim(),
+      specId, owner, name: 'Mec', role: 'chief', runtimeId: DEFAULT_AGENT, model: model.trim(),
       sandboxTier: 'seatbelt_ro', workspacePermission: 'read_only', maxSensitivity: 'normal',
       memoryScope: 'work', autonomy: 'ask', tools: [], nowMs,
     })

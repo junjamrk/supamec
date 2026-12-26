@@ -146,15 +146,22 @@ export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId
       capabilities: [], recentCwds: [...new Set(sessions.filter(s => s.program === id).map(s => s.cwd))].slice(0, 5),
     }))
   const byProgram = new Map(programs.map(p => [p.id, p]))
+  const chief = specs.find(s => s.specId === chiefSpecId)
+  const agent = spec => {
+    if (spec.runtimeId.startsWith('provider:')) return 'acp:' + spec.runtimeId
+    if (!['default', 'internal'].includes(spec.runtimeId)) return spec.runtimeId
+    if (spec.model?.includes(':')) return 'acp:provider:' + spec.model.split(':')[0]
+    return chief && spec !== chief ? agent(chief) : undefined
+  }
   // The sandbox provider that serves a tier, by its own name (local_seatbelt → its displayName).
   const sandboxName = tier => Object.values(probe?.providers ?? {}).find(p => p.sandboxTiers?.includes(tier))?.displayName ?? ''
   const runtimes = specs.filter(s => s.enabled && s.specId !== chiefSpecId && (!assistantIds || assistantIds.has(s.specId)))
     .map((spec, i) => {
-      const program = byProgram.get(spec.runtimeId)
+      const program = byProgram.get(agent(spec))
       const id = spec.specId
       const preset = presetOf(spec.avatar || spec.runtimeId)
       return {
-        hostId: 'local', channel: 'acp', capabilities: [], auth: spec.runtimeId.startsWith('acp:') ? 'offline' : 'ok',
+        hostId: 'local', channel: 'acp', capabilities: [], auth: 'offline',
         cli: spec.runtimeId, ...program, preset, hasSprite: ['codex', 'claude'].includes(preset),
         id, specId: id, program: spec.runtimeId, name: spec.name, hidden: local.dock.hidden.includes(id), listed: !unlisted.has(id),
         binaryPath: spec.command ?? '', sandboxBackend: sandboxName(spec.sandboxTier),
@@ -169,7 +176,7 @@ export function buildRuntimeView({ probe, harness, approvals, specs, chiefSpecId
       latencyMs: 0, nodeVersion: '', daemon: t('rtui_daemon_local'),
     }],
     programs, runtimes, discovered: probe?.programs ?? [],
-    thinksWith: thinksWith(specs.find(s => s.specId === chiefSpecId), probe),
+    thinksWith: thinksWith(chief, probe),
     specs: specs.map(specView),
     skills: [],
     sessions, runs: harness.runs ?? [],

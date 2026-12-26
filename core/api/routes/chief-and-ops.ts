@@ -1,8 +1,7 @@
-import { z } from 'zod'
 import { handleReading } from './reading.ts'
 import { handleConnections } from './connections.ts'
 import { UsageLedger, usageQuery } from '../../model/usage.ts'
-import { hasIndependentVerificationReceipt } from '../../chief/intent-router.ts'
+import { hasIndependentVerificationReceipt } from '../../chief/host-facts.ts'
 import { mainSessionPrefix } from '../../chief/main-conversation.ts'
 import { ChiefSpecError } from '../../chief/dispatch.ts'
 import type { ChiefAskResult, ChiefStreamChunk } from '../../chief/stage-types.ts'
@@ -11,9 +10,7 @@ import {
   mcpServerUpsertRequest,
   policyElevationGrantRequest,
 } from '../schemas.ts'
-import { LOGICAL_MODEL_ROLES, ModelRouter } from '../../model/router.ts'
 import { RuntimeSandboxError } from '../../runtime/sandbox-error.ts'
-import { resolveStateDir } from '../../storage/paths.ts'
 import { openEventStream, reply } from '../contract.ts'
 import {
   ApiError, headerValue, readJson, readJsonOptional,
@@ -22,8 +19,7 @@ import {
 import {
   askChief,
   deleteMcpServer, grantPolicyElevation,
-  ingestVoiceTranscript, listMcpServers, listModelUsage, listModelProviders,
-  reloadModelProviders,
+  ingestVoiceTranscript, listMcpServers, listModelUsage,
   streamVoiceChunk, upsertMcpServer,
 } from './chief-and-ops.contract.ts'
 import { handleRoutines } from './routines.ts'
@@ -43,26 +39,6 @@ async function selectedChat(deps: SuperAgentApiDeps, owner: string, id: string) 
     // In a group nobody is the counterpart.
     counterpart: kind === 'person' ? authors[0] : undefined,
   }
-}
-
-function resolveApiModelRouters(deps: SuperAgentApiDeps): ModelRouter[] {
-  const collected = new Set<ModelRouter>([
-    ...(deps.modelRouter ? [deps.modelRouter] : []),
-    ...Object.values(deps.modelRouters ?? {}).filter((r): r is ModelRouter => Boolean(r)),
-  ])
-  if (collected.size === 0) {
-    const router = deps.store.context.services.modelRouter
-      ?? new ModelRouter({
-        role: 'chief',
-        stateDir: deps.paths?.stateDir ?? resolveStateDir(),
-        getUsage: () => deps.store.context.services.usage,
-        getPrograms: () => deps.store.context.services.programs,
-        modelPresets: () => deps.store.context.packRegistry.modelRoutingPresets(),
-      })
-    deps.store.context.services.modelRouter = router
-    collected.add(router)
-  }
-  return [...collected]
 }
 
 function enrichChiefAskResult(answer: ChiefAskResult, deps: SuperAgentApiDeps): ChiefAskResult {
@@ -325,7 +301,8 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         res.write(': connected\n\n')
         try {
           for await (const chunk of deps.chief.askStream({ ...askInput, abortSignal: abortController.signal }, askCtx)) {
-            if (closed || res.writableEnded) break
+            // Drain the cancelled turn so the server still waits for its cleanup during shutdown.
+            if (closed || res.writableEnded) continue
             if (chunk.type === 'done' && chunk.result) {
               const enriched = enrichChiefAskResult(chunk.result, deps)
               const payload = {
@@ -392,25 +369,6 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       const ledger = deps.store.context.services.usage ?? new UsageLedger({ owner, db: deps.store.rawDb, now: () => nowMs })
       if (ledger.owner !== owner) throw new ApiError(403, 'Unexpected owner')
       reply(res, listModelUsage, ledger.report(query.data))
-      return true
-    }
-    const routers = resolveApiModelRouters(deps)
-    const primary = deps.modelRouters?.chief ?? deps.modelRouter ?? routers[0]!
-    if (path.length === 4 && path[3] === 'providers') {
-      if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      const roles = Object.fromEntries(LOGICAL_MODEL_ROLES.map((r) => {
-        const rRouter = deps.modelRouters?.[r] ?? primary
-        const head = rRouter.resolveForRole(r)[0]
-        return [r, { model: head?.model ?? rRouter.model, firstParty: head?.firstParty ?? rRouter.firstParty }]
-      }))
-      reply(res, listModelProviders, { providers: primary.getProviderStatuses(auth.isOwnerToken), roles })
-      return true
-    }
-    if (path.length === 5 && path[3] === 'providers' && path[4] === 'reload') {
-      if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required to reload model providers', code: 'owner_token_required' }); return true }
-      for (const r of routers) if (r !== primary) r.reloadProviders()
-      reply(res, reloadModelProviders, { ok: true, reloadedAt: nowMs, ...primary.reloadProviders() })
       return true
     }
     return false

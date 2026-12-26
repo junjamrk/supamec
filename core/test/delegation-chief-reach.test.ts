@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { createExtendedChiefTools, type ChiefToolContext, type McpShapeTool } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { registerHarnessToolsInRegistry } from '../harness/tools.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
@@ -55,7 +55,7 @@ async function fixture(t: TestContext) {
   registry.register(adapter('acp:lead', queues, steers, true))
   const policyGate = new UnifiedPolicyGate(store.rawDb)
   const plane = new UnifiedToolPlane()
-  const harness = new HarnessEngine({
+  const harness = new HarnessFacade({
     store: store.harness, policyGate, runtimeRegistry: registry, toolRegistry: plane,
     runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0,
   })

@@ -2,14 +2,12 @@ import { tellPendingHelper } from './launch-queue.ts'
 import { canReadSessionText, delegationActor } from './delegation-guard.ts'
 import {
   canSessionReadTaint,
-  extractCanonicalRuntimeId,
-  isExternalCliRuntime,
   mergeTaintTags,
-  sensitivityFromTaintTags,
   WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'
-import { sha256Hex, type HarnessStore, type WakeupQueueItem } from './store.ts'
+import { sha256Hex, type WakeupQueueItem } from './store/types.ts'
+import { type HarnessStore } from './store/harness-store.ts'
 import {
   HarnessPolicyError,
   type AddressingResolution,
@@ -194,10 +192,7 @@ export class MailboxRouter {
     if (!run || run.state === 'stopped' || run.outboxFrozen) return 0
 
     const canExecuteTarget =
-      (extractCanonicalRuntimeId(target.runtimeId) === 'internal' &&
-        !isExternalCliRuntime(target.runtimeId) &&
-        Boolean(this.core.modelPort)) ||
-      Boolean(this.core.resolveRuntimeAdapter(target.runtimeId))
+      Boolean(this.core.sessionAdapter(target))
 
     const lines = coalesced.map((c) => {
       const src = c.sourceSessionId ? `from=${c.sourceSessionId}` : 'source=system'

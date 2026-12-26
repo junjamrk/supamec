@@ -1,4 +1,4 @@
-import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
+import { normalizeMecHeaders } from '../input-aliases.ts'
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
 import type { DatabaseSync } from 'node:sqlite'

@@ -55,16 +55,20 @@ cp "$REPO_ROOT/package.json" "$REPO_ROOT/package-lock.json" "$DEST/app/"
 find "$DEST/app/node_modules" -type d -path '*/prebuilds/*' \
   \( -name 'linux-*' -o -name 'win32-*' -o -name 'android-*' -o -name 'freebsd-*' \) -prune -exec rm -rf {} +
 
-# Smoke-test packaged Core entrypoint, Guest SDK bundle resolution, and signed default App Registry.
+# Check bundled Core and its offline sources using exactly the packages we ship.
 (cd "$DEST/app" && "$DEST/bin/node" --input-type=module -e '
   import { existsSync, readFileSync } from "node:fs";
   import { createSuperAgentDaemon } from "./core/main.ts";
+  import { openTelegramClient } from "./packs/telegram/mtcute.ts";
   import { verifySignedRegistryIndex } from "./core/extensions/app-registry.ts";
   import { bundleDirectoryAppTab } from "./core/extensions/app-ui-bundler.ts";
   import { validateAppDirectory } from "./core/extensions/directory-app-manifest.ts";
   if (typeof createSuperAgentDaemon !== "function") throw new Error("createSuperAgentDaemon missing");
   if (!existsSync("./clients/web-sdk/src/app-guest-sdk.ts")) throw new Error("app-guest-sdk.ts missing");
   if (!existsSync("./launchd/service.ts")) throw new Error("launchd/service.ts missing");
+  // prepare() initializes storage without connecting to Telegram.
+  const { client } = await openTelegramClient({ apiId: 1, apiHash: "offline-fixture", session: "" }, true);
+  try { await client.prepare(); } finally { await client.destroy(); }
   const index = verifySignedRegistryIndex(
     JSON.parse(readFileSync("./apps/registry/registry.json", "utf8")),
     "./apps/registry/publisher.pub",

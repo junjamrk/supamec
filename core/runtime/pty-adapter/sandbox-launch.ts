@@ -1,17 +1,16 @@
-import { readMecEnv } from '../../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../../input-aliases.ts'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { normalizeWorkspacePermission, type RuntimeStartInput, type SandboxTier } from '../adapter.ts'
+import { assertDeterministicCanaryProbe } from '../sandbox/probes.ts'
+import { buildLinuxBwrapSandboxSpec, buildSrtSandboxSpec } from '../sandbox/srt-and-bwrap.ts'
 import {
-  assertDeterministicCanaryProbe,
-  buildLinuxBwrapSandboxSpec,
   buildLoopbackProxyEnvOverrides,
-  buildSrtSandboxSpec,
   sanitizeChildEnv,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
-} from '../sandbox.ts'
+} from '../sandbox/env.ts'
 import { buildSeatbeltEgressProfile } from '../sandbox/seatbelt.ts'
 import { RuntimeSandboxError } from '../sandbox-error.ts'
 

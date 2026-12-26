@@ -15,7 +15,7 @@ import { terminateProcessGroup } from '../runtime/adapter.ts'
 import type { KeyAgentExecutable } from '../runtime/key-agent-adapter.ts'
 import { configureNativeKeyAgent, PI_PROVIDER_PREFIX } from '../runtime/programs/key.ts'
 import { spawnConfinedTo } from '../runtime/programs/launch.ts'
-import { defaultBinaryResolver, sanitizeChildEnv } from '../runtime/sandbox.ts'
+import { defaultBinaryResolver, sanitizeChildEnv } from '../runtime/sandbox/env.ts'
 
 /** How to start an agent that reads. The identity changes with anything that makes a running process wrong to reuse. */
 export interface ReaderLaunch {

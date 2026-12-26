@@ -12,14 +12,13 @@ import {
   domainActionIntentToActionIntent,
   type ActionIntent,
   type ExtensibleSendChannel,
-  type Op,
   type OutboundOp,
   type Ref,
 } from '../domain.ts'
-import { writeResultSchema, type ManualDelivery, type SentRecord, type WriteResult } from '../ports.ts'
-import { isSourceIntent } from './intent-policy.ts'
+import { writeResultSchema, type ManualDelivery, type SentRecord, type UserSessionConnector, type WriteResult } from '../ports.ts'
+import { isSourceIntent, extractDomainIntentText, extractOpText } from './intent-policy.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
-import { extractDomainIntentText, extractOpText, type OutboundIntentRecord } from './intents.ts'
+import { type OutboundIntentRecord } from './intent-types.ts'
 
 /** The claim stored target, words and time before the source was called. That is what a restarted source looks for. */
 function sentRecord({ target, op, effectiveText, grantVersion: grant, submittedAt }: OutboundIntentRecord): SentRecord | undefined {
@@ -27,10 +26,7 @@ function sentRecord({ target, op, effectiveText, grantVersion: grant, submittedA
   return { target, op: { ...op, text: effectiveText ?? op.text }, grant, at: submittedAt }
 }
 
-export type OutboundConnectorLike = {
-  write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult>
-  reconcile(idempotencyKey: string): Promise<WriteResult>
-}
+export type OutboundConnectorLike = Pick<UserSessionConnector, 'write' | 'reconcile'>
 
 export interface ChannelTransportConfig {
   channelId: ExtensibleSendChannel
@@ -351,6 +347,7 @@ export class OutboundChannelRouter {
       channelOverride?: ExtensibleSendChannel
       fallbackConnector?: OutboundConnectorLike
       checkedSourceWriter?: ChannelWriter
+      canWrite?: () => boolean
     } = {},
   ): Promise<WriteResult> {
     const channel = opts.channelOverride ?? intent.sendChannel ?? intent.actionIntent?.channel ?? this.defaults.manualChannel
@@ -386,12 +383,13 @@ export class OutboundChannelRouter {
         }
       }
       const automaticAudience = source && intent.autonomy && isAutoLevel(intent.autonomy) ? intent.audience : undefined
-      const raw = await writer.write(actionIntent, intent.grantVersion, automaticAudience)
+      if (opts.canWrite && !opts.canWrite()) return { state: 'denied' }
+      const raw = await writer.write(actionIntent, intent.grantVersion, automaticAudience, opts.canWrite)
       return writeResultSchema.parse(raw)
     }
     if (intent.op.kind !== 'action' && opts.fallbackConnector && this.mayFallback(channel)) {
       if (op.kind === 'action') return { state: 'denied' }
-      const raw = await opts.fallbackConnector.write(intent.target, op, intent.idempotencyKey, intent.grantVersion)
+      const raw = await opts.fallbackConnector.write(intent.target, op, intent.idempotencyKey, intent.grantVersion, undefined, opts.canWrite)
       return writeResultSchema.parse(raw)
     }
     return { state: 'unsupported' }

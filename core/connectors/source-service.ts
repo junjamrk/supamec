@@ -1,4 +1,4 @@
-import type { SourceDeclaration } from '../contracts/plan-to-nine.ts'
+import type { SourceDeclaration } from './declarative-source-schema.ts'
 import { parseRef, type Ref } from '../domain.ts'
 import type { Clock, Link as ConnectionLink, UserSessionConnector } from '../ports.ts'
 import type { SecretVault } from '../security/vault.ts'
@@ -7,8 +7,7 @@ import { DEFAULT_HISTORY_SCAN_BUDGET } from './declarative-source.ts'
 import { ConnectorSetupError, type ConnectorAccount } from './manifest.ts'
 import { defineSource, transitionSource, type SourceAdapter, type SourceEvent, type SourceState, type SourceTriage } from './source-adapter.ts'
 import { SourceDelivery, type Link } from './source-delivery.ts'
-import { authorizationFailed, pollBackoffMs } from './source-runner.ts'
-import { attachConnectorAdapterMeta } from './source-runner-helpers.ts'
+import { authorizationFailed, pollBackoffMs, attachConnectorAdapterMeta } from './source-runner.ts'
 import type { SourceStore } from './source-store.ts'
 
 export interface SourceCatalog {

@@ -8,7 +8,11 @@ import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../../connectors/
 import { ConnectorSetupError } from '../../connectors/manifest.ts'
 import { assertScopedSourceVaultKey } from '../../connectors/network-safety.ts'
 import { startLoopbackOAuthFlow } from '../../connectors/oauth-pkce.ts'
-import type { McpServerEndpointSpec, McpSourceMapping, SourceDeclaration } from '../../contracts/plan-to-nine.ts'
+import type {
+  McpServerEndpointSpec,
+  McpSourceMapping,
+  SourceDeclaration,
+} from '../../connectors/declarative-source-schema.ts'
 import { getLaunchAgentStatus, installLaunchAgent, uninstallLaunchAgent } from '../../../launchd/service.ts'
 import { reply } from '../contract.ts'
 import { readJsonOptional, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
@@ -139,7 +143,7 @@ function buildSourceServices(ctx: ApiRouteContext) {
   const db = ctx.deps.store.rawDb
   const nowMs = () => ctx.deps.clock.now().getTime()
   const runtime = resolveInboxSourceRuntime(
-    ctx.deps.store.context.services as unknown as Record<string, unknown>,
+    ctx.deps.store.context.services,
     () => new InboxSourceRuntime({
       db,
       owner: ctx.owner,

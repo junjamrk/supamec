@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { realpathSync, statSync } from 'node:fs'
 import { isAbsolute, parse, resolve } from 'node:path'
-import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
 import { isHelperSpec } from '../harness/helper-spec.ts'
 import type { AgentSpec, HarnessRun, HarnessSession } from '../harness/schema.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
@@ -16,7 +16,7 @@ function available(run: HarnessRun | null, owner: string) {
 }
 
 function checkTarget(
-  harness: HarnessEngine, routine: ScheduledAutomation, target: SessionRecord, spec: AgentSpec, cwd?: string,
+  harness: HarnessFacade, routine: ScheduledAutomation, target: SessionRecord, spec: AgentSpec, cwd?: string,
 ) {
   const { runsIn, origin } = routine.plan
   if (target.owner !== routine.owner || (runsIn.kind === 'session' && runsIn.sessionId !== target.id)) {
@@ -41,13 +41,13 @@ function checkTarget(
   if (!active) throw Error('Worktree no longer available')
 }
 
-function checkSession(harness: HarnessEngine, runId: string, session: HarnessSession | null, spec: AgentSpec, cwd?: string) {
+function checkSession(harness: HarnessFacade, runId: string, session: HarnessSession | null, spec: AgentSpec, cwd?: string) {
   const run = harness.store.getRun(runId)
   const live = harness.store.getAgentSpec(spec.specId)
   if (!available(run, spec.owner) ||
       !session || session.runId !== runId || session.agentSpecId !== spec.specId || session.parentSessionId ||
       session.kind !== 'worker' || session.state !== 'waiting' || session.hasLiveExec || session.abortIntent ||
-      session.blockedReason || session.stopRequestedAt != null || session.runtimeId !== spec.runtimeId ||
+      session.blockedReason || session.stopRequestedAt != null || session.runtimeId !== harness.agentFor(spec)?.runtimeId ||
       session.workspaceMode !== (spec.workspaceMode ?? 'inherit') || session.sandboxTier !== spec.sandboxTier ||
       (session.workspaceMode === 'inherit' && (session.worktreePath ||
         session.cwd !== harness.resolveCwd({ owner: spec.owner, cwd, defaultCwd: spec.defaultCwd }))) ||
@@ -65,7 +65,7 @@ function checkSession(harness: HarnessEngine, runId: string, session: HarnessSes
 }
 
 export async function runAssistantTask(
-  harness: HarnessEngine,
+  harness: HarnessFacade,
   routine: ScheduledAutomation,
   target: SessionRecord,
   prompt: string,

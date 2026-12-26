@@ -1,9 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { WakeupQueueItem } from '../harness/store.ts'
-import type { ChatModelPort } from '../ports.ts'
+import type { WakeupQueueItem } from '../harness/store/types.ts'
 import {
-  buildToolFreeSynthesisMessages,
-  ContextAssembler,
   createSanitizedChunkForwarder,
   DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET,
   stripLeakedToolCallXml,
@@ -11,7 +8,6 @@ import {
 } from './context-assembler.ts'
 import { ChiefSpecError } from './dispatch.ts'
 import { mainQuestion, postChildResults } from './main-conversation.ts'
-import { IntentRouter } from './intent-router.ts'
 import type {
   ActiveSessionEntry,
   ChiefAgentOptions,
@@ -52,7 +48,6 @@ export {
 
 export class ChiefAgent {
   readonly bootEpoch: string
-  private readonly model: ChatModelPort
   private readonly tools: readonly McpShapeTool[]
   private readonly toolSpecs: ReturnType<typeof toModelToolSpecs>
   private readonly now: () => number
@@ -67,19 +62,17 @@ export class ChiefAgent {
   private readonly sessionContextCache = new Map<string, Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>>()
 
   constructor(
-    model: ChatModelPort,
     tools: readonly McpShapeTool[] = createChiefTools(),
     now: () => number = () => Date.now(),
     bootEpoch?: string,
     options: ChiefAgentOptions = {},
   ) {
-    this.model = model
     this.tools = tools
     this.toolSpecs = toModelToolSpecs(this.tools)
     this.now = now
     this.bootEpoch = bootEpoch ?? `chief_boot_${randomUUID()}`
     this.options = options
-    this.turnContextStage = new TurnContextStage(new ContextAssembler(), new IntentRouter())
+    this.turnContextStage = new TurnContextStage()
   }
 
   async steerSession(
@@ -202,15 +195,13 @@ export class ChiefAgent {
     baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
     requestId: string | undefined,
   ): Promise<ChiefAskResult> {
-    // Stage 1: TurnContextStage (idempotency, taint merging, MemoryRouter fast_path, IntentRouter)
+    // Stage 1: TurnContextStage (idempotency, taint merging, fast memory lookup)
     const stage1 = await this.turnContextStage.execute({
       input,
       baseCtx,
       requestId,
       bootEpoch: this.bootEpoch,
-      model: this.model,
       configuredOwner: this.options.configuredOwner,
-      modelRouter: this.options.modelRouter,
       baseTools: this.tools,
       baseToolSpecs: this.toolSpecs,
       now: this.now,
@@ -218,7 +209,6 @@ export class ChiefAgent {
       hookBus: this.options.hookBus,
       toolRegistry: this.options.toolRegistry,
       workspaceSensor: this.options.workspaceSensor,
-      triageModel: this.options.triageModel,
       harness: this.options.harness,
     })
     if ('earlyResult' in stage1) return stage1.earlyResult
@@ -241,7 +231,7 @@ export class ChiefAgent {
         ? { ...input, onChunk: createSanitizedChunkForwarder(input.onChunk) }
         : input
 
-      // Stage 3: LoopExecutionStage (ACP turn or in-process loop, then the verification gate)
+      // Stage 3: LoopExecutionStage (the agent's turn, then the verification gate)
       const exec = await this.loopExecutionStage.execute({
         input: sanitizedInput,
         turn,
@@ -251,52 +241,7 @@ export class ChiefAgent {
       })
 
       const stripped = stripLeakedToolCallXml(exec.loopRes.text)
-      if (stripped.strippedCount > 0) {
-        exec.loopRes.text = stripped.cleaned
-        if (
-          !exec.loopRes.text
-          && turn.dispatch.kind === 'model'
-          && !exec.aborted
-          && !exec.approvalBlockedReason
-          && exec.loopRes.stoppedReason === 'completed'
-        ) {
-          const remainingMs = turn.timeoutMs - Math.max(0, this.now() - turn.startedAt)
-          if (exec.loopRes.turns >= turn.maxTurns) exec.loopRes.stoppedReason = 'max_turns'
-          else if (remainingMs <= 0) exec.loopRes.stoppedReason = 'timeout'
-          else {
-            try {
-              const synthMessages = buildToolFreeSynthesisMessages(
-                turn.durableStore.loadTranscript(turn.sessionId, turn.modelContext.scope),
-                turn.question,
-              )
-              const synthSensitivity = turn.resolvedCtx.maxSensitivity === 'normal'
-                ? 'normal'
-                : (turn.getTurnSensitivity() === 'l4' ? 'l4' : (input.sensitivity ?? 'normal'))
-              const synthResp = await turn.dispatch.port.turn({
-                instructions: turn.instructions,
-                messages: synthMessages,
-                tools: [],
-                sensitivity: synthSensitivity,
-                model: turn.effectiveModel,
-                timeoutMs: remainingMs,
-              })
-              exec.loopRes.turns++
-              exec.usage.inputTokens += synthResp.usage.inputTokens
-              exec.usage.cachedInputTokens += synthResp.usage.cachedInputTokens
-              exec.usage.outputTokens += synthResp.usage.outputTokens
-              exec.usage.totalTokens += synthResp.usage.totalTokens
-              if (exec.usage.totalTokens >= turn.maxTotalTokens) exec.loopRes.stoppedReason = 'budget_exceeded'
-              if (this.now() - turn.startedAt >= turn.timeoutMs) exec.loopRes.stoppedReason = 'timeout'
-              const synthClean = stripLeakedToolCallXml(synthResp.text).cleaned
-              exec.loopRes.text = synthClean || (turn.draftKeys.length > 0 ? '草稿已生成，等待你确认后才会发送。' : '')
-            } catch {
-              if (turn.draftKeys.length > 0) {
-                exec.loopRes.text = '草稿已生成，等待你确认后才会发送。'
-              }
-            }
-          }
-        }
-      }
+      if (stripped.strippedCount > 0) exec.loopRes.text = stripped.cleaned
 
       // Stage 4: VerifyAndLearnStage (Verdict, Verifier receipt freeze fallback, checkpoint, 0ms setImmediate evolution)
       return await this.verifyAndLearnStage.execute({

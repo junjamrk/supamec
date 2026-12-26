@@ -14,7 +14,7 @@ import type {
   UserSessionConnector,
   WriteResult,
 } from '../../../../core/sdk/index.ts'
-import type { PackRuntimeConnectorContext, PackRuntimeConnectorResult } from '../../../types.ts'
+import type { PackRuntimeConnectorContext, PackRuntimeConnectorResult } from '../../../../core/sdk/pack.ts'
 import { FeishuReadConnector, type FeedClient, type FeedLease } from './connector.ts'
 import { readTransport, acquireAccountFeed } from './transport.ts'
 import {
@@ -320,11 +320,12 @@ export function createStreamingFeishuConnector(
         yield* primary.watch(cursor, signal)
       }
     },
-    async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
+    async write(target: Ref, op: Op, idempotencyKey: string, grant: string, audience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult> {
       if (revoked) return { state: 'denied' }
-      const res = await primary.write(target, op, idempotencyKey, grant)
+      const res = await primary.write(target, op, idempotencyKey, grant, audience, canWrite)
       if (res.state === 'unsupported' && fallback) {
-        return await fallback.write(target, op, idempotencyKey, grant)
+        if (canWrite?.() === false) return { state: 'denied' }
+        return await fallback.write(target, op, idempotencyKey, grant, audience, canWrite)
       }
       return res
     },

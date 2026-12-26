@@ -5,7 +5,8 @@ import {
   type ExtractedSafetyMetadata,
 } from './lcm/safety-metadata.ts'
 import type { DurableTranscriptMessage, HarnessSession } from './schema.ts'
-import type { HarnessStore, SummaryNodeRecord } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
+import type { SummaryNodeRecord } from './store/types.ts'
 import {
   type HarnessCoreState,
 } from './types.ts'

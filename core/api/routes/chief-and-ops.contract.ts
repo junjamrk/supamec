@@ -3,7 +3,6 @@ import { usageQuery, usageReport } from '../../model/usage.ts'
 import { z } from 'zod'
 import { UNVERIFIED_BADGE } from '../../contract/degrade.ts'
 import { rejectionCodes, verdictShapeSchema } from '../../contract/verdict.ts'
-import { LOGICAL_MODEL_ROLES } from '../../model/router/types.ts'
 import { automationFailureSchema, automationPlanSchema, automationResultSchema } from '../../proactivity/automation-plan.ts'
 import { averageUsageSchema, runUsageSchema } from '../../proactivity/routine-usage.ts'
 import { defineRoute, sseEvents } from '../contract.ts'
@@ -320,27 +319,4 @@ export const grantPolicyElevation = defineRoute({
 export const listModelUsage = defineRoute({
   method: 'GET', path: '/api/models/usage', summary: 'Model attempts, measured or estimated tokens, and totals for the current owner.',
   query: usageQuery, response: usageReport,
-})
-
-export const modelProviderStatusSchema = z.object({
-  id: z.string(), name: z.string().optional(), kind: z.enum(['openai', 'openai-compatible', 'anthropic']), enabled: z.boolean(), baseUrl: z.string(),
-  wireApi: z.enum(['responses', 'chat', 'anthropic']), defaultModel: z.string().nullable(), models: strings, firstParty: z.boolean(),
-  hasAuth: z.boolean().describe('A credential is available through the configured keychain or environment.'),
-})
-
-export const listModelProviders = defineRoute({
-  method: 'GET', path: '/api/models/providers', summary: 'Configured model providers and the model each logical role resolves to.',
-  response: z.object({
-    providers: z.array(modelProviderStatusSchema),
-    roles: z.record(z.object({ model: z.string(), firstParty: z.boolean() }))
-      .describe(`Keyed by logical role: ${LOGICAL_MODEL_ROLES.join(', ')}.`),
-  }),
-})
-
-export const reloadModelProviders = defineRoute({
-  method: 'POST', path: '/api/models/providers/reload', summary: 'Rereads providers.json in every model router. Owner token only.',
-  response: z.object({
-    ok: z.literal(true), reloadedAt: timestamp, activeProviderId: z.string(), model: z.string(), firstParty: z.boolean(),
-    providers: z.array(modelProviderStatusSchema),
-  }),
 })

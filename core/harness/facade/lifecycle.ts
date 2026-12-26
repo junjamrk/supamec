@@ -7,10 +7,8 @@ import { assertAgentWorkspace } from '../spawner-policy.ts'
 import {
   extractCanonicalRuntimeId,
   isExternalCliRuntime,
-  isFirstPartyModelPrefix,
   isSensitivityPermitted,
   normalizeTaintTags,
-  resolveProviderSensitivityCeiling,
   sensitivityFromTaintTags,
   type AgentSpec,
   type HarnessRun,
@@ -21,7 +19,7 @@ import {
   type WorkspaceMode,
 } from '../schema.ts'
 import type { AgentSpecSyncService } from '../spec-sync.ts'
-import type { HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store/harness-store.ts'
 import { DEFAULT_SESSION_BUDGET_TOKENS } from '../store/sessions-and-tasks.ts'
 import {
   HarnessPolicyError,
@@ -68,22 +66,13 @@ export function startRunWithRootSession(
   core.assertKnownRuntimeId(runtimeId)
   const workspaceMode: WorkspaceMode | WorkspaceModeV4 = rs.workspaceMode ?? 'inherit'
   core.validateWorkspaceMode(workspaceMode)
-  const defaultPortModel = (core.modelPort as { model?: string } | undefined)?.model?.trim()
   const adapterId = core.resolveRuntimeAdapter(runtimeId)?.id ?? extractCanonicalRuntimeId(runtimeId)
   const model = rs.model?.trim() || (isAcpAdapterId(adapterId)
     ? ''
-    : defaultPortModel && isFirstPartyModelPrefix(defaultPortModel, core.store.packRegistry?.allFirstPartyModelPrefixes()) ? defaultPortModel : 'internal/default')
-  const providerCeiling = resolveProviderSensitivityCeiling(model, runtimeId, rs.providerCeiling, core.store.packRegistry?.allFirstPartyModelPrefixes())
+    : 'internal/default')
+  const providerCeiling = core.ceilingFor(runtimeId, model, rs.providerCeiling)
   const taintTags = normalizeTaintTags(rs.taintTags)
   const effectiveSens = sensitivityFromTaintTags(taintTags, rs.maxSensitivity ?? 'normal')
-  if (isExternalCliRuntime(runtimeId) && effectiveSens === 'l4') {
-    throw new HarnessPolicyError(
-      'taint_violation',
-      'I3',
-      `External CLI runtime '${runtimeId}' cannot start with L4 sensitivity`,
-      'L2',
-    )
-  }
   if (!isSensitivityPermitted(effectiveSens, providerCeiling)) {
     throw new HarnessPolicyError(
       'taint_violation',
@@ -176,34 +165,12 @@ export function startRunWithRootSession(
   return { run, rootSession }
 }
 
-export function isFirstPartyAgentSpecModel(params: {
-  firstPartyPrefixes?: readonly string[]
-  runtimeId: string
-  model?: string | null
-  modelPort?: { model?: string; firstParty?: boolean }
-  firstPartyModel?: boolean
-}): boolean {
-  if (isExternalCliRuntime(params.runtimeId)) return false
-  const model = (params.model ?? '').trim()
-  if (!model) {
-    if (params.firstPartyModel !== undefined) return params.firstPartyModel === true
-    if (params.modelPort && 'firstParty' in params.modelPort) {
-      return params.modelPort.firstParty === true
-    }
-    return false
-  }
-  if (params.modelPort && params.modelPort.model === model && 'firstParty' in params.modelPort) {
-    return params.modelPort.firstParty === true
-  }
-  if (isFirstPartyModelPrefix(model, params.firstPartyPrefixes)) return true
-  if (
-    params.firstPartyModel !== false
-    && params.modelPort?.firstParty !== false
-    && resolveProviderSensitivityCeiling(model, params.runtimeId, undefined, params.firstPartyPrefixes) === 'l4'
-  ) {
-    return true
-  }
-  return false
+/** Private material may be given to a spec only while its agent answers from this Mac. */
+export function runsOnThisMac(
+  core: Pick<HarnessCoreState, 'agentFor' | 'agentReadCeiling'>, spec: { runtimeId: string; model?: string | null },
+): boolean {
+  const agent = core.agentFor({ runtimeId: spec.runtimeId, model: spec.model ?? '' })
+  return Boolean(agent && core.agentReadCeiling?.(agent.runtimeId) === 'l4')
 }
 
 export function enforceAgentSpecElevation(params: {
@@ -215,8 +182,8 @@ export function enforceAgentSpecElevation(params: {
   sandboxTier: SandboxTier
   model?: string
   maxSensitivity?: ProviderCeiling
-  modelPort?: { model?: string; firstParty?: boolean }
-  firstPartyModel?: boolean
+  /** Whether the agent this spec runs on answers from this Mac. */
+  onThisMac: boolean
   grantId?: string
   requirePolicyGate?: boolean
   skipGrantConsume?: boolean
@@ -226,18 +193,11 @@ export function enforceAgentSpecElevation(params: {
   const existing = params.specId ? params.store.getAgentSpec(params.specId) : null
 
   if (reqSens === 'l4') {
-    const isFp = isFirstPartyAgentSpecModel({
-      firstPartyPrefixes: params.store.packRegistry?.allFirstPartyModelPrefixes(),
-      runtimeId: params.runtimeId,
-      model: params.model ?? existing?.model ?? '',
-      modelPort: params.modelPort,
-      firstPartyModel: params.firstPartyModel,
-    })
-    if (!isFp) {
+    if (!params.onThisMac) {
       throw new HarnessPolicyError(
         'taint_violation',
         'I3',
-        `l4_requires_first_party_model: AgentSpec requesting maxSensitivity='l4' requires a firstParty model (got '${params.model || 'default'}')`,
+        `l4_requires_first_party_model: AgentSpec requesting maxSensitivity='l4' requires an agent that answers from this Mac (got '${params.runtimeId}')`,
         'L1',
       )
     }
@@ -341,7 +301,6 @@ export function defineAgentSpecWithSync(
     }
   }
   const mustRequireGate = elevation === 'required' || Boolean(input.runId || input.sessionId)
-  const modelPort = core.modelPort as { model?: string; firstParty?: boolean } | undefined
   if (elevation !== checkedAgentSpecElevation && (core.policyGate || mustRequireGate)) {
     enforceAgentSpecElevation({
       store: core.store,
@@ -352,7 +311,7 @@ export function defineAgentSpecWithSync(
       sandboxTier: input.sandboxTier,
       model: input.model,
       maxSensitivity: input.maxSensitivity,
-      modelPort,
+      onThisMac: runsOnThisMac(core, input),
       requirePolicyGate: mustRequireGate,
     })
   }

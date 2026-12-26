@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { createExtendedChiefTools, type ChiefToolContext, type McpShapeTool } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
 
@@ -43,7 +43,7 @@ function fixture(t: TestContext) {
   const registry = new RuntimeRegistry()
   registry.register(adapter('acp:lead', true, queues))
   registry.register(adapter('acp:reviewer', false, queues))
-  const harness = new HarnessEngine({
+  const harness = new HarnessFacade({
     store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0,
   })
   t.after(async () => {

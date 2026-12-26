@@ -1,9 +1,13 @@
+import { registerChiefToolsInRegistry } from '../chief/tools.ts'
+import { createRegisterMcpSourceTool } from '../connectors/mcp-source.ts'
+import type { UnifiedPolicyGate } from '../policy/gate.ts'
+import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { ItemReader } from '../connectors/item-reader.ts'
 import { SourceStore } from '../connectors/source-store.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import type { UserSessionConnector } from '../ports.ts'
-import type { InboxEntry, SourceReceipt } from '../contracts/plan-to-nine.ts'
+import type { InboxEntry, SourceReceipt } from '../connectors/inbox-types.ts'
 import type { Store } from '../storage/store.ts'
 import type { EngineOptions, PersonalWorkerOptions } from './types.ts'
 
@@ -22,7 +26,7 @@ export function bindInboxArrivals({ options, config, owner, store, runtimeConnec
   const onError = (err: unknown) => config?.onError?.(err)
   const vault = options.security?.vault
   const runtime = resolveInboxSourceRuntime(
-    store.context.services as unknown as Record<string, unknown>,
+    store.context.services,
     () => new InboxSourceRuntime({ db: store.rawDb, owner, clock: options.clock, onError }),
     { ...(vault ? { vault } : {}), onError },
   )
@@ -44,4 +48,38 @@ export function bindInboxArrivals({ options, config, owner, store, runtimeConnec
         : { state: reason === 'briefing' || reason === 'gone' ? 'silent' : 'woke', reason }
     },
   })
+}
+
+/** The chief may propose a source. Only the owner can approve it. */
+export function registerInboxTools({ store, options, config, owner, policyGate, toolPlane }: {
+  store: Store
+  options: EngineOptions
+  config: PersonalWorkerOptions | undefined
+  owner: string
+  policyGate: UnifiedPolicyGate
+  toolPlane: UnifiedToolPlane
+}) {
+  const inboxRuntime = resolveInboxSourceRuntime(
+    store.context.services,
+    () => new InboxSourceRuntime({
+      db: store.rawDb,
+      owner,
+      ...(options.security?.vault ? { vault: options.security.vault } : {}),
+      clock: options.clock,
+      onError: err => config?.onError?.(err),
+    }),
+    options.security?.vault ? { vault: options.security.vault } : undefined,
+  )
+  if (!toolPlane.has('source_register_mcp')) {
+    const mcpSourceTool = createRegisterMcpSourceTool(owner, inboxRuntime.registry)
+    registerChiefToolsInRegistry(toolPlane, [mcpSourceTool], () => ({
+      owner,
+      store,
+      clock: options.clock,
+      origin: 'agent_inferred',
+      maxSensitivity: 'normal',
+      policyGate,
+    }))
+  }
+  return inboxRuntime
 }

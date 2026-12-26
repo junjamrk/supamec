@@ -1,4 +1,5 @@
-import type { TypedDecisionResult, TypedDecisionSpec } from '../contracts/plan-to-nine.ts'
+import type { TypedDecisionResult } from '../outbound/reviewer.ts'
+import type { TypedDecisionSpec } from '../reading/decision.ts'
 import type { UsageLedger } from '../model/usage.ts'
 import { formatAttentionDay } from '../proactivity/attention-math.ts'
 import { validateAndNormalizeDecision } from './app-host-adapters.ts'

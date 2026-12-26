@@ -17,12 +17,12 @@ struct NativeBrainLearning: View {
   let feed: GetLearningFeedResponse
 
   var body: some View {
-    let past = feed.items.filter { ($0.state == .undone || $0.state == .inactive) && $0.kind != .task }
+    let past = feed.items.filter { ($0.state == .undone || $0.state == .inactive || $0.state == .confirmed) && $0.kind != .task }
     let changes = feed.items.filter { $0.decisionTitle != nil }
     let tasks = feed.items.filter { $0.kind == .task }.count - changes.count
     group(.applied, "brain_active", note: "brain_active_note")
     group(.candidate, "brain_verifying")
-    group(.proposed, "brain_proposed")
+    group(.proposed, "brain_proposed", note: "learning_confirm_note")
     if !changes.isEmpty {
       NativeBrainSection(title: sessionText("intake_activity"))
       ForEach(changes, id: \.id) { row in
@@ -108,6 +108,9 @@ private struct NativeBrainLearningRow: View {
       return Self.upkeep.contains(row.title)
         ? sessionText("learning_dream_" + row.title) : sessionText("learning_dream", ["n": String(row.pagesUpdated ?? 0)])
     case .task: return sessionText("learning_task")
+    case .proposal where row.title == "dream_owner_locked": return sessionText("learning_locked_change")
+    case .proposal where row.title == "initiative_demotion":
+      return sessionText(row.state == .applied ? "learning_reduced_initiative" : "learning_reduce_initiative")
     default: return skill ? row.skillSlug ?? row.title : row.title
     }
   }
@@ -133,7 +136,7 @@ private struct NativeBrainLearningRow: View {
   var body: some View {
     let upkeepDone = row.kind == .dream && row.state == .applied
     let candidate = row.state == .candidate
-    let history = row.state == .undone || row.state == .inactive
+    let history = row.state == .undone || row.state == .inactive || row.state == .confirmed
     let proposed = row.state == .proposed
     let diff = row.diff ?? ""
     NativeBrainCard {
@@ -152,6 +155,9 @@ private struct NativeBrainLearningRow: View {
         if !diff.isEmpty || proposed {
           Button(sessionText(proposed ? "brain_view_proposal" : "brain_view_changes")) { expanded.toggle() }
             .accessibilityAddTraits(expanded ? .isSelected : [])
+        }
+        if proposed && row.kind == .proposal && row.canUndo {
+          Button(sessionText("learning_confirm")) { model.start(.confirmProposal(row)) }.disabled(model.busy)
         }
         if row.canUndo {
           Button(undoLabel) { confirm = true }.disabled(model.busy)

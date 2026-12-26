@@ -61,8 +61,9 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string | null, de
         AND original.id IN (SELECT value FROM json_each(?))
         AND NOT EXISTS (SELECT 1 FROM message_receipts WHERE event=e.id)`).all(JSON.stringify(forgotten))
     for (const row of revisions) forgotten.push(String(row.id))
-    if (hasTable(db, 'reading_archives')) {
-      report.derivedRows += Number(db.prepare(`DELETE FROM reading_archives
+    for (const table of ['reading_archives', 'reading_poll_replay']) {
+      if (!hasTable(db, table)) continue
+      report.derivedRows += Number(db.prepare(`DELETE FROM ${table}
         WHERE owner=? AND source=? AND (? IS NULL OR member=?)`).run(deps.owner, connector, member, member).changes)
     }
     if (hasTable(db, 'reading_items')) {

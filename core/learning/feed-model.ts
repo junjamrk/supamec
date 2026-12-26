@@ -10,7 +10,7 @@ export const learningFeedItem = feedKey.extend({
   kind: z.enum([...source.options, 'skill']),
   title: z.string(),
   summary: z.string(),
-  state: z.enum(['applied', 'candidate', 'proposed', 'undone', 'inactive']),
+  state: z.enum(['applied', 'candidate', 'proposed', 'confirmed', 'undone', 'inactive']),
   status: z.string().describe('Status in the source ledger.'),
   canUndo: z.boolean(),
   undo: z.enum(['dismiss', 'retract', 'revert', 'rollback']).nullable(),

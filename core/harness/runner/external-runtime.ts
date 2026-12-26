@@ -1,5 +1,5 @@
 import { limitNotice, tighterLimit } from '../turn-limits.ts'
-import { createAcpMcpMountConfig } from '../../mcp/server.ts'
+import { createAcpMcpMountConfig } from '../../mcp/server/cli-mount.ts'
 import { normalizeWorkspacePermission, type RuntimeAdapter, type RuntimeSessionHandle } from '../../runtime/adapter.ts'
 import { isAcpAdapterId } from '../../runtime/types.ts'
 import { randomUUID } from 'node:crypto'
@@ -66,7 +66,7 @@ export async function startExternalAdapterHandle(
   const chief = Boolean(spec && isChiefSpec(spec))
   // An assistant reads no more than what it was sent out with. The chief may look things up itself.
   const readable = chief ? session.providerCeiling : session.maxSensitivity
-  const sessionMaxSens: 'normal' | 'unknown' = readable === 'unknown' ? 'unknown' : 'normal'
+  const sessionMaxSens = readable
   const keepWarm = shouldKeepAcpSessionWarm(isAcp, adapter, session, spec)
   const specTimeoutMs = tighterLimit(spec?.budget?.timeoutMs, opts.timeoutMs)
   const worktreePath = isAcp ? session.worktreePath ?? undefined : undefined
@@ -539,7 +539,7 @@ export function attachExternalRuntimeExecution(
               : typeof extUsage?.totalTokens === 'number' && Number.isFinite(extUsage.totalTokens)
                 ? Math.max(0, Math.floor(extUsage.totalTokens))
                 : Math.max(0, Math.floor((extUsage?.inputTokens ?? 0) + (extUsage?.outputTokens ?? 0)))
-          const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId), true)
+          const overTokens = enforcesTokenCap(spec, core.store.getSessionBudgetSliceSource(session.sessionId))
             && latestBeforeComplete.budgetTokens > 0 && spentTokens(latestBeforeComplete) + spentTokens({ usedTokens: rawTotalTokens, cachedInputTokens: extUsage?.cachedInputTokens }) >= latestBeforeComplete.budgetTokens
           const costInfo = computeExternalTurnCostDelta(core, {
             runId: session.runId,

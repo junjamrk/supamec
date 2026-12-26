@@ -3,6 +3,7 @@ import { streamSchema } from '../domain.ts'
 import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { chiefSpecId, seedChiefSpec } from '../harness/chief-spec.ts'
 import { readCompatTier } from '../model/compat/cases.ts'
 import { z } from 'zod'
 import {
@@ -14,18 +15,16 @@ import { WorktreeManager } from '../workspace/worktree-manager.ts'
 import { SystemClock } from '../clock.ts'
 import { DiffService } from '../harness/diff-service.ts'
 import { AgentSpecSyncService } from '../harness/spec-sync.ts'
-import { seedChiefSpec } from '../harness/chief-spec.ts'
 import { HookBus } from '../hooks/bus.ts'
 import {
   createDefaultDreamEvalRunner,
-  createLlmDreamConsolidator,
   DreamEngine,
   type DreamConsolidator,
   type DreamEvalRunner,
 } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createPeopleDirectory } from './people.ts'
-import { MemoryRouter } from '../knowledge/memory-router.ts'
+import { MemoryRouter } from '../knowledge/memory/router.ts'
 import { openScopedVectors } from '../knowledge/memory/scoped-vectors.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -89,7 +88,6 @@ export interface WiredCoreSubsystems {
   packRegistry: ScenarioPackRegistry
   dualBrain: DualBrainKB
   tempBrainsDir: string | undefined
-  triageChatModel: ChatModelPort | undefined
   memoryRouter: MemoryRouter
   hookBus: HookBus
   toolPlane: UnifiedToolPlane
@@ -124,7 +122,7 @@ export async function wireCoreSubsystems(params: {
     protectedPaths: [brainsBaseDir, options.knowledge?.privateKbPath, options.knowledge?.workKbPath]
       .filter((path): path is string => Boolean(path && path !== ':memory:')),
     nowMs: () => options.clock.now().getTime(),
-    modelTier: (model = config?.chief?.model.model) => stateDir && model ? readCompatTier(stateDir, model) : undefined,
+    modelTier: (model = config?.chief ? store.harness.getAgentSpec(chiefSpecId(config.owner))?.model : undefined) => stateDir && model ? readCompatTier(stateDir, model) : undefined,
   })
 
   const packRegistry = store.context.packRegistry
@@ -356,17 +354,7 @@ export async function wireCoreSubsystems(params: {
   }
 
   const regressionDir = options.knowledge?.regressionDir ?? join(dualBrain.baseDir, 'dream-regressions')
-  const defaultDreamConsolidate =
-    options.knowledge?.defaultDreamConsolidate
-    ?? (config?.chief?.model
-      ? createLlmDreamConsolidator({
-          modelPort: config.chief.model,
-          store,
-          dualBrain,
-          owner: ownerForKnowledge,
-          streamSensitivity: config.chief.streamSensitivity,
-        })
-      : undefined)
+  const defaultDreamConsolidate = options.knowledge?.defaultDreamConsolidate
   const defaultDreamEvalRunner =
     options.knowledge?.defaultDreamEvalRunner
     ?? createDefaultDreamEvalRunner({ regressionDir })
@@ -420,7 +408,6 @@ export async function wireCoreSubsystems(params: {
     packRegistry,
     dualBrain,
     tempBrainsDir,
-    triageChatModel,
     memoryRouter,
     hookBus,
     toolPlane,
@@ -470,7 +457,7 @@ export function wireAgentSpecSync(params: {
     clearNotes: (owner, specId) => memoryRouter.clearNotes(owner, specId),
   })
   if (config?.chief) {
-    seedChiefSpec(store.harness, ownerForKnowledge, options.initialChiefModel ?? config.chief.model.model, options.clock.now().getTime())
+    seedChiefSpec(store.harness, ownerForKnowledge, options.initialChiefModel ?? '', options.clock.now().getTime())
   }
   // The helper that looked things up ahead of a reply is gone. An older install still holds its spec.
   if (store.harness.getAgentSpec('pre-research-worker')) specSync.deleteSpec('pre-research-worker')

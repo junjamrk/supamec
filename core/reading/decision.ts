@@ -3,6 +3,31 @@
 // Changes: batch text evidence by item, check the complete rubric, and distinguish
 // an observed probability from a plain label returned by a chat model.
 import { z } from 'zod'
+import type { Ref } from '../domain.ts'
+
+export interface DecisionEvidenceItem { readonly itemId: string; readonly sourceRef: Ref | string; readonly text: string; readonly trusted: boolean }
+export interface EvidenceQuoteCitation { readonly itemId: string; readonly quote: string }
+export interface OwnerPlaintextRule { readonly ruleId: string; readonly text: string; readonly scope: 'global' | 'session' | 'source'; readonly targetId?: string }
+
+export type TypedRubricQuestion =
+  | { readonly kind: 'boolean'; readonly instructions?: string; readonly criteria: { readonly yes: string; readonly no: string }; readonly requireEvidenceQuote: 'when_yes' | 'when_no' | 'always' }
+  | { readonly kind: 'choice'; readonly instructions?: string; readonly options: Readonly<Record<string, string>>; readonly quoteRequiredForChoices: readonly string[] }
+  | { readonly kind: 'proposed_datetime'; readonly instructions?: string; readonly referenceNowIso: string; readonly timeZone: string }
+
+export type TypedDecisionPurpose =
+  | 'wake_filter' | 'matter_lifecycle' | 'same_matter_recall' | 'clue_relation'
+  | 'outbound_risk' | 'interrupt_vs_briefing' | 'deadline_proposal' | 'shadow_draft_match' | 'alert_feedback'
+
+export interface TypedDecisionSpec<QKey extends string = string> {
+  readonly specId: string; readonly purpose: TypedDecisionPurpose; readonly rubricVersion: string
+  readonly items: readonly DecisionEvidenceItem[]; readonly questions: Readonly<Record<QKey, TypedRubricQuestion>>
+  readonly ownerRules?: readonly OwnerPlaintextRule[]
+}
+
+export type TypedDecisionAnswer =
+  | { readonly kind: 'boolean'; readonly value: boolean; readonly probabilityYes: number | null; readonly citations: readonly EvidenceQuoteCitation[] }
+  | { readonly kind: 'choice'; readonly choice: string; readonly probabilities: Readonly<Record<string, number>> | null; readonly citations: readonly EvidenceQuoteCitation[] }
+  | { readonly kind: 'proposed_datetime'; readonly proposedIso: string | null; readonly hostValidatedMs: number | null; readonly citations: readonly EvidenceQuoteCitation[] }
 
 function safeName(value: string): boolean {
   return value !== 'prototype' && !Object.hasOwn(Object.prototype, value)
@@ -172,7 +197,7 @@ export function checkedAnswers(req: DecisionRequest, answers: ReadonlyMap<string
 // Plan-to-Nine D1: Unified Typed Rubric Decisions with Verbatim Quote Verification
 // ============================================================================
 
-import type { DecisionEvidenceItem, EvidenceQuoteCitation } from '../contracts/plan-to-nine.ts'
+
 
 const MAX_DEADLINE_FUTURE_MS = 370 * 86_400_000
 const MAX_DEADLINE_PAST_DRIFT_MS = 60_000

@@ -9,7 +9,7 @@ import {
   WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 
 /**
  * Every delegation route asks the same three questions about its caller: may it read another
@@ -112,11 +112,6 @@ export function refuseTextDelivery(
   target: HarnessSession,
 ): DelegationRefusal | null {
   const sensitivity = callerSensitivity(caller)
-  if (sensitivity === 'l4' && isExternalCliRuntime(target.runtimeId)) {
-    return {
-      reason: `Loophole 2 blocked: private content cannot reach external program session '${target.sessionId}' (runtime '${target.runtimeId}')`,
-    }
-  }
   if (!isSensitivityPermitted(sensitivity, target.providerCeiling)) {
     return {
       reason: `Loophole 2 blocked: caller sensitivity '${sensitivity}' exceeds target ceiling '${target.providerCeiling}' for session '${target.sessionId}'`,

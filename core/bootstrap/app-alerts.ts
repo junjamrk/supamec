@@ -1,6 +1,6 @@
 import type { Clock } from '../clock.ts'
 import { wrapUntrustedData } from '../chief/context-assembler.ts'
-import type { InboxEntry } from '../contracts/plan-to-nine.ts'
+import type { InboxEntry } from '../connectors/inbox-types.ts'
 import type { ArrivalOutcome } from '../connectors/inbox-worker.ts'
 import { RateLimit } from '../extensions/app-process-limits.ts'
 import { canonicalAppToolName } from '../extensions/directory-app-manifest.ts'

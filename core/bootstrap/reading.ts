@@ -16,7 +16,7 @@ import { eraseSourceEvents } from '../storage/source-erasure.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
 import type { Store } from '../storage/store.ts'
 import type { createSourcesAndWorkspaceWatcher } from './connectors.ts'
-import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+import type { EngineOptions, MutableBootRefs } from './types.ts'
 
 interface SourceSetup {
   options: EngineOptions
@@ -29,7 +29,7 @@ interface SourceSetup {
  * only after their respective registries and host mounts are ready. */
 export function prepareReading({ options, store, ownerForKnowledge, refs }: SourceSetup) {
   const { personalWorker: config, personalAccess: access } = options
-  const usage = new UsageLedger({ db: store.rawDb, owner: ownerForKnowledge, reading: config?.reading,
+  const usage = new UsageLedger({ db: store.rawDb, owner: ownerForKnowledge, reading: config?.reading, budget: options.modelBudget,
     timeZone: config?.chief?.timeZone, now: () => options.clock.now().getTime() })
   usage.recover()
   store.context.services.usage = usage
@@ -39,12 +39,9 @@ export function prepareReading({ options, store, ownerForKnowledge, refs }: Sour
 
   function connectModels() {
     if (options.providerAccess && options.paths) {
-      const routers = new Set([...Object.values(options.modelRouters ?? {}), options.modelRouter])
       store.context.services.connections = new ProviderConnections({
         store, owner: ownerForKnowledge, stateDir: options.paths.stateDir, access: options.providerAccess,
         now: () => options.clock.now().getTime(),
-        budget: (options.modelRouters?.chief ?? options.modelRouter)?.routedBudget,
-        reload() { for (const router of routers) router?.reloadProviders() },
       })
       const { connections, programs } = store.context.services
       if (programs) store.context.services.readingModels = new ReadingModels({ connections, programs, ledger: usage })

@@ -1,5 +1,4 @@
 import {
-  isExternalCliRuntime,
   isSensitivityPermitted,
   mergeTaintTags,
   sensitivityFromTaintTags,
@@ -210,14 +209,6 @@ export async function executeMailboxHandoff(
   const senderSens = sensitivityFromTaintTags(fromSession.taintTags, fromSession.maxSensitivity)
   let targetSession = resolved.session
   if (targetSession) {
-    if (senderSens === 'l4' && isExternalCliRuntime(targetSession.runtimeId)) {
-      throw new HarnessPolicyError(
-        'taint_violation',
-        'I3',
-        `Handoff taint blocked: L4 session '${fromSession.sessionId}' cannot hand off to external CLI '${targetSession.sessionId}'`,
-        'L2',
-      )
-    }
     if (!isSensitivityPermitted(senderSens, targetSession.providerCeiling)) {
       throw new HarnessPolicyError(
         'taint_violation',
@@ -270,10 +261,7 @@ export async function executeMailboxHandoff(
   })
 
   if (input.autoStart !== false && targetSession.state === 'waiting' && deps.runner) {
-    const canExecute =
-      (targetSession.runtimeId !== 'internal' && Boolean(core.resolveRuntimeAdapter(targetSession.runtimeId))) ||
-      (targetSession.runtimeId === 'internal' && Boolean(core.modelPort))
-    if (canExecute) {
+    if (core.sessionAdapter(targetSession)) {
       await deps.runner.steerSession(targetSession.sessionId, input.reason, 'steer')
     }
   }

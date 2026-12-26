@@ -1,3 +1,4 @@
+import { bootAcpDaemon, script } from './acp-daemon-fixture.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -6,9 +7,10 @@ import { join } from 'node:path'
 import { it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import { findManagedBusinessTerminalStateAssertions } from '../contract/banned.ts'
-import { validateConversationalResponse, validateVerdict } from '../contract/validate.ts'
+import { validateConversationalResponse } from '../contract/conversational.ts'
+import { validateVerdict } from '../contract/verdict-validate.ts'
 import { createEngine } from '../main.ts'
-import type { ChatModelPort, ModelPort, ModelRequest } from '../ports.ts'
+import type { ModelPort, ModelRequest } from '../ports.ts'
 import { InMemoryTestVault } from '../security/vault.ts'
 import { loopbackClient } from './loopback.ts'
 import { readingSource } from './reading-source-fixture.ts'
@@ -26,7 +28,6 @@ it('an answer or a title that states a business result without evidence is not s
 
   let triageCalls = 0
   let deepCalls = 0
-  let chiefTurn = 0
   const badChatModel: ModelPort = {
     model: 'mock-triage',
     async generate<T>(req: ModelRequest<T>): Promise<T> {
@@ -43,20 +44,6 @@ it('an answer or a title that states a business result without evidence is not s
         needs_owner: true, worth_knowing: false, commitment: false, urgency: 'normal',
         same_matter: 'none', answered: false, should_speak: false,
       } }] })
-    },
-  }
-  const badChiefModel: ChatModelPort = {
-    model: 'mock-chief',
-    async turn() {
-      chiefTurn += 1
-      return {
-        // Ungrounded state assertion with zero entity citations -> must degrade via degradeChiefAnswer!
-        text: chiefTurn === 1 ? '发布单已通过，仅供参考' : '已核对消息',
-        toolCalls: [],
-        usage: { inputTokens: 10, cachedInputTokens: 0, outputTokens: 10, totalTokens: 20 },
-        model: 'mock-chief',
-        latencyMs: 1,
-      }
     },
   }
 
@@ -82,21 +69,16 @@ it('an answer or a title that states a business result without evidence is not s
       },
       proactivity: { initialSyncMode: 'backfill' },
       chatIntake: { model: badChatModel },
-      chief: { model: badChiefModel, defaultProject: 'P' },
     },
   })
 
   const url = await engine.start()
   t.after(() => engine.stop())
 
-  // Trigger ChiefAgent ungrounded answer and verify deterministic degradation.
-  const askRes = await request(`${url}/api/chief/ask`, {
-    method: 'POST',
-    headers: { 'X-Mec-Token': token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question: '发布单怎么样了？' }),
-  })
+  const { ask } = await bootAcpDaemon(t)
+  const askRes = await ask('发布单怎么样了？' + script({ op: 'reply', text: '发布单已通过，仅供参考' }))
   assert.equal(askRes.status, 200)
-  const askBody = await askRes.json() as { answer: string }
+  const askBody = askRes.body
   assert.match(askBody.answer, /未查证/)
   assert.equal(askBody.answer.includes('仅供参考'), false)
 

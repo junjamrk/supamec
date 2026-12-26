@@ -1,5 +1,4 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { MatterEvidence } from '../contracts/plan-to-nine.ts'
 import type { PackKVStore } from '../pack-ports.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {
@@ -12,7 +11,7 @@ import type { CandidateSourceKind, FunnelCandidate, FunnelTier } from '../storag
 import type { DeferredAgencyCardStatus } from './loop-ledger/deferred-cards.ts'
 import { SituationLoops } from './loop-ledger/situations.ts'
 import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
-import { UnifiedMatterLedger } from '../personal/matters.ts'
+import { type MatterEvidence, UnifiedMatterLedger } from '../personal/matters.ts'
 import type { ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
 export * from './loop-ledger/records.ts'
 export * from './loop-ledger/thread-classification.ts'

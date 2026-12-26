@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import type { SpawnInput } from '../harness/types.ts'
 import { RuntimeRegistry, type AsyncEventQueue, type RuntimeEvent } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
@@ -24,7 +24,7 @@ function gate() {
 
 async function desk(t: TestContext, slots = 1) {
   const dir = mkdtempSync(join(tmpdir(), 'supamec-handed-out-'))
-  const cores: Array<{ engine: HarnessEngine; store: Store }> = []
+  const cores: Array<{ engine: HarnessFacade; store: Store }> = []
   t.after(async () => {
     for (const { engine, store } of cores) { await engine.shutdownActiveExecutions(); try { store.close() } catch { /* closed by the test */ } }
     rmSync(dir, { recursive: true, force: true })
@@ -44,7 +44,7 @@ async function desk(t: TestContext, slots = 1) {
     agent.adapter.steer = async (_handle, input) => { steered.push(input.message) }
     const registry = new RuntimeRegistry()
     registry.register(agent.adapter)
-    const engine = new HarnessEngine({
+    const engine = new HarnessFacade({
       store: store.harness, appStore: store, runtimeRegistry: registry, maxConcurrentSessions: slots, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0,
     })
     engine.store.recoverOnStartup({ currentBootEpoch: engine.bootEpoch })
@@ -304,4 +304,36 @@ test('called-finished: a run with a task that was stopped does not read "complet
   const after = await restart()
   assert.equal(after.task('b')!.status, 'blocked')
   assert.notEqual(after.engine.getRunCockpit(runId).stage, 'completed', 'The run reads completed')
+})
+
+test('one failed start keeps both siblings and the failed assignment for retry', async t => {
+  const { engine, runId, starting, refuse, handOut, task, helper, working, prompts } = await desk(t, 3)
+  const release = starting.hold('second job')
+  const batch = handOut(runId, [
+    { taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }, { taskId: 'c', title: 'third job' },
+  ])
+  const b = await until(() => task('b')?.claimedBySessionId, 'second assignment')
+  refuse.add(b)
+  release()
+  const { sessions } = await batch
+  assert.equal(sessions.length, 3)
+  await working(task('a')!.claimedBySessionId!)
+  await working(task('c')!.claimedBySessionId!)
+  assert.equal(helper(b)!.state, 'blocked')
+  await engine.steerSession(b, 'try again')
+  await working(b)
+  assert.match(prompts(b).join('\n'), /second job/u)
+})
+
+test('an interrupted helper without a task is visibly blocked after a crash', async t => {
+  const { engine, runId, dir, crash, working } = await desk(t)
+  const { sessions } = await engine.spawn({
+    runId, mode: 'single', role: 'worker', runtimeId: 'acp:worker', source: 'owner_ui', cwd: dir,
+    sandboxTier: 'seatbelt_ro', autoStart: true, prompt: 'draft an answer',
+  })
+  const id = sessions[0]!.sessionId
+  await working(id)
+  const after = crash()
+  assert.equal(after.helper(id)?.state, 'blocked')
+  assert.equal(after.engine.isSessionActivelyExecuting(id), false)
 })

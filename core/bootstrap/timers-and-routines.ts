@@ -7,12 +7,10 @@ import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import { executeAutomation } from './execute-automation.ts'
 import type { BuiltinDependencies } from './automation-builtins.ts'
 import type { Ref } from '../domain.ts'
-import {
-  isFirstPartyDreamModel,
-  type DreamEngine,
-} from '../knowledge/dream.ts'
+import type { DreamEngine } from '../knowledge/dream.ts'
+import { agentFor } from '../runtime/default-agent.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proactivity/ambient-engagement.ts'
 import type { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
@@ -68,7 +66,10 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
 
   async function askChief(chiefRef: NonNullable<MutableBootRefs['chief']>, owner: string, promptText: string) {
     const outboundGate = getOutboundGate()
-    const chiefFirstParty = Boolean(config?.chief?.model && isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes()))
+    const spec = store.harness.getAgentSpec(chiefSpecId(owner))
+    const connections = store.context.services.connections
+    const agent = spec && agentFor(spec, owner, store.harness, connections)
+    const chiefFirstParty = agent && connections?.onThisMac(agent.runtimeId)
     const answer = await chiefRef.ask(
       {
         question: promptText,
@@ -109,7 +110,9 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
     // Reading automations choose their own source. "Run now" has the owner waiting for it.
     if (!routine.match?.builtin && !routine.lastOccurrenceKey?.startsWith('manual:')) {
       const spec = store.harness.getAgentSpec(routine.agentSpecId ?? chiefSpecId(routine.owner))
-      if (spec && store.context.services.connections?.allowsUnattended(spec.runtimeId) === false) {
+      const connections = store.context.services.connections
+      const agent = spec && agentFor(spec, routine.owner, store.harness, connections)
+      if (spec && agent && connections?.allowsUnattended(agent.runtimeId) === false) {
         throw Error(`${spec.name} runs on a subscription that is not enabled for unattended work. Turn it on in Connections`)
       }
     }
@@ -160,7 +163,7 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
         runId: run.runId,
         mode: 'single',
         ...(routine.agentSpecId ? { agentSpecId: routine.agentSpecId } : {}),
-        runtimeId: spec?.runtimeId ?? 'internal',
+        runtimeId: spec?.runtimeId,
         role: spec?.role ?? 'worker',
         prompt: promptText,
         autoStart: true,
@@ -240,7 +243,7 @@ export function startEngineBackgroundTimers(params: {
     dreamEngine,
   } = params
 
-  const hasDreamConsolidator = Boolean(config?.chief?.model || options.knowledge?.defaultDreamConsolidate)
+  const hasDreamConsolidator = Boolean(config?.chief || options.knowledge?.defaultDreamConsolidate)
   let dreamCatchUpBusy = false
   let lastDreamCatchUpCheckAt = 0
   const maybeRunDreamWakeCatchUp = async (nowAtMs: number, wokeFromSleep: boolean) => {
@@ -291,7 +294,7 @@ export function startEngineBackgroundTimers(params: {
     onError: (err: unknown) => config?.onError?.(err),
   }
   const inboxRuntime = resolveInboxSourceRuntime(
-    store.context.services as unknown as Record<string, unknown>,
+    store.context.services,
     () => new InboxSourceRuntime({
       db: store.rawDb,
       owner: ownerForKnowledge,

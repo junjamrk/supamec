@@ -1,15 +1,13 @@
 import { createHash } from 'node:crypto'
-import type {
-  AutonomyLevel,
-  InitialHistoryScanBudget,
-  MatterRecord,
-  NormalizedSourceItem,
-} from '../contracts/plan-to-nine.ts'
-import type { UnifiedMatterLedger } from '../personal/matters.ts'
-import { isTerminalMatterStatus } from '../personal/matters-types.ts'
+import type { AutonomyLevel } from '../policy/autonomy.ts'
+import { type MatterRecord, type UnifiedMatterLedger, isTerminalMatterStatus } from '../personal/matters.ts'
 import type { TimerService } from '../proactivity/scheduler/timers.ts'
 import type { DeclarativeSourceRegistry, HistoryConsentStatus, PersistedSourceItem } from './declarative-source.ts'
-import { ownerActionFor } from './declarative-source-schema.ts'
+import {
+  type InitialHistoryScanBudget,
+  type NormalizedSourceItem,
+  ownerActionFor,
+} from './declarative-source-schema.ts'
 import type { UnifiedInbox } from './unified-inbox.ts'
 
 export interface MatterTransitionOutcome {

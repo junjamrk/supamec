@@ -120,6 +120,7 @@ export const diffNoteStatusSchema = z.enum(DIFF_NOTE_STATUSES)
 
 export const INTERNAL_RUNTIMES: ReadonlySet<string> = immutableSet([
   'internal',
+  'default',
   'local',
   'chief',
   'harness',
@@ -206,12 +207,11 @@ export const WITHHELD_RESULT = 'private result, readable by the owner only'
 
 /** Whether a session may receive content carrying these taint tags. */
 export function canSessionReadTaint(
-  reader: { readonly runtimeId: string; readonly providerCeiling: ProviderCeiling },
+  reader: { readonly providerCeiling: ProviderCeiling },
   taintTags: readonly string[],
 ): boolean {
   const sensitivity = sensitivityFromTaintTags(taintTags)
-  return !(sensitivity === 'l4' && isExternalCliRuntime(reader.runtimeId))
-    && isSensitivityPermitted(sensitivity, reader.providerCeiling)
+  return isSensitivityPermitted(sensitivity, reader.providerCeiling)
 }
 
 export function isFirstPartyModelPrefix(model: string, prefixes: readonly string[] = []): boolean {

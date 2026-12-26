@@ -1,9 +1,7 @@
 import { isScopedPage, type BrainFocus } from '../knowledge/scope.ts'
 import { randomBytes } from 'node:crypto'
-import type { DurableTranscriptMessage } from '../harness/schema.ts'
 import { formatConflictingClaimsBlock, type MemoryConflictGroup } from '../knowledge/memory/conflicts.ts'
 import { normalizeTrustTag, type TrustTag } from '../knowledge/trust.ts'
-import type { ChatTurnMessage } from '../ports.ts'
 import { estimateTokens, truncateToTokenBudget } from '../model/tokens.ts'
 import { ToolRegistry, UnifiedToolPlane, type ToolExecutionContext } from '../tools/registry.ts'
 import type { ChiefStreamChunk } from './stage-types.ts'
@@ -282,34 +280,6 @@ export function createSanitizedChunkForwarder(
   }
 }
 
-export function buildToolFreeSynthesisMessages(
-  rows: readonly DurableTranscriptMessage[],
-  fallbackQuestion: string,
-): ChatTurnMessage[] {
-  const out: ChatTurnMessage[] = []
-  const recent = rows.slice(-14)
-  for (const r of recent) {
-    if (r.role === 'user') {
-      const clean = stripLeakedToolCallXml(r.content).cleaned
-      if (clean) out.push({ role: 'user', content: clean })
-    } else if (r.role === 'assistant') {
-      const clean = stripLeakedToolCallXml(r.content).cleaned
-      if (clean) out.push({ role: 'assistant', content: clean })
-    } else if (r.role === 'tool') {
-      const snippet = r.content.slice(0, 1_500)
-      out.push({ role: 'user', content: `[Tool Result (${r.toolName ?? 'tool'})]: ${snippet}` })
-    }
-  }
-  if (out.length === 0) {
-    out.push({ role: 'user', content: fallbackQuestion })
-  }
-  out.push({
-    role: 'user',
-    content: '请基于上述已知上下文与工具结果直接给出最终简洁中文回答，严禁输出任何 <tool_call> 标签或工具调用。',
-  })
-  return out
-}
-
 export interface ContextAssemblerInput {
   question?: string
   assistantName?: string
@@ -521,9 +491,8 @@ export async function retrieveChiefTurnMemory(params: {
   citedClaimRevisions: Set<string>
   citedKbPageShas: Set<string>
   recordTurnTaint: (level: SensitivityLevel, tags?: readonly string[]) => void
-  fastPath?: boolean
 }): Promise<RetrieveChiefTurnMemoryResult> {
-  const { question, caller, kbMaxSens, baseCtx, citations, citedTrustTags, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordTurnTaint, fastPath } = params
+  const { question, caller, kbMaxSens, baseCtx, citations, citedTrustTags, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordTurnTaint } = params
   const memoryLines: string[] = []
   let rawMemoryContext = ''
   let memoryConflicts: readonly MemoryConflictGroup[] = []
@@ -578,7 +547,7 @@ export async function retrieveChiefTurnMemory(params: {
         query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens, focus: params.focus,
         ownerQuerySession: params.ownerQuerySession,
         ...(appliesTo ? { appliesTo } : {}), ...(baseCtx.workspaceRoot ? { workspaceRoot: baseCtx.workspaceRoot } : {}),
-        ...(fastPath ? { fastPath: true, disableQueryExpansion: true, mode: 'fast' as const } : {}),
+        fastPath: true, disableQueryExpansion: true, mode: 'fast',
         limit: 4,
         // The fixed context of the same turn lists them.
         mattersAttached: true,
@@ -595,7 +564,7 @@ export async function retrieveChiefTurnMemory(params: {
       const retrieved = await baseCtx.memoryRouter.retrieve({
         query: question, owner: baseCtx.owner, caller, maxSensitivity: kbMaxSens, focus: params.focus, appliesTo,
         ownerQuerySession: params.ownerQuerySession,
-        ...(fastPath ? { fastPath: true, disableQueryExpansion: true, mode: 'fast' as const } : {}),
+        fastPath: true, disableQueryExpansion: true, mode: 'fast',
         limit: 4,
       })
       memoryConflicts = retrieved.conflicts ?? []

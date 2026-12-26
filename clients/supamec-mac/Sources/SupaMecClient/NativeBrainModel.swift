@@ -95,6 +95,7 @@ final class NativeBrainModel: ObservableObject {
     case save(NativeBrainEdit, String)
     case forget(MemoryRecord)
     case retract(LearnedPreference)
+    case confirmProposal(LearningFeedItem)
     case undo(LearningFeedItem)
     case rollback(ListSkillsResponse.Item)
   }
@@ -191,6 +192,10 @@ final class NativeBrainModel: ObservableObject {
       case .retract(let row):
         let updated = try await context.client.send(CoreAPI.retractPreference(preferenceId: row.preferenceId)).preference
         guard updated.preferenceId == row.preferenceId, updated.retractedAt != nil else { throw CoreError.badResponse }
+      case .confirmProposal(let item):
+        try owner.check(context)
+        let result = try await context.client.send(CoreAPI.confirmLearningProposal(id: item.id))
+        guard result.id == item.id, result.ok else { throw CoreError.badResponse }
       case .undo(let item):
         try await undo(item)
       case .rollback(let skill):

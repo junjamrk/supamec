@@ -8,9 +8,9 @@ import { z } from 'zod'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { SystemClock } from '../clock.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { assertApprovalForTool } from '../mcp/client-hub/security-and-schema.ts'
-import { createCoreMcpServer } from '../mcp/server.ts'
+import { createCoreMcpServer } from '../mcp/server/core-server.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { registerSkillTools, type SkillLoader } from '../skills/loader.ts'
 import { Store } from '../storage/store.ts'
@@ -48,7 +48,7 @@ async function fixture(t: TestContext) {
   for (const entry of plane.policyDefaults()) {
     policyGate.upsertToolRule({ owner, scopeLevel: 'tool', targetPattern: entry.tool, effect: entry.defaultPolicy, priority: -10 })
   }
-  const harness = new HarnessEngine({ store: store.harness, policyGate, toolRegistry: plane, runCanaryProbeOnSpawn: false })
+  const harness = new HarnessFacade({ store: store.harness, policyGate, toolRegistry: plane, runCanaryProbeOnSpawn: false })
   t.after(async () => { await harness.shutdownActiveExecutions() })
   store.harness.upsertAgentSpec({
     owner, specId: 'lead', name: 'lead', description: 'lead', model: 'internal/default',

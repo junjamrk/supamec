@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { runSandboxedCommand } from '../runtime/sandbox.ts'
+import { runSandboxedCommand } from '../runtime/sandbox/srt-and-bwrap.ts'
 import { runIsolatedGit } from '../workspace/worktree-manager.ts'
 
 export interface HostTestCommand {

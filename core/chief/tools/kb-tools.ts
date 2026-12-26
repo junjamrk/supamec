@@ -1,7 +1,7 @@
 import { isScopedPage } from '../../knowledge/scope.ts'
 import { z } from 'zod'
 import { createLcmTools, lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema } from '../../harness/lcm.ts'
-import { isDreamConsolidationAllowed } from '../../knowledge/dream.ts'
+import { isDreamConsolidationAllowed } from '../../knowledge/dream-worktree.ts'
 import { normalizeTrustTag, type TrustTag } from '../../knowledge/trust.ts'
 import type {
   ChiefToolContext,

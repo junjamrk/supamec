@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { Clock } from '../clock.ts'
-import type { InboxEntry, OutboxSchedulePolicy, SourceReceipt } from '../contracts/plan-to-nine.ts'
+import type { InboxEntry, OutboxSchedulePolicy, SourceReceipt } from './inbox-types.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import { OutboxScheduler } from '../proactivity/scheduler/outbox-scheduler.ts'
@@ -309,7 +309,7 @@ export class InboxSourceRuntime {
  * `vault` or callback configuration onto the existing instance (#5).
  */
 export function resolveInboxSourceRuntime(
-  servicesBag: Record<string, unknown>,
+  servicesBag: { inboxSourceRuntime?: InboxSourceRuntime },
   factory: () => InboxSourceRuntime,
   configurePatch?: InboxSourceRuntimeConfigurePatch,
 ): InboxSourceRuntime {

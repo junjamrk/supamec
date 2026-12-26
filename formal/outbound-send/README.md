@@ -46,7 +46,7 @@ The first run downloads the pinned checker and a Java runtime into a per-user ca
 
 Two rules were restated with the repairs. `NotExpiredUnseen` used to ask only that some time had passed after a draft was handed back, which a sleeping Mac satisfies without the owner seeing anything. `UnknownGetsAsked` replaces "the source is asked before an outcome is recorded as unknown": a source can stay disconnected for days, and the owner has to be told before that.
 
-The rules judge the claim. A cancel after the claim is too late by design.
+The authority rules here judge the claim. A cancel after the claim is too late by design. [HeldReplies](../held-replies/README.md) checks the later deadline, level, conversation head and matter checks at the provider boundary, and the earlier wait for a prerequisite.
 
 ## Findings, all repaired
 
@@ -83,27 +83,28 @@ One step of the model is one stretch of code without an `await`, or one commit w
 
 | Step | Code |
 |---|---|
-| `ReaderStarts`, `ReaderSaves` | `core/sessions/inbound.ts` `handleInbound`; `core/outbound/gate.ts` `executeAutoSend`; `gate-drafts.ts` `buildAndSaveDraftFlow`. A draft `handleInbound` takes back right after saving it, because what it was written from changed, is denied and never sends. The reader may then write another, which is a new row and a new slot here |
+| `ReaderStarts`, `ReaderSaves` | `core/sessions/inbound.ts` `handleInbound`; `core/outbound/gate.ts` `executeAutoSend`; `gate.ts` `buildAndSaveDraftFlow`. A draft `handleInbound` takes back right after saving it, because what it was written from changed, is denied and never sends. The reader may then write another, which is a new row and a new slot here |
 | `PostSaved` | `core/bootstrap/execute-automation.ts` `reviewInChat` |
 | `ClockStarts` | `gate.ts` `startUndoTimers`, `sweepAutoUndo`, `tryExecuteAutoUndo` (one run per draft); the sweep's 15 seconds in `core/bootstrap/timers-and-routines.ts` |
 | `OrphanHandedBack` | `gate.ts` `sweepAutoUndo`, `silentRuns`; `undo.ts` `awaitsAutoSend` |
-| `ClockChecks` | `gate-flows.ts` `tryExecuteAutoUndoFlow`, after its permit |
-| `ChecksDone`, `CheckThrows` | `gate-flows.ts` `submitAuto`, up to the review; `gate.ts` `holdFailed`, `executeAutoSend` |
+| `ClockChecks` | `gate-auto-send.ts` `tryExecuteAutoUndoFlow`, after its permit |
+| `ChecksDone`, `CheckThrows` | `gate-auto-send.ts` `submitAuto`, up to the review; `gate.ts` `holdFailed`, `executeAutoSend` |
 | `ReviewerApproves`, `ReviewerRefuses` | `submitAuto`, the call to `reviewBeforeAutoSend` and its verdict |
 | `RechecksDone` | `submitAuto`, between the review and the claim |
-| `Claim` | `intents.ts` `claimSubmission`, with `atomicFinalGuard` or `manualGuard` from `gate-flows.ts` |
-| `CountAndCall` | `breaker.ts` `recordAutoSend`, `recordHumanIntervention`; `gate-helpers.ts` `dispatchSubmitted`, same tick |
-| `SourceAnswers`, `RecordOutcome` | `core/connectors/source-delivery.ts` `write`; `gate-helpers.ts` `recordOutcome`; `intents.ts` `markOutcome` |
-| `HandBack` | `gate-flows.ts` `autoRefusal`; `intents.ts` `downgradeToAsk` |
+| `Claim` | `intents.ts` `claimSubmission`, with `atomicFinalGuard` in `gate-auto-send.ts` or `manualGuard` in `gate-send.ts` |
+| `CountAndCall` | `breaker.ts` `recordAutoSend`, `recordHumanIntervention`; `gate-send.ts` `dispatchSubmitted`, same tick |
+| `PreflightDeclined` | `dispatchClaimed` returns a submitted row through `downgradeToAsk` only if the writer explicitly declined before posting. The reserved call is released, the breaker remains charged. `broken-unwritten` lets an attempted send return to approval and be called again. |
+| `SourceAnswers`, `RecordOutcome` | `core/connectors/source-delivery.ts` `write`; `gate-send.ts` `recordOutcome`; `intents.ts` `markOutcome` |
+| `HandBack` | `gate-auto-send.ts` `autoRefusal`; `intents.ts` `downgradeToAsk` |
 | `OwnerCancels` | `gate.ts` `rejectDraft`; `intents.ts` `markRejectedExplicit`. Disconnecting a source ends its unclaimed drafts the same way, by removing them in one transaction: `intents.ts` `eraseBySourceRefs` |
 | `OwnerSetsLevel` | `core/sessions/state.ts` `SessionPreferences.apply` (level and mute both move `autonomy_at`) |
 | `OwnerStops`, `OwnerResumes`, `OwnerObserves` | `intents.ts` `setStopped`; `gate.ts` `setRuntimeMode` |
-| `OwnerApproves` | `gate-flows.ts` `runApproveAndSubmitFlow`; `gate.ts` `approveAndSubmit` |
-| `OwnerResends` | `gate.ts` `resendUnknown`; `gate-helpers.ts` `askOutcome`; `intents.ts` `resubmitUnknown` |
-| `SourceAsked` | `gate.ts` `askOpenSends`; `router.ts` `reconcile`, `sentRecord`; `source-delivery.ts` `reconcile`; `intents.ts` `markOutcome` |
+| `OwnerApproves` | `gate-send.ts` `runApproveAndSubmitFlow`; `gate.ts` `approveAndSubmit` |
+| `OwnerResends` | `gate.ts` `resendUnknown`; `gate-send.ts` `askOutcome`; `intents.ts` `resubmitUnknown` |
+| `SourceAsked` | `gate.ts` `askOpenSends`, `gate-send.ts` `askOutcome` and `settleOpenSend`, `router.ts` `reconcile` and `sentRecord`, `source-delivery.ts` `reconcile`, `intents.ts` `markOutcome`. An unanswered retry leaves the same model state. |
 | `Expires` | `core/policy/gate.ts` `expireUnattendedIntents`; `undo.ts` `expiresUnattended` |
-| `Restart` | `gate-flows.ts` `recoverOnStartupFlow`; `router.ts` `reconcile`; its place in `core/bootstrap/connectors.ts` |
-| `PolicyBlocks` | `gate-flows.ts` `autoPolicyBlock` |
+| `Restart` | `gate-send.ts` `recoverOnStartupFlow`; `router.ts` `reconcile`; its place in `core/bootstrap/connectors.ts` |
+| `PolicyBlocks` | `gate-auto-send.ts` `autoPolicyBlock` |
 | `AutoPermit`, `OwnerPermit` | `core/sessions/authority.ts` `sessionAllowed`; `reply-context.ts` `currentReply` |
 
 `TimePasses` lets any amount of time go by at any await, because a deadline compares wall-clock time while a promise survives the Mac's sleep.
@@ -116,9 +117,9 @@ One conversation, two drafts, one newer message, two runs of the send flow at on
 
 - Whether a rule decides rightly: message text, red lines, disclosure rules, money, group rosters, the reviewer's judgement. The model asks only whether they are asked again at the claim. A closed matter, a revoked rule or a lowered dial is refused at the same place as live sending being off, and is not modelled separately.
 - A message the source has and Core has not stored. `confirmHead` asks the source before the claim; one that arrives after that question cannot be seen.
-- Timer follow-ups. They do not discard a waiting reply, so a reply and a follow-up can both go in one conversation, up to the breaker's limit. The promise above does not forbid it.
+- Timer follow-ups. `HeldReplies` compares the answer and the timer on the same head and checks the direct answer takes priority.
 - A draft that replaces another (`replaces`). It is how the owner's edit reaches Core: the words of a stored draft never change, the new words are a new draft with its own key, and its claim closes the old one. Channels that are not a source, and `mark_sent` and `abandon`.
 - The breaker's cooldown: in the model a locked conversation stays locked until the owner acts.
-- The time between the claim and the source accepting the message. The source is called in the claim's tick, but the connector then checks the account and the room over the network. A Mac that sleeps exactly there can still send late, and a cancel there is too late.
+- The reason for a preflight refusal. Any automatic call may be refused before posting here. `HeldReplies` checks when the connector must stop, including sleep during its network checks.
 - Whether a source's answer is right, and the seven days after which the sweep stops asking and the notice goes. Resending asks at any age.
-- An outcome lost in a running Core because the database refused it. The sweep asks the source again, as after a restart. A channel that is not a source has no such repair.
+- A database error while recording an outcome. The sweep reads abandoned claims on all routes as after a restart. `HeldReplies` checks recovery for both source and non-source channels.

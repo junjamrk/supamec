@@ -9,7 +9,7 @@ import type { ChatWorker } from '../derive/chat-worker.ts'
 import { formatRef, type Change, type Ref } from '../domain.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
@@ -21,9 +21,8 @@ import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { type RoutineScheduler } from '../proactivity/routines.ts'
 import { bindInboxArrivals } from './inbox-arrivals.ts'
 import { SensorBus } from '../connectors/sensor-bus.ts'
-import { SourceRunner, type SourceRunnerOptions } from '../connectors/source-runner.ts'
-import { extractConnectorMeta } from '../connectors/source-runner-helpers.ts'
-import type { OutboundRuntimeDefaults } from '../outbound/intent-store-channels.ts'
+import { SourceRunner, type SourceRunnerOptions, extractConnectorMeta } from '../connectors/source-runner.ts'
+import type { OutboundRuntimeDefaults } from '../outbound/settings.ts'
 import type { Store } from '../storage/store.ts'
 import { runIsolatedGit } from '../workspace/isolated-git.ts'
 import type { EngineOptions, PersonalWorkerOptions } from './types.ts'
@@ -55,7 +54,7 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
   if (deps.autoSendConnector) {
     const explicit = deps.autoSendConnector
     return {
-      write: async (target, op, key, grant) => isObserveModeActive() ? { state: 'unsupported' } : explicit.write(target, op, key, grant),
+      write: async (target, op, key, grant, audience, canWrite) => isObserveModeActive() ? { state: 'unsupported' } : explicit.write(target, op, key, grant, audience, canWrite),
       reconcile: async (key) => isObserveModeActive() ? { state: 'unknown' } : explicit.reconcile(key),
     }
   }
@@ -64,7 +63,7 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
     ?? false
   const router = deps.channelRouter
   return {
-    async write(target, op, idempotencyKey, grant) {
+    async write(target, op, idempotencyKey, grant, audience, canWrite) {
       if (isObserveModeActive()) return { state: 'unsupported' }
       if (router) {
         const defaults = router.getDefaults()
@@ -82,10 +81,10 @@ export function createEngineAutoSendConnector(deps: EngineAutoSendConnectorDeps)
             redLines: [],
             idempotencyKey,
             reversibility: 'irreversible',
-          }, grant)
+          }, grant, audience, canWrite)
         }
       }
-      return deps.manualConnector.write(target, op, idempotencyKey, grant)
+      return deps.manualConnector.write(target, op, idempotencyKey, grant, audience, canWrite)
     },
     async reconcile(idempotencyKey) {
       if (isObserveModeActive()) return { state: 'unknown' }
@@ -338,10 +337,10 @@ export async function wireOutboundChannelRouterAndGate(params: {
       const manualConn = config.outbound.connector
       channelRouter.registerWriter({
         channelId: defaults.manualChannel,
-        write: (intent, grant) => manualConn.write(
+        write: (intent, grant, audience, canWrite) => manualConn.write(
           (intent.targetRef ?? intent.target) as Ref,
           (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
-          intent.idempotencyKey ?? `manual_${options.clock.now().getTime()}`, grant ?? 'local-v1',
+          intent.idempotencyKey ?? `manual_${options.clock.now().getTime()}`, grant ?? 'local-v1', audience, canWrite,
         ),
         reconcile: (key) => manualConn.reconcile(key),
       })
@@ -350,10 +349,10 @@ export async function wireOutboundChannelRouterAndGate(params: {
       const autoConn = explicitAutoConnector
       channelRouter.registerWriter({
         channelId: defaults.autoChannel,
-        write: (intent, grant) => autoConn.write(
+        write: (intent, grant, audience, canWrite) => autoConn.write(
           (intent.targetRef ?? intent.target) as Ref,
           (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
-          intent.idempotencyKey ?? `auto_${options.clock.now().getTime()}`, grant ?? 'local-v1',
+          intent.idempotencyKey ?? `auto_${options.clock.now().getTime()}`, grant ?? 'local-v1', audience, canWrite,
         ),
         reconcile: (key) => autoConn.reconcile(key),
       })
@@ -369,12 +368,12 @@ export async function wireOutboundChannelRouterAndGate(params: {
           const [, autoConn] = primaryAutoEntry
           channelRouter.registerWriter({
             channelId: defaults.autoChannel,
-            write: (intent, grant) =>
+            write: (intent, grant, audience, canWrite) =>
               autoConn.write!(
                 (intent.targetRef ?? intent.target) as Ref,
                 (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
                 intent.idempotencyKey ?? `auto_${options.clock.now().getTime()}`,
-                grant ?? 'local-v1',
+                grant ?? 'local-v1', audience, canWrite,
               ),
             ...(typeof autoConn.reconcile === 'function'
               ? { reconcile: (key: string) => autoConn.reconcile!(key) }
@@ -386,12 +385,12 @@ export async function wireOutboundChannelRouterAndGate(params: {
           const [, riskConn] = secondaryRiskEntry
           channelRouter.registerWriter({
             channelId: defaults.riskAutoChannel,
-            write: (intent, grant) =>
+            write: (intent, grant, audience, canWrite) =>
               riskConn.write!(
                 (intent.targetRef ?? intent.target) as Ref,
                 (intent.op ?? intent.payload) as Parameters<OutboundConnector['write']>[1],
                 intent.idempotencyKey ?? `risk_${options.clock.now().getTime()}`,
-                grant ?? 'local-v1',
+                grant ?? 'local-v1', audience, canWrite,
               ),
             ...(typeof riskConn.reconcile === 'function'
               ? { reconcile: (key: string) => riskConn.reconcile!(key) }

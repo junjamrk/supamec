@@ -1,14 +1,13 @@
 import { limitNotice } from '../../harness/turn-limits.ts'
-import { UNVERIFIED_BADGE } from '../../contract/validate.ts'
+import { UNVERIFIED_BADGE } from '../../contract/degrade.ts'
 import type { VerdictViolation } from '../../contract/verdict.ts'
 import { learningSignalSchema, type LearningSignal } from '../../knowledge/signals.ts'
-import { dispatchAsyncPostTurnEvolution } from '../intent-helpers.ts'
+import { dispatchAsyncPostTurnEvolution, emitChiefPostTurnSignals } from '../post-turn.ts'
 import {
   collectChiefHostFacts,
-  emitChiefPostTurnSignals,
   hasIndependentVerificationReceipt,
   shouldTriggerHardVerificationGate,
-} from '../intent-router.ts'
+} from '../host-facts.ts'
 import type {
   ChiefAskInput,
   ChiefAskResult,
@@ -94,7 +93,7 @@ export class VerifyAndLearnStage {
       const errorResult: ChiefAskResult = {
         answer: lastText || `模型调用失败：${msg}`, citations: [...turn.citations], draftKeys: turn.draftKeys,
         toolCalls: turn.toolCalls, meter: makeMeter(Math.max(1, turns)), stoppedReason: 'model_error',
-        model: turn.effectiveModel, sessionId: turn.sessionId, runId: turn.runId, intentMode: turn.intentClassification.mode,
+        model: turn.effectiveModel, sessionId: turn.sessionId, runId: turn.runId, intentMode: 'fast_path',
         ...(turn.requestId ? { requestId: turn.requestId } : {}), ...(loopRes.resumed ? { resumed: true } : {}),
         ...(loopRes.replayedTools.length > 0 ? { replayedTools: loopRes.replayedTools } : {}),
         ...(loopRes.interruptedTools.length > 0 ? { interruptedTools: loopRes.interruptedTools } : {}),
@@ -132,14 +131,9 @@ export class VerifyAndLearnStage {
       toolCalls: turn.toolCalls,
       draftKeys: turn.draftKeys,
       enforceIndependentVerification: input.enforceIndependentVerification,
-      hintMode: turn.intentClassification.mode,
     })
 
-    if (shouldTriggerHardVerificationGate({
-      classification: turn.intentClassification, durableStore: turn.durableStore, runId: turn.runId,
-      sessionId: turn.sessionId, toolCalls: turn.toolCalls, draftKeys: turn.draftKeys,
-      enforceIndependentVerification: input.enforceIndependentVerification,
-    })) {
+    if (shouldTriggerHardVerificationGate(hostFacts)) {
       turn.harness.dagScheduler.enforceIndependentVerificationLock({
         runId: turn.runId, owner: baseCtx.owner, outboundStore: baseCtx.store.outbound,
         draftKeys: turn.draftKeys, requireReceipt: true, reason: 'missing_independent_verification',
@@ -162,7 +156,7 @@ export class VerifyAndLearnStage {
       question: turn.question, rawAnswer, validatedAnswer: validated.answer, validationOutcome: validated.validation.outcome,
       violations: validated.validation.violations, turnSensitivity: turn.getTurnSensitivity() as SensitivityLevel,
       baseCtx, runId: turn.runId, sessionId: turn.sessionId, aborted, approvalBlockedReason, stoppedReason,
-      toolCalls: turn.toolCalls, failedCallsAndFixes, recentToolFailures,
+      runtimeId: turn.dispatch.runtimeId, toolCalls: turn.toolCalls, failedCallsAndFixes, recentToolFailures,
       retrievedAttributionTargets: turn.retrievedAttributionTargets,
       nowMs: now(), emitSignal: (s) => this.emitLearningSignal(baseCtx, s, params.onLearningSignal),
     })

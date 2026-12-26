@@ -42,30 +42,20 @@ function packActionCells(cells = []) {
   })
 }
 
-function providerRows({ providers = [], roles }, specs, chiefId) {
-  const catalog = providers.map(p => ({
-    id: p.id, name: p.name,
-    enabled: p.enabled,
-    firstParty: p.firstParty,
-    ids: [...new Set([p.defaultModel, ...(p.models ?? [])].filter(Boolean))],
-  }))
-  const usage = new Map(catalog.map(p => [p.id, []]))
-  const users = [...specs.map(spec => ({ ...spec, chief: spec.specId === chiefId })), { chief: true, model: roles?.chief?.model }]
-  for (const { chief, name, model } of users) {
-    if (!model) continue
-    const split = model.indexOf(':')
-    const matches = split > 0
-      ? catalog.filter(p => p.id.toLowerCase() === model.slice(0, split).toLowerCase())
-      : catalog.filter(p => p.ids.some(id => id.toLowerCase() === model.toLowerCase()))
-    if (matches.length === 1) {
-      usage.get(matches[0].id).push(chief ? t('settings_chief_model') : t('settings_model_user', { name, model: model.slice(split + 1) }))
+function providerRows({ providers = [] }, specs, chiefId) {
+  return providers.map(provider => {
+    const ids = [...new Set([provider.defaultModel, ...provider.models].filter(Boolean))]
+    const users = specs.filter(spec => {
+      if (spec.runtimeId === 'acp:provider:' + provider.id || spec.runtimeId === 'provider:' + provider.id) return true
+      return ['internal', 'default'].includes(spec.runtimeId) && spec.model?.startsWith(provider.id + ':')
+    })
+    const used = users.map(spec => spec.specId === chiefId ? t('settings_chief_model')
+      : t('settings_model_user', { name: spec.name, model: spec.model || provider.defaultModel }))
+    return {
+      id: provider.id, name: provider.name, modelIds: ids, models: ids.join(' · ') || t('settings_no_model_ids'),
+      used: used.join(t('settings_usage_sep')) || (provider.local ? t('settings_private_only') : ''),
     }
-  }
-  return catalog.map(({ id, name, enabled, firstParty, ids }) => ({
-    id, name: name || id, enabled, modelIds: ids,
-    models: ids.join(' · ') || t('settings_no_model_ids'),
-    used: usage.get(id).join(t('settings_usage_sep')) || (firstParty ? t('settings_private_only') : ''),
-  }))
+  })
 }
 
 export function settingsData({ packs = {}, providers = {}, policy = {}, mcp = {}, specs = {}, chiefId } = {}) {

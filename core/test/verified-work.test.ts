@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { it } from 'node:test'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { Store } from '../storage/store.ts'
 
 // How the chief's answers show it is in chief-on-acp.test.ts, and checks Core runs itself in harness-runs.test.ts.
@@ -8,7 +8,7 @@ import { Store } from '../storage/store.ts'
 it('work counts as checked only when somebody who had no part in it says so with evidence', t => {
   const store = new Store(':memory:')
   t.after(() => store.close())
-  const engine = new HarnessEngine({ store: store.harness })
+  const engine = new HarnessFacade({ store: store.harness })
   const { run: { runId } } = engine.startRun({ owner: 'owner', title: 'Release' })
   const [writer, second, checker] = ['reviewer', 'reviewer', 'verifier'].map(role =>
     store.harness.createSession({ runId, runtimeId: 'internal', role, cwd: '/tmp', sandboxTier: 'seatbelt_ro', bootEpoch: 'b' }).sessionId) as [string, string, string]

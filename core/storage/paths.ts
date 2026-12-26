@@ -1,4 +1,4 @@
-import { readMecEnv } from '../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../input-aliases.ts'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 

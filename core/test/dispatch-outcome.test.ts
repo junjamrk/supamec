@@ -1,3 +1,4 @@
+import { answeringAgent } from './scripted-agent.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -37,8 +38,7 @@ for (const kind of ['event', 'cron'] as const) {
       const { store, coordinator, arbitrator } = fixture(undefined, join(dir, 'runs.sqlite'))
       const scheduler = RoutineScheduler.fromStore(store, { nowMs })
       const harness = new HarnessFacade({ store: store.harness, wakeupCoalesceMs: 0,
-        modelPort: { model: 'test', async turn() { return { model: 'test', text: 'ok', toolCalls: [], latencyMs: 0,
-          usage: { inputTokens: 2, outputTokens: 1, cachedInputTokens: 0, totalTokens: 3 } } } } })
+        ...answeringAgent(() => ({ text: 'ok' })) })
       try {
         coordinator.bindRuntimeDeps({ proactiveArbitrator: arbitrator, getHarness: () => harness })
         const specs = ['analytics', 'triage']

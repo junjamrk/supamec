@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { Answer, DecisionRequest, Question } from './decision.ts'
-import type { IndependentReviewRequest } from '../contracts/plan-to-nine.ts'
+import type { IndependentReviewRequest } from '../outbound/reviewer.ts'
 
 // Change the version when a meaning or a label changes. Promotions belong to one version.
 export const rubricVersion = 'conversation-1'

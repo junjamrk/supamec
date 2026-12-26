@@ -1,6 +1,6 @@
 import { ScopedBindings } from '../scoped-bindings.ts'
 import { spawn } from 'node:child_process'
-import { sanitizeChildEnv } from '../runtime/sandbox.ts'
+import { sanitizeChildEnv } from '../runtime/sandbox/env.ts'
 import { ReadSlots } from './read-slot.ts'
 
 export type Result = { exitCode: number; stdout: string; stderr: string }

@@ -1,9 +1,10 @@
 import { resolveEffectiveMemoryScope, type AgentSpec } from '../harness/agent-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../harness/chief-spec.ts'
-import { maxSensitivityLevel, type HarnessSession } from '../harness/schema.ts'
-import type { HarnessStore } from '../harness/store.ts'
-import type { ModelRouter } from '../model/router.ts'
-import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
+import type { HarnessSession } from '../harness/schema.ts'
+import type { HarnessStore } from '../harness/store/harness-store.ts'
+import { NO_AGENT_NOTICE } from '../harness/agent-binding.ts'
+import type { ProviderConnections } from '../model/provider-connections.ts'
+import { agentFor } from '../runtime/default-agent.ts'
 import { agentReadCeiling } from '../reading/read-ceiling.ts'
 import type { ChiefToolContext, SensitivityLevel } from './tools.ts'
 
@@ -16,36 +17,23 @@ export class ChiefSpecError extends Error {
   }
 }
 
-export type ChiefDispatch =
-  | { kind: 'model'; spec: AgentSpec | null; model: string; port: ChatModelPort; firstParty?: boolean }
-  | { kind: 'acp'; spec: AgentSpec; model: string; firstParty: false }
-
-export function chiefProviderModel(runtimeId: string, model: string): string {
-  if (!runtimeId.startsWith('provider:')) return model
-  const id = runtimeId.slice('provider:'.length)
-  if (!id || id.includes(':')) throw new ChiefSpecError(409, 'Invalid Chief provider')
-  return `${id}:${model}`
-}
+/** `spec` is the stored one. `runtimeId` and `model` are the agent it means now. */
+export interface ChiefDispatch { spec: AgentSpec; runtimeId: string; model: string; onThisMac: boolean }
 
 export function resolveChiefDispatch(params: {
   store: HarnessStore
   owner: string
   session: HarnessSession | null
-  port: ChatModelPort & { firstParty?: boolean; isFirstPartyForModel?(model: string): boolean }
   configuredOwner?: string
-  router?: ModelRouter
-  requestedModel?: string
+  connections?: ProviderConnections
 }): ChiefDispatch {
-  const { store, owner, session, port, router } = params
+  const { store, owner, session, connections } = params
   const specId = chiefSpecId(owner)
   if ((params.configuredOwner && params.configuredOwner !== owner)
     || (session && (session.kind !== 'chief' || store.getRun(session.runId)?.owner !== owner))) {
     throw new ChiefSpecError(404, 'Chief session unavailable')
   }
   const live = store.getAgentSpec(specId, { includeDeleted: true })
-  if (!live && !params.configuredOwner && !session?.agentSpecId) {
-    return { kind: 'model', port, spec: null, model: params.requestedModel?.trim() || port.model, firstParty: port.firstParty }
-  }
   if (!live || live.owner !== owner || live.deletedAt != null || !live.enabled) {
     throw new ChiefSpecError(409, 'Chief is unavailable or disabled')
   }
@@ -62,35 +50,18 @@ export function resolveChiefDispatch(params: {
       throw new ChiefSpecError(409, 'Chief permissions changed. Start a new session')
     }
   }
-  const model = spec.model.trim()
-  if (spec.runtimeId.startsWith('acp:')) {
-    if (spec.command || spec.args?.length) throw new ChiefSpecError(409, 'Use a registered ACP agent without command overrides')
-    return { kind: 'acp', model, spec, firstParty: false }
-  }
-  if (!model) throw new ChiefSpecError(503, 'Choose a model provider or ACP agent in Chief settings')
-  const provider = spec.runtimeId.startsWith('provider:')
-  if (spec.runtimeId !== 'internal' && !(provider && router)) {
-    throw new ChiefSpecError(409, 'Unknown Chief runtime')
-  }
-  const target = chiefProviderModel(spec.runtimeId, model)
-  try {
-    if (provider && router) {
-      const firstParty = router.resolveRouteChain(target, 'normal')[0]?.firstParty === true
-      return { kind: 'model', port: router, spec, model: target, firstParty }
-    }
-    const firstParty = port.isFirstPartyForModel?.(target) ?? (port.firstParty === true && target === port.model)
-    return { kind: 'model', port, spec, model: target, firstParty }
-  } catch {
-    throw new ChiefSpecError(409, 'Chief model provider is unavailable')
-  }
+  const agent = agentFor({ runtimeId: spec.runtimeId, model: spec.model.trim() }, owner, store, connections)
+  if (!agent) throw new ChiefSpecError(409, NO_AGENT_NOTICE)
+  if (!agent.runtimeId.startsWith('acp:')) throw new ChiefSpecError(409, 'Unknown Chief runtime')
+  if (spec.command || spec.args?.length) throw new ChiefSpecError(409, 'Use a registered ACP agent without command overrides')
+  return { spec, ...agent, onThisMac: connections?.onThisMac(agent.runtimeId) === true }
 }
 
 export function scopeChiefContext(
   ctx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>,
-  spec: AgentSpec | null,
+  spec: AgentSpec,
   firstPartyModel: boolean,
 ) {
-  if (!spec) return { baseCtx: ctx, noBrain: false }
   const scope = resolveEffectiveMemoryScope(spec.memoryScope, { isExternal: !firstPartyModel })
   const noBrain = scope.scope === 'none' || scope.scope === 'run'
   const loader = ctx.skillLoader
@@ -121,10 +92,12 @@ export function scopeChiefContext(
  * Only the owner's own turns and Core's follow-ups to them read chats. Memory keeps its own, lower limit.
  */
 export function chiefChatCeiling(
-  ctx: Pick<ChiefToolContext, 'store' | 'origin' | 'maxSensitivity'>, runtimeId: string,
+  ctx: Pick<ChiefToolContext, 'store' | 'origin' | 'maxSensitivity'>, runtimeId: string, spec: Pick<AgentSpec, 'maxSensitivity'>,
 ): SensitivityLevel {
   if (ctx.maxSensitivity === 'normal' || (ctx.origin !== 'owner_local' && ctx.origin !== 'system_observation')) return 'normal'
-  return agentReadCeiling(ctx.store.context.services.connections, runtimeId)
+  const ceiling = agentReadCeiling(ctx.store.context.services.connections, runtimeId)
+  // An agent on this Mac may be given everything, and the owner still decides whether the chief is.
+  return ceiling === 'l4' && spec.maxSensitivity !== 'l4' ? 'unknown' : ceiling
 }
 
 /** Told to the chief so that it says a chat is withheld instead of answering as if it were empty. */
@@ -145,24 +118,4 @@ export function memoryNotice(paused: boolean): string {
   return paused
     ? '[Memory]\nThe owner paused memory: nothing is read from it or written to it now. Do not answer from what earlier turns of this conversation quoted from memory. If asked for something that needs it, say that memory is paused.'
     : '[Memory]\nMemory is what this turn supplies and what the memory tools return now. Earlier answers here may quote something the owner has since corrected or forgotten; do not repeat it from there.'
-}
-
-export function bindChiefModel(
-  dispatch: ChiefDispatch,
-  checkAccess: () => ChatTurnRequest['sensitivity'],
-): ChiefDispatch {
-  if (dispatch.kind !== 'model' || !dispatch.spec) return dispatch
-  const { port, model, spec } = dispatch
-  const prepare = (request: ChatTurnRequest): ChatTurnRequest => ({
-    ...request, model, sensitivity: maxSensitivityLevel(request.sensitivity, checkAccess()),
-    ...(spec.effort ? { effort: spec.effort } : {}),
-  })
-  return {
-    ...dispatch,
-    port: {
-      model,
-      turn: request => port.turn(prepare(request)),
-      ...(port.streamTurn ? { streamTurn: (request: ChatTurnRequest) => port.streamTurn!(prepare(request)) } : {}),
-    },
-  }
 }

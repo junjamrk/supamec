@@ -2,16 +2,46 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join, posix, resolve } from 'node:path'
 import { z } from 'zod'
-import type {
-  AppActionManifest,
-  AppMonetaryGuard,
-  AppPermissionManifest,
-  AppSourceManifest,
-  AppTabManifest,
-  DirectoryAppManifest,
-} from '../contracts/plan-to-nine.ts'
-import { autonomyLevelSchema } from '../policy/autonomy.ts'
+import { autonomyLevelSchema, type AutonomyLevel } from '../policy/autonomy.ts'
 import { immutableSet } from '../sdk/collections.ts'
+import type { SourceDeclaration } from '../connectors/declarative-source-schema.ts'
+
+export interface AppTabManifest { readonly id: string; readonly title: string; readonly entryPath: string; readonly icon?: string; readonly default?: boolean }
+
+export interface AppPermissionManifest {
+  readonly egressDomains: readonly string[]; readonly sourceIdsReadOnly: readonly string[]
+  readonly agent: { readonly enabled: boolean; readonly maxTokensPerHour?: number; readonly maxCostUsdPerDay?: number }
+  readonly notifications: boolean
+  /** Approved domains where the app reaches an account that moves money. The owner can add to what the app declares. */
+  readonly moneyDomains?: readonly string[]
+}
+
+export interface AppMonetaryGuard {
+  readonly risk: 'normal' | 'money' | 'paper_trade'; readonly involvesMoney: boolean
+  readonly tradingMode: 'none' | 'paper_simulation' | 'live_ask_every_time'
+  readonly currency?: string; readonly maxAmountPerAction?: number; readonly maxDailyAmount?: number
+}
+
+export interface AppActionManifest {
+  readonly id: string; readonly title: string; readonly description: string
+  readonly kind: 'read' | 'local_state' | 'outbound_send' | 'external_write' | 'financial_order'
+  readonly defaultAutonomy: AutonomyLevel; readonly monetary: AppMonetaryGuard
+  readonly inputJsonSchema: Readonly<Record<string, unknown>>; readonly exposeToChief: boolean
+  /** Domains this action may write to. Absent: every domain approved for the app. */
+  readonly egressDomains?: readonly string[]
+}
+
+export interface AppSourceManifest { readonly id: string; readonly declaration: SourceDeclaration; readonly exportName?: string }
+
+export interface DirectoryAppManifest {
+  readonly protocol: 'supamec.app.v2'; readonly id: string; readonly name: string; readonly version: string
+  readonly author: string; readonly description: string; readonly provenance: 'owner_authored' | 'signed_package' | 'builtin_sample'
+  readonly zeroNpmInstall: true; readonly tabs: readonly AppTabManifest[]; readonly workerEntryPath?: string
+  readonly sources: readonly AppSourceManifest[]; readonly actions: readonly AppActionManifest[]; readonly permissions: AppPermissionManifest
+  /** Events the chief is woken for, by the name the app reports them under. */
+  readonly alerts?: readonly { readonly eventName: string; readonly title: string; readonly description: string }[]
+  readonly packageSignature?: { readonly snapshotSha256: string; readonly signatureBase64?: string; readonly publicKeyId?: string }
+}
 
 export const DIRECTORY_APP_PROTOCOL = 'supamec.app.v2' as const
 export const DIRECTORY_APP_MANIFEST_FILE = 'app.json'

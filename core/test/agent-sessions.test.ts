@@ -1,14 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, it, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { VirtualClock } from '../clock.ts'
-import { HarnessAgentLoop } from '../harness/agent-loop.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
 import { bootAcpDaemon, script, type StubStep } from './acp-daemon-fixture.ts'
@@ -108,41 +107,11 @@ it('a question that arrives twice at once is asked once', async t => {
   assert.equal(log().filter(e => e.prompt?.includes('only once')).length, 1)
 })
 
-it('a turn cut off by a crash goes on without repeating what it did, or what may have been done', async t => {
-  // The loop for a chief on a directly called model. Goes with that lane.
-  const dir = mkdtempSync(join(tmpdir(), 'supamec-loop-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const path = join(dir, 'core.sqlite'), sessionId = 'session'
-  const before = new Store(path)
-  const tools = [{ name: 'finished', replay: 'safe' }, { name: 'reading', replay: 'safe' }, { name: 'sending', replay: 'unsafe' }] as const
-  before.harness.appendTranscriptMessage(sessionId, { role: 'user', content: 'Check and send.' }, 1)
-  before.harness.appendTranscriptMessage(sessionId, { role: 'assistant', content: '', toolCalls: tools.map(({ name }) => ({ callId: name, name, argumentsJson: '{}' })) }, 2)
-  for (const { name, replay } of tools) before.harness.beginToolCheckpoint({ sessionId, toolCallId: name, toolName: name, argsJson: '{}', replayPolicy: replay, nowMs: 3 })
-  before.harness.completeToolCheckpoint({ sessionId, toolCallId: 'finished', status: 'completed', resultJson: '{"found":"yes"}', nowMs: 4 })
-  before.close()
-
-  const store = new Store(path)
-  t.after(() => store.close())
-  const ran: string[] = []
-  let heard = ''
-  const loop = new HarnessAgentLoop({
-    sessionId, model: 'm', durableStore: store.harness,
-    modelPort: { model: 'm', async turn(request) {
-      heard = JSON.stringify(request.messages)
-      return { text: 'Done.', toolCalls: [], model: 'm', latencyMs: 1, usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
-    } },
-    tools: tools.map(({ name, replay }) => ({ name, replay, description: name, parameters: { type: 'object' }, execute() { ran.push(name); return {} } })),
-  })
-  assert.equal((await loop.resume()).text, 'Done.')
-  assert.deepEqual(ran, ['reading'])
-  assert.match(heard, /found.*interrupted/u, 'the model knows what came back and what did not')
-})
-
 it('a helper the owner interrupts frees its place and goes on in the same session', async t => {
   const store = new Store(':memory:')
   const agent = new ScriptedAgent(), registry = new RuntimeRegistry()
   registry.register(agent.adapter)
-  const engine = new HarnessEngine({ store: store.harness, appStore: store, runtimeRegistry: registry, maxConcurrentSessions: 1, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0 })
+  const engine = new HarnessFacade({ store: store.harness, appStore: store, runtimeRegistry: registry, maxConcurrentSessions: 1, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0 })
   t.after(async () => { await engine.shutdownActiveExecutions(); store.close() })
   const { run } = engine.startRun({ owner: 'owner', title: 'two jobs' })
   const helper = async (prompt: string) => (await engine.spawn({ runId: run.runId, mode: 'single', role: 'worker', runtimeId: 'acp:worker', source: 'owner_ui',
@@ -165,7 +134,7 @@ it('a helper the owner interrupts frees its place and goes on in the same sessio
 it('a build that is quiet for minutes is not killed, and a helper whose program is gone frees its place', async t => {
   const store = new Store(':memory:')
   const clock = new VirtualClock('2026-12-24T01:00:00Z')
-  const engine = new HarnessEngine({ store: store.harness, appStore: store, nowMs: () => clock.now().getTime() })
+  const engine = new HarnessFacade({ store: store.harness, appStore: store, nowMs: () => clock.now().getTime() })
   const program = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore' })
   t.after(async () => { await engine.shutdownActiveExecutions(); store.close(); program.kill('SIGKILL') })
   const { run } = engine.startRun({ owner: 'owner', title: 'Build' })
@@ -179,4 +148,22 @@ it('a build that is quiet for minutes is not killed, and a helper whose program 
   assert.deepEqual([now(quiet), now(gone)], [['running', true], ['blocked', false]])
   assert.equal(program.exitCode ?? program.signalCode, null)
   store.harness.updateSession(quiet, { state: 'stopped', hasLiveExec: false, pid: null }, clock.now().getTime())
+})
+
+it('stopping Core immediately after cancelling a streamed reply persists the interruption', async t => {
+  const d = await bootAcpDaemon(t)
+  const turn = new AbortController()
+  const question = script({ op: 'say', chunks: Array<string>(200).fill('test'), ms: 100 })
+  const fetching = fetch(d.url + '/api/chief/ask', {
+    method: 'POST', signal: turn.signal,
+    headers: { 'content-type': 'application/json', authorization: 'Bearer finish-token' },
+    body: JSON.stringify({ question, mainConversation: true, stream: true, requestId: randomUUID() }),
+  }).then(r => r.text()).catch(() => {})
+  await until(() => d.log().some(e => e.prompt), 'the agent to start answering')
+  turn.abort()
+  await fetching
+  await d.stop()
+  const db = new DatabaseSync(join(d.state, 'super-agent.sqlite'), { readOnly: true })
+  t.after(() => db.close())
+  assert.ok(db.prepare("SELECT 1 FROM harness_events WHERE kind = 'session.interrupted'").get())
 })

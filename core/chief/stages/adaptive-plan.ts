@@ -29,7 +29,7 @@ export class AdaptivePlanStage {
         generateRequiredRole: 'generator',
         verifyTitle: `Verify: ${turn.question.slice(0, 80)}`,
         verifyDescription: `Independent verifier required (verifierSessionId !== claimedBySessionId) for run ${turn.runId}`,
-        verifyRequiredRole: turn.intentClassification.verifierRole ?? 'verifier',
+        verifyRequiredRole: 'verifier',
         generateRequiresVerification: false,
       })
       precreatedDag = { generateTask: pair.generateTask, verifyTask: pair.verifyTask }

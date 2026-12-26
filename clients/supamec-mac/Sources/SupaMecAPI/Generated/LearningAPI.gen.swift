@@ -2,6 +2,12 @@
 import Foundation
 
 extension CoreAPI {
+  /// Acknowledge the displayed proposal without changing permissions or locked pages.
+  /// `POST /api/learning/feed/{id}/confirm`
+  public static func confirmLearningProposal(id: String) -> CoreRequest<ConfirmLearningProposalResponse> {
+    CoreRequest(method: .post, path: ["api", "learning", "feed", id, "confirm"])
+  }
+
   /// Owner learning activity, newest first. Times are Unix milliseconds.
   /// `GET /api/learning/feed`
   public static func getLearningFeed(limit: Int? = nil, cursor: String? = nil) -> CoreRequest<GetLearningFeedResponse> {

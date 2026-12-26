@@ -1,4 +1,4 @@
-import type { McpSourceMapping, SourceConfigField, SourceDeclaration } from '../contracts/plan-to-nine.ts'
+import type { McpSourceMapping, SourceConfigField, SourceDeclaration } from './declarative-source-schema.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { DEFAULT_HISTORY_SCAN_BUDGET, type DeclarativeSourceRegistry, type RegisteredDeclaredSource } from './declarative-source.ts'
 import type { GenericSourceDrivers } from './generic-sources.ts'

@@ -32,7 +32,7 @@ import {
   type UserSessionConnector,
   type WriteResult,
 } from '../../core/sdk/index.ts'
-import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
+import type { ChannelWriter, BuiltinScenarioPack } from '../../core/sdk/pack.ts'
 import { assertReadOnly, commandFor, describe, registerFeishuReadCommands, type Operation } from './adapters/commands.ts'
 import {
   FeishuReadConnector,
@@ -441,14 +441,14 @@ export function makeFeishuChannelWriter(
       }
       return { blocked: false, redLines: collectFeishuRedLines(intent.redLines, extractOpText(op)) }
     },
-    async write(intent, grant): Promise<WriteResult> {
+    async write(intent, grant, audience, canWrite): Promise<WriteResult> {
       if (!grant || !grant.trim()) return { state: 'denied' }
       if (!connector) return { state: 'unsupported' }
       const targetRef = refSchema.safeParse(intent.target)
       const op = resolveOpFromIntent(intent)
       if (!targetRef.success || !op) return { state: 'denied' }
       const idempotencyKey = intent.idempotencyKey ?? `feishu:${channelId}:${targetRef.data}`
-      return connector.write(targetRef.data as Ref, op, idempotencyKey, grant)
+      return connector.write(targetRef.data as Ref, op, idempotencyKey, grant, audience, canWrite)
     },
     async reconcile(idempotencyKey) {
       if (!connector) return { state: 'unknown' }

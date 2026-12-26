@@ -7,7 +7,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { isAbsolute, resolve } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { MCP_SERVER_NAME } from '../mcp/server/env.ts'
-import { usageCostUsd } from '../model/router/pricing.ts'
+import { usageCostUsd } from '../model/pricing.ts'
 import type { UsageLedger, UsageReading, UsageTicket } from '../model/usage.ts'
 import { acpPermissionDisposition, acpToolScope, acpWorkspace, resolveInsideRoot } from './acp-adapter/client-policy.ts'
 import { claudeChiefSession } from './acp-adapter/claude-chief.ts'
@@ -28,7 +28,12 @@ import {
   type RuntimePermissionDecision, type RuntimeProbeInput, type RuntimeProbeResult,
   type RuntimeSessionHandle, type RuntimeStartInput, type RuntimeSteerInput, type RuntimeSwitchModelResult,
 } from './adapter.ts'
-import { assertSensitivityAllowed, defaultBinaryResolver, sanitizeChildEnv, type SandboxBinaryResolver } from './sandbox.ts'
+import {
+  assertSensitivityAllowed,
+  defaultBinaryResolver,
+  sanitizeChildEnv,
+  type SandboxBinaryResolver,
+} from './sandbox/env.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
 import { ACP_TIERS } from './types.ts'
 

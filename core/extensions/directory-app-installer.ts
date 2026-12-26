@@ -2,7 +2,7 @@ import { createPublicKey, generateKeyPairSync } from 'node:crypto'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { assertPublicHttps } from '../security/public-https.ts'
 import { dirname, join, resolve } from 'node:path'
-import type { AppPermissionManifest, AppPublishAuditReport, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppPublishAuditReport } from '../proactivity/scheduler/decision-log.ts'
 import { withTransactionalDirectoryReplace } from './app-builder.ts'
 import {
   exportAppBundle,
@@ -18,7 +18,15 @@ import { BUNDLED_PUBLISHER, claimAppId, type AcceptedPublisherChange } from './a
 import type { AppRegistryService } from './app-registry.ts'
 import { diffGrant, requestSnapshotApproval } from './app-grants.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'
-import { DEFAULT_DENY_PERMISSIONS, diffPermissions, mergePermissions, normalizePermissions, validateAppDirectory } from './directory-app-manifest.ts'
+import {
+  type AppPermissionManifest,
+  type DirectoryAppManifest,
+  DEFAULT_DENY_PERMISSIONS,
+  diffPermissions,
+  mergePermissions,
+  normalizePermissions,
+  validateAppDirectory,
+} from './directory-app-manifest.ts'
 
 export interface DirectoryAppInstallDeps {
   readonly owner: string

@@ -1,6 +1,6 @@
 import { cancelBlocked, resumeTasks } from '../reading/task-gate.ts'
 import { wakeReason, type WakeReason } from '../reading/wake.ts'
-import type { SourceReceipt } from '../contracts/plan-to-nine.ts'
+import type { SourceReceipt } from '../connectors/inbox-types.ts'
 import { ChatViews } from './chat-views.ts'
 import { recordSentReply } from './chat-sent-reply.ts'
 import { isDeepStrictEqual } from 'node:util'
@@ -62,7 +62,7 @@ export class ChatWorker {
     try { this.resumeTasks(owner); return await this.readBatch.followUp(owner, late) } finally { this.following = false }
   }
   resumeTasks(owner:string) {
-    if(!this.stopped && resumeTasks(this.store,owner))this.arm()
+    if(!this.stopped && resumeTasks(this.store,owner,this.clock.now().getTime()))this.arm()
   }
   private readonly readBatch: ReturnType<typeof createBatchReader>
   private readonly work:ReadingWork
@@ -401,9 +401,13 @@ export class ChatWorker {
   }
   /** Apply the wake rules to one arrival. `briefing` and `gone` wake no agent; undefined means nobody reads here. */
   consider(receipt:SourceReceipt,received:number):WakeReason|'history'|'gone'|undefined {
-    const {connector,member,version,stream,event,live}=receipt
+    const {connector,member,stream,event,live}=receipt
     const l=this.rooms.open(connector,member,stream)
     if(!l)return
+    // An inbox lease can outlive its grant. Registration has transferred any
+    // unfinished row. Only an arrival without a row still needs placing.
+    const version=live ? this.versions.get(l.key)??receipt.version : receipt.version
+    if(version!==receipt.version && this.work.get({scope:l.key,version:receipt.version},event))return 'gone'
     const row=readingEvidence(this.store,l,event)
     const entry=row && readingLine(l,row)
     if(!entry)return 'gone'

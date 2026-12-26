@@ -4,7 +4,7 @@ import { findHelperSpec, listHelperSpecs } from './helper-spec.ts'
 import type { MailboxRunnerBridge, MailboxRouter } from './mailbox.ts'
 import { promiseLaunch } from './launch-queue.ts'
 import { emitTrajectoryLearningSignal } from './runner/shared.ts'
-import { extractCanonicalRuntimeId, isExternalCliRuntime, type HarnessSession, type SharedTask } from './schema.ts'
+import { isExternalCliRuntime, type HarnessSession, type SharedTask } from './schema.ts'
 import type { SessionSpawner } from './spawner.ts'
 import { isTaskDependencySatisfied } from './store/sessions-and-tasks.ts'
 import { limitNotice } from './turn-limits.ts'
@@ -299,10 +299,6 @@ export function wakeUnlockedDagTasks(params: {
   const rootCoord =
     runSessions.find(s => s.kind === 'chief' || s.kind === 'coordinator' || s.role === 'chief_coordinator' || s.depth === 0) ?? null
 
-  const canExecute = (sess: { runtimeId: string }): boolean =>
-    (extractCanonicalRuntimeId(sess.runtimeId) === 'internal' && !isExternalCliRuntime(sess.runtimeId) && Boolean(core.modelPort))
-    || Boolean(core.resolveRuntimeAdapter(sess.runtimeId))
-
   const buildTaskPrompt = (t: SharedTask): string =>
     `Execute unlocked task "${t.title}" (taskId: ${t.taskId}).${t.description ? `\n\nDescription:\n${t.description}` : ''}\n\nUpstream task completed: "${completedTask.title}" (${completedTask.taskId})${completedTask.resultSummary ? ` — ${completedTask.resultSummary}` : ''}`
 
@@ -328,7 +324,7 @@ export function wakeUnlockedDagTasks(params: {
       return s.role === unlocked.requiredRole && s.kind !== 'chief' && s.sessionId !== sourceSessionId && !reservedSessions.has(s.sessionId)
     })
     // Installed programs register after boot, so a helper that was given the task may still have to wait for its own.
-    if (target && runner && (canExecute(target) || (reservation && isExternalCliRuntime(target.runtimeId)))) {
+    if (target && runner && (core.sessionAdapter(target) || (reservation && isExternalCliRuntime(target.runtimeId)))) {
       const claimed = dagScheduler.claimTask({
         runId, taskId: unlocked.taskId, sessionId: target.sessionId, expectedVersion: unlocked.version,
       })
@@ -359,7 +355,7 @@ export function wakeUnlockedDagTasks(params: {
                 role, mode: 'single', summary: `Auto-spawned for unlocked task: ${unlocked.title}`,
               })
               const spawnedSession = spawned.sessions[0]
-              if (spawnedSession && canExecute(spawnedSession)) {
+              if (spawnedSession && core.sessionAdapter(spawnedSession)) {
                 const claimed = dagScheduler.claimTask({
                   runId, taskId: unlocked.taskId, sessionId: spawnedSession.sessionId, expectedVersion: unlocked.version,
                 })

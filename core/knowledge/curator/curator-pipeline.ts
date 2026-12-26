@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { ensurePolicyAndChannelsSchema } from '../../outbound/intents.ts'
+import { ensurePolicyAndChannelsSchema } from '../../outbound/intent-types.ts'
 import { ClaimsStore } from '../claims-store.ts'
 import { isContentOrSlugTombstoned } from '../claims-store/mutations.ts'
 import {

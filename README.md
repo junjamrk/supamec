@@ -14,7 +14,7 @@ cd supamec
 npm ci
 npm run typecheck
 npm run core:test
-bash scripts/plan-to-nine/accept-default.sh
+bash scripts/acceptance/accept-default.sh
 ```
 
 验证的分工见 [AGENTS.md](AGENTS.md)：少量必要的测试，顺序复杂的部分用 `formal/` 下的 TLA+ 模型，真机上的效果按 [docs/VERIFICATION.md](docs/VERIFICATION.md) 的动线核对。
@@ -39,7 +39,7 @@ MEC_CODESIGN_IDENTITY="Developer ID Application: …" MEC_NOTARY_PROFILE=supamec
 
 不带 `--core` 打开时，应用复用 `~/.mec` 上已在运行的 Core，否则自行启动内置 Core，退出时一并停止，日志在 `~/.mec/logs/core.log`。内置 Core 默认观察模式，在界面里打开发送后会记住；`MEC_CORE_MODE=live` 直接以可发送启动，`MEC_CORE_MODE=observe`（等同 `--observe-only`）则本次运行无论之前如何设置都不外发。开启外发后，每次外发仍受自主等级矩阵约束。`MEC_NODE_BINARY` 指定打包用的 Node，须为 nodejs.org 官方构建。
 
-真实派工需要另行配置执行模型和对应授权。标准安装不包含组织内部的业务包、训练数据或账号凭据。飞书个人账号通过你自行安装的 [LarkAgentX](docs/IM-PROTOCOL.md#飞书) 接入，也可改用官方飞书 CLI。
+真实派工使用你在「设置」→「智能体与模型」中选定的智能体和授权。Mec 与助手通过 ACP 执行。标准安装不包含组织内部的业务包、训练数据或账号凭据。飞书个人账号通过你自行安装的 [LarkAgentX](docs/IM-PROTOCOL.md#飞书) 接入，也可改用官方飞书 CLI。
 
 ## 在手机和网页上访问
 
@@ -68,10 +68,11 @@ npm run web:dev    # 网页端，http://127.0.0.1:5178
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
-| 了解跨场景接入与验收范围 | [产品评估](docs/SUPERAGENT-ACCEPTANCE.md) · [IM 接入](docs/IM-PROTOCOL.md) · [签名分发](docs/APP-DISTRIBUTION.md) · [RSI 实测](docs/RSI-TRIALS.md) |
+| 检查版本、升级或回退 | [本轮交接](docs/ARCHITECTURE-HANDOFF.md) · [真机验证清单](docs/VERIFICATION.md) · [保险库迁移](docs/VAULT-UPGRADE.md) |
+| 接入聊天来源或安装目录应用 | [IM 接入](docs/IM-PROTOCOL.md) · [应用打包与签名](docs/APP-DISTRIBUTION.md) |
 | 修改 Core、运行测试或校验数据库迁移 | [Core 开发指南](core/README.md) |
 | 构建、签名或验证 Mac 客户端 | [Mac 开发指南](clients/supamec-mac/DEVELOPMENT.md) |
 | 查找数据归属、接口边界和扩展包接入点 | [架构说明](docs/ARCHITECTURE.md) |
 | 调整客户端视觉与交互 | [设计规范](DESIGN.md) |
-| 查看已采用的技术决策、后续目标和验收条件 | [架构决策记录](docs/adr/) · [路线图](docs/ROADMAP.md) |
+| 查看技术决策及早期计划 | [架构决策记录](docs/adr/) · [阶段计划存档](docs/ROADMAP.md) |
 | 查看 2026-12 重构的设计记录，以及冻结（保留但不在默认路径上）的组件 | [设计记录](docs/design-2026-12/) · [冻结组件](docs/FROZEN.md) |

@@ -1,3 +1,4 @@
+import { answeringAgent } from './scripted-agent.ts'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,9 +11,9 @@ import { createApi } from '../api/router.ts'
 import { Capabilities } from '../capabilities.ts'
 import { createExtendedChiefTools, registerChiefToolsInRegistry, type ChiefToolContext, type McpShapeTool } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { registerHarnessToolsInRegistry } from '../harness/tools.ts'
-import { createCoreMcpServer } from '../mcp/server.ts'
+import { createCoreMcpServer } from '../mcp/server/core-server.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
 import { signSessionToken } from '../security/session-token.ts'
@@ -87,18 +88,11 @@ function base(t: TestContext, wakeupCoalesceMs = 0) {
   registry.register(programAdapter('acp:rogue', received, queues))
   const policyGate = new UnifiedPolicyGate(store.rawDb)
   const plane = new UnifiedToolPlane()
-  const harness = new HarnessEngine({
-    store: store.harness, policyGate, runtimeRegistry: registry, toolRegistry: plane,
+  const harness = new HarnessFacade({
+    store: store.harness, policyGate, toolRegistry: plane,
     runCanaryProbeOnSpawn: false, wakeupCoalesceMs, sessionTokenSecret: secret,
-    modelPort: {
-      model: 'internal/routes-test',
-      async turn() {
-        return {
-          model: 'internal/routes-test', text: SECRET_TEXT, toolCalls: [], latencyMs: 1,
-          usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 },
-        }
-      },
-    },
+    ...answeringAgent(() => ({ text: SECRET_TEXT }), registry),
+    agentReadCeiling: id => id === 'acp:worker' ? 'l4' : 'normal',
   })
   t.after(async () => {
     for (const q of queues.values()) q.close()

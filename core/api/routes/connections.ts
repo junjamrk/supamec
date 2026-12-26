@@ -2,12 +2,12 @@ import { installFailure } from '../../runtime/programs/install.ts'
 import { z } from 'zod'
 import { ConnectionError, providerId } from '../../model/connection-types.ts'
 import { providerPresets, localServices } from '../../model/provider-catalog.ts'
-import { BUILTIN_MODEL_PRICING } from '../../model/router/pricing.ts'
+import { BUILTIN_MODEL_PRICING } from '../../model/pricing.ts'
 import { validateProxyUrl, validateRegistryUrl } from '../../runtime/programs/install.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
 import {
-  addConnection, connectWithKey, assignConnection, connectionCatalog, inspectConnection, listConnections,
+  connectWithKey, assignConnection, connectionCatalog, inspectConnection, listConnections,
   removeConnection, replaceConnection, scanLocalServices, testConnection,
 } from './connections.contract.ts'
 
@@ -85,8 +85,6 @@ export async function handleConnections({ req, res, deps, auth, path, url, owner
     } else if (req.method === 'POST' && id === 'test') {
       await manager.test(validate(testConnection.spec.body, await readJson(req)))
       reply(res, testConnection, { ok: true })
-    } else if (req.method === 'POST' && !id) {
-      reply(res, addConnection, manager.save(validate(addConnection.spec.body, await readJson(req))))
     } else if (req.method === 'PUT' && id === 'uses') {
       const body = validate(assignConnection.spec.body, await readJson(req))
       await manager.prepareProgram(body)

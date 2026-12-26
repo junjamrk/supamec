@@ -6,13 +6,6 @@ import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { z } from 'zod'
-import type {
-  McpServerEndpointSpec,
-  McpSourceMapping,
-  McpSourceSampleVerification,
-  NormalizedSourceItem,
-  SourceDeclaration,
-} from '../contracts/plan-to-nine.ts'
 import type { McpShapeTool } from '../chief/tools.ts'
 import { programLaunch } from '../runtime/programs/launch.ts'
 import type { SecretVault } from '../security/vault.ts'
@@ -25,7 +18,14 @@ import {
   validateSourceDeclaration,
   type RegisteredDeclaredSource,
 } from './declarative-source.ts'
-import { ownerActionSchema } from './declarative-source-schema.ts'
+import {
+  type McpServerEndpointSpec,
+  type McpSourceMapping,
+  type McpSourceSampleVerification,
+  type NormalizedSourceItem,
+  type SourceDeclaration,
+  ownerActionSchema,
+} from './declarative-source-schema.ts'
 import { proposeSource } from './source-proposals.ts'
 import type { MatterTransitionOutcome, SourceItemMatterBridge } from './matter-bridge.ts'
 import {

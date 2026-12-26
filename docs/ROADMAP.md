@@ -1,5 +1,7 @@
 # SupaMec 路线图
 
+> 本文保留早期阶段计划。当前数据归属见[架构说明](ARCHITECTURE.md)，本轮交付和验收入口见[交接记录](ARCHITECTURE-HANDOFF.md)。
+
 产品目标是让用户能从原始请求追查到结果。例如，一条编码任务要能定位最终提交、测试结果和原审阅者的确认。一条改期的承诺要能定位最新依据及日历回执。架构收敛使用 **Phase 0 至 5** 编号，历史产品评估使用 **P0 至 P5** 编号。两者分别以工程回归和用户任务结果验收。
 
 ## 架构收敛
@@ -19,7 +21,7 @@
 
 ## 产品能力与现场证据
 
-[应用验收范围](SUPERAGENT-ACCEPTANCE.md)列出了已验证的能力。[跨任务实验](VERIFIED-TRANSFER.md)报告了固定模型、相似度检索、历史经验和确定性工具的逐题差异。
+[应用验收范围](SUPERAGENT-ACCEPTANCE.md)列出了已验证的能力。[跨任务实验](https://github.com/junjamrk/supamec/blob/e1e47ab04c3ad7ec995ff4343117b9fb3159ee58/docs/VERIFIED-TRANSFER.md)报告了固定模型、相似度检索、历史经验和确定性工具的逐题差异。
 
 | 方向 | 下一项验证 |
 | --- | --- |

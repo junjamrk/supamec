@@ -11,10 +11,10 @@ import type {
   InboxPayload,
   InboxPort,
   InboxWorkerPoolPolicy,
-  NormalizedSourceItem,
   SourceReceipt,
   TrustDomain,
-} from '../contracts/plan-to-nine.ts'
+} from './inbox-types.ts'
+import type { NormalizedSourceItem } from './declarative-source-schema.ts'
 import type { Change, Ref } from '../domain.ts'
 import { plainText } from '../domain.ts'
 import { ensureUnifiedInboxTimersSourcesSchema } from '../storage/migrations/098-unified-inbox-timers-sources.ts'
@@ -194,20 +194,12 @@ export class UnifiedInbox implements InboxPort {
     })
   }
 
-  /** Put back what a worker that no longer exists had taken. */
+  /** Recover abandoned leases and live arrivals a previous release gave up on. */
   releaseLeases(owner: string, nowMs = this.nowMs()): void {
     this.db.prepare(`
       UPDATE inbox_entries SET status = 'queued', lease_id = NULL, lease_expires_at_ms = NULL, updated_at_ms = ?
-      WHERE owner = ? AND status = 'leased'
+      WHERE owner = ? AND (status = 'leased' OR (status = 'failed' AND payload_json->>'$.receipt.live'=1))
     `).run(nowMs, owner)
-  }
-
-  postpone(inboxId: string, untilMs: number): void {
-    this.db.prepare("UPDATE inbox_entries SET eligible_at_ms = ? WHERE inbox_id = ? AND status = 'queued'").run(untilMs, inboxId)
-  }
-
-  countFailures(inboxIds: readonly string[]): void {
-    this.db.prepare('UPDATE inbox_entries SET failure_count = failure_count + 1 WHERE inbox_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(inboxIds))
   }
 
   leaseNextDomainBatch(options: {
@@ -333,7 +325,7 @@ export class UnifiedInbox implements InboxPort {
     return Boolean(this.db.prepare("SELECT 1 FROM inbox_entries WHERE inbox_id = ? AND lease_id = ? AND status = 'leased'").get(inboxId, leaseId))
   }
 
-  commitBatchFenced(input: InboxBatchCommitInput & { readonly nextWindowDelayMs?: number }): {
+  commitBatchFenced(input: InboxBatchCommitInput): {
     readonly affectedRows: number
     readonly leaseStillOwned: boolean
   } {
@@ -359,25 +351,23 @@ export class UnifiedInbox implements InboxPort {
           affectedRows += Number(markSilent.run(input.completedAtMs, id, input.leaseId).changes ?? 0)
         }
       }
-      if (input.mergeToNextWindowIds?.length) {
-        // Persist eligible_at_ms in the future so coalesced retries never hot-spin at the same clock tick.
-        const delayMs = Math.max(1, Math.floor(input.nextWindowDelayMs ?? Math.max(1_000, this.policy.coalesceWindowMs)))
-        const nextEligibleAt = input.completedAtMs + delayMs
+      if (input.deferredEntries?.length) {
         const requeue = this.db.prepare(`
           UPDATE inbox_entries
           SET status = 'queued', lease_id = NULL, lease_expires_at_ms = NULL,
-              eligible_at_ms = ?, updated_at_ms = ?
+              eligible_at_ms = ?, failure_count = failure_count + ?, updated_at_ms = ?
           WHERE inbox_id = ? AND lease_id = ? AND status = 'leased'
         `)
-        for (const id of input.mergeToNextWindowIds) {
-          affectedRows += Number(requeue.run(nextEligibleAt, input.completedAtMs, id, input.leaseId).changes ?? 0)
+        for (const entry of input.deferredEntries) {
+          affectedRows += Number(requeue.run(Math.max(entry.eligibleAtMs, input.completedAtMs + 1), Number(entry.failed),
+            input.completedAtMs, entry.inboxId, input.leaseId).changes)
         }
       }
       if (input.failedEntries?.length) {
         const markFailed = this.db.prepare(`
           UPDATE inbox_entries
           SET status = 'failed', lease_id = NULL, lease_expires_at_ms = NULL,
-              eligible_at_ms = 0, last_error = ?, updated_at_ms = ?
+              eligible_at_ms = 0, failure_count = failure_count + 1, last_error = ?, updated_at_ms = ?
           WHERE inbox_id = ? AND lease_id = ? AND status = 'leased'
         `)
         for (const failed of input.failedEntries) {

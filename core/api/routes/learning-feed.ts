@@ -2,7 +2,7 @@ import { z } from 'zod'
 import { LearningFeed, LearningFeedError } from '../../learning/feed.ts'
 import { reply } from '../contract.ts'
 import { readJsonOptional, resolveEvolutionService, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
-import { getLearningFeed, undoLearningFeedItem } from './learning-feed.contract.ts'
+import { confirmLearningProposal, getLearningFeed, undoLearningFeedItem } from './learning-feed.contract.ts'
 
 const emptyBody = z.object({}).strict()
 
@@ -25,15 +25,17 @@ export async function handleLearningFeed(ctx: ApiRouteContext): Promise<boolean>
       reply(res, getLearningFeed, feed.list({ ...query.data, nowMs }))
       return true
     }
-    if (path.length === 6 && path[5] === 'undo' && req.method === 'POST') {
-      const params = undoLearningFeedItem.spec.params.safeParse({ id: path[4] })
+    if (path.length === 6 && (path[5] === 'undo' || path[5] === 'confirm') && req.method === 'POST') {
+      const route = path[5] === 'confirm' ? confirmLearningProposal : undoLearningFeedItem
+      const params = route.spec.params.safeParse({ id: path[4] })
       if (!params.success || !emptyBody.safeParse(await readJsonOptional(req)).success) {
-        respond(res, 400, { error: 'Invalid learning feed undo request' })
+        respond(res, 400, { error: 'Invalid learning feed decision' })
         return true
       }
       const { id } = params.data
-      await feed.undo({ id, nowMs })
-      reply(res, undoLearningFeedItem, { ok: true, id })
+      if (path[5] === 'confirm') feed.confirm(id, nowMs)
+      else await feed.undo({ id, nowMs })
+      reply(res, route, { ok: true, id })
       return true
     }
     respond(res, 405, { error: 'Method not allowed' })

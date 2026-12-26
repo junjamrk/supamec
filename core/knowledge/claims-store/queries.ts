@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type { BrainKind } from '../trust.ts'
-import { referencesScopedPage } from './scope.ts'
+import { referencesScopedPage } from '../scope.ts'
 import { DECAY_TIER_TTL_MS, mapClaimRow } from '../claims-schema.ts'
 
 export class ClaimQueries {

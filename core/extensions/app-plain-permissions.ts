@@ -1,6 +1,6 @@
-import type { AppActionManifest, AppPermissionManifest, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
+import type { AppActionManifest, AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
-import { isLiveMonetaryAction } from './app-action-helpers.ts'
+import { isLiveMonetaryAction } from './app-action-policy.ts'
 
 /** One thing an app may do, in words the owner can decide on. */
 export interface PlainPermission { zh: string, en: string }

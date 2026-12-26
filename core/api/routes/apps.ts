@@ -2,11 +2,8 @@ import { readFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type {
-  InboxPort,
-  TypedDecisionSpec,
-} from '../../contracts/plan-to-nine.ts'
-import { CodingAgentUnavailable, type AppCodingAgentRunner } from '../../extensions/app-builds.ts'
+import type { TypedDecisionSpec } from '../../reading/decision.ts'
+import { CodingAgentUnavailable } from '../../extensions/app-builds.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../../extensions/app-host-adapters.ts'
 import { AppSourceDenied, readApprovedSource } from '../../extensions/app-source-read.ts'
 import { AppAgentQuotaError } from '../../extensions/app-agent-bridge.ts'
@@ -15,7 +12,7 @@ import {
   type DirectoryAppRuntime,
 } from '../../extensions/directory-app-runtime.ts'
 import { getBrowserGuestSdkEsm, resolveSafeAppAsset } from '../../extensions/app-ui-bundler.ts'
-import { OutboundError } from '../../outbound/intents.ts'
+import { OutboundError } from '../../outbound/intent-types.ts'
 import { PublisherChangedError } from '../../extensions/app-publishers.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
 import { describePermissions } from '../../extensions/app-plain-permissions.ts'
@@ -36,18 +33,7 @@ export function buildHostReadSourceBridge(deps: SuperAgentApiDeps) {
 
 export function resolveDirectoryAppRuntime(deps: SuperAgentApiDeps, owner: string): DirectoryAppRuntime {
   const stateDir = deps.paths?.stateDir ?? resolveStateDir()
-  const extDeps = deps as unknown as {
-    inboxPort?: InboxPort
-    codingAgentRunner?: AppCodingAgentRunner
-    appCodingAgentRunner?: AppCodingAgentRunner
-  }
-  const extServices = deps.store.context.services as unknown as {
-    inboxPort?: InboxPort
-    unifiedInbox?: InboxPort
-    inboxSourceRuntime?: { readonly inbox?: InboxPort }
-    codingAgentRunner?: AppCodingAgentRunner
-    appCodingAgentRunner?: AppCodingAgentRunner
-  }
+  const services = deps.store.context.services
   return getOrCreateDirectoryAppRuntime({
     storeKey: deps.store,
     owner,
@@ -55,12 +41,12 @@ export function resolveDirectoryAppRuntime(deps: SuperAgentApiDeps, owner: strin
     db: deps.store.rawDb,
     outboundGate: deps.outboundGate,
     toolPlane: deps.toolRegistry as unknown as import('../../tools/registry.ts').UnifiedToolPlane | undefined,
-    inboxPort: extDeps.inboxPort ?? extServices.inboxPort ?? extServices.unifiedInbox ?? extServices.inboxSourceRuntime?.inbox,
+    inboxPort: services.inboxSourceRuntime?.inbox,
     perceptionBridge: deps.perceptionBridge,
     usageLedger: deps.store.context.services.usage,
     egressBroker: deps.egressBroker as import('../../security/egress-broker.ts').EgressBroker | undefined,
     agentRunner: buildHostScopedAgentRunner(deps),
-    codingAgentRunner: extDeps.appCodingAgentRunner ?? extDeps.codingAgentRunner ?? extServices.appCodingAgentRunner ?? extServices.codingAgentRunner,
+    codingAgentRunner: services.appCodingAgentRunner,
     readSource: buildHostReadSourceBridge(deps),
     nowMs: () => deps.clock.now().getTime(),
     timeZone: deps.timeZone,
@@ -473,7 +459,7 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       if (!body.success) throw new ApiError(400, 'Invalid permission request')
       respond(res, 200, await runtime.requestPermissions({
         owner, appId,
-        requested: body.data.requested as Partial<import('../../contracts/plan-to-nine.ts').AppPermissionManifest>,
+        requested: body.data.requested as Partial<import('../../extensions/directory-app-manifest.ts').AppPermissionManifest>,
         reason: body.data.reason,
       }))
       return true
@@ -493,7 +479,7 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
       if (!body.success) throw new ApiError(400, 'Invalid permission decision')
       respond(res, 200, await runtime.decidePermissionRequest({
         owner, appId, grantId: body.data.grantId, approve: body.data.approve,
-        permissions: body.data.permissions as Partial<import('../../contracts/plan-to-nine.ts').AppPermissionManifest> | undefined,
+        permissions: body.data.permissions as Partial<import('../../extensions/directory-app-manifest.ts').AppPermissionManifest> | undefined,
       }))
       return true
     }

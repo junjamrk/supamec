@@ -1,8 +1,9 @@
 import { resolve, sep } from 'node:path'
 import { resolveMecPaths } from '../storage/paths.ts'
+import { namesNoAgent } from './agent-binding.ts'
 import { isChiefSpec } from './chief-spec.ts'
 import { extractCanonicalRuntimeId, type AgentSpec } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 
 function normalize(value: string): string {
   return value.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/gu, ' ')
@@ -17,8 +18,7 @@ export function listHelperSpecs(store: Pick<HarnessStore, 'listAgentSpecs'>, own
 }
 
 export function hasHelperBinding(spec: AgentSpec): boolean {
-  const canonical = extractCanonicalRuntimeId(spec.runtimeId)
-  return Boolean(spec.model.trim() || canonical === 'acp' || canonical === 'internal')
+  return Boolean(spec.model.trim() || extractCanonicalRuntimeId(spec.runtimeId) === 'acp' || namesNoAgent(spec.runtimeId))
 }
 
 export function isWritableWorkspacePermission(perm: string | null | undefined): boolean {

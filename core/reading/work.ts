@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import type { Ref } from '../domain.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
-import { liveArrivalsSQL, type ChatBatching } from '../storage/chat-intake.ts'
+import { unplacedLiveSQL, type ChatBatching } from '../storage/chat-intake.ts'
 import type { Finding } from './window.ts'
 import type { UnavailableReason } from './models.ts'
 import { candidateKeys, judgment, rubricVersion, type Judgment } from './rubric.ts'
@@ -29,7 +29,11 @@ const failures: readonly WaitReason[] = [...retryableWaits, 'permission']
 const retryWaits = [60_000, 5 * 60_000, 30 * 60_000]
 type Retry = WorkKey & { id: Ref; stage: ReadingStage; reason: WaitReason; tries: number; at: number | null }
 
-const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
+const taskSQL = `EXISTS(SELECT 1 FROM reading_findings f WHERE f.scope=reading_items.scope
+  AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind IN ('task','commitment'))`
+const liveDeepSQL = `(direct=1 OR json_extract(judgment,'$.needs_owner') OR ${taskSQL})`
+
+const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo', 'renewed'])
 const row = z.object({
   rules: exclusion.nullable(), wake_reason: z.string().nullable(),
   event: ref, revision: z.string(), received: z.number(), occurred: z.string(),
@@ -64,18 +68,41 @@ export class ReadingWork {
       AND event IN (SELECT value FROM json_each(?)) LIMIT 1`).get(owner, source, member, stream, JSON.stringify(ids))
   }
 
+  /** Reconnect to the same account. Carry over the arrival, never an old grant's
+   * permission, evidence, in-flight call or draft. The new reader verifies it afresh. */
+  private renew(l: ChatLane, version: string) {
+    const s = l.scope
+    const pending = this.db.prepare(`SELECT version,event FROM reading_items
+      WHERE scope=? AND owner=? AND source=? AND member=? AND stream=? AND version<>?
+        AND lane='live' AND rules IS NULL AND deep_at IS NULL AND resolved_at IS NULL AND draft IS NULL
+        AND ((judged_at IS NULL AND digest_at IS NULL) OR ${liveDeepSQL})`)
+      .all(l.key, s.owner, s.connector, s.sessionOwner, s.stream, version)
+    if (!pending.length) return
+    const transfer = this.db.prepare(`INSERT INTO reading_items
+      (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane,direct,wake_reason,next_digest)
+      SELECT owner,scope,?,event,source,member,stream,session,revision,?,occurred,received,lane,direct,wake_reason,next_digest
+        FROM reading_items WHERE scope=? AND version=? AND event=?
+      ON CONFLICT(scope,version,event) DO UPDATE SET rules=NULL WHERE reading_items.rules='renewed'`)
+    for (const previous of pending) {
+      const key = { scope: l.key, version: String(previous.version) }, event = ref.parse(previous.event)
+      transfer.run(version, rubricVersion, l.key, key.version, event)
+      this.exclude(key, event, 'renewed')
+    }
+  }
+
   /** Every stored message gets its row. One that arrived live and is still in the inbox gets it from `put`, when it is taken from there. */
   register(l: ChatLane, version: string) {
+    this.renew(l, version)
     const s = l.scope
     this.db.prepare(`INSERT OR IGNORE INTO reading_items
       (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane)
       SELECT ?,w.scope,w.version,w.event,?,?,?,?,COALESCE(CAST(json_extract(e.data,'$.rev') AS TEXT),''),?,
-        w.occurred,w.received,CASE WHEN a.status='failed' THEN 'live' ELSE 'history' END
+        w.occurred,w.received,'history'
       FROM chat_work w JOIN events e ON e.id=w.event
-      LEFT JOIN (${liveArrivalsSQL}) a ON a.event=w.event AND a.connector=? AND a.member=? AND a.version=w.version
-      WHERE w.scope=? AND w.version=? AND w.done=0 AND (a.status IS NULL OR a.status='failed')`)
+      LEFT JOIN (${unplacedLiveSQL}) a ON a.event=w.event AND a.connector=? AND a.member=? AND a.stream=?
+      WHERE w.scope=? AND w.version=? AND w.done=0 AND a.status IS NULL`)
       .run(s.owner, s.connector, s.sessionOwner, s.stream, s.session ?? s.stream, rubricVersion,
-        s.owner, s.connector, s.sessionOwner, l.key, version)
+        s.owner, l.key, s.connector, s.sessionOwner, s.stream, l.key, version)
     this.db.prepare(`UPDATE reading_items SET session=? WHERE scope=? AND version=? AND session<>?`)
       .run(s.session ?? s.stream, l.key, version, s.session ?? s.stream)
     // The initial poll may deliver changes before this lane is mounted.
@@ -147,8 +174,6 @@ export class ReadingWork {
       const prefix = (past ? "lane='history'" : "lane='live'") + ' AND judged_at IS NOT NULL AND '
       const order = past ? recent : oldest
       const priority = past ? 10 : 0
-      const task = `EXISTS(SELECT 1 FROM reading_findings f WHERE f.scope=reading_items.scope
-        AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind IN ('task','commitment'))`
       const hasFinding = `EXISTS(SELECT 1 FROM reading_findings f WHERE f.scope=reading_items.scope
         AND f.version=reading_items.version AND f.event=reading_items.event AND f.kind <> 'unread')`
       const graphClause = past
@@ -163,8 +188,8 @@ export class ReadingWork {
         )`
       take('graph', graphClause, priority + 3, batch.size, order)
       if (embedded) continue
-      const deep = past ? task : `(direct=1 OR json_extract(judgment,'$.needs_owner') OR ${task})`
-      const deepPrefix = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR (digest_at IS NOT NULL AND " + task + ')) AND '
+      const deep = past ? taskSQL : liveDeepSQL
+      const deepPrefix = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR (digest_at IS NOT NULL AND " + taskSQL + ')) AND '
       take('deep', deepPrefix + 'deep_at IS NULL AND resolved_at IS NULL AND ' + deep, priority + 1, 1, order)
       const digest = past ? prefix : "lane='live' AND (judged_at IS NOT NULL OR wake_reason IN ('briefing','open','clue')) AND "
       take('digest', digest + 'digest_at IS NULL AND next_digest IS NOT NULL', priority + 4, past ? 120 : -1, 'next_digest,' + order)

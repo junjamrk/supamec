@@ -1,4 +1,4 @@
-import { OutboundError } from '../../outbound/intents.ts'
+import { OutboundError } from '../../outbound/intent-types.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
 import { reply } from '../contract.ts'
 import { configureComputer, decideComputer, getComputer } from './computer.contract.ts'

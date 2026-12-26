@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import type { ScopedAutoAuthorityFact } from '../contracts/plan-to-nine.ts'
+import type { ScopedAutoAuthorityFact } from '../outbound/reviewer.ts'
 import { hasSensitiveText } from '../outbound/intent-policy.ts'
 import { TaskLines } from '../storage/task-lines.ts'
 import { candidateAt } from './rubric.ts'
@@ -17,7 +17,7 @@ import type { Ref } from '../domain.ts'
 import type { ConversationDocument } from '../knowledge/conversation-documents.ts'
 import { namedPersonSlug, PERSON_NOTE } from '../knowledge/about-you.ts'
 import type { KbClaimRecord } from '../knowledge/claims-schema.ts'
-import { referencesScopedPage } from '../knowledge/claims-store/scope.ts'
+import { referencesScopedPage } from '../knowledge/scope.ts'
 import type { Store } from '../storage/store.ts'
 
 const strictness = { normal: 0, unknown: 1, l4: 2 }

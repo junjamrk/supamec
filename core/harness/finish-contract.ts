@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
-import type { HarnessLoopTool } from './agent-loop/types.ts'
 import type { HarnessSession } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 import type { HarnessCoreState } from './types.ts'
 
 export type JsonSchemaContract = Record<string, unknown>
@@ -21,7 +20,6 @@ export interface SessionFinishContractState extends SessionFinishContractConfig 
   satisfied: boolean
   validatedOutput?: unknown
   validationAttempts: number
-  steerRemindersSent: number
   lastValidationError?: string
 }
 
@@ -238,7 +236,6 @@ export function configureSessionFinishContract(
     satisfied: reset ? false : (existing?.satisfied ?? false),
     ...(!reset && existing?.validatedOutput !== undefined ? { validatedOutput: existing.validatedOutput } : {}),
     validationAttempts: reset ? 0 : (existing?.validationAttempts ?? 0),
-    steerRemindersSent: reset ? 0 : (existing?.steerRemindersSent ?? 0),
     ...(!reset && existing?.lastValidationError ? { lastValidationError: existing.lastValidationError } : {}),
   }
   map.set(sessionId, next)
@@ -288,7 +285,7 @@ export function getSessionFinishedOutput<T = unknown>(
   coreOrStore: HarnessCoreState | HarnessStore,
   sessionId: string,
 ): T | undefined {
-  const contract = 'lcmManagers' in coreOrStore
+  const contract = 'finishContracts' in coreOrStore
     ? getSessionFinishContract(coreOrStore, sessionId)
     : readPersistedContract(coreOrStore, sessionId)
   return contract?.satisfied ? contract.validatedOutput as T : undefined
@@ -307,36 +304,31 @@ function readPersistedContract(store: HarnessStore, sessionId: string): SessionF
   return {
     outputSchema: cfg.outputSchema, strict: cfg.strict !== false, ...(cfg.taskId ? { taskId: cfg.taskId } : {}),
     satisfied: output !== undefined, validatedOutput: output, validationAttempts: output !== undefined ? 1 : 0,
-    steerRemindersSent: 0,
   }
 }
 
-export function formatFinishContractSystemInstruction(contract: SessionFinishContractState): string {
-  return [
-    '<finish_output_contract>',
-    'You MUST conclude your work by calling the `finish` tool with a JSON payload strictly conforming to this JSON Schema:',
-    JSON.stringify(contract.outputSchema),
-    'Do not finish with plain text alone; your task will remain blocked until `finish` validates and succeeds.',
-    '</finish_output_contract>',
-  ].join('\n')
+export interface FinishTool {
+  readonly name: 'finish'
+  readonly description: string
+  readonly parameters: Record<string, unknown>
+  execute(args: Record<string, unknown>): unknown
 }
 
-export function createFinishContractLoopTool(opts: {
+export function createFinishTool(opts: {
   core: HarnessCoreState
   session: HarnessSession
   contract: SessionFinishContractState
   onSatisfied?: (validatedOutput: unknown, serializedJson: string) => void
-}): HarnessLoopTool {
+}): FinishTool {
   const { core, session, contract, onSatisfied } = opts
   return {
     name: 'finish',
     description:
       'Validate and submit the final structured deliverable required by this session outputSchema contract.',
     parameters: buildFinishToolParameters(contract.outputSchema),
-    replay: 'safe',
     execute: (rawParams) => {
       contract.validationAttempts += 1
-      const candidate = unwrapFinishArguments(rawParams ?? {}, contract.outputSchema)
+      const candidate = unwrapFinishArguments(rawParams, contract.outputSchema)
       const check = validateAgainstJsonSchema(candidate, contract.outputSchema)
       if (!check.ok) {
         const errText = `Output schema validation failed: ${check.errors.join('; ')}. Fix the fields and call finish again.`

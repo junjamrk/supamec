@@ -424,7 +424,7 @@ const checkpoint = z.object({
 }).strict()
 const pack = 'style-learner'
 const prefix = 'pending:'
-type StyleStore = Pick<Store, 'packKv' | 'rawDb' | 'context'>
+type StyleStore = Pick<Store, 'packKv' | 'rawDb' | 'context' | 'outbound'>
 type Checkpoint = z.infer<typeof checkpoint>
 type Access = Pick<ReadingContext, 'session' | 'sensitivity'>
 interface StyleOptions {
@@ -448,11 +448,22 @@ function source(store: StyleStore, owner: string, signalId: string) {
   const parsed = signalPayload.safeParse(raw)
   if (!parsed.success) return
   const { originalText, originalBody, editedText, editedBody, idempotencyKey } = parsed.data
+  // Older signals carry the two texts. New ones must still have a confirmed, matching receipt.
+  const legacy = originalText ?? originalBody ?? editedText ?? editedBody
+  let edit
+  if (legacy == null && idempotencyKey) {
+    const receipt = store.outbound.getIntent(owner, idempotencyKey)
+    if (receipt?.state !== 'confirmed') return
+    edit = store.outbound.draftComparison(receipt)
+    if (edit.scopeKey !== data.scope_key) return
+  }
+  const revision = edit ? [owner, signalId, data, edit] : [owner, signalId, data]
   return {
-    originalText: originalText ?? originalBody, editedText: editedText ?? editedBody,
+    originalText: edit?.originalText ?? originalText ?? originalBody,
+    editedText: edit?.editedText ?? editedText ?? editedBody,
     scopeKey: data.scope_key, key: idempotencyKey,
     nowMs: Date.parse(data.created_at), localOnly: data.brain === 'private' || data.sensitivity === 'l4',
-    revision: createHash('sha256').update(JSON.stringify([owner, signalId, data])).digest('hex'),
+    revision: createHash('sha256').update(JSON.stringify(revision)).digest('hex'),
   }
 }
 

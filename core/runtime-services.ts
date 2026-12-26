@@ -8,7 +8,6 @@ import type { ProgramDirectory } from './runtime/programs.ts'
 import type { ProgramAssistants } from './runtime/program-assistants.ts'
 import type { UsageLedger } from './model/usage.ts'
 import type { EvolutionService } from './knowledge/evolution/service.ts'
-import type { ModelRouter } from './model/router.ts'
 import type { UnifiedPolicyGate } from './policy/gate.ts'
 import type { PresenceSnapshot } from './proactivity/attention.ts'
 import type { PerceptionBridge } from './proactivity/perception-bridge.ts'
@@ -19,13 +18,13 @@ export class RuntimeServices {
   perceptionBridge?: PerceptionBridge
   evolutionService?: EvolutionService
   workspaceSensor?: ActiveWorkspaceSensor
-  modelRouter?: ModelRouter
   readingModels?: ReadingModels
   /** Typed questions to the owner's agent. Always present in a running engine. */
   judge?: AgentJudge
   /** The owner's inbox, its worker, and what hangs off them. One per store. */
   inboxSourceRuntime?: import('./connectors/inbox-runtime.ts').InboxSourceRuntime
   /** The owner's installed apps and their processes. */
+  appCodingAgentRunner?: import('./extensions/app-builds.ts').AppCodingAgentRunner
   directoryAppRuntime?: import('./extensions/directory-app-runtime.ts').DirectoryAppRuntime
   briefGroup?: (owner: string, title: string) => Promise<string>
   readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
@@ -71,10 +70,11 @@ export class RuntimeServices {
     this.evolutionService = undefined
     this.perceptionBridge = undefined
     this.workspaceSensor = undefined
-    this.modelRouter = undefined
     this.readingModels = undefined
     this.judge = undefined
     this.directoryAppRuntime = undefined
+    this.appCodingAgentRunner = undefined
+    this.inboxSourceRuntime = undefined
     this.briefGroup = undefined
     this.readingLane = undefined
     this.readingDepth = undefined
@@ -83,6 +83,7 @@ export class RuntimeServices {
     this.twinDirectory = undefined
     this.readingDraft = undefined
     this.connections = undefined
+    this.programs?.close()
     this.programs = undefined
     this.programAssistants = undefined
     this.usage = undefined

@@ -403,9 +403,9 @@ export class TelegramUserConnector implements UserSessionConnector {
     return { state: 'unknown', evidence: { kind: 'provider_accepted', reference: receipt } }
   }
 
-  async #deliver(entry: Delivery, text: string, key: string): Promise<WriteResult> {
+  async #deliver(entry: Delivery, text: string, key: string, canWrite?: () => boolean): Promise<WriteResult> {
     try { await this.me(true) } catch { return { state: 'denied' } }
-    if (!this.canSend(entry.peer) || this.now() < this.nextSendAt) return { state: 'denied' }
+    if (!this.canSend(entry.peer) || this.now() < this.nextSendAt || canWrite?.() === false) return { state: 'denied' }
     try {
       const sent = await this.call(() => this.#api.send(entry.peer, text, key))
       if (!sent || !this.matchesDelivery(entry, sent)) return { state: 'unknown' }
@@ -423,7 +423,7 @@ export class TelegramUserConnector implements UserSessionConnector {
     return Math.max(0, this.sending ? sendIntervalMs : 0, this.nextSendAt - this.now(), this.floodUntil - this.now())
   }
 
-  async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
+  async write(target: Ref, op: Op, idempotencyKey: string, grant: string, _audience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult> {
     const peer = this.peer(target)
     if (!peer || !this.canSend(peer) || grant !== this.grant || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
       return { state: 'denied' }
@@ -442,7 +442,7 @@ export class TelegramUserConnector implements UserSessionConnector {
     this.deliveries.set(key, entry)
     this.sending = true
     try {
-      entry.pending = this.#deliver(entry, op.text, key)
+      entry.pending = this.#deliver(entry, op.text, key, canWrite)
       const result = await entry.pending
       if (result.state === 'denied') this.deliveries.delete(key)
       return result

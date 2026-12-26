@@ -95,7 +95,8 @@ export interface ChannelWriter {
   previewDiff?(intent: ActionIntent): Promise<ChannelWriterPreview> | ChannelWriterPreview
   redlineCheck?(intent: ActionIntent): Promise<ChannelWriterRedlineResult> | ChannelWriterRedlineResult
   autoSendDelayMs?(target: Ref): number
-  write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
+  /** After any async preflight, a false canWrite must deny the write before it leaves this host. */
+  write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult>
   reconcile?(idempotencyKey: string, sent?: import('./ports.ts').SentRecord): Promise<WriteResult>
 }
 
@@ -314,6 +315,14 @@ function grantedPackSkills(pack: ScenarioPack, manifest: ScenarioManifest, grant
     const file = readSkillFile(path)
     return file ? [{ path, sourceId: pack.id, revision: digest(file.data) }] : []
   })
+}
+
+export interface ModelPresetConfig {
+  defaultModel?: string
+  triageModel?: string
+  catalog?: readonly string[]
+  strongModels?: readonly string[]
+  fastModels?: readonly string[]
 }
 
 export class ScenarioPackRegistry {
@@ -586,7 +595,7 @@ export class ScenarioPackRegistry {
     return out
   }
 
-  modelRoutingPresets(): import('./model/router/types.ts').ModelPresetConfig {
+  modelRoutingPresets(): ModelPresetConfig {
     const raw = this.mergedPolicyDefaults().modelPresets
     const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined
     const names = (value: unknown) => Array.isArray(value)

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import { isSafeDisclosureRegex } from '../ace-curator.ts'
+import { isSafeDisclosureRegex } from '../curator/signals-and-delta.ts'
 import type { ClaimsStore } from '../claims-store.ts'
 import { learnStyleFromCorrection } from '../curator/style-learner.ts'
 import { parseDualZonePage, renderDualZonePage } from '../dual-brain.ts'
