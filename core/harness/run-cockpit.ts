@@ -270,6 +270,7 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
     review: tasks.filter(t => t.status === 'ready_for_verification').length,
     done: tasks.filter(t => t.status === 'done').length,
   }
+  const hasStoppedTasks = tasks.some(t => t.status === 'blocked')
   const hasUnfinishedTasks = taskCounts.open > 0 || taskCounts.claimed > 0 || taskCounts.review > 0
 
   const costs = computeRunCosts(core, run, sessions)
@@ -278,7 +279,7 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
   let stage: RunCockpitStage = 'executing'
   if (run.state === 'stopped') stage = 'stopped'
   else if (ctrl.paused) stage = 'paused'
-  else if (run.state === 'blocked' || costs.budgetExceeded || (blockedHelpers.length > 0 && activeHelpers.length === 0 && queuedHelpers.length === 0)) stage = 'blocked'
+  else if (run.state === 'blocked' || costs.budgetExceeded || ((blockedHelpers.length > 0 || hasStoppedTasks) && activeHelpers.length === 0 && queuedHelpers.length === 0)) stage = 'blocked'
   else if (taskCounts.review > 0 || helpers.some(s => s.state === 'running' && /verif/iu.test(s.role))) stage = 'verifying'
   else if (taskCounts.total > 0 && taskCounts.done === taskCounts.total && activeHelpers.length === 0 && queuedHelpers.length === 0 && blockedHelpers.length === 0) stage = 'completed'
   else if (hasUnfinishedTasks || activeHelpers.length > 0 || queuedHelpers.length > 0) stage = 'executing'

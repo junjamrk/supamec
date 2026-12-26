@@ -296,7 +296,7 @@ test('revived: a helper stopped during Pause stays stopped', { expectFailure: /w
   assert.deepEqual([helper(id)!.state, prompts(id).length], ['stopped', 1], 'The stopped helper works again')
 })
 
-test('called-finished: a run with a task that was stopped does not read "completed"', { expectFailure: /reads completed/ }, async t => {
+test('called-finished: a run with a task that was stopped does not read "completed"', async t => {
   const { runId, agent, handOut, task, working, restart } = await desk(t, 2)
   const { sessions } = await handOut(runId, [{ taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }])
   await working(sessions[1]!.sessionId)
