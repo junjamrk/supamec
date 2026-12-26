@@ -154,29 +154,6 @@ export class OpsQueriesRepository {
     return rows.map(r => this.mapProposalRow(r))
   }
 
-  insertLearningProposal(input: {
-    proposalId: string
-    owner: string
-    kind: ProposalRecord['kind']
-    scopeKey: string
-    payload: Record<string, unknown>
-    createdAt: number
-  }): ProposalRecord | null {
-    if (!this.hasTable('learning_proposals')) return null
-    this.db.prepare(`
-      INSERT INTO learning_proposals (proposal_id, owner, kind, scope_key, payload_json, status, created_at, resolved_at)
-      VALUES (?, ?, ?, ?, ?, 'open', ?, NULL)
-    `).run(
-      input.proposalId,
-      input.owner,
-      input.kind,
-      input.scopeKey,
-      JSON.stringify(input.payload),
-      input.createdAt,
-    )
-    return this.getLearningProposal(input.proposalId)
-  }
-
   readAgentSpecV4Fields(specId: string): { effort?: AgentEffort; egress?: AgentSpecEgress } {
     try {
       const cols = this.tableColumns('agent_specs')

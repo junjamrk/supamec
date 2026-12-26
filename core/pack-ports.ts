@@ -553,22 +553,11 @@ export class ScenarioPackRegistry {
     return await loader.loadPack(pluginDir)
   }
 
-  async enableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
-    if (!this.dynamicLoader) return null
-    const status = await this.dynamicLoader.enablePack(packId)
-    if (status?.loaded) this.runtime?.rememberDynamicChoice?.(packId, true)
-    return status
-  }
-
   async disableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
     if (!this.dynamicLoader) return null
     const status = await this.dynamicLoader.disablePack(packId)
     if (status) this.runtime?.rememberDynamicChoice?.(packId, false)
     return status
-  }
-
-  listDynamicPacks(): ScenarioLoaderStatus[] {
-    return this.dynamicLoader?.listPacks() ?? []
   }
 
   async closeDynamicPacks(): Promise<void> {
