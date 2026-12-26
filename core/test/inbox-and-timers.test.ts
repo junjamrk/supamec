@@ -8,6 +8,7 @@ import { RoutineScheduler } from '../proactivity/routines.ts'
 import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import { OutboxScheduler } from '../proactivity/scheduler/outbox-scheduler.ts'
 import { runFullRetentionPass } from '../proactivity/scheduler/retention-bridge.ts'
+import { isTokenRevoked } from '../security/session-token.ts'
 import { Store } from '../storage/store.ts'
 import { at, stream } from './fixture.ts'
 
@@ -79,6 +80,13 @@ it('housekeeping deletes no message, however old', t => {
   assert.equal(stored(), 5)
   runFullRetentionPass(store.rawDb, owner, Date.parse(at(0)) + 800 * DAY)
   assert.equal(stored(), 5)
+})
+
+it('clean-up forgets a revoked token only once it has expired', t => {
+  const { harness, rawDb } = opened(t)
+  for (const [jti, ttlSeconds] of [['old', 60], ['live', 7200]] as const) harness.revokeSessionToken({ jti, sessionId: 's', runId: 'r', ttlSeconds })
+  runFullRetentionPass(rawDb, owner, Date.now() + 3_600_000)
+  assert.deepEqual(['old', 'live'].map(jti => isTokenRevoked(rawDb, jti)), [false, true])
 })
 
 it('after days asleep each routine runs once, not once for every day missed', async t => {

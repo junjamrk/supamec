@@ -16,6 +16,7 @@ export interface RetentionPruneReport {
   ambientObservationsPruned: number
   observeDecisionsPruned: number
   echoRegistryPruned: number
+  revokedTokensPruned: number
   presenceRowsConsolidated: number
   vacuumed: boolean
   walCheckpointed: boolean
@@ -84,6 +85,7 @@ export function upsertPresenceCurrent(
  * - 7d `ambient_observations`
  * - 30d `observe_decisions`
  * - `outbound_echo_registry.pruneExpired()`
+ * - expired `revoked_tokens`
  * - `presence_current` single-row integrity
  * - optional `PRAGMA incremental_vacuum` & `PRAGMA wal_checkpoint(TRUNCATE)`
  */
@@ -98,6 +100,7 @@ export function runRetentionPrune(
   let ambientObservationsPruned = 0
   let observeDecisionsPruned = 0
   let echoRegistryPruned = 0
+  let revokedTokensPruned = 0
   let presenceRowsConsolidated = 0
 
   const nested = db.isTransaction
@@ -124,7 +127,12 @@ export function runRetentionPrune(
       echoRegistryPruned = new OutboundEchoRegistry(db).pruneExpired(nowMs)
     }
 
-    // 4. presence_current single-row check / consolidation from attention_ledger if empty
+    // 4. revoked tokens that have expired, which are refused for their age anyway
+    if (hasTable(db, 'revoked_tokens')) {
+      revokedTokensPruned = Number(db.prepare('DELETE FROM revoked_tokens WHERE expires_at < ?').run(Math.floor(nowMs / 1000)).changes)
+    }
+
+    // 5. presence_current single-row check / consolidation from attention_ledger if empty
     if (hasTable(db, 'presence_current') && hasTable(db, 'attention_ledger')) {
       const owners = db
         .prepare(
@@ -194,6 +202,7 @@ export function runRetentionPrune(
     ambientObservationsPruned,
     observeDecisionsPruned,
     echoRegistryPruned,
+    revokedTokensPruned,
     presenceRowsConsolidated,
     vacuumed,
     walCheckpointed,
