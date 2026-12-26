@@ -1,3 +1,4 @@
+import { isMemoryPausedInDb } from '../knowledge/claims-store/read.ts'
 import { showAiLabel } from '../sessions/state.ts'
 import { participantRefSchema, streamSchema } from '../domain.ts'
 import type { ExtensibleSendChannel, OutboundOp, Ref } from '../domain.ts'
@@ -5,7 +6,6 @@ import { isAutoLevel, outboundAutonomyAction, outboundAutonomyAudience, resolveA
 import type { ChannelWriter } from '../pack-ports.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
-import type { MemFS } from '../knowledge/memfs.ts'
 import { normalizeDialInitiative, type ScopeKey, type UnifiedPolicyGate } from '../policy/gate.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
@@ -55,9 +55,6 @@ export interface GateContext {
   channelRouter?: OutboundChannelRouter
   hookBus?: HookBus
   openLoops?: UnifiedLoopLedger
-  styleLearningHistory: import('../knowledge/curator/style-learner.ts').StyleLearningHistory
-  styleMemfs?: MemFS
-  stylePlaybookPath?: string
   approvalTtlMs: number
   independentReviewer?: import('../contracts/plan-to-nine.ts').IndependentReviewerPort
   requireIndependentReview?: boolean
@@ -588,32 +585,34 @@ export function resolveDraftPlanInternal(
   return { plan, initiativeLevel, sourceAuto }
 }
 
+export function feedbackScope(intent: OutboundIntentRecord): string {
+  return intent.sourceReply ? intent.target : intent.contextScopeKey ?? intent.contactRef ?? intent.target
+}
+
 export function recordApproveSignals(
   ctx: GateContext,
   owner: string,
   existing: OutboundIntentRecord,
   currentText: string,
+  wasEdited: boolean,
+  original: string | undefined,
   approval: ApprovalInput,
   disclosureRedacted: boolean,
   approvedAt: number,
 ): void {
-  const wasEdited =
-    (existing.originalBody !== undefined && currentText !== existing.originalBody)
-    || approval.edited === true
-  const scopeKey = existing.contextScopeKey ?? existing.contactRef ?? existing.target
-  if (ctx.policyGate) {
+  const scopeKey = feedbackScope(existing)
+  if (ctx.policyGate && !isMemoryPausedInDb(ctx.store.rawDb, owner)) {
     if (wasEdited) {
-      const originalText = existing.originalBody ?? null
       ctx.policyGate.recordLearningSignal({
         owner,
         kind: 'draft_edited',
         scopeKey,
         payload: {
           idempotencyKey: existing.idempotencyKey,
-          originalBody: originalText,
-          editedBody: currentText,
-          originalText,
-          editedText: currentText,
+          originalLength: original?.trim().length,
+          editedLength: currentText.trim().length,
+          originalLines: original?.trim().split(/\r?\n/u).length,
+          editedLines: currentText.trim().split(/\r?\n/u).length,
         },
         nowMs: approvedAt,
       })

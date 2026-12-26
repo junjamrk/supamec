@@ -3,7 +3,6 @@ import type { IndependentReviewerPort, ScopedAutoAuthorityFact } from '../contra
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
-import type { MemFS } from '../knowledge/memfs.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import type { ScopeKey, UnifiedPolicyGate } from '../policy/gate.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
@@ -70,8 +69,6 @@ export interface OutboundGateDeps {
   channelRouter?: OutboundChannelRouter
   hookBus?: HookBus
   openLoops?: UnifiedLoopLedger
-  styleMemfs?: MemFS
-  stylePlaybookPath?: string
   autoSendConnector?: OutboundConnector
   /** D4: Clean-context independent out-of-band reviewer invoked before any `auto_undo`/`silent_auto` dispatch. */
   independentReviewer?: IndependentReviewerPort

@@ -12,7 +12,7 @@ import {
   verifyReviewVerdictFailClosed,
 } from './reviewer.ts'
 import { extractStructuredMoneyAmount } from './intent-policy.ts'
-import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
+import { logOutcome } from './outcome-log.ts'
 import {
   autoBlockReason,
   buildScopeChain,
@@ -630,19 +630,18 @@ export async function runApproveAndSubmitFlow(
     sendChannel: actualChannel, opOverride, checkedSourceWriter: writer,
   })
 
-  if (!chat) return outcome
-  const wasEdited =
-    (existing.originalBody !== undefined && currentText !== existing.originalBody)
-    || approval.edited === true
-  const scopeKey = existing.contextScopeKey ?? existing.contactRef ?? existing.target
-  if (wasEdited && (ctx.styleMemfs || ctx.stylePlaybookPath)) {
-    learnStyleFromCorrection({
-      history: ctx.styleLearningHistory,
-      owner, kind: 'draft_edited', scopeKey, originalText: existing.originalBody ?? null,
-      editedText: currentText, memfs: ctx.styleMemfs, playbookPath: ctx.stylePlaybookPath, nowMs: approvedAt,
-    })
+  if (!chat || outcome.state !== 'confirmed') return outcome
+  try {
+    const replaces = existing.sourceReply?.replaces
+    if (existing.sourceRef.startsWith('["session",') && !replaces) return outcome
+    const prior = replaces && ctx.store.getIntent(owner, replaces.id)
+    const original = prior ? extractOpText(prior.op) : existing.originalBody
+    const edited = approval.edited === true || existing.draftRevision > 1 || (original !== undefined && currentText !== original)
+    logOutcome(ctx.store.rawDb, edited ? 'edit' : 'adoption', outcome, approvedAt)
+    recordApproveSignals(ctx, owner, existing, currentText, edited, original, approval, disclosureRedacted, approvedAt)
+  } catch {
+    console.error('Could not record feedback for a confirmed message')
   }
-  recordApproveSignals(ctx, owner, existing, currentText, approval, disclosureRedacted, approvedAt)
   return outcome
 }
 

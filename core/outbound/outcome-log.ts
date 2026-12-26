@@ -5,7 +5,7 @@ import type { OutboundIntentRecord } from './intents.ts'
 
 /** What the owner did with something the agent wrote. Words the owner typed themselves are not a verdict on it. */
 export function logOutcome(db: DatabaseSync, kind: DecisionAuditKind, intent: OutboundIntentRecord, occurredAtMs: number): void {
-  if (intent.sourceRef.startsWith('["session",')) return
+  if (!intent.sourceReply?.replaces && intent.sourceRef.startsWith('["session",')) return
   const sessionId = intent.project.startsWith('session/') ? intent.project.slice('session/'.length) : undefined
   try {
     new DecisionLogStore(db).append({

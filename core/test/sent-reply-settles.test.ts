@@ -1,3 +1,5 @@
+import { conversationStyle } from '../knowledge/conversation-style.ts'
+import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import assert from 'node:assert/strict'
 import { describe, it, type TestContext } from 'node:test'
 import { agentConversation, type Script } from './agent-conversation-fixture.ts'
@@ -76,3 +78,31 @@ describe('a reply sent through the product', () => {
     assert.deepEqual([response.status, (await response.json() as { code?: string }).code], [409, 'held_by_task'])
   })
 })
+
+for (const edited of [false, true]) {
+  it(edited ? 'edited send counts once and carries the edit only into this conversation' : 'unchanged approval counts once as adopted', async t => {
+    const { store, owner, record, delivery, api, session, delivered, conversation, eventually, calls, reading, daemon } =
+      await answered(t, { reply: '发布清单在共享目录的发布子目录里，打开以后就可以找到。' })
+    const path = '/api/sessions/' + encodeURIComponent(record.id) + '/deliveries'
+    const draft = edited ? await api(path, { body: {
+      requestId: 'review-edit', text: '在共享目录。', replyRevision: (await session()).replyRevision,
+    } }) : delivery
+    const send = () => api(path + '/' + encodeURIComponent(draft.id) + '/decision', {
+      body: { decision: 'approve', version: draft.version, acknowledgedRedLines: true },
+    })
+    const receipt = await send()
+    assert.equal(receipt.state, 'confirmed')
+    await send()
+    assert.deepEqual(delivered, [edited ? '在共享目录。' : delivery.text])
+    const report = new DecisionLogStore(store.rawDb).buildWeeklyReport(owner, 0, Number.MAX_SAFE_INTEGER)
+    assert.deepEqual([report.editedCount, report.adoptedCount], edited ? [1, 0] : [0, 1])
+    if (!edited) return
+    const next = conversation.say('peer', '下个版本什么时候发布？')
+    await eventually(() => !!reading(next)?.deep_at, 'another reply')
+    const evidence = calls().findLast(call => call.evidence?.text === '下个版本什么时候发布？')?.evidence as { twin?: { aboutYou?: { style?: string } } }
+    assert.match(evidence?.twin?.aboutYou?.style ?? '', /to 6 characters/u)
+    assert.doesNotMatch(evidence?.twin?.aboutYou?.style ?? '', /共享目录/u)
+    const other = conversationStyle(store, daemon.dualBrain()!, owner, { scopes: ['other-room'], channels: [] })
+    assert.doesNotMatch(other, /to 6 characters/u)
+  })
+}

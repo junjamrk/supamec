@@ -21,6 +21,7 @@ import {
 import {
   askOutcome,
   downgradePlanToManual,
+  feedbackScope,
   isChatDelivery,
   labelForSend,
   recordOutcome,
@@ -107,9 +108,6 @@ export class OutboundGate {
       channelRouter: deps.channelRouter,
       hookBus: deps.hookBus,
       openLoops: deps.openLoops,
-      styleLearningHistory: deps.styleMemfs?.styleLearningHistory ?? new Map(),
-      styleMemfs: deps.styleMemfs,
-      stylePlaybookPath: deps.stylePlaybookPath,
       approvalTtlMs: ttl,
       independentReviewer: deps.independentReviewer,
       // Blocker #1 fix (D4): Fail-closed by default for ALL automatic (`auto_undo`/`silent_auto`) sends.
@@ -302,14 +300,7 @@ export class OutboundGate {
     const flightKey = `${owner}\0${key}`
     const active = this.inFlight.get(flightKey)
     if (active) return active
-    const alreadyConfirmed = this.ctx.store.getIntent(owner, key)?.state === 'confirmed'
     const task = runApproveAndSubmitFlow(this.ctx, owner, key, approval, opts.local)
-      .then(outcome => {
-        if (alreadyConfirmed) return outcome
-        // An edited draft was already logged as edited.
-        if (outcome.state === 'confirmed' && outcome.draftRevision === 1 && !approval.edited) logOutcome(this.ctx.store.rawDb, 'adoption', outcome, this.ctx.nowMs())
-        return outcome
-      })
       .finally(() => { this.inFlight.delete(flightKey) })
     this.inFlight.set(flightKey, task)
     return task
@@ -347,7 +338,7 @@ export class OutboundGate {
       }
     }
     if (this.ctx.policyGate && isChatDelivery(this.ctx, denied)) {
-      const scopeKey = denied.contextScopeKey ?? denied.contactRef ?? denied.target
+      const scopeKey = feedbackScope(denied)
       this.ctx.policyGate.recordExplicitRejection(owner, scopeKey, at, {
         idempotencyKey: denied.idempotencyKey,
         reason,
