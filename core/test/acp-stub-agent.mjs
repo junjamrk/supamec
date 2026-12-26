@@ -46,6 +46,8 @@ async function runStep(step, sessionId) {
     }
     return undefined
   }
+  // Hands the test the credential Core gave this agent.
+  if (step.op === 'token') { log({ token: servers[0]?.headers?.find(h => h.name === 'Authorization')?.value }); return '' }
   if (step.op === 'sleep') { await new Promise(resolve => setTimeout(resolve, step.ms)); return '' }
   // A built-in tool of the agent, such as its shell, that asks before it runs.
   if (step.op === 'native') {
