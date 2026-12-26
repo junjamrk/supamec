@@ -7,13 +7,15 @@ const MINUTE = 60_000
 
 async function waiting(t: Parameters<typeof sourceEngine>[0], locked: boolean) {
   const source = readingSource('早', 'dm')
-  const engine = await sourceEngine(t, source.adapter, { reply: '稍后回复你', alerts: true, answers: id => id.endsWith('om_2') ? { needs_owner: true, urgency: 'high' } : {} })
+  const engine = await sourceEngine(t, source.adapter, { alerts: true, answers: id => id.endsWith('om_2') ? { needs_owner: true, urgency: 'high' } : {} })
   await engine.connect('feishu.test', 'approved')
   await engine.settle(2 * MINUTE)
   await engine.askIn('person')
   await engine.presence({ locked })
   source.deliver('om_2', '今天能给我答复吗', engine.clock.now())
-  await engine.settle(2 * MINUTE)
+  await engine.settle(MINUTE)
+  await engine.propose('om_2', '稍后回复你')
+  await engine.settle(MINUTE)
   return { ...source, engine }
 }
 const queued = (engine: Awaited<ReturnType<typeof sourceEngine>>) =>
