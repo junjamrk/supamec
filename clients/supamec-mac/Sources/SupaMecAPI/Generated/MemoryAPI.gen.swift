@@ -2,46 +2,16 @@
 import Foundation
 
 extension CoreAPI {
-  /// Deletes a KB page and commits the removal.
-  /// `DELETE /api/memory/pages/{brain}/{slug}`
-  public static func deleteMemoryPage(brain: String, slug: String) -> CoreRequest<DeleteMemoryPageResponse> {
-    CoreRequest(method: .delete, path: ["api", "memory", "pages", brain, slug])
-  }
-
-  /// A KB page.
-  /// `GET /api/memory/pages/{brain}/{slug}`
-  public static func getMemoryPage(brain: String, slug: String) -> CoreRequest<GetMemoryPageResponse> {
-    CoreRequest(method: .get, path: ["api", "memory", "pages", brain, slug])
-  }
-
-  /// Pause state, the 20 latest dream runs and the morning brief.
-  /// `GET /api/memory/status`
-  public static func getMemoryStatus() -> CoreRequest<GetMemoryStatusResponse> {
-    CoreRequest(method: .get, path: ["api", "memory", "status"])
-  }
-
   /// Memory entries. Non-owner callers never see L4 or private-brain entries.
   /// `GET /api/memory`
   public static func listMemory(section: String? = nil, project: String? = nil, all: String? = nil) -> CoreRequest<ListMemoryResponse> {
     CoreRequest(method: .get, path: ["api", "memory"], query: CoreAPI.query(["section": section, "project": project, "all": all]))
   }
 
-  /// Runs a dream consolidation now.
-  /// `POST /api/memory/dream`
-  public static func runDream(_ body: MemoryDreamRequest) -> CoreRequest<RunDreamResponse> {
-    CoreRequest(method: .post, path: ["api", "memory", "dream"], body: body)
-  }
-
   /// Retrieves pages, claims and code anchors relevant to a query.
   /// `GET /api/memory/search`
   public static func searchMemory(q: String? = nil, query: String? = nil, limit: Int? = nil, brain: String? = nil) -> CoreRequest<SearchMemoryResponse> {
     CoreRequest(method: .get, path: ["api", "memory", "search"], query: CoreAPI.query(["q": q, "query": query, "limit": limit, "brain": brain]))
-  }
-
-  /// Pauses or resumes memory consolidation.
-  /// `POST /api/memory/pause`
-  public static func setMemoryPaused(_ body: MemoryPauseRequest) -> CoreRequest<MemoryPauseResponse> {
-    CoreRequest(method: .post, path: ["api", "memory", "pause"], body: body)
   }
 
   /// Reverts a memory entry to its previous revision.

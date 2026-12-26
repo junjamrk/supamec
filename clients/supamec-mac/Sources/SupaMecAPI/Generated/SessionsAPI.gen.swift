@@ -14,12 +14,6 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "sessions", sessionId, "actions", actionId, "decision"], body: body)
   }
 
-  /// Dispatch work to the foreground or a background assistant on the same worktree.
-  /// `POST /api/sessions/{sessionId}/dispatch`
-  public static func dispatchSession(sessionId: String, _ body: DispatchSessionBody) -> CoreRequest<DispatchSessionResponse> {
-    CoreRequest(method: .post, path: ["api", "sessions", sessionId, "dispatch"], body: body)
-  }
-
   /// Open one owner session and its related work.
   /// `GET /api/sessions/{sessionId}`
   public static func getSession(sessionId: String) -> CoreRequest<SessionDetail> {
@@ -30,12 +24,6 @@ extension CoreAPI {
   /// `GET /api/sessions/{sessionId}/actions`
   public static func getSessionActions(sessionId: String) -> CoreRequest<GetSessionActionsResponse> {
     CoreRequest(method: .get, path: ["api", "sessions", sessionId, "actions"])
-  }
-
-  /// Read the pinned sandbox UI and available actions for this session.
-  /// `GET /api/sessions/{sessionId}/surface`
-  public static func getSessionSurface(sessionId: String) -> CoreRequest<GetSessionSurfaceResponse> {
-    CoreRequest(method: .get, path: ["api", "sessions", sessionId, "surface"])
   }
 
   /// Owner sessions, filtered by scenario, attention or content reference.
@@ -54,12 +42,6 @@ extension CoreAPI {
   /// `POST /api/sessions/{sessionId}/deliveries`
   public static func prepareDelivery(sessionId: String, _ body: PrepareDeliveryBody) -> CoreRequest<SessionDelivery> {
     CoreRequest(method: .post, path: ["api", "sessions", sessionId, "deliveries"], body: body)
-  }
-
-  /// Propose a manifest-declared action through the outbound gate.
-  /// `POST /api/sessions/{sessionId}/actions`
-  public static func proposeSessionAction(sessionId: String, _ body: ProposeSessionActionBody) -> CoreRequest<SessionActionResult> {
-    CoreRequest(method: .post, path: ["api", "sessions", sessionId, "actions"], body: body)
   }
 
   /// Read the documents attached to this session.

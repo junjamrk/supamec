@@ -2,12 +2,6 @@
 import Foundation
 
 extension CoreAPI {
-  /// Disables an active scenario pack. Responds 202 when Core must restart.
-  /// `POST /api/packs/{packId}/disable`
-  public static func disablePack(packId: String) -> CoreRequest<ScenarioPackChange> {
-    CoreRequest(method: .post, path: ["api", "packs", packId, "disable"])
-  }
-
   /// Enables a scenario pack. Responds 202 when Core must restart.
   /// `POST /api/packs/{packId}/enable`
   public static func enablePack(packId: String) -> CoreRequest<ScenarioPackChange> {

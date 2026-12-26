@@ -226,14 +226,6 @@ extension GetAutonomyResponse.SessionDefaults {
   }
 }
 
-public struct GrantPolicyElevationResponse: Codable, Hashable, Sendable {
-  public var grant: PolicyElevationGrant
-
-  public init(grant: PolicyElevationGrant) {
-    self.grant = grant
-  }
-}
-
 public indirect enum Initiative: Codable, Hashable, Sendable {
   case initiativeLevel(InitiativeLevel)
   case option2(Option2)
@@ -268,16 +260,6 @@ extension Initiative {
 }
 
 public typealias InitiativeLevel = Double
-
-public struct ListPolicyDialsResponse: Codable, Hashable, Sendable {
-  public var resolved: ResolvedDials
-  public var dials: [PolicyDial]
-
-  public init(resolved: ResolvedDials, dials: [PolicyDial]) {
-    self.resolved = resolved
-    self.dials = dials
-  }
-}
 
 public indirect enum PatchPolicyDialResponse: Codable, Hashable, Sendable {
   case option1(Option1)
@@ -403,82 +385,6 @@ extension PolicyDialPatchRequest {
       case .bool(let value): try value.encode(to: encoder)
       }
     }
-  }
-}
-
-public struct PolicyDialSetRequest: Codable, Hashable, Sendable {
-  public var scopeKey: String?
-  public var field: String
-  public var value: JSONValue?
-
-  public init(scopeKey: String? = nil, field: String, value: JSONValue? = nil) {
-    self.scopeKey = scopeKey
-    self.field = field
-    self.value = value
-  }
-}
-
-public struct PolicyElevationGrant: Codable, Hashable, Sendable {
-  public var grantId: String
-  public var owner: String
-  public var capability: Capability
-  public var specId: String?
-  public var approvedAt: Int
-  public var reason: String?
-
-  public init(grantId: String, owner: String, capability: Capability, specId: String? = nil, approvedAt: Int, reason: String? = nil) {
-    self.grantId = grantId
-    self.owner = owner
-    self.capability = capability
-    self.specId = specId
-    self.approvedAt = approvedAt
-    self.reason = reason
-  }
-}
-
-extension PolicyElevationGrant {
-  public enum Capability: CoreStringEnum {
-    case l4
-    case sshRemote
-    case value3
-    case undocumented(String)
-
-    public static let wireValues: [(Capability, String)] = [
-      (.l4, "l4"),
-      (.sshRemote, "ssh_remote"),
-      (.value3, "*"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public struct PolicyElevationGrantRequest: Codable, Hashable, Sendable {
-  public var capability: Capability?
-  public var specId: String?
-  public var spec_id: String?
-  public var reason: String?
-
-  public init(capability: Capability? = nil, specId: String? = nil, spec_id: String? = nil, reason: String? = nil) {
-    self.capability = capability
-    self.specId = specId
-    self.spec_id = spec_id
-    self.reason = reason
-  }
-}
-
-extension PolicyElevationGrantRequest {
-  public enum Capability: CoreStringEnum {
-    case l4
-    case sshRemote
-    case value3
-    case undocumented(String)
-
-    public static let wireValues: [(Capability, String)] = [
-      (.l4, "l4"),
-      (.sshRemote, "ssh_remote"),
-      (.value3, "*"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
@@ -625,13 +531,5 @@ extension ResolvedDials {
       self.revision = revision
       self.updatedAt = updatedAt
     }
-  }
-}
-
-public struct SetPolicyDialResponse: Codable, Hashable, Sendable {
-  public var dial: PolicyDial
-
-  public init(dial: PolicyDial) {
-    self.dial = dial
   }
 }

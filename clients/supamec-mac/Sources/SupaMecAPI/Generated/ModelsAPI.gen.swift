@@ -68,22 +68,10 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "models", "providers"])
   }
 
-  /// Model attempts, measured or estimated tokens, and totals for the current owner.
-  /// `GET /api/models/usage`
-  public static func listModelUsage(days: String? = nil, model: String? = nil, stage: String? = nil, before: String? = nil, limit: String? = nil) -> CoreRequest<ListModelUsageResponse> {
-    CoreRequest(method: .get, path: ["api", "models", "usage"], query: CoreAPI.query(["days": days, "model": model, "stage": stage, "before": before, "limit": limit]))
-  }
-
   /// Pin the reading level of an owner conversation. Null resumes automatic allocation.
   /// `PATCH /api/models/reading/depth`
   public static func pinReadingDepth(_ body: PinReadingDepthBody) -> CoreRequest<PinReadingDepthResponse> {
     CoreRequest(method: .patch, path: ["api", "models", "reading", "depth"], body: body)
-  }
-
-  /// Rereads providers.json in every model router. Owner token only.
-  /// `POST /api/models/providers/reload`
-  public static func reloadModelProviders() -> CoreRequest<ReloadModelProvidersResponse> {
-    CoreRequest(method: .post, path: ["api", "models", "providers", "reload"])
   }
 
   /// Forget a provider, its credential and its assignments.

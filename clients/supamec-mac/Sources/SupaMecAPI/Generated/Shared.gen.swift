@@ -27,32 +27,6 @@ public enum ApiSensitivity: CoreStringEnum {
   public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
 }
 
-public struct AudienceWarning: Codable, Hashable, Sendable {
-  public var code: Code
-  public var count: Int
-  public var message: String
-
-  public init(code: Code, count: Int, message: String) {
-    self.code = code
-    self.count = count
-    self.message = message
-  }
-}
-
-extension AudienceWarning {
-  public enum Code: CoreStringEnum {
-    case outsideMembers
-    case externalMembers
-    case undocumented(String)
-
-    public static let wireValues: [(Code, String)] = [
-      (.outsideMembers, "outside_members"),
-      (.externalMembers, "external_members"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
 /// Recheck of pending automatic sends after the setting was saved.
 public struct AutoUndoRecheck: Codable, Hashable, Sendable {
   /// Pending automatic sends the new setting no longer allows, now held for approval.
@@ -78,211 +52,13 @@ extension AutoUndoRecheck {
   }
 }
 
-public enum BrainKind: CoreStringEnum {
-  case `private`
-  case work
-  case undocumented(String)
+public struct DispatchSessionResponse: Codable, Hashable, Sendable {
+  public var runId: String
+  public var sessionId: String
 
-  public static let wireValues: [(BrainKind, String)] = [
-    (.private, "private"),
-    (.work, "work"),
-  ]
-  public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-}
-
-public struct CalendarEventDomainIntent: Codable, Hashable, Sendable {
-  public var kind: String
-  public var channel: String
-  public var target: String
-  public var operation: Operation
-  public var eventId: String?
-  public var title: String?
-  public var startIso: String?
-  public var endIso: String?
-  public var attendees: [String]?
-  public var description: String?
-  public var location: String?
-  public var rsvpStatus: RsvpStatus?
-  public var idempotencyKey: String?
-  public var reversibility: Reversibility?
-  public var redLines: [RedLineCode]?
-
-  public init(channel: String, target: String, operation: Operation, eventId: String? = nil, title: String? = nil, startIso: String? = nil, endIso: String? = nil, attendees: [String]? = nil, description: String? = nil, location: String? = nil, rsvpStatus: RsvpStatus? = nil, idempotencyKey: String? = nil, reversibility: Reversibility? = nil, redLines: [RedLineCode]? = nil) {
-    self.kind = "calendar.event"
-    self.channel = channel
-    self.target = target
-    self.operation = operation
-    self.eventId = eventId
-    self.title = title
-    self.startIso = startIso
-    self.endIso = endIso
-    self.attendees = attendees
-    self.description = description
-    self.location = location
-    self.rsvpStatus = rsvpStatus
-    self.idempotencyKey = idempotencyKey
-    self.reversibility = reversibility
-    self.redLines = redLines
-  }
-}
-
-extension CalendarEventDomainIntent {
-  public enum Operation: CoreStringEnum {
-    case create
-    case update
-    case cancel
-    case rsvp
-    case undocumented(String)
-
-    public static let wireValues: [(Operation, String)] = [
-      (.create, "create"),
-      (.update, "update"),
-      (.cancel, "cancel"),
-      (.rsvp, "rsvp"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension CalendarEventDomainIntent {
-  public enum RsvpStatus: CoreStringEnum {
-    case accept
-    case decline
-    case tentative
-    case undocumented(String)
-
-    public static let wireValues: [(RsvpStatus, String)] = [
-      (.accept, "accept"),
-      (.decline, "decline"),
-      (.tentative, "tentative"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension CalendarEventDomainIntent {
-  public enum Reversibility: CoreStringEnum {
-    case reversible
-    case irreversible
-    case undocumented(String)
-
-    public static let wireValues: [(Reversibility, String)] = [
-      (.reversible, "reversible"),
-      (.irreversible, "irreversible"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public struct ConnectorStatus: Codable, Hashable, Sendable {
-  public var name: String
-  public var link: Link
-  public var gaps: [Gap]
-  public var error: String?
-
-  public init(name: String, link: Link, gaps: [Gap], error: String? = nil) {
-    self.name = name
-    self.link = link
-    self.gaps = gaps
-    self.error = error
-  }
-}
-
-extension ConnectorStatus {
-  public enum Link: CoreStringEnum {
-    case online
-    case degraded
-    case offline
-    case revoked
-    case undocumented(String)
-
-    public static let wireValues: [(Link, String)] = [
-      (.online, "online"),
-      (.degraded, "degraded"),
-      (.offline, "offline"),
-      (.revoked, "revoked"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension ConnectorStatus {
-  public struct Gap: Codable, Hashable, Sendable {
-    public var from: String
-    public var to: String
-    public var reason: String
-    public var stream: String?
-
-    public init(from: String, to: String, reason: String, stream: String? = nil) {
-      self.from = from
-      self.to = to
-      self.reason = reason
-      self.stream = stream
-    }
-  }
-}
-
-public struct DocPatchDomainIntent: Codable, Hashable, Sendable {
-  public var kind: String
-  public var channel: String
-  public var target: String
-  public var docId: String?
-  public var title: String?
-  public var operation: Operation?
-  public var markdown: String?
-  public var patch: String?
-  public var section: String?
-  public var expectedRevision: String?
-  public var idempotencyKey: String?
-  public var reversibility: Reversibility?
-  public var redLines: [RedLineCode]?
-
-  public init(channel: String, target: String, docId: String? = nil, title: String? = nil, operation: Operation? = nil, markdown: String? = nil, patch: String? = nil, section: String? = nil, expectedRevision: String? = nil, idempotencyKey: String? = nil, reversibility: Reversibility? = nil, redLines: [RedLineCode]? = nil) {
-    self.kind = "doc.patch"
-    self.channel = channel
-    self.target = target
-    self.docId = docId
-    self.title = title
-    self.operation = operation
-    self.markdown = markdown
-    self.patch = patch
-    self.section = section
-    self.expectedRevision = expectedRevision
-    self.idempotencyKey = idempotencyKey
-    self.reversibility = reversibility
-    self.redLines = redLines
-  }
-}
-
-extension DocPatchDomainIntent {
-  public enum Operation: CoreStringEnum {
-    case append
-    case replace
-    case patch
-    case create
-    case undocumented(String)
-
-    public static let wireValues: [(Operation, String)] = [
-      (.append, "append"),
-      (.replace, "replace"),
-      (.patch, "patch"),
-      (.create, "create"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension DocPatchDomainIntent {
-  public enum Reversibility: CoreStringEnum {
-    case reversible
-    case irreversible
-    case undocumented(String)
-
-    public static let wireValues: [(Reversibility, String)] = [
-      (.reversible, "reversible"),
-      (.irreversible, "irreversible"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  public init(runId: String, sessionId: String) {
+    self.runId = runId
+    self.sessionId = sessionId
   }
 }
 
@@ -304,259 +80,7 @@ public struct Document: Codable, Hashable, Sendable {
   }
 }
 
-public indirect enum DomainActionIntent: Codable, Hashable, Sendable {
-  case imMessage(ImMessageDomainIntent)
-  case calendarEvent(CalendarEventDomainIntent)
-  case docPatch(DocPatchDomainIntent)
-  case forgePr(ForgePrDomainIntent)
-  case ticketTransition(TicketTransitionDomainIntent)
-  case mailSend(MailSendDomainIntent)
-  case undocumented(JSONValue)
-
-  public init(from decoder: Decoder) throws {
-    switch decoder.discriminator("kind") {
-    case "im.message": self = .imMessage(try ImMessageDomainIntent(from: decoder))
-    case "calendar.event": self = .calendarEvent(try CalendarEventDomainIntent(from: decoder))
-    case "doc.patch": self = .docPatch(try DocPatchDomainIntent(from: decoder))
-    case "forge.pr": self = .forgePr(try ForgePrDomainIntent(from: decoder))
-    case "ticket.transition": self = .ticketTransition(try TicketTransitionDomainIntent(from: decoder))
-    case "mail.send": self = .mailSend(try MailSendDomainIntent(from: decoder))
-    default: self = .undocumented(try JSONValue(from: decoder))
-    }
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    switch self {
-    case .imMessage(let value): try value.encode(to: encoder)
-    case .calendarEvent(let value): try value.encode(to: encoder)
-    case .docPatch(let value): try value.encode(to: encoder)
-    case .forgePr(let value): try value.encode(to: encoder)
-    case .ticketTransition(let value): try value.encode(to: encoder)
-    case .mailSend(let value): try value.encode(to: encoder)
-    case .undocumented(let value): try value.encode(to: encoder)
-    }
-  }
-}
-
-public struct ForgePrDomainIntent: Codable, Hashable, Sendable {
-  public var kind: String
-  public var channel: String
-  public var target: String
-  public var operation: Operation
-  public var repo: String
-  public var number: Int?
-  public var title: String?
-  public var body: String?
-  public var headBranch: String?
-  public var baseBranch: String?
-  public var remote: String?
-  public var method: Method?
-  public var worktreePath: String?
-  public var expectedHeadSha: String?
-  public var expectedBranch: String?
-  public var idempotencyKey: String?
-  public var reversibility: Reversibility?
-  public var redLines: [RedLineCode]?
-
-  public init(channel: String, target: String, operation: Operation, repo: String, number: Int? = nil, title: String? = nil, body: String? = nil, headBranch: String? = nil, baseBranch: String? = nil, remote: String? = nil, method: Method? = nil, worktreePath: String? = nil, expectedHeadSha: String? = nil, expectedBranch: String? = nil, idempotencyKey: String? = nil, reversibility: Reversibility? = nil, redLines: [RedLineCode]? = nil) {
-    self.kind = "forge.pr"
-    self.channel = channel
-    self.target = target
-    self.operation = operation
-    self.repo = repo
-    self.number = number
-    self.title = title
-    self.body = body
-    self.headBranch = headBranch
-    self.baseBranch = baseBranch
-    self.remote = remote
-    self.method = method
-    self.worktreePath = worktreePath
-    self.expectedHeadSha = expectedHeadSha
-    self.expectedBranch = expectedBranch
-    self.idempotencyKey = idempotencyKey
-    self.reversibility = reversibility
-    self.redLines = redLines
-  }
-}
-
-extension ForgePrDomainIntent {
-  public enum Operation: CoreStringEnum {
-    case gitPush
-    case openPr
-    case openMr
-    case prComment
-    case prMerge
-    case undocumented(String)
-
-    public static let wireValues: [(Operation, String)] = [
-      (.gitPush, "git_push"),
-      (.openPr, "open_pr"),
-      (.openMr, "open_mr"),
-      (.prComment, "pr_comment"),
-      (.prMerge, "pr_merge"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension ForgePrDomainIntent {
-  public enum Method: CoreStringEnum {
-    case merge
-    case squash
-    case rebase
-    case undocumented(String)
-
-    public static let wireValues: [(Method, String)] = [
-      (.merge, "merge"),
-      (.squash, "squash"),
-      (.rebase, "rebase"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension ForgePrDomainIntent {
-  public enum Reversibility: CoreStringEnum {
-    case reversible
-    case irreversible
-    case undocumented(String)
-
-    public static let wireValues: [(Reversibility, String)] = [
-      (.reversible, "reversible"),
-      (.irreversible, "irreversible"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
 public typealias HarnessVerificationBadge = String
-
-public struct ImMessageDomainIntent: Codable, Hashable, Sendable {
-  public var kind: String
-  public var channel: String
-  public var target: String
-  public var op: Op?
-  public var text: String?
-  public var replyTo: String?
-  public var inThread: Bool?
-  public var mentions: [String]?
-  public var idempotencyKey: String?
-  public var reversibility: Reversibility?
-  public var redLines: [RedLineCode]?
-
-  public init(channel: String, target: String, op: Op? = nil, text: String? = nil, replyTo: String? = nil, inThread: Bool? = nil, mentions: [String]? = nil, idempotencyKey: String? = nil, reversibility: Reversibility? = nil, redLines: [RedLineCode]? = nil) {
-    self.kind = "im.message"
-    self.channel = channel
-    self.target = target
-    self.op = op
-    self.text = text
-    self.replyTo = replyTo
-    self.inThread = inThread
-    self.mentions = mentions
-    self.idempotencyKey = idempotencyKey
-    self.reversibility = reversibility
-    self.redLines = redLines
-  }
-}
-
-extension ImMessageDomainIntent {
-  public enum Reversibility: CoreStringEnum {
-    case reversible
-    case irreversible
-    case undocumented(String)
-
-    public static let wireValues: [(Reversibility, String)] = [
-      (.reversible, "reversible"),
-      (.irreversible, "irreversible"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public struct IntentProvenance: Codable, Hashable, Sendable {
-  public var kind: Kind
-  public var ref: String
-  public var sensitivity: Sensitivity
-
-  public init(kind: Kind, ref: String, sensitivity: Sensitivity) {
-    self.kind = kind
-    self.ref = ref
-    self.sensitivity = sensitivity
-  }
-}
-
-extension IntentProvenance {
-  public enum Kind: CoreStringEnum {
-    case conversation
-    case entity
-    case undocumented(String)
-
-    public static let wireValues: [(Kind, String)] = [
-      (.conversation, "conversation"),
-      (.entity, "entity"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension IntentProvenance {
-  public enum Sensitivity: CoreStringEnum {
-    case normal
-    case l4
-    case unknown
-    case undocumented(String)
-
-    public static let wireValues: [(Sensitivity, String)] = [
-      (.normal, "normal"),
-      (.l4, "l4"),
-      (.unknown, "unknown"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public struct MailSendDomainIntent: Codable, Hashable, Sendable {
-  public var kind: String
-  public var channel: String
-  public var target: String
-  public var to: [String]
-  public var cc: [String]?
-  public var subject: String
-  public var body: String
-  public var replyToMessageId: String?
-  public var idempotencyKey: String?
-  public var reversibility: Reversibility?
-  public var redLines: [RedLineCode]?
-
-  public init(channel: String, target: String, to: [String], cc: [String]? = nil, subject: String, body: String, replyToMessageId: String? = nil, idempotencyKey: String? = nil, reversibility: Reversibility? = nil, redLines: [RedLineCode]? = nil) {
-    self.kind = "mail.send"
-    self.channel = channel
-    self.target = target
-    self.to = to
-    self.cc = cc
-    self.subject = subject
-    self.body = body
-    self.replyToMessageId = replyToMessageId
-    self.idempotencyKey = idempotencyKey
-    self.reversibility = reversibility
-    self.redLines = redLines
-  }
-}
-
-extension MailSendDomainIntent {
-  public enum Reversibility: CoreStringEnum {
-    case reversible
-    case irreversible
-    case undocumented(String)
-
-    public static let wireValues: [(Reversibility, String)] = [
-      (.reversible, "reversible"),
-      (.irreversible, "irreversible"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
 
 public indirect enum Obligation: Codable, Hashable, Sendable {
   case option1(Option1)
@@ -1111,875 +635,6 @@ extension ObligationHistory.EvidenceItem {
       (.manual, "manual"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public indirect enum ObservationError: Codable, Hashable, Sendable {
-  case authMissingScope(AuthMissingScope)
-  case notFound(NotFound)
-  case timeout(Timeout)
-  case unavailable(Unavailable)
-  case undocumented(JSONValue)
-
-  public init(from decoder: Decoder) throws {
-    switch decoder.discriminator("kind") {
-    case "auth_missing_scope": self = .authMissingScope(try AuthMissingScope(from: decoder))
-    case "not_found": self = .notFound(try NotFound(from: decoder))
-    case "timeout": self = .timeout(try Timeout(from: decoder))
-    case "unavailable": self = .unavailable(try Unavailable(from: decoder))
-    default: self = .undocumented(try JSONValue(from: decoder))
-    }
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    switch self {
-    case .authMissingScope(let value): try value.encode(to: encoder)
-    case .notFound(let value): try value.encode(to: encoder)
-    case .timeout(let value): try value.encode(to: encoder)
-    case .unavailable(let value): try value.encode(to: encoder)
-    case .undocumented(let value): try value.encode(to: encoder)
-    }
-  }
-}
-
-extension ObservationError {
-  public struct AuthMissingScope: Codable, Hashable, Sendable {
-    public var kind: String
-    public var scope: String
-    public var message: String
-
-    public init(scope: String, message: String) {
-      self.kind = "auth_missing_scope"
-      self.scope = scope
-      self.message = message
-    }
-  }
-}
-
-extension ObservationError {
-  public struct NotFound: Codable, Hashable, Sendable {
-    public var kind: String
-    public var message: String
-
-    public init(message: String) {
-      self.kind = "not_found"
-      self.message = message
-    }
-  }
-}
-
-extension ObservationError {
-  public struct Timeout: Codable, Hashable, Sendable {
-    public var kind: String
-    public var message: String
-
-    public init(message: String) {
-      self.kind = "timeout"
-      self.message = message
-    }
-  }
-}
-
-extension ObservationError {
-  public struct Unavailable: Codable, Hashable, Sendable {
-    public var kind: String
-    public var message: String
-
-    public init(message: String) {
-      self.kind = "unavailable"
-      self.message = message
-    }
-  }
-}
-
-public indirect enum Op: Codable, Hashable, Sendable {
-  case send(Send)
-  case reply(Reply)
-  case edit(Edit)
-  case recall(Recall)
-  case react(React)
-  case markRead(MarkRead)
-  case undocumented(JSONValue)
-
-  public init(from decoder: Decoder) throws {
-    switch decoder.discriminator("kind") {
-    case "send": self = .send(try Send(from: decoder))
-    case "reply": self = .reply(try Reply(from: decoder))
-    case "edit": self = .edit(try Edit(from: decoder))
-    case "recall": self = .recall(try Recall(from: decoder))
-    case "react": self = .react(try React(from: decoder))
-    case "markRead": self = .markRead(try MarkRead(from: decoder))
-    default: self = .undocumented(try JSONValue(from: decoder))
-    }
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    switch self {
-    case .send(let value): try value.encode(to: encoder)
-    case .reply(let value): try value.encode(to: encoder)
-    case .edit(let value): try value.encode(to: encoder)
-    case .recall(let value): try value.encode(to: encoder)
-    case .react(let value): try value.encode(to: encoder)
-    case .markRead(let value): try value.encode(to: encoder)
-    case .undocumented(let value): try value.encode(to: encoder)
-    }
-  }
-}
-
-extension Op {
-  public struct Send: Codable, Hashable, Sendable {
-    public var kind: String
-    public var text: String
-    public var mentions: [String]?
-
-    public init(text: String, mentions: [String]? = nil) {
-      self.kind = "send"
-      self.text = text
-      self.mentions = mentions
-    }
-  }
-}
-
-extension Op {
-  public struct Reply: Codable, Hashable, Sendable {
-    public var kind: String
-    public var text: String
-    public var target: String?
-    public var inThread: Bool?
-    public var mentions: [String]?
-
-    public init(text: String, target: String? = nil, inThread: Bool? = nil, mentions: [String]? = nil) {
-      self.kind = "reply"
-      self.text = text
-      self.target = target
-      self.inThread = inThread
-      self.mentions = mentions
-    }
-  }
-}
-
-extension Op {
-  public struct Edit: Codable, Hashable, Sendable {
-    public var kind: String
-    public var text: String
-    public var target: String?
-
-    public init(text: String, target: String? = nil) {
-      self.kind = "edit"
-      self.text = text
-      self.target = target
-    }
-  }
-}
-
-extension Op {
-  public struct Recall: Codable, Hashable, Sendable {
-    public var kind: String
-    public var target: String
-
-    public init(target: String) {
-      self.kind = "recall"
-      self.target = target
-    }
-  }
-}
-
-extension Op {
-  public struct React: Codable, Hashable, Sendable {
-    public var kind: String
-    public var emoji: String
-    public var target: String?
-
-    public init(emoji: String, target: String? = nil) {
-      self.kind = "react"
-      self.emoji = emoji
-      self.target = target
-    }
-  }
-}
-
-extension Op {
-  public struct MarkRead: Codable, Hashable, Sendable {
-    public var kind: String
-    public var target: String?
-
-    public init(target: String? = nil) {
-      self.kind = "markRead"
-      self.target = target
-    }
-  }
-}
-
-public struct OutboundIntentRecord: Codable, Hashable, Sendable {
-  public var owner: String
-  public var idempotencyKey: String
-  public var project: String
-  public var sourceRef: String
-  public var draftId: String?
-  public var draftRevision: Int
-  public var resendIndex: Int
-  public var target: String
-  public var targetKind: TargetKind
-  public var op: OutboundOp
-  public var knowledgeRevisions: [String]
-  public var audience: [String]
-  public var grantVersion: String
-  public var provenance: [IntentProvenance]
-  public var redLines: [RedLineHit]
-  public var audienceWarnings: [AudienceWarning]
-  public var state: State
-  public var createdAt: Int
-  public var approvedAt: Int?
-  public var submittedAt: Int?
-  public var resolvedAt: Int?
-  public var updatedAt: Int
-  public var acknowledgedRedLines: Bool?
-  public var receipt: String?
-  public var deeplink: String?
-  public var degraded: Bool?
-  public var evidence: OutcomeEvidence?
-  public var lastError: String?
-  public var manualResolution: Bool?
-  public var resolution: Resolution?
-  public var resolutionNote: String?
-  public var resubmittedAs: String?
-  public var revertedReason: String?
-  public var actionKind: ActionKind?
-  public var contextScopeKey: String?
-  public var contextRev: Int?
-  public var contactRef: String?
-  public var category: String?
-  public var autonomy: Autonomy?
-  public var sendChannel: String?
-  public var isChildSession: Bool?
-  public var memoryTrustTags: [String]?
-  public var effectiveText: String?
-  public var jitterMs: Int?
-  public var banRiskWarning: String?
-  public var runId: String?
-  public var visibleAt: Int?
-  public var expired: Bool?
-  public var rejectedExplicit: Bool?
-  public var originalBody: String?
-  public var kbPageShas: KbPageShas?
-  public var claimRevisions: ClaimRevisions?
-  public var actionIntent: ActionIntent?
-  public var domainIntent: DomainActionIntent?
-  public var appliedRules: [AppliedRule]?
-
-  public init(owner: String, idempotencyKey: String, project: String, sourceRef: String, draftId: String? = nil, draftRevision: Int, resendIndex: Int, target: String, targetKind: TargetKind, op: OutboundOp, knowledgeRevisions: [String], audience: [String], grantVersion: String, provenance: [IntentProvenance], redLines: [RedLineHit], audienceWarnings: [AudienceWarning], state: State, createdAt: Int, approvedAt: Int? = nil, submittedAt: Int? = nil, resolvedAt: Int? = nil, updatedAt: Int, acknowledgedRedLines: Bool? = nil, receipt: String? = nil, deeplink: String? = nil, degraded: Bool? = nil, evidence: OutcomeEvidence? = nil, lastError: String? = nil, manualResolution: Bool? = nil, resolution: Resolution? = nil, resolutionNote: String? = nil, resubmittedAs: String? = nil, revertedReason: String? = nil, actionKind: ActionKind? = nil, contextScopeKey: String? = nil, contextRev: Int? = nil, contactRef: String? = nil, category: String? = nil, autonomy: Autonomy? = nil, sendChannel: String? = nil, isChildSession: Bool? = nil, memoryTrustTags: [String]? = nil, effectiveText: String? = nil, jitterMs: Int? = nil, banRiskWarning: String? = nil, runId: String? = nil, visibleAt: Int? = nil, expired: Bool? = nil, rejectedExplicit: Bool? = nil, originalBody: String? = nil, kbPageShas: KbPageShas? = nil, claimRevisions: ClaimRevisions? = nil, actionIntent: ActionIntent? = nil, domainIntent: DomainActionIntent? = nil, appliedRules: [AppliedRule]? = nil) {
-    self.owner = owner
-    self.idempotencyKey = idempotencyKey
-    self.project = project
-    self.sourceRef = sourceRef
-    self.draftId = draftId
-    self.draftRevision = draftRevision
-    self.resendIndex = resendIndex
-    self.target = target
-    self.targetKind = targetKind
-    self.op = op
-    self.knowledgeRevisions = knowledgeRevisions
-    self.audience = audience
-    self.grantVersion = grantVersion
-    self.provenance = provenance
-    self.redLines = redLines
-    self.audienceWarnings = audienceWarnings
-    self.state = state
-    self.createdAt = createdAt
-    self.approvedAt = approvedAt
-    self.submittedAt = submittedAt
-    self.resolvedAt = resolvedAt
-    self.updatedAt = updatedAt
-    self.acknowledgedRedLines = acknowledgedRedLines
-    self.receipt = receipt
-    self.deeplink = deeplink
-    self.degraded = degraded
-    self.evidence = evidence
-    self.lastError = lastError
-    self.manualResolution = manualResolution
-    self.resolution = resolution
-    self.resolutionNote = resolutionNote
-    self.resubmittedAs = resubmittedAs
-    self.revertedReason = revertedReason
-    self.actionKind = actionKind
-    self.contextScopeKey = contextScopeKey
-    self.contextRev = contextRev
-    self.contactRef = contactRef
-    self.category = category
-    self.autonomy = autonomy
-    self.sendChannel = sendChannel
-    self.isChildSession = isChildSession
-    self.memoryTrustTags = memoryTrustTags
-    self.effectiveText = effectiveText
-    self.jitterMs = jitterMs
-    self.banRiskWarning = banRiskWarning
-    self.runId = runId
-    self.visibleAt = visibleAt
-    self.expired = expired
-    self.rejectedExplicit = rejectedExplicit
-    self.originalBody = originalBody
-    self.kbPageShas = kbPageShas
-    self.claimRevisions = claimRevisions
-    self.actionIntent = actionIntent
-    self.domainIntent = domainIntent
-    self.appliedRules = appliedRules
-  }
-
-  enum CodingKeys: String, CodingKey {
-    case owner
-    case idempotencyKey
-    case project
-    case sourceRef
-    case draftId
-    case draftRevision
-    case resendIndex
-    case target
-    case targetKind
-    case op
-    case knowledgeRevisions
-    case audience
-    case grantVersion
-    case provenance
-    case redLines
-    case audienceWarnings
-    case state
-    case createdAt
-    case approvedAt
-    case submittedAt
-    case resolvedAt
-    case updatedAt
-    case acknowledgedRedLines
-    case receipt
-    case deeplink
-    case degraded
-    case evidence
-    case lastError
-    case manualResolution
-    case resolution
-    case resolutionNote
-    case resubmittedAs
-    case revertedReason
-    case actionKind
-    case contextScopeKey
-    case contextRev
-    case contactRef
-    case category
-    case autonomy
-    case sendChannel
-    case isChildSession
-    case memoryTrustTags
-    case effectiveText
-    case jitterMs
-    case banRiskWarning
-    case runId
-    case visibleAt
-    case expired
-    case rejectedExplicit
-    case originalBody
-    case kbPageShas
-    case claimRevisions
-    case actionIntent
-    case domainIntent
-    case appliedRules
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(self.owner, forKey: .owner)
-    try container.encode(self.idempotencyKey, forKey: .idempotencyKey)
-    try container.encode(self.project, forKey: .project)
-    try container.encode(self.sourceRef, forKey: .sourceRef)
-    try container.encodeIfPresent(self.draftId, forKey: .draftId)
-    try container.encode(self.draftRevision, forKey: .draftRevision)
-    try container.encode(self.resendIndex, forKey: .resendIndex)
-    try container.encode(self.target, forKey: .target)
-    try container.encode(self.targetKind, forKey: .targetKind)
-    try container.encode(self.op, forKey: .op)
-    try container.encode(self.knowledgeRevisions, forKey: .knowledgeRevisions)
-    try container.encode(self.audience, forKey: .audience)
-    try container.encode(self.grantVersion, forKey: .grantVersion)
-    try container.encode(self.provenance, forKey: .provenance)
-    try container.encode(self.redLines, forKey: .redLines)
-    try container.encode(self.audienceWarnings, forKey: .audienceWarnings)
-    try container.encode(self.state, forKey: .state)
-    try container.encode(self.createdAt, forKey: .createdAt)
-    try container.encode(self.approvedAt, forKey: .approvedAt)
-    try container.encode(self.submittedAt, forKey: .submittedAt)
-    try container.encode(self.resolvedAt, forKey: .resolvedAt)
-    try container.encode(self.updatedAt, forKey: .updatedAt)
-    try container.encodeIfPresent(self.acknowledgedRedLines, forKey: .acknowledgedRedLines)
-    try container.encodeIfPresent(self.receipt, forKey: .receipt)
-    try container.encodeIfPresent(self.deeplink, forKey: .deeplink)
-    try container.encodeIfPresent(self.degraded, forKey: .degraded)
-    try container.encodeIfPresent(self.evidence, forKey: .evidence)
-    try container.encodeIfPresent(self.lastError, forKey: .lastError)
-    try container.encodeIfPresent(self.manualResolution, forKey: .manualResolution)
-    try container.encodeIfPresent(self.resolution, forKey: .resolution)
-    try container.encodeIfPresent(self.resolutionNote, forKey: .resolutionNote)
-    try container.encodeIfPresent(self.resubmittedAs, forKey: .resubmittedAs)
-    try container.encodeIfPresent(self.revertedReason, forKey: .revertedReason)
-    try container.encodeIfPresent(self.actionKind, forKey: .actionKind)
-    try container.encodeIfPresent(self.contextScopeKey, forKey: .contextScopeKey)
-    try container.encodeIfPresent(self.contextRev, forKey: .contextRev)
-    try container.encodeIfPresent(self.contactRef, forKey: .contactRef)
-    try container.encodeIfPresent(self.category, forKey: .category)
-    try container.encodeIfPresent(self.autonomy, forKey: .autonomy)
-    try container.encodeIfPresent(self.sendChannel, forKey: .sendChannel)
-    try container.encodeIfPresent(self.isChildSession, forKey: .isChildSession)
-    try container.encodeIfPresent(self.memoryTrustTags, forKey: .memoryTrustTags)
-    try container.encodeIfPresent(self.effectiveText, forKey: .effectiveText)
-    try container.encodeIfPresent(self.jitterMs, forKey: .jitterMs)
-    try container.encodeIfPresent(self.banRiskWarning, forKey: .banRiskWarning)
-    try container.encodeIfPresent(self.runId, forKey: .runId)
-    try container.encodeIfPresent(self.visibleAt, forKey: .visibleAt)
-    try container.encodeIfPresent(self.expired, forKey: .expired)
-    try container.encodeIfPresent(self.rejectedExplicit, forKey: .rejectedExplicit)
-    try container.encodeIfPresent(self.originalBody, forKey: .originalBody)
-    try container.encodeIfPresent(self.kbPageShas, forKey: .kbPageShas)
-    try container.encodeIfPresent(self.claimRevisions, forKey: .claimRevisions)
-    try container.encodeIfPresent(self.actionIntent, forKey: .actionIntent)
-    try container.encodeIfPresent(self.domainIntent, forKey: .domainIntent)
-    try container.encodeIfPresent(self.appliedRules, forKey: .appliedRules)
-  }
-}
-
-extension OutboundIntentRecord {
-  public enum TargetKind: CoreStringEnum {
-    case dm
-    case group
-    case topic
-    case agent
-    case entity
-    case unknown
-    case undocumented(String)
-
-    public static let wireValues: [(TargetKind, String)] = [
-      (.dm, "dm"),
-      (.group, "group"),
-      (.topic, "topic"),
-      (.agent, "agent"),
-      (.entity, "entity"),
-      (.unknown, "unknown"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension OutboundIntentRecord {
-  public enum State: CoreStringEnum {
-    case draft
-    case approved
-    case submitted
-    case confirmed
-    case unknown
-    case denied
-    case unsupported
-    case undocumented(String)
-
-    public static let wireValues: [(State, String)] = [
-      (.draft, "draft"),
-      (.approved, "approved"),
-      (.submitted, "submitted"),
-      (.confirmed, "confirmed"),
-      (.unknown, "unknown"),
-      (.denied, "denied"),
-      (.unsupported, "unsupported"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension OutboundIntentRecord {
-  public enum Resolution: CoreStringEnum {
-    case markSent
-    case abandon
-    case resend
-    case undocumented(String)
-
-    public static let wireValues: [(Resolution, String)] = [
-      (.markSent, "mark_sent"),
-      (.abandon, "abandon"),
-      (.resend, "resend"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension OutboundIntentRecord {
-  public enum ActionKind: CoreStringEnum {
-    case message
-    case businessWrite
-    case gitPushOrMr
-    case undocumented(String)
-
-    public static let wireValues: [(ActionKind, String)] = [
-      (.message, "message"),
-      (.businessWrite, "business_write"),
-      (.gitPushOrMr, "git_push_or_mr"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension OutboundIntentRecord {
-  public enum Autonomy: CoreStringEnum {
-    case observe
-    case draft
-    case ask
-    case autoUndo
-    case silentAuto
-    case undocumented(String)
-
-    public static let wireValues: [(Autonomy, String)] = [
-      (.observe, "observe"),
-      (.draft, "draft"),
-      (.ask, "ask"),
-      (.autoUndo, "auto_undo"),
-      (.silentAuto, "silent_auto"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension OutboundIntentRecord {
-  public indirect enum KbPageShas: Codable, Hashable, Sendable {
-    case object([String: String])
-    case array([String])
-
-    public init(from decoder: Decoder) throws {
-      if let value = try? [String: String](from: decoder) { self = .object(value); return }
-      self = .array(try [String](from: decoder))
-    }
-
-    public func encode(to encoder: Encoder) throws {
-      switch self {
-      case .object(let value): try value.encode(to: encoder)
-      case .array(let value): try value.encode(to: encoder)
-      }
-    }
-  }
-}
-
-extension OutboundIntentRecord {
-  public indirect enum ClaimRevisions: Codable, Hashable, Sendable {
-    case object([String: String])
-    case array([String])
-
-    public init(from decoder: Decoder) throws {
-      if let value = try? [String: String](from: decoder) { self = .object(value); return }
-      self = .array(try [String](from: decoder))
-    }
-
-    public func encode(to encoder: Encoder) throws {
-      switch self {
-      case .object(let value): try value.encode(to: encoder)
-      case .array(let value): try value.encode(to: encoder)
-      }
-    }
-  }
-}
-
-extension OutboundIntentRecord {
-  public struct ActionIntent: Codable, Hashable, Sendable {
-    public var channel: String
-    public var kind: String
-    public var target: String
-    public var payload: [String: JSONValue]
-    public var redLines: [RedLineCode]
-    public var action: String?
-    public var targetRef: String?
-    public var idempotencyKey: String?
-    public var reversibility: Reversibility?
-    public var op: Op?
-    public var domainIntent: DomainActionIntent?
-
-    public init(channel: String, kind: String, target: String, payload: [String: JSONValue], redLines: [RedLineCode], action: String? = nil, targetRef: String? = nil, idempotencyKey: String? = nil, reversibility: Reversibility? = nil, op: Op? = nil, domainIntent: DomainActionIntent? = nil) {
-      self.channel = channel
-      self.kind = kind
-      self.target = target
-      self.payload = payload
-      self.redLines = redLines
-      self.action = action
-      self.targetRef = targetRef
-      self.idempotencyKey = idempotencyKey
-      self.reversibility = reversibility
-      self.op = op
-      self.domainIntent = domainIntent
-    }
-  }
-}
-
-extension OutboundIntentRecord.ActionIntent {
-  public enum Reversibility: CoreStringEnum {
-    case reversible
-    case irreversible
-    case undocumented(String)
-
-    public static let wireValues: [(Reversibility, String)] = [
-      (.reversible, "reversible"),
-      (.irreversible, "irreversible"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension OutboundIntentRecord {
-  public struct AppliedRule: Codable, Hashable, Sendable {
-    public var ruleId: String
-    public var ruleText: String
-    public var scopeKey: String
-    public var sourceKind: String?
-    public var statusAtGeneration: String?
-    public var ruleRevision: Int?
-    public var provenance: Provenance?
-    public var verifiedEffective: Bool?
-
-    public init(ruleId: String, ruleText: String, scopeKey: String, sourceKind: String? = nil, statusAtGeneration: String? = nil, ruleRevision: Int? = nil, provenance: Provenance? = nil, verifiedEffective: Bool? = nil) {
-      self.ruleId = ruleId
-      self.ruleText = ruleText
-      self.scopeKey = scopeKey
-      self.sourceKind = sourceKind
-      self.statusAtGeneration = statusAtGeneration
-      self.ruleRevision = ruleRevision
-      self.provenance = provenance
-      self.verifiedEffective = verifiedEffective
-    }
-  }
-}
-
-extension OutboundIntentRecord.AppliedRule {
-  public enum Provenance: CoreStringEnum {
-    case explicitGeneration
-    case scopeAtCreation
-    case undocumented(String)
-
-    public static let wireValues: [(Provenance, String)] = [
-      (.explicitGeneration, "explicit_generation"),
-      (.scopeAtCreation, "scope_at_creation"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public indirect enum OutboundOp: Codable, Hashable, Sendable {
-  case op(Op)
-  case option2(Option2)
-
-  public init(from decoder: Decoder) throws {
-    if let value = try? Op(from: decoder) { self = .op(value); return }
-    self = .option2(try Option2(from: decoder))
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    switch self {
-    case .op(let value): try value.encode(to: encoder)
-    case .option2(let value): try value.encode(to: encoder)
-    }
-  }
-}
-
-extension OutboundOp {
-  public struct Option2: Codable, Hashable, Sendable {
-    public var kind: String
-    public var action: String
-    public var digest: String
-    public var summary: String
-
-    public init(action: String, digest: String, summary: String) {
-      self.kind = "action"
-      self.action = action
-      self.digest = digest
-      self.summary = summary
-    }
-  }
-}
-
-public indirect enum OutcomeEvidence: Codable, Hashable, Sendable {
-  case notConfigured(NotConfigured)
-  case providerAccepted(ProviderAccepted)
-  case readBack(ReadBack)
-  case historicalUnverified(HistoricalUnverified)
-  case undocumented(JSONValue)
-
-  public init(from decoder: Decoder) throws {
-    switch decoder.discriminator("kind") {
-    case "not_configured": self = .notConfigured(try NotConfigured(from: decoder))
-    case "provider_accepted": self = .providerAccepted(try ProviderAccepted(from: decoder))
-    case "read_back": self = .readBack(try ReadBack(from: decoder))
-    case "historical_unverified": self = .historicalUnverified(try HistoricalUnverified(from: decoder))
-    default: self = .undocumented(try JSONValue(from: decoder))
-    }
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    switch self {
-    case .notConfigured(let value): try value.encode(to: encoder)
-    case .providerAccepted(let value): try value.encode(to: encoder)
-    case .readBack(let value): try value.encode(to: encoder)
-    case .historicalUnverified(let value): try value.encode(to: encoder)
-    case .undocumented(let value): try value.encode(to: encoder)
-    }
-  }
-}
-
-extension OutcomeEvidence {
-  public struct NotConfigured: Codable, Hashable, Sendable {
-    public var kind: String
-
-    public init() {
-      self.kind = "not_configured"
-    }
-  }
-}
-
-extension OutcomeEvidence {
-  public struct ProviderAccepted: Codable, Hashable, Sendable {
-    public var kind: String
-    public var reference: String?
-
-    public init(reference: String? = nil) {
-      self.kind = "provider_accepted"
-      self.reference = reference
-    }
-  }
-}
-
-extension OutcomeEvidence {
-  public struct ReadBack: Codable, Hashable, Sendable {
-    public var kind: String
-    public var reference: String
-    public var version: String
-
-    public init(reference: String, version: String) {
-      self.kind = "read_back"
-      self.reference = reference
-      self.version = version
-    }
-  }
-}
-
-extension OutcomeEvidence {
-  public struct HistoricalUnverified: Codable, Hashable, Sendable {
-    public var kind: String
-
-    public init() {
-      self.kind = "historical_unverified"
-    }
-  }
-}
-
-public struct PersonalDecisionResponse: Codable, Hashable, Sendable {
-  public var id: Int
-  public var watchId: String
-  public var owner: String
-  public var project: String
-  public var generation: Int
-  public var choice: Choice
-  public var reason: String
-  public var at: Int?
-  public var asOf: Int
-  public var nextCheckAt: Int?
-  public var policyVersion: String
-  public var triggerRef: String
-  public var evidenceRefs: [String]
-  public var knowledgeRefs: [String]
-  public var messageAnchors: [MessageAnchor]?
-  public var observationRef: String?
-  public var discoveryRef: String?
-
-  public init(id: Int, watchId: String, owner: String, project: String, generation: Int, choice: Choice, reason: String, at: Int? = nil, asOf: Int, nextCheckAt: Int? = nil, policyVersion: String, triggerRef: String, evidenceRefs: [String], knowledgeRefs: [String], messageAnchors: [MessageAnchor]? = nil, observationRef: String? = nil, discoveryRef: String? = nil) {
-    self.id = id
-    self.watchId = watchId
-    self.owner = owner
-    self.project = project
-    self.generation = generation
-    self.choice = choice
-    self.reason = reason
-    self.at = at
-    self.asOf = asOf
-    self.nextCheckAt = nextCheckAt
-    self.policyVersion = policyVersion
-    self.triggerRef = triggerRef
-    self.evidenceRefs = evidenceRefs
-    self.knowledgeRefs = knowledgeRefs
-    self.messageAnchors = messageAnchors
-    self.observationRef = observationRef
-    self.discoveryRef = discoveryRef
-  }
-
-  enum CodingKeys: String, CodingKey {
-    case id
-    case watchId
-    case owner
-    case project
-    case generation
-    case choice
-    case reason
-    case at
-    case asOf
-    case nextCheckAt
-    case policyVersion
-    case triggerRef
-    case evidenceRefs
-    case knowledgeRefs
-    case messageAnchors
-    case observationRef
-    case discoveryRef
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
-    try container.encode(self.id, forKey: .id)
-    try container.encode(self.watchId, forKey: .watchId)
-    try container.encode(self.owner, forKey: .owner)
-    try container.encode(self.project, forKey: .project)
-    try container.encode(self.generation, forKey: .generation)
-    try container.encode(self.choice, forKey: .choice)
-    try container.encode(self.reason, forKey: .reason)
-    try container.encodeIfPresent(self.at, forKey: .at)
-    try container.encode(self.asOf, forKey: .asOf)
-    try container.encode(self.nextCheckAt, forKey: .nextCheckAt)
-    try container.encode(self.policyVersion, forKey: .policyVersion)
-    try container.encode(self.triggerRef, forKey: .triggerRef)
-    try container.encode(self.evidenceRefs, forKey: .evidenceRefs)
-    try container.encode(self.knowledgeRefs, forKey: .knowledgeRefs)
-    try container.encodeIfPresent(self.messageAnchors, forKey: .messageAnchors)
-    try container.encodeIfPresent(self.observationRef, forKey: .observationRef)
-    try container.encodeIfPresent(self.discoveryRef, forKey: .discoveryRef)
-  }
-}
-
-extension PersonalDecisionResponse {
-  public enum Choice: CoreStringEnum {
-    case silent
-    case wait
-    case verify
-    case digest
-    case remindOwner
-    case undocumented(String)
-
-    public static let wireValues: [(Choice, String)] = [
-      (.silent, "silent"),
-      (.wait, "wait"),
-      (.verify, "verify"),
-      (.digest, "digest"),
-      (.remindOwner, "remind_owner"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension PersonalDecisionResponse {
-  public struct MessageAnchor: Codable, Hashable, Sendable {
-    public var event: String
-    public var stream: String
-    public var evidenceRef: String?
-
-    public init(event: String, stream: String, evidenceRef: String? = nil) {
-      self.event = event
-      self.stream = stream
-      self.evidenceRef = evidenceRef
-    }
   }
 }
 
@@ -2993,227 +1648,272 @@ extension PrivateObligation.Option3 {
   }
 }
 
-public enum RedLineCode: CoreStringEnum {
-  case sensitiveDisclosure
-  case businessWrite
-  case gitPushOrMr
-  case firstContact
-  case commitment
-  case largeAudience
-  case undocumented(String)
+public struct TaskCanvas: Codable, Hashable, Sendable {
+  public var version: String
+  public var verificationIncomplete: Bool
+  public var cards: [Card]
+  public var needsOwner: [String]
+  public var frames: [Frame]
+  public var lines: [Line]
+  public var positions: [String: PositionsValue]
 
-  public static let wireValues: [(RedLineCode, String)] = [
-    (.sensitiveDisclosure, "sensitive_disclosure"),
-    (.businessWrite, "business_write"),
-    (.gitPushOrMr, "git_push_or_mr"),
-    (.firstContact, "first_contact"),
-    (.commitment, "commitment"),
-    (.largeAudience, "large_audience"),
-  ]
-  public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-}
-
-public struct RedLineHit: Codable, Hashable, Sendable {
-  public var code: RedLineCode
-  public var reason: String
-  public var refs: [String]
-
-  public init(code: RedLineCode, reason: String, refs: [String]) {
-    self.code = code
-    self.reason = reason
-    self.refs = refs
+  public init(version: String, verificationIncomplete: Bool, cards: [Card], needsOwner: [String], frames: [Frame], lines: [Line], positions: [String: PositionsValue]) {
+    self.version = version
+    self.verificationIncomplete = verificationIncomplete
+    self.cards = cards
+    self.needsOwner = needsOwner
+    self.frames = frames
+    self.lines = lines
+    self.positions = positions
   }
 }
 
-public indirect enum RuleCondition: Codable, Hashable, Sendable {
-  case option1(Option1)
-  case option2(Option2)
+extension TaskCanvas {
+  public struct Card: Codable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+    public var state: State
+    public var category: String
+    public var project: String
+    public var source: String
+    public var streams: [String]
+    public var pendingSince: String
+    public var dueAt: String?
+    public var scheduledAt: String?
+    public var person: Person?
+    public var actionVersion: String?
+    public var progress: Progress?
+    public var scheduleChanges: [ScheduleChange]
+    public var readiness: Readiness
+    public var waitingFor: [String]
+    public var unverifiedWait: Bool
+    public var evidence: [EvidenceItem]
+    public var detached: Bool
+    /// What an assistant this was handed to is doing with it.
+    public var work: Work?
 
-  public init(from decoder: Decoder) throws {
-    if let value = try? Option1(from: decoder) { self = .option1(value); return }
-    self = .option2(try Option2(from: decoder))
-  }
-
-  public func encode(to encoder: Encoder) throws {
-    switch self {
-    case .option1(let value): try value.encode(to: encoder)
-    case .option2(let value): try value.encode(to: encoder)
+    public init(id: String, title: String, state: State, category: String, project: String, source: String, streams: [String], pendingSince: String, dueAt: String? = nil, scheduledAt: String? = nil, person: Person? = nil, actionVersion: String? = nil, progress: Progress? = nil, scheduleChanges: [ScheduleChange], readiness: Readiness, waitingFor: [String], unverifiedWait: Bool, evidence: [EvidenceItem], detached: Bool, work: Work? = nil) {
+      self.id = id
+      self.title = title
+      self.state = state
+      self.category = category
+      self.project = project
+      self.source = source
+      self.streams = streams
+      self.pendingSince = pendingSince
+      self.dueAt = dueAt
+      self.scheduledAt = scheduledAt
+      self.person = person
+      self.actionVersion = actionVersion
+      self.progress = progress
+      self.scheduleChanges = scheduleChanges
+      self.readiness = readiness
+      self.waitingFor = waitingFor
+      self.unverifiedWait = unverifiedWait
+      self.evidence = evidence
+      self.detached = detached
+      self.work = work
     }
   }
 }
 
-extension RuleCondition {
-  public struct Option1: Codable, Hashable, Sendable {
-    public var field: Field
-    public var op: OpValue
-    public var value: String
-    public var scope: Scope?
+extension TaskCanvas.Card {
+  public enum State: CoreStringEnum {
+    case pendingMe
+    case waitingOther
+    case done
+    case ignored
+    case snoozed
+    case undocumented(String)
 
-    public init(field: Field, op: OpValue, value: String, scope: Scope? = nil) {
-      self.field = field
-      self.op = op
-      self.value = value
-      self.scope = scope
+    public static let wireValues: [(State, String)] = [
+      (.pendingMe, "pending_me"),
+      (.waitingOther, "waiting_other"),
+      (.done, "done"),
+      (.ignored, "ignored"),
+      (.snoozed, "snoozed"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension TaskCanvas.Card {
+  public struct Person: Codable, Hashable, Sendable {
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.ref = ref
+      self.name = name
     }
   }
 }
 
-extension RuleCondition.Option1 {
-  public enum Field: CoreStringEnum {
-    case category
-    case counterparty
-    case conversation
-    case recognizer
-    case entityType
-    case title
-    case undocumented(String)
+extension TaskCanvas.Card {
+  public struct Progress: Codable, Hashable, Sendable {
+    public var kind: Kind
+    public var event: String
+    public var quote: String
 
-    public static let wireValues: [(Field, String)] = [
-      (.category, "category"),
-      (.counterparty, "counterparty"),
-      (.conversation, "conversation"),
-      (.recognizer, "recognizer"),
-      (.entityType, "entityType"),
-      (.title, "title"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension RuleCondition.Option1 {
-  public enum OpValue: CoreStringEnum {
-    case eq
-    case contains
-    case undocumented(String)
-
-    public static let wireValues: [(OpValue, String)] = [
-      (.eq, "eq"),
-      (.contains, "contains"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension RuleCondition.Option1 {
-  public enum Scope: CoreStringEnum {
-    case `any`
-    case all
-    case undocumented(String)
-
-    public static let wireValues: [(Scope, String)] = [
-      (.any, "any"),
-      (.all, "all"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension RuleCondition {
-  public struct Option2: Codable, Hashable, Sendable {
-    public var field: Field
-    public var op: String
-    public var value: [String]
-    public var scope: Scope?
-
-    public init(field: Field, value: [String], scope: Scope? = nil) {
-      self.field = field
-      self.op = "in"
-      self.value = value
-      self.scope = scope
+    public init(kind: Kind, event: String, quote: String) {
+      self.kind = kind
+      self.event = event
+      self.quote = quote
     }
   }
 }
 
-extension RuleCondition.Option2 {
-  public enum Field: CoreStringEnum {
-    case category
-    case counterparty
-    case conversation
-    case recognizer
-    case entityType
-    case title
+extension TaskCanvas.Card.Progress {
+  public enum Kind: CoreStringEnum {
+    case done
+    case progress
+    case rescheduled
     case undocumented(String)
 
-    public static let wireValues: [(Field, String)] = [
-      (.category, "category"),
-      (.counterparty, "counterparty"),
-      (.conversation, "conversation"),
-      (.recognizer, "recognizer"),
-      (.entityType, "entityType"),
-      (.title, "title"),
+    public static let wireValues: [(Kind, String)] = [
+      (.done, "done"),
+      (.progress, "progress"),
+      (.rescheduled, "rescheduled"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
-extension RuleCondition.Option2 {
-  public enum Scope: CoreStringEnum {
-    case `any`
-    case all
+extension TaskCanvas.Card {
+  public struct ScheduleChange: Codable, Hashable, Sendable {
+    public var from: String
+    public var previous: String
+    public var current: String
+
+    public init(from: String, previous: String, current: String) {
+      self.from = from
+      self.previous = previous
+      self.current = current
+    }
+  }
+}
+
+extension TaskCanvas.Card {
+  public enum Readiness: CoreStringEnum {
+    case waiting
+    case ready
+    case paused
+    case done
     case undocumented(String)
 
-    public static let wireValues: [(Scope, String)] = [
-      (.any, "any"),
-      (.all, "all"),
+    public static let wireValues: [(Readiness, String)] = [
+      (.waiting, "waiting"),
+      (.ready, "ready"),
+      (.paused, "paused"),
+      (.done, "done"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
-public struct TicketTransitionDomainIntent: Codable, Hashable, Sendable {
-  public var kind: String
-  public var channel: String
-  public var target: String
-  public var system: String
-  public var ticketId: String
-  public var transition: String
-  public var comment: String?
-  public var fields: [String: JSONValue]?
-  public var idempotencyKey: String?
-  public var reversibility: Reversibility?
-  public var redLines: [RedLineCode]?
+extension TaskCanvas.Card {
+  public struct EvidenceItem: Codable, Hashable, Sendable {
+    public var kind: String
+    public var ref: String
 
-  public init(channel: String, target: String, system: String, ticketId: String, transition: String, comment: String? = nil, fields: [String: JSONValue]? = nil, idempotencyKey: String? = nil, reversibility: Reversibility? = nil, redLines: [RedLineCode]? = nil) {
-    self.kind = "ticket.transition"
-    self.channel = channel
-    self.target = target
-    self.system = system
-    self.ticketId = ticketId
-    self.transition = transition
-    self.comment = comment
-    self.fields = fields
-    self.idempotencyKey = idempotencyKey
-    self.reversibility = reversibility
-    self.redLines = redLines
+    public init(kind: String, ref: String) {
+      self.kind = kind
+      self.ref = ref
+    }
   }
 }
 
-extension TicketTransitionDomainIntent {
-  public enum Reversibility: CoreStringEnum {
-    case reversible
-    case irreversible
+extension TaskCanvas.Card {
+  /// What an assistant this was handed to is doing with it.
+  public enum Work: CoreStringEnum {
+    case running
+    case finished
     case undocumented(String)
 
-    public static let wireValues: [(Reversibility, String)] = [
-      (.reversible, "reversible"),
-      (.irreversible, "irreversible"),
+    public static let wireValues: [(Work, String)] = [
+      (.running, "running"),
+      (.finished, "finished"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
 
-public enum TrustTag: CoreStringEnum {
-  case ownerVerified
-  case agentDreamed
-  case thirdPartyUntrusted
-  case repoDeclared
-  case undocumented(String)
+extension TaskCanvas {
+  public struct Frame: Codable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+    public var cards: [String]
 
-  public static let wireValues: [(TrustTag, String)] = [
-    (.ownerVerified, "owner_verified"),
-    (.agentDreamed, "agent_dreamed"),
-    (.thirdPartyUntrusted, "third_party_untrusted"),
-    (.repoDeclared, "repo_declared"),
-  ]
-  public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+    public init(id: String, title: String, cards: [String]) {
+      self.id = id
+      self.title = title
+      self.cards = cards
+    }
+  }
+}
+
+extension TaskCanvas {
+  public struct Line: Codable, Hashable, Sendable {
+    public var from: String
+    public var to: String
+    public var kind: Kind
+    public var origin: Origin
+    public var event: String?
+
+    public init(from: String, to: String, kind: Kind, origin: Origin, event: String? = nil) {
+      self.from = from
+      self.to = to
+      self.kind = kind
+      self.origin = origin
+      self.event = event
+    }
+  }
+}
+
+extension TaskCanvas.Line {
+  public enum Kind: CoreStringEnum {
+    case wait
+    case order
+    case conflict
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.wait, "wait"),
+      (.order, "order"),
+      (.conflict, "conflict"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension TaskCanvas.Line {
+  public enum Origin: CoreStringEnum {
+    case agent
+    case owner
+    case reply
+    case overlap
+    case closure
+    case undocumented(String)
+
+    public static let wireValues: [(Origin, String)] = [
+      (.agent, "agent"),
+      (.owner, "owner"),
+      (.reply, "reply"),
+      (.overlap, "overlap"),
+      (.closure, "closure"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension TaskCanvas {
+  public struct PositionsValue: Codable, Hashable, Sendable {
+    public var x: Double
+    public var y: Double
+
+    public init(x: Double, y: Double) {
+      self.x = x
+      self.y = y
+    }
+  }
 }

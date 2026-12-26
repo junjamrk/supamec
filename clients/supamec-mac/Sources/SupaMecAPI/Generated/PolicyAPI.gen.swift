@@ -8,18 +8,6 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "policy", "autonomy"])
   }
 
-  /// Grants an agent spec an elevated capability for its next run. Owner token only.
-  /// `POST /api/policy/elevations`
-  public static func grantPolicyElevation(_ body: PolicyElevationGrantRequest) -> CoreRequest<GrantPolicyElevationResponse> {
-    CoreRequest(method: .post, path: ["api", "policy", "elevations"], body: body)
-  }
-
-  /// Resolved policy dials for a scope chain and the dials set on a scope.
-  /// `GET /api/policy/dials`
-  public static func listPolicyDials(scopeKey: String? = nil, scopeChain: String? = nil) -> CoreRequest<ListPolicyDialsResponse> {
-    CoreRequest(method: .get, path: ["api", "policy", "dials"], query: CoreAPI.query(["scopeKey": scopeKey, "scopeChain": scopeChain]))
-  }
-
   /// Sets a policy dial on a scope, or removes it when the value is null.
   /// `PATCH /api/policy/dials`
   public static func patchPolicyDial(_ body: PolicyDialPatchRequest) -> CoreRequest<PatchPolicyDialResponse> {
@@ -30,11 +18,5 @@ extension CoreAPI {
   /// `PUT /api/policy/autonomy`
   public static func putAutonomy(_ body: PutAutonomyBody) -> CoreRequest<GetAutonomyResponse> {
     CoreRequest(method: .put, path: ["api", "policy", "autonomy"], body: body)
-  }
-
-  /// Sets a policy dial on a scope.
-  /// `PUT /api/policy/dials`
-  public static func setPolicyDial(_ body: PolicyDialSetRequest) -> CoreRequest<SetPolicyDialResponse> {
-    CoreRequest(method: .put, path: ["api", "policy", "dials"], body: body)
   }
 }

@@ -56,3 +56,118 @@ extension PersonalBriefingsResponse.Window.Item {
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
+
+public struct PersonalDecisionResponse: Codable, Hashable, Sendable {
+  public var id: Int
+  public var watchId: String
+  public var owner: String
+  public var project: String
+  public var generation: Int
+  public var choice: Choice
+  public var reason: String
+  public var at: Int?
+  public var asOf: Int
+  public var nextCheckAt: Int?
+  public var policyVersion: String
+  public var triggerRef: String
+  public var evidenceRefs: [String]
+  public var knowledgeRefs: [String]
+  public var messageAnchors: [MessageAnchor]?
+  public var observationRef: String?
+  public var discoveryRef: String?
+
+  public init(id: Int, watchId: String, owner: String, project: String, generation: Int, choice: Choice, reason: String, at: Int? = nil, asOf: Int, nextCheckAt: Int? = nil, policyVersion: String, triggerRef: String, evidenceRefs: [String], knowledgeRefs: [String], messageAnchors: [MessageAnchor]? = nil, observationRef: String? = nil, discoveryRef: String? = nil) {
+    self.id = id
+    self.watchId = watchId
+    self.owner = owner
+    self.project = project
+    self.generation = generation
+    self.choice = choice
+    self.reason = reason
+    self.at = at
+    self.asOf = asOf
+    self.nextCheckAt = nextCheckAt
+    self.policyVersion = policyVersion
+    self.triggerRef = triggerRef
+    self.evidenceRefs = evidenceRefs
+    self.knowledgeRefs = knowledgeRefs
+    self.messageAnchors = messageAnchors
+    self.observationRef = observationRef
+    self.discoveryRef = discoveryRef
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case id
+    case watchId
+    case owner
+    case project
+    case generation
+    case choice
+    case reason
+    case at
+    case asOf
+    case nextCheckAt
+    case policyVersion
+    case triggerRef
+    case evidenceRefs
+    case knowledgeRefs
+    case messageAnchors
+    case observationRef
+    case discoveryRef
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.id, forKey: .id)
+    try container.encode(self.watchId, forKey: .watchId)
+    try container.encode(self.owner, forKey: .owner)
+    try container.encode(self.project, forKey: .project)
+    try container.encode(self.generation, forKey: .generation)
+    try container.encode(self.choice, forKey: .choice)
+    try container.encode(self.reason, forKey: .reason)
+    try container.encodeIfPresent(self.at, forKey: .at)
+    try container.encode(self.asOf, forKey: .asOf)
+    try container.encode(self.nextCheckAt, forKey: .nextCheckAt)
+    try container.encode(self.policyVersion, forKey: .policyVersion)
+    try container.encode(self.triggerRef, forKey: .triggerRef)
+    try container.encode(self.evidenceRefs, forKey: .evidenceRefs)
+    try container.encode(self.knowledgeRefs, forKey: .knowledgeRefs)
+    try container.encodeIfPresent(self.messageAnchors, forKey: .messageAnchors)
+    try container.encodeIfPresent(self.observationRef, forKey: .observationRef)
+    try container.encodeIfPresent(self.discoveryRef, forKey: .discoveryRef)
+  }
+}
+
+extension PersonalDecisionResponse {
+  public enum Choice: CoreStringEnum {
+    case silent
+    case wait
+    case verify
+    case digest
+    case remindOwner
+    case undocumented(String)
+
+    public static let wireValues: [(Choice, String)] = [
+      (.silent, "silent"),
+      (.wait, "wait"),
+      (.verify, "verify"),
+      (.digest, "digest"),
+      (.remindOwner, "remind_owner"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension PersonalDecisionResponse {
+  public struct MessageAnchor: Codable, Hashable, Sendable {
+    public var event: String
+    public var stream: String
+    public var evidenceRef: String?
+
+    public init(event: String, stream: String, evidenceRef: String? = nil) {
+      self.event = event
+      self.stream = stream
+      self.evidenceRef = evidenceRef
+    }
+  }
+}

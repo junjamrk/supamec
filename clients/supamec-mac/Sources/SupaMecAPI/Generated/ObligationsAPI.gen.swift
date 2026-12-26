@@ -2,33 +2,9 @@
 import Foundation
 
 extension CoreAPI {
-  /// Snoozes, resumes or undoes an owner action on an obligation.
-  /// `POST /api/obligations/{obligationId}/actions`
-  public static func actOnObligation(obligationId: String, _ body: ActOnObligationBody) -> CoreRequest<ObligationDetail> {
-    CoreRequest(method: .post, path: ["api", "obligations", obligationId, "actions"], body: body)
-  }
-
   /// An obligation with its reply targets after re-verifying it.
   /// `GET /api/obligations/{obligationId}`
   public static func getObligation(obligationId: String) -> CoreRequest<GetObligationResponse> {
     CoreRequest(method: .get, path: ["api", "obligations", obligationId])
-  }
-
-  /// The original chat message behind an obligation.
-  /// `GET /api/obligations/{obligationId}/message`
-  public static func getObligationMessage(obligationId: String, event: String) -> CoreRequest<MessageContextResponse> {
-    CoreRequest(method: .get, path: ["api", "obligations", obligationId, "message"], query: CoreAPI.query(["event": event]))
-  }
-
-  /// The recorded business observation behind an obligation transition.
-  /// `GET /api/obligations/{obligationId}/observations/{observationId}`
-  public static func getObligationObservation(obligationId: String, observationId: Int) -> CoreRequest<GetObligationObservationResponse> {
-    CoreRequest(method: .get, path: ["api", "obligations", obligationId, "observations", String(observationId)])
-  }
-
-  /// Suggested conditions for an ignore rule based on an open obligation.
-  /// `GET /api/obligations/{obligationId}/rule`
-  public static func getObligationRuleProposal(obligationId: String) -> CoreRequest<GetObligationRuleProposalResponse> {
-    CoreRequest(method: .get, path: ["api", "obligations", obligationId, "rule"])
   }
 }

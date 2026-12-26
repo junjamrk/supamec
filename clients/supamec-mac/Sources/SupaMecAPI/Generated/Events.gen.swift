@@ -306,6 +306,54 @@ extension Block.Card {
   }
 }
 
+public struct ConnectorStatus: Codable, Hashable, Sendable {
+  public var name: String
+  public var link: Link
+  public var gaps: [Gap]
+  public var error: String?
+
+  public init(name: String, link: Link, gaps: [Gap], error: String? = nil) {
+    self.name = name
+    self.link = link
+    self.gaps = gaps
+    self.error = error
+  }
+}
+
+extension ConnectorStatus {
+  public enum Link: CoreStringEnum {
+    case online
+    case degraded
+    case offline
+    case revoked
+    case undocumented(String)
+
+    public static let wireValues: [(Link, String)] = [
+      (.online, "online"),
+      (.degraded, "degraded"),
+      (.offline, "offline"),
+      (.revoked, "revoked"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ConnectorStatus {
+  public struct Gap: Codable, Hashable, Sendable {
+    public var from: String
+    public var to: String
+    public var reason: String
+    public var stream: String?
+
+    public init(from: String, to: String, reason: String, stream: String? = nil) {
+      self.from = from
+      self.to = to
+      self.reason = reason
+      self.stream = stream
+    }
+  }
+}
+
 public typealias Fields = [String: JSONValue]
 
 public struct Freshness: Codable, Hashable, Sendable {
@@ -424,6 +472,84 @@ extension Observation.ErrorValue {
       self.capability = capability
       self.command = command
       self.args = args
+    }
+  }
+}
+
+public indirect enum ObservationError: Codable, Hashable, Sendable {
+  case authMissingScope(AuthMissingScope)
+  case notFound(NotFound)
+  case timeout(Timeout)
+  case unavailable(Unavailable)
+  case undocumented(JSONValue)
+
+  public init(from decoder: Decoder) throws {
+    switch decoder.discriminator("kind") {
+    case "auth_missing_scope": self = .authMissingScope(try AuthMissingScope(from: decoder))
+    case "not_found": self = .notFound(try NotFound(from: decoder))
+    case "timeout": self = .timeout(try Timeout(from: decoder))
+    case "unavailable": self = .unavailable(try Unavailable(from: decoder))
+    default: self = .undocumented(try JSONValue(from: decoder))
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    switch self {
+    case .authMissingScope(let value): try value.encode(to: encoder)
+    case .notFound(let value): try value.encode(to: encoder)
+    case .timeout(let value): try value.encode(to: encoder)
+    case .unavailable(let value): try value.encode(to: encoder)
+    case .undocumented(let value): try value.encode(to: encoder)
+    }
+  }
+}
+
+extension ObservationError {
+  public struct AuthMissingScope: Codable, Hashable, Sendable {
+    public var kind: String
+    public var scope: String
+    public var message: String
+
+    public init(scope: String, message: String) {
+      self.kind = "auth_missing_scope"
+      self.scope = scope
+      self.message = message
+    }
+  }
+}
+
+extension ObservationError {
+  public struct NotFound: Codable, Hashable, Sendable {
+    public var kind: String
+    public var message: String
+
+    public init(message: String) {
+      self.kind = "not_found"
+      self.message = message
+    }
+  }
+}
+
+extension ObservationError {
+  public struct Timeout: Codable, Hashable, Sendable {
+    public var kind: String
+    public var message: String
+
+    public init(message: String) {
+      self.kind = "timeout"
+      self.message = message
+    }
+  }
+}
+
+extension ObservationError {
+  public struct Unavailable: Codable, Hashable, Sendable {
+    public var kind: String
+    public var message: String
+
+    public init(message: String) {
+      self.kind = "unavailable"
+      self.message = message
     }
   }
 }
