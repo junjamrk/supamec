@@ -25,7 +25,7 @@ import {
 } from '../knowledge/dream.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createPeopleDirectory } from './people.ts'
-import { MemoryRouter } from '../knowledge/memory-router.ts'
+import { MemoryRouter } from '../knowledge/memory/router.ts'
 import { openScopedVectors } from '../knowledge/memory/scoped-vectors.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort } from '../ports.ts'

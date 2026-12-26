@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import type { SpawnInput } from '../harness/types.ts'
 import { RuntimeRegistry, type AsyncEventQueue, type RuntimeEvent } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
@@ -24,7 +24,7 @@ function gate() {
 
 async function desk(t: TestContext, slots = 1) {
   const dir = mkdtempSync(join(tmpdir(), 'supamec-handed-out-'))
-  const cores: Array<{ engine: HarnessEngine; store: Store }> = []
+  const cores: Array<{ engine: HarnessFacade; store: Store }> = []
   t.after(async () => {
     for (const { engine, store } of cores) { await engine.shutdownActiveExecutions(); try { store.close() } catch { /* closed by the test */ } }
     rmSync(dir, { recursive: true, force: true })
@@ -44,7 +44,7 @@ async function desk(t: TestContext, slots = 1) {
     agent.adapter.steer = async (_handle, input) => { steered.push(input.message) }
     const registry = new RuntimeRegistry()
     registry.register(agent.adapter)
-    const engine = new HarnessEngine({
+    const engine = new HarnessFacade({
       store: store.harness, appStore: store, runtimeRegistry: registry, maxConcurrentSessions: slots, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0,
     })
     engine.store.recoverOnStartup({ currentBootEpoch: engine.bootEpoch })

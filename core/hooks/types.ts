@@ -1,7 +1,7 @@
 import type { PostTurnEvolutionPayload } from '../chief/stage-types.ts'
 import type { ActionIntent, Change } from '../domain.ts'
 import type { OutcomeEvidence } from '../ports.ts'
-import type { SandboxBinaryResolver, SandboxCommandRunner } from '../runtime/sandbox.ts'
+import type { SandboxBinaryResolver, SandboxCommandRunner } from '../runtime/sandbox/env.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
 
 export const HOOK_EVENT_NAMES = [

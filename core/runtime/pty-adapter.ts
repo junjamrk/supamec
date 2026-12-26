@@ -15,12 +15,8 @@ import {
   type RuntimeSteerInput,
   type SandboxTier,
 } from './adapter.ts'
-import {
-  defaultBinaryResolver,
-  runDeterministicCanaryProbe,
-  type SandboxBinaryResolver,
-  type SandboxCommandRunner,
-} from './sandbox.ts'
+import { defaultBinaryResolver, type SandboxBinaryResolver, type SandboxCommandRunner } from './sandbox/env.ts'
+import { runDeterministicCanaryProbe } from './sandbox/probes.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
 import { NATIVE_PTY_PYTHON_HELPER } from './pty-adapter/python-helper.ts'
 import { preparePtySandboxLaunch, ptyCanaryCacheKey } from './pty-adapter/sandbox-launch.ts'

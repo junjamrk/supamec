@@ -13,7 +13,7 @@ import type {
   PackKVStore,
   PackWebhookEventContext,
   BuiltinScenarioPack,
-} from '../types.ts'
+} from '../../core/sdk/pack.ts'
 import {
   localCalendarTransport,
   type LocalCalendarOptions,

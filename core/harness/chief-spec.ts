@@ -7,7 +7,7 @@ import { immutableSet } from '../sdk/collections.ts'
 import type { RegisteredTool } from '../tools/registry.ts'
 import type { AgentSpec } from './agent-spec.ts'
 import type { HarnessSession } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 
 /**
  * The tool list earlier versions wrote into the chief's spec when they created it. A saved list also hides

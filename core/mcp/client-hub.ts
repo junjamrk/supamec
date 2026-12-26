@@ -7,7 +7,7 @@ import { ToolListChangedNotificationSchema, type Tool as McpRemoteTool } from '@
 import type { McpShapeTool } from '../chief/tools.ts'
 import { isSensitivityPermitted, type AgentSpec, type ToolReplayPolicy } from '../harness/schema.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
-import type { SandboxBinaryResolver } from '../runtime/sandbox.ts'
+import type { SandboxBinaryResolver } from '../runtime/sandbox/env.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
 import type { SecretVault } from '../security/vault.ts'
 import type { CanonicalToolDescriptor, UnifiedToolPlane } from '../tools/registry.ts'

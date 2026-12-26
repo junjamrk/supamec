@@ -1,11 +1,11 @@
 import type { SensitivityLevel } from '../chief/tools.ts'
 import type { Ref } from '../domain.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { FunnelStore } from '../storage/funnel.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import type { HarnessEngine } from './engine.ts'
+import type { HarnessFacade } from './facade.ts'
 import type { SpawnSource } from './schema.ts'
 import { createControlAndLifecycleTools } from './tools/control-tools.ts'
 import { createCoordinationTools } from './tools/coordination-tools.ts'
@@ -21,7 +21,7 @@ import {
 export type { HarnessTool, HarnessToolContext, HarnessToolset }
 
 export function createHarnessTools(
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   opts: {
     defaultOwner?: string
     registerOnEngine?: boolean
@@ -92,7 +92,7 @@ export function createHarnessTools(
 
 export function registerHarnessToolsInRegistry(
   registry: ToolRegistry,
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   opts: {
     defaultOwner?: string
     runId?: string

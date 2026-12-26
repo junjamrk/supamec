@@ -41,7 +41,7 @@ import { maintenanceReceipt } from './maintenance.ts'
 import type { NightlyReading } from './nightly-reading.ts'
 import { runDreamInWorktree, settleDreamRun } from './dream-worktree.ts'
 import { DualBrainKB, runGit } from './dual-brain.ts'
-import type { SkillToolRegistryLike } from './ace-curator.ts'
+import type { SkillToolRegistryLike } from './curator/skill-distiller.ts'
 import type { BrainKind } from './trust.ts'
 
 export { DREAM_FACT_PROMOTION } from './dream-types.ts'

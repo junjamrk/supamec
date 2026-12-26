@@ -7,12 +7,11 @@ import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import {
   buildLoopbackProxyEnvOverrides,
   defaultSandboxCommandRunner,
-  runSandboxedCommand,
   sanitizeChildEnv,
-  type RunSandboxedCommandResult,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
-} from '../runtime/sandbox.ts'
+} from '../runtime/sandbox/env.ts'
+import { runSandboxedCommand, type RunSandboxedCommandResult } from '../runtime/sandbox/srt-and-bwrap.ts'
 import {
   EgressBroker,
   type ConnectTunnelHandler,

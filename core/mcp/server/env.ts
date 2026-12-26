@@ -1,6 +1,6 @@
 import { canonicalMecEnv } from '../../bootstrap/legacy-compat.ts'
 import { RuntimeSandboxError } from '../../runtime/sandbox-error.ts'
-import { sanitizeChildEnv } from '../../runtime/sandbox.ts'
+import { sanitizeChildEnv } from '../../runtime/sandbox/env.ts'
 
 export const MCP_SERVER_NAME = 'mec-core'
 export const MCP_SERVER_VERSION = '2.0.0'

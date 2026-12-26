@@ -2,7 +2,7 @@ import { formatRef, migratedWorktreePath, type WriteResult } from '../../core/sd
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
-import type { ChannelWriter } from '../types.ts'
+import type { ChannelWriter } from '../../core/sdk/pack.ts'
 import {
   assertSafeForgeArg,
   forgeTargetStream,

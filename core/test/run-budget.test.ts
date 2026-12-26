@@ -1,7 +1,7 @@
 import { answeringAgent } from './scripted-agent.ts'
 import assert from 'node:assert/strict'
 import { it, type TestContext } from 'node:test'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { Store } from '../storage/store.ts'
 
 /** A run with a token limit. Every turn of its helpers uses `turn.tokens`. */
@@ -10,7 +10,7 @@ function limitedRun(t: TestContext, budgetTokens: number) {
   t.after(() => store.close())
   const turn = { tokens: 100, count: 0 }
   /** Core after a start. A second call is the next start on the same data. */
-  const start = () => new HarnessEngine({ store: store.harness, ...answeringAgent(() => {
+  const start = () => new HarnessFacade({ store: store.harness, ...answeringAgent(() => {
     turn.count += 1
     return { text: 'done', tokens: turn.tokens }
   }) })

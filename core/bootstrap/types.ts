@@ -10,7 +10,8 @@ import type { CardRouter, CardRouterOptions } from '../derive/card-router.ts'
 import type { ChatIntakeConfig } from '../derive/chat-worker.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import type { DiffService } from '../harness/diff-service.ts'
-import type { HarnessEngine, HarnessEngineOptions, WorktreePreparer } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
+import type { HarnessEngineOptions, WorktreePreparer } from '../harness/types.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
@@ -21,7 +22,7 @@ import type {
   DreamEvalRunner,
 } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { ProjectDocuments } from '../knowledge/project-document.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { BudgetLimits } from '../model/router/types.ts'
@@ -210,7 +211,7 @@ export interface MutableBootRefs {
   dualBrain: DualBrainKB | undefined
   tempBrainsDir: string | undefined
   tempAgentsDir: string | undefined
-  harness: HarnessEngine | undefined
+  harness: HarnessFacade | undefined
   harnessTools: HarnessToolset | undefined
   chief: ChiefAgent | undefined
   outboundGate: OutboundGate | undefined
@@ -238,7 +239,7 @@ export interface EngineActiveRefs {
   activePersonal: PersonalAgent | undefined
   activeOutboundGate: OutboundGate | undefined
   activeCardRouter: CardRouter | undefined
-  activeHarness: HarnessEngine | undefined
+  activeHarness: HarnessFacade | undefined
   activeDualBrain: DualBrainKB | undefined
   activeMemoryRouter: MemoryRouter | undefined
   activeDreamEngine: DreamEngine | undefined
@@ -264,5 +265,5 @@ export interface EngineActiveRefs {
   activeCodeIntelStore?: CodeIntelStore | undefined
   activeWorkspaceContextManager?: WorkspaceContextManager | undefined
   activePerceptionBridge?: import('../proactivity/perception-bridge.ts').PerceptionBridge | undefined
-  activeEvolutionService?: import('../knowledge/evolution/index.ts').EvolutionService | undefined
+  activeEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService | undefined
 }

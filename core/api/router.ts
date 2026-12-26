@@ -16,12 +16,8 @@ import type { SourceRunner } from '../connectors/source-runner.ts'
 import type { Store } from '../storage/store.ts'
 import type { MecPaths } from '../storage/paths.ts'
 import type { Clock } from '../clock.ts'
-import {
-  createCoreExtendedMcpTools,
-  createCoreMcpHttpHandler,
-  isLoopbackAddress,
-  type CoreMcpHttpHandler,
-} from '../mcp/server.ts'
+import { createCoreExtendedMcpTools } from '../mcp/server/extended-tools.ts'
+import { createCoreMcpHttpHandler, isLoopbackAddress, type CoreMcpHttpHandler } from '../mcp/server/http-handler.ts'
 import { MessageContextAPI } from './message-context.ts'
 import { SessionEvents } from './session-events.ts'
 import { InboxEvents } from '../notifications/events.ts'

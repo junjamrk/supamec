@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { DiffNote, DiffNoteStatus, HarnessSession } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 
 export class StaleDiffError extends Error {}
 

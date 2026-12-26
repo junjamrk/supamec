@@ -50,7 +50,7 @@ export class WorkflowExecutor {
       throw new HarnessPolicyError('invalid_state', 'I5', `Cannot run workflow in stopped run: ${input.runId}`)
     }
     if (!this.engine) {
-      throw new HarnessPolicyError('invalid_state', 'I7', 'WorkflowExecutor not bound to HarnessEngine')
+      throw new HarnessPolicyError('invalid_state', 'I7', 'WorkflowExecutor not bound to HarnessFacade')
     }
     const engine = this.engine
 

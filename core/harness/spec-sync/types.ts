@@ -2,7 +2,7 @@ import type { AgentSessionLevel } from '../../policy/autonomy.ts'
 import type { SandboxTier } from '../../runtime/adapter.ts'
 import type { AgentEffort, AgentSpecEgress, AgentSpecSeed, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import type { AgentSpec, AgentSpecBudget, ProviderCeiling, WorkspaceMode } from '../schema.ts'
-import type { HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store/harness-store.ts'
 
 export class AgentSpecValidationError extends Error {
   readonly specId: string

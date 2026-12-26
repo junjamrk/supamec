@@ -19,7 +19,7 @@ import {
   type WorkspaceMode,
 } from '../schema.ts'
 import type { AgentSpecSyncService } from '../spec-sync.ts'
-import type { HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store/harness-store.ts'
 import { DEFAULT_SESSION_BUDGET_TOKENS } from '../store/sessions-and-tasks.ts'
 import {
   HarnessPolicyError,

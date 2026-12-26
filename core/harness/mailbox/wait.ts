@@ -1,6 +1,6 @@
 import { canReadSessionText, delegationActor, sessionReplyView } from '../delegation-guard.ts'
 import { canSessionReadTaint, type HarnessEvent, type HarnessSession } from '../schema.ts'
-import type { HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store/harness-store.ts'
 import {
   HarnessPolicyError,
   type HarnessCoreState,

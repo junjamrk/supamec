@@ -13,9 +13,15 @@ import {
 } from './adapter.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
 import {
-  assertSensitivityAllowed, buildHomeReadBlocklist, defaultBinaryResolver, defaultSandboxCommandRunner,
-  sanitizeChildEnv, validateNegativeCanaryResult, type SandboxBinaryResolver, type SandboxCommandRunner,
-} from './sandbox.ts'
+  assertSensitivityAllowed,
+  defaultBinaryResolver,
+  defaultSandboxCommandRunner,
+  sanitizeChildEnv,
+  type SandboxBinaryResolver,
+  type SandboxCommandRunner,
+} from './sandbox/env.ts'
+import { buildHomeReadBlocklist } from './sandbox/seatbelt.ts'
+import { validateNegativeCanaryResult } from './sandbox/probes.ts'
 import { RuntimeSandboxError, type RuntimeSandboxErrorCode } from './sandbox-error.ts'
 
 export type MicroVmSpawnFn = (command: string, args: readonly string[], options: SpawnOptions) => ChildProcess

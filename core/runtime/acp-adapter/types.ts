@@ -3,7 +3,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { ModelPricing } from '../../model/router/types.ts'
 import type { UsageLedger } from '../../model/usage.ts'
 import type { AsyncEventQueue, RuntimeEvent, RuntimePermissionBridge, RuntimeSessionHandle } from '../adapter.ts'
-import type { SandboxBinaryResolver } from '../sandbox.ts'
+import type { SandboxBinaryResolver } from '../sandbox/env.ts'
 import type { AcpToolScope, AcpWorkspace } from './client-policy.ts'
 import type { SelectControl, ToolCalls } from './protocol.ts'
 

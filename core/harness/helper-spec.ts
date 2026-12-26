@@ -3,7 +3,7 @@ import { resolveMecPaths } from '../storage/paths.ts'
 import { namesNoAgent } from './agent-binding.ts'
 import { isChiefSpec } from './chief-spec.ts'
 import { extractCanonicalRuntimeId, type AgentSpec } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 
 function normalize(value: string): string {
   return value.normalize('NFKC').trim().toLowerCase().replace(/[\s_-]+/gu, ' ')

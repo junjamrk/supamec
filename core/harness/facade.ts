@@ -2,7 +2,7 @@ import type { AgentSpecElevationCheck } from './facade/lifecycle.ts'
 import { randomUUID } from 'node:crypto'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import type { HookBus } from '../hooks/bus.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { RuntimeAdapter } from '../runtime/adapter.ts'
@@ -47,7 +47,8 @@ import {
 } from './schema.ts'
 import { SessionSpawner } from './spawner.ts'
 import type { AgentSpecSyncService } from './spec-sync.ts'
-import { HarnessStore, type WakeupQueueItem } from './store.ts'
+import { HarnessStore } from './store/harness-store.ts'
+import { type WakeupQueueItem } from './store/types.ts'
 import type { SharedTaskWithVerification, UpdateTaskWithVerificationResult } from './store/sessions-and-tasks.ts'
 import {
   FORBIDDEN_SHELL_TOOLS,

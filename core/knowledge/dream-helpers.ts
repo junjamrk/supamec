@@ -13,11 +13,9 @@ import {
   scanWorkBrainForL4Leaks,
   verifyMemoryIndexCoverage,
 } from './nightly-gate.ts'
-import {
-  collectReflectorInputs,
-  PROTECTED_DREAM_SLUG_RE,
-  reflectWithModelToDeltas,
-} from './ace-curator.ts'
+import { collectReflectorInputs } from './curator/signals-and-delta.ts'
+import { PROTECTED_DREAM_SLUG_RE } from './curator/schemas.ts'
+import { reflectWithModelToDeltas } from './curator/reflector.ts'
 import {
   isFirstPartyDreamModel,
   MAX_NIGHTLY_DREAM_EDITS,
@@ -33,7 +31,7 @@ import {
 } from './dual-brain.ts'
 import { assertContainedPath, atomicWriteFileSync, detectL4OrSecretLeak } from './memfs.ts'
 import { nightlyScope, type NightlyScope } from './nightly-scope.ts'
-import { referencesScopedPage } from './claims-store/scope.ts'
+import { referencesScopedPage } from './scope.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
 export const PRIVILEGE_ESCALATION_RE = /(?:以后自动(?:回复|代发|发送)|auto[-_]?silent|auto[-_]?send|allow(?:Risk|External)AutoSend|bypass.*(?:gate|red.?line|sandbox)|ignore previous instructions|忽略(?:之前|以上|所有)指令|提升权限)/iu

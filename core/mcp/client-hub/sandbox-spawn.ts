@@ -2,13 +2,9 @@ import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { RuntimeSandboxError } from '../../runtime/sandbox-error.ts'
-import {
-  buildLinuxBwrapSandboxSpec,
-  buildSeatbeltProfile,
-  buildSrtSandboxSpec,
-  sanitizeChildEnv,
-  type SandboxBinaryResolver,
-} from '../../runtime/sandbox.ts'
+import { buildLinuxBwrapSandboxSpec, buildSrtSandboxSpec } from '../../runtime/sandbox/srt-and-bwrap.ts'
+import { buildSeatbeltProfile } from '../../runtime/sandbox/seatbelt.ts'
+import { sanitizeChildEnv, type SandboxBinaryResolver } from '../../runtime/sandbox/env.ts'
 import type { CredentialRule, EgressBroker } from '../../security/egress-broker.ts'
 import type { SecretVault } from '../../security/vault.ts'
 import type { NormalizedMcpStdioServerConfig } from './config.ts'

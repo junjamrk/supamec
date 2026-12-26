@@ -1,6 +1,6 @@
 import type { z } from 'zod'
 import type { MemoryCitation, TrustTag } from '../../knowledge/trust.ts'
-import type { HarnessEngine } from '../engine.ts'
+import type { HarnessFacade } from '../facade.ts'
 import {
   messageAgentSchema,
   postBoardSchema,
@@ -14,7 +14,7 @@ import {
 import { requireBoundSessionId, type HarnessTool, type HarnessToolContext } from './types.ts'
 
 export function createCoordinationTools(
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   recordSessionTrustTag: (ctx: HarnessToolContext, tag: TrustTag, citation?: MemoryCitation) => void,
 ): HarnessTool[] {
   const postBoard: HarnessTool<z.infer<typeof postBoardSchema>> = {

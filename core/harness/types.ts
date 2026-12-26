@@ -8,7 +8,7 @@ import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { LearningSignal } from '../knowledge/signals.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -37,7 +37,8 @@ import {
   type WorkspaceMode,
 } from './schema.ts'
 import type { AgentSpecSyncService } from './spec-sync.ts'
-import type { HarnessStore, PostBoardMessageInput, WakeupQueueItem } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
+import type { PostBoardMessageInput, WakeupQueueItem } from './store/types.ts'
 import type { HarnessApproval } from './store/approvals.ts'
 
 export type ChiefTurnContinuation = (

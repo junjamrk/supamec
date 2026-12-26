@@ -9,19 +9,17 @@ import {
   isShardedTopicIndexRel,
   runDreamShadowReplayGate,
 } from './nightly-gate.ts'
+import { applyAceDeltas, runOrcaTidyUp } from './curator/curator-pipeline.ts'
 import {
-  applyAceDeltas,
   distillSkillCandidates,
   distillSkillCandidatesAsync,
-  reflectSignalsDeterministically,
-  runOrcaTidyUp,
-  type AceApplyResult,
-  type AceDeltaOperation,
   type SkillToolRegistryLike,
-} from './ace-curator.ts'
+} from './curator/skill-distiller.ts'
+import { reflectSignalsDeterministically } from './curator/reflector.ts'
+import { type AceApplyResult, type AceDeltaOperation } from './curator/schemas.ts'
 import { isContentOrSlugTombstoned } from './claims-store/mutations.ts'
 import { consolidateAboutYouAndPeople } from './about-you.ts'
-import { referencesScopedPage } from './claims-store/scope.ts'
+import { referencesScopedPage } from './scope.ts'
 import {
   appendProposalSection,
   createLlmDreamConsolidator,

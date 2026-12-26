@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import type { Change, Ref } from '../domain.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { HookBus } from '../hooks/bus.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { OutboundGate, type CreateDraftInput } from '../outbound/gate.ts'
@@ -201,7 +201,7 @@ it('approving never raises a level, refusing three times lowers initiative, and 
 
 it('stopping one run cancels its own drafts and no others', async t => {
   const { gate, store, sent, draft, approve } = desk(t)
-  const engine = new HarnessEngine({ store: store.harness, runCanaryProbeOnSpawn: false })
+  const engine = new HarnessFacade({ store: store.harness, runCanaryProbeOnSpawn: false })
   const [stopped, other] = ['a', 'b'].map(title => engine.startRun({ owner, title }).run.runId)
   const [first, second, mine] = [stopped, other, undefined].map(runId => gate.createDraft(draft('Hello', { runId })))
   await engine.stopRun(stopped!)

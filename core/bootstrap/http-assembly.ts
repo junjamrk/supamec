@@ -5,15 +5,15 @@ import type { ChiefAgent } from '../chief/agent.ts'
 import type { CardRouter } from '../derive/card-router.ts'
 import type { Change, Ref } from '../domain.ts'
 import type { DiffService } from '../harness/diff-service.ts'
-import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import { createApi } from '../api/router.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { EvolutionService } from '../knowledge/evolution/index.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { EvolutionService } from '../knowledge/evolution/service.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -46,7 +46,7 @@ export function assembleEngineHttpApi(params: {
   outboundGate: OutboundGate | undefined
   cardRouter: CardRouter | undefined
   chief: ChiefAgent | undefined
-  harness: HarnessEngine
+  harness: HarnessFacade
   harnessTools: HarnessToolset
   learning: import('../learning/service.ts').LearningService
   toolPlane: UnifiedToolPlane

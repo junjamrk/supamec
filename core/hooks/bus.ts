@@ -1,5 +1,5 @@
 import { immutableSet } from '../sdk/collections.ts'
-import { runSandboxedCommand } from '../runtime/sandbox.ts'
+import { runSandboxedCommand } from '../runtime/sandbox/srt-and-bwrap.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import { assertSafeHttpUrl, assertSafeHttpUrlSync, isPrivateOrBlockedHookIp } from './ssrf.ts'
 import {

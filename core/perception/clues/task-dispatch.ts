@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { READONLY_WORKER_TOOLS_DENY } from '../../chief/tools/harness-tools.ts'
 import type { MatterLedgerPort } from '../../contracts/plan-to-nine.ts'
-import type { HarnessEngine } from '../../harness/engine.ts'
+import type { HarnessFacade } from '../../harness/facade.ts'
 import { isWritableWorkspacePermission } from '../../harness/helper-spec.ts'
 import type { Store } from '../../storage/store.ts'
 import { CanvasConflict, fingerprint, lineSchema, TaskLines } from '../../storage/task-lines.ts'
@@ -92,7 +92,7 @@ function plan(
   return tasks
 }
 
-export async function dispatchTasks(store: Store, harness: HarnessEngine, owner: string, request: Request,
+export async function dispatchTasks(store: Store, harness: HarnessFacade, owner: string, request: Request,
   now: Date, canvas: () => Promise<Board>) {
   const registry = new TaskLines(store.rawDb, owner)
   const { requestId, assistantId } = request

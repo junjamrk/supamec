@@ -28,7 +28,12 @@ import {
   type RuntimePermissionDecision, type RuntimeProbeInput, type RuntimeProbeResult,
   type RuntimeSessionHandle, type RuntimeStartInput, type RuntimeSteerInput, type RuntimeSwitchModelResult,
 } from './adapter.ts'
-import { assertSensitivityAllowed, defaultBinaryResolver, sanitizeChildEnv, type SandboxBinaryResolver } from './sandbox.ts'
+import {
+  assertSensitivityAllowed,
+  defaultBinaryResolver,
+  sanitizeChildEnv,
+  type SandboxBinaryResolver,
+} from './sandbox/env.ts'
 import { RuntimeSandboxError } from './sandbox-error.ts'
 import { ACP_TIERS } from './types.ts'
 

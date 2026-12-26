@@ -7,7 +7,7 @@ import { describe, it, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createExtendedChiefTools, type ChiefToolContext, type McpShapeTool } from '../chief/tools.ts'
 import { SystemClock } from '../clock.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { registerHarnessToolsInRegistry } from '../harness/tools.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
@@ -51,7 +51,7 @@ function fixture(t: TestContext, callerSensitivity: 'normal' | 'l4') {
   registry.register(externalAdapter(prompts))
   const policyGate = new UnifiedPolicyGate(store.rawDb)
   const plane = new UnifiedToolPlane()
-  const harness = new HarnessEngine({
+  const harness = new HarnessFacade({
     store: store.harness, policyGate, runtimeRegistry: registry, toolRegistry: plane,
     runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0,
   })
@@ -140,7 +140,7 @@ function privateChildFixture(t: TestContext) {
       return q
     },
   })
-  const harness = new HarnessEngine({
+  const harness = new HarnessFacade({
     store: store.harness, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 10,
     ...answeringAgent(() => ({ text: 'PRIVATE-L4: the salary is 12345' }), registry),
     agentReadCeiling: id => id === 'acp:worker' ? 'l4' : 'normal',

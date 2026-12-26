@@ -1,5 +1,5 @@
 import { immutableSet } from '../../sdk/collections.ts'
-import type { ChiefObligationSummary } from '../../contract/validate.ts'
+import type { ChiefObligationSummary } from '../../contract/degrade.ts'
 import type { Ref } from '../../domain.ts'
 import { extractSafetyMetadata } from '../../harness/lcm.ts'
 import {

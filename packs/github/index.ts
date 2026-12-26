@@ -18,7 +18,7 @@ import {
   type SandboxCommandRunner,
 } from '../../core/sdk/index.ts'
 import { createGitForgeChannelWriters, enhanceForgeChannelWriters, type GitForgeTransport } from '../coding/index.ts'
-import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
+import type { ChannelWriter, BuiltinScenarioPack } from '../../core/sdk/pack.ts'
 import { buildGitHubSourceDeclaration, mapGitHubStateToLifecycle, unifiedGitHubEntityKey, unifiedGitHubItemToObservation } from './declarative.ts'
 import { githubScenario } from './scenario.ts'
 

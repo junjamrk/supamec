@@ -2,11 +2,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import {
-  readTombstones,
-  tokenizeForLexicalMatch,
-  type ReaddTombstone,
-} from './ace-curator.ts'
+import { readTombstones, tokenizeForLexicalMatch } from './curator/signals-and-delta.ts'
+import { type ReaddTombstone } from './curator/schemas.ts'
 import { CjkFtsIndex } from './cjk-fts.ts'
 import { ClaimsStore } from './claims-store.ts'
 import { parseDualZonePage } from './dual-brain.ts'

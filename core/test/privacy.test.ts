@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { formatRef } from '../domain.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { indexDocument } from '../knowledge/scoped-documents.ts'
 import { Store } from '../storage/store.ts'
 import { bootAcpDaemon, OWNER, script } from './acp-daemon-fixture.ts'
@@ -129,7 +129,7 @@ it('a key in a window title is blanked before the chief sees it', async t => {
 
 it('a private session from an older version cannot resume on a newly connected cloud agent', async t => {
   const store = new Store(':memory:')
-  const engine = new HarnessEngine({ store: store.harness, agentFor: () => ({ runtimeId: 'acp:cloud', model: '' }) })
+  const engine = new HarnessFacade({ store: store.harness, agentFor: () => ({ runtimeId: 'acp:cloud', model: '' }) })
   t.after(async () => { await engine.shutdownActiveExecutions(); store.close() })
   const { run } = engine.startRun({ owner: OWNER, title: 'Resume' })
   const session = store.harness.createSession({

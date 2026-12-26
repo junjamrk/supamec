@@ -8,7 +8,7 @@ import {
   type ChiefToolContext,
   type McpShapeTool,
 } from '../chief/tools.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { registerHarnessToolsInRegistry, type HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
@@ -21,7 +21,7 @@ import {
 import { learningCodingHooks } from '../learning/coding-hooks.ts'
 import { LearningService } from '../learning/service.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -69,7 +69,7 @@ export function wireHarnessAndChief(params: {
   workspaceSensor?: import('../proactivity/workspace-sensor.ts').ActiveWorkspaceSensor
   refs: MutableBootRefs
 }): {
-  harness: HarnessEngine
+  harness: HarnessFacade
   chief: ChiefAgent | undefined
   harnessTools: HarnessToolset
   learning: LearningService
@@ -187,7 +187,7 @@ export function wireHarnessAndChief(params: {
   const learning = new LearningService({
     db: store.rawDb, nowMs: () => options.clock.now().getTime(), pagePort: dualBrain,
   })
-  const harness = new HarnessEngine({
+  const harness = new HarnessFacade({
     store: store.harness,
     appStore: store,
     workspace: {

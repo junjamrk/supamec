@@ -4,18 +4,18 @@ import type { z } from 'zod'
 import type { SensitivityLevel } from '../../chief/tools.ts'
 import type { Ref } from '../../domain.ts'
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
-import type { MemoryRouter } from '../../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../../knowledge/memory/router.ts'
 import { extractMemoryTrustTags, type MemoryCitation, type TrustTag } from '../../knowledge/trust.ts'
 import type { OutboundGate } from '../../outbound/gate.ts'
 import { OutboundError, type OutboundIntentRecord } from '../../outbound/intents.ts'
 import type { FunnelStore } from '../../storage/funnel.ts'
-import type { HarnessEngine } from '../engine.ts'
+import type { HarnessFacade } from '../facade.ts'
 import { maxSensitivityLevel, sensitivityFromTaintTags } from '../schema.ts'
 import { harnessCreateDraftSchema, queryKbSchema } from './schemas.ts'
 import type { HarnessTool, HarnessToolContext } from './types.ts'
 
 export function createKnowledgeAndDraftTools(
-  engine: HarnessEngine,
+  engine: HarnessFacade,
   opts: {
     dualBrain?: DualBrainKB
     memoryRouter?: MemoryRouter

@@ -148,7 +148,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
     readOnly: false,
     inputSchema: invokeSubagentInputSchema,
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const harness = ctx.harness as unknown as HarnessFacade
       const spec = input.specId ? harness.store.getAgentSpec(input.specId) : null
       if (input.specId && (!spec || spec.owner !== ctx.owner)) {
@@ -236,7 +236,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
     readOnly: false,
     inputSchema: sendMessageInputSchema,
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const harness = ctx.harness as unknown as HarnessFacade
       const targetSessionId = (input.recipient ?? input.sessionId ?? '').trim()
       if (!targetSessionId) {
@@ -332,7 +332,7 @@ export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
     readOnly: false,
     inputSchema: chiefRunWorkflowInputSchema,
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const harness = ctx.harness as unknown as HarnessFacade
       const resolved = resolveOrStartChiefRun(ctx, harness, {
         requestedRunId: input.runId,

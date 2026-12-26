@@ -14,7 +14,7 @@ import type {
   UserSessionConnector,
   WriteResult,
 } from '../../../../core/sdk/index.ts'
-import type { PackRuntimeConnectorContext, PackRuntimeConnectorResult } from '../../../types.ts'
+import type { PackRuntimeConnectorContext, PackRuntimeConnectorResult } from '../../../../core/sdk/pack.ts'
 import { FeishuReadConnector, type FeedClient, type FeedLease } from './connector.ts'
 import { readTransport, acquireAccountFeed } from './transport.ts'
 import {

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
 import { repository, ScriptedAgent } from './scripted-agent.ts'
@@ -12,7 +12,7 @@ const owner = 'owner'
 
 function setup(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'supamec-runs-'))
-  const open: Array<{ engine: HarnessEngine, store: Store }> = []
+  const open: Array<{ engine: HarnessFacade, store: Store }> = []
   t.after(async () => {
     for (const { engine, store } of open) { await engine.shutdownActiveExecutions(); try { store.close() } catch { /* closed by the test */ } }
     rmSync(dir, { recursive: true, force: true })
@@ -23,7 +23,7 @@ function setup(t: TestContext) {
     const agent = new ScriptedAgent()
     const registry = new RuntimeRegistry()
     registry.register(agent.adapter)
-    const engine = new HarnessEngine({
+    const engine = new HarnessFacade({
       store: store.harness, appStore: store, runtimeRegistry: registry, maxConcurrentSessions,
       runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0,
     })

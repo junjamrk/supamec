@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { WakeupQueueItem } from '../harness/store.ts'
+import type { WakeupQueueItem } from '../harness/store/types.ts'
 import {
   ContextAssembler,
   createSanitizedChunkForwarder,

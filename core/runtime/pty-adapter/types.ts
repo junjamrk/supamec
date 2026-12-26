@@ -1,7 +1,7 @@
 import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { StringDecoder } from 'node:string_decoder'
 import type { AsyncEventQueue, RuntimeEvent, RuntimeSessionHandle } from '../adapter.ts'
-import type { SandboxBinaryResolver, SandboxCommandRunner } from '../sandbox.ts'
+import type { SandboxBinaryResolver, SandboxCommandRunner } from '../sandbox/env.ts'
 
 export type PtySpawnFn = (
   command: string,

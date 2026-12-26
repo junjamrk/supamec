@@ -3,7 +3,7 @@ import { carriedConversation, mainQuestion, mainRevision, mainThread } from '../
 import { localTimestamp } from '../../clock.ts'
 import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
-import type { ChiefObligationSummary } from '../../contract/validate.ts'
+import type { ChiefObligationSummary } from '../../contract/degrade.ts'
 import { HarnessFacade } from '../../harness/facade.ts'
 import { isSensitivityPermitted, maxSensitivityLevel, sensitivityFromTaintTags, type HarnessSession } from '../../harness/schema.ts'
 import type { HookBus } from '../../hooks/bus.ts'

@@ -32,7 +32,7 @@ import {
   type UserSessionConnector,
   type WriteResult,
 } from '../../core/sdk/index.ts'
-import type { ChannelWriter, BuiltinScenarioPack } from '../types.ts'
+import type { ChannelWriter, BuiltinScenarioPack } from '../../core/sdk/pack.ts'
 import { assertReadOnly, commandFor, describe, registerFeishuReadCommands, type Operation } from './adapters/commands.ts'
 import {
   FeishuReadConnector,

@@ -17,13 +17,13 @@ import { Capabilities } from '../capabilities.ts'
 import { CardRouter } from '../derive/card-router.ts'
 import { createRecognizerRegistry, type Recognizer, type RecognizerRegistry } from '../derive/recognizers/index.ts'
 import type { DiffService } from '../harness/diff-service.ts'
-import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { EvolutionService } from '../knowledge/evolution/index.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import { EvolutionService } from '../knowledge/evolution/service.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import { ProjectDocuments } from '../knowledge/project-document.ts'
 import type { Claim } from '../knowledge/select.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
@@ -679,7 +679,7 @@ export function createEngine(configured: EngineOptions) {
     },
     outboundGate(): OutboundGate | undefined { return active.activeOutboundGate },
     cardRouter(): CardRouter | undefined { return active.activeCardRouter },
-    harness(): HarnessEngine | undefined { return active.activeHarness },
+    harness(): HarnessFacade | undefined { return active.activeHarness },
     dualBrain(): DualBrainKB | undefined { return active.activeDualBrain },
     memoryRouter(): MemoryRouter | undefined { return active.activeMemoryRouter },
     dreamEngine(): DreamEngine | undefined { return active.activeDreamEngine },

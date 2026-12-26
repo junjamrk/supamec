@@ -6,7 +6,8 @@ import {
   WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'
-import { sha256Hex, type HarnessStore, type WakeupQueueItem } from './store.ts'
+import { sha256Hex, type WakeupQueueItem } from './store/types.ts'
+import { type HarnessStore } from './store/harness-store.ts'
 import {
   HarnessPolicyError,
   type AddressingResolution,

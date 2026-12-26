@@ -1,5 +1,5 @@
 import { immutableSet } from '../sdk/collections.ts'
-import type { HarnessStore } from '../harness/store.ts'
+import type { HarnessStore } from '../harness/store/harness-store.ts'
 import type { ChiefExecutionMode, ChiefIntentClassification } from './intent-router.ts'
 
 const VERIFIER_ROLE_TOKENS = ['verif', 'review', 'auditor'] as const

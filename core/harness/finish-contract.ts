@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { HarnessSession } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 import type { HarnessCoreState } from './types.ts'
 
 export type JsonSchemaContract = Record<string, unknown>

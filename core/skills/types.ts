@@ -1,4 +1,4 @@
-import type { SandboxBinaryResolver } from '../runtime/sandbox.ts'
+import type { SandboxBinaryResolver } from '../runtime/sandbox/env.ts'
 import type { SkillEntryLike } from '../tools/registry.ts'
 
 export type SkillScriptCommandRunner = (

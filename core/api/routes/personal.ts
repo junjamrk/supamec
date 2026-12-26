@@ -1,4 +1,4 @@
-import type { MemoryRouter } from '../../knowledge/memory-router.ts'
+import type { MemoryRouter } from '../../knowledge/memory/router.ts'
 import { normalizeMecHeaders } from '../../bootstrap/legacy-compat.ts'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'

@@ -21,7 +21,7 @@ import {
 } from '../../chief/tools.ts'
 import { SystemClock, type Clock } from '../../clock.ts'
 import type { Ref } from '../../domain.ts'
-import type { HarnessEngine } from '../../harness/engine.ts'
+import type { HarnessFacade } from '../../harness/facade.ts'
 import { shelveChiefTools } from '../../harness/chief-spec.ts'
 import { delegationActor, sessionReplyView } from '../../harness/delegation-guard.ts'
 import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/schema.ts'
@@ -67,7 +67,7 @@ export interface CoreMcpServerOptions {
   origin?: MemoryOrigin
   dualBrain?: DualBrainKB
   memoryRouter?: MemoryRouterPort
-  harness?: HarnessEngine
+  harness?: HarnessFacade
   skillLoader?: SkillLoaderPort
   toolPlane?: UnifiedToolPlane
   allowedTools?: readonly string[]

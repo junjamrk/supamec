@@ -12,14 +12,15 @@ import type { Clock } from '../clock.ts'
 import type { CardRouter } from '../derive/card-router.ts'
 import type { Ref } from '../domain.ts'
 import type { DiffService } from '../harness/diff-service.ts'
-import { HarnessEngine, HarnessPolicyError } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
+import { HarnessPolicyError } from '../harness/types.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
-import { EvolutionService } from '../knowledge/evolution/index.ts'
-import type { MemoryRouter } from '../knowledge/memory-router.ts'
+import { EvolutionService } from '../knowledge/evolution/service.ts'
+import type { MemoryRouter } from '../knowledge/memory/router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
 import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
@@ -65,7 +66,7 @@ export interface SuperAgentApiDeps {
   readonly outboundGate?: OutboundGate
   readonly cardRouter?: CardRouter
   readonly chief?: ChiefAgent
-  readonly harness?: HarnessEngine
+  readonly harness?: HarnessFacade
   readonly harnessTools?: HarnessToolset
   readonly learning?: import('../learning/service.ts').LearningService
   /** Remote access over the tailnet (core/remote). Managed only from the owner listener. */

@@ -9,7 +9,7 @@ import {
   WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 
 /**
  * Every delegation route asks the same three questions about its caller: may it read another

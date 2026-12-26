@@ -3,17 +3,13 @@ import { immutableSet } from '../sdk/collections.ts'
 import { z } from 'zod'
 import type { Capabilities } from '../capabilities.ts'
 import type { Clock } from '../clock.ts'
-import {
-  degradeChiefAnswer,
-  UNVERIFIED_BADGE,
-  validateConversationalResponse,
-  type ChiefObligationSummary,
-  type EntityFreshnessEntry,
-} from '../contract/validate.ts'
+import { degradeChiefAnswer, UNVERIFIED_BADGE, type ChiefObligationSummary } from '../contract/degrade.ts'
+import { validateConversationalResponse } from '../contract/conversational.ts'
+import { type EntityFreshnessEntry } from '../contract/verdict-validate.ts'
 import type { Verdict, VerdictViolation } from '../contract/verdict.ts'
 import type { Ref } from '../domain.ts'
 import type { AgentSpec, ToolReplayPolicy } from '../harness/schema.ts'
-import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
 import type { HarnessToolset } from '../harness/tools.ts'
 import type { DreamEngine } from '../knowledge/dream.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
@@ -208,7 +204,7 @@ export interface ChiefToolContext {
   readonly dualBrain?: DualBrainKB
   readonly memoryRouter?: MemoryRouterPort
   readonly dreamEngine?: DreamEngine
-  readonly harness?: HarnessEngine
+  readonly harness?: HarnessFacade
   readonly harnessTools?: HarnessToolset
   readonly agentSpecSync?: AgentSpecSyncPort
   readonly skillLoader?: SkillLoaderPort

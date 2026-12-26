@@ -28,7 +28,7 @@ import {
   type HarnessSession,
   type WorkspaceMode,
 } from '../schema.ts'
-import type { HarnessStore } from '../store.ts'
+import type { HarnessStore } from '../store/harness-store.ts'
 import {
   defaultWorktreePreparer,
   HarnessPolicyError,

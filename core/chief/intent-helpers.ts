@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { HarnessFacade } from '../harness/facade.ts'
 import { maxSensitivityLevel } from '../harness/schema.ts'
-import type { HarnessStore } from '../harness/store.ts'
-import { normalizeTrajectoryPatternSlug } from '../knowledge/ace-curator.ts'
+import type { HarnessStore } from '../harness/store/harness-store.ts'
+import { normalizeTrajectoryPatternSlug } from '../knowledge/curator/pattern-slug.ts'
 import { detectL4OrSecretLeak } from '../knowledge/memfs.ts'
 import {
   filterExplicitlyCitedTargets,

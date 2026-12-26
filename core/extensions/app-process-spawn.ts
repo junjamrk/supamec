@@ -13,12 +13,9 @@ import type {
 } from '../contracts/plan-to-nine.ts'
 import { diffGrant } from './app-grants.ts'
 import { validateAppDirectory, type DirectoryFileEntry } from './directory-app-manifest.ts'
-import {
-  buildLinuxBwrapSandboxSpec,
-  buildSeatbeltProfile,
-  sanitizeChildEnv,
-  type SandboxBinaryResolver,
-} from '../runtime/sandbox.ts'
+import { buildLinuxBwrapSandboxSpec } from '../runtime/sandbox/srt-and-bwrap.ts'
+import { buildSeatbeltProfile } from '../runtime/sandbox/seatbelt.ts'
+import { sanitizeChildEnv, type SandboxBinaryResolver } from '../runtime/sandbox/env.ts'
 import type { EgressBroker } from '../security/egress-broker.ts'
 import type { AppWriteRequest } from './app-outbound-writes.ts'
 import type { AppHostStorage, InstalledDirectoryAppRecord } from './app-storage.ts'

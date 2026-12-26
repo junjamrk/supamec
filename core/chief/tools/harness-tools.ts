@@ -184,7 +184,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       autoStart: z.boolean().optional(),
     }).strict(),
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const run = ctx.harness.store.getRun(input.runId)
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
       const caller = callerOf(ctx)
@@ -239,7 +239,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       timeoutMs: z.number().int().min(0).max(30_000).default(5_000),
     }).strict(),
     execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       return ctx.harness.wait({
         runId: input.runId, forSessionId: ctx.sessionId, waitFor: input.waitFor,
         targetSessionId: input.targetSessionId, targetTaskId: input.targetTaskId,
@@ -289,7 +289,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       requestId: z.string().trim().min(1).max(160).optional(),
     }).strict(),
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const requestedSpecId = input.agentSpecId ?? input.specId
       const spec = requestedSpecId ? ctx.harness.store.getAgentSpec(requestedSpecId) : null
       if (requestedSpecId && (!spec || spec.owner !== ctx.owner)) {
@@ -401,7 +401,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       limit: z.number().int().min(1).max(100).optional(),
     }).strict(),
     execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const run = ctx.harness.store.getRun(input.runId)
       if (!run || run.owner !== ctx.owner) return { ok: false, error: `Run not found: ${input.runId}` }
       const turnTaint = ctx.getTurnTaint?.() ?? { maxSensitivity: 'normal' as SensitivityLevel, taintTags: [] }
@@ -459,7 +459,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
       cascadeChildren: z.boolean().optional(),
     }).strict(),
     async execute(input, ctx) {
-      if (!ctx.harness) return { ok: false, error: 'HarnessEngine is not configured on this host' }
+      if (!ctx.harness) return { ok: false, error: 'HarnessFacade is not configured on this host' }
       const caller = callerOf(ctx)
       if (input.action === 'list_runs') {
         return {

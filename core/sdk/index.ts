@@ -131,16 +131,15 @@ export {
 } from '../ports.ts'
 export type { SourceHooks } from '../connectors/source-hooks.ts'
 export { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
+export { buildLinuxBwrapSandboxSpec, runSandboxedCommand } from '../runtime/sandbox/srt-and-bwrap.ts'
+export { buildSeatbeltProfile } from '../runtime/sandbox/seatbelt.ts'
 export {
-  buildLinuxBwrapSandboxSpec,
-  buildSeatbeltProfile,
   defaultBinaryResolver,
   defaultSandboxCommandRunner,
-  runSandboxedCommand,
   type SandboxBinaryResolver,
   type SandboxCommandRunner,
   sanitizeChildEnv,
-} from '../runtime/sandbox.ts'
+} from '../runtime/sandbox/env.ts'
 export { buildScopedPackChildEnv, type EgressBroker, runScopedPackCommand } from '../security/egress-broker.ts'
 export type { SecretVault } from '../security/vault.ts'
 export { sha256Hex, WebhookDeduplicator } from '../security/webhook.ts'

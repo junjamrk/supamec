@@ -8,7 +8,7 @@ import {
 } from './claims-store/mutations.ts'
 import { ClaimQueries } from './claims-store/queries.ts'
 import { ProjectClaims } from './claims-store/project.ts'
-import { referencesScopedPage } from './claims-store/scope.ts'
+import { referencesScopedPage } from './scope.ts'
 import {
   claimAt,
   getClaimDb,

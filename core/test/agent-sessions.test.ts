@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { describe, it, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { VirtualClock } from '../clock.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
 import { bootAcpDaemon, script, type StubStep } from './acp-daemon-fixture.ts'
@@ -109,7 +109,7 @@ it('a helper the owner interrupts frees its place and goes on in the same sessio
   const store = new Store(':memory:')
   const agent = new ScriptedAgent(), registry = new RuntimeRegistry()
   registry.register(agent.adapter)
-  const engine = new HarnessEngine({ store: store.harness, appStore: store, runtimeRegistry: registry, maxConcurrentSessions: 1, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0 })
+  const engine = new HarnessFacade({ store: store.harness, appStore: store, runtimeRegistry: registry, maxConcurrentSessions: 1, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 0 })
   t.after(async () => { await engine.shutdownActiveExecutions(); store.close() })
   const { run } = engine.startRun({ owner: 'owner', title: 'two jobs' })
   const helper = async (prompt: string) => (await engine.spawn({ runId: run.runId, mode: 'single', role: 'worker', runtimeId: 'acp:worker', source: 'owner_ui',
@@ -132,7 +132,7 @@ it('a helper the owner interrupts frees its place and goes on in the same sessio
 it('a build that is quiet for minutes is not killed, and a helper whose program is gone frees its place', async t => {
   const store = new Store(':memory:')
   const clock = new VirtualClock('2026-12-24T01:00:00Z')
-  const engine = new HarnessEngine({ store: store.harness, appStore: store, nowMs: () => clock.now().getTime() })
+  const engine = new HarnessFacade({ store: store.harness, appStore: store, nowMs: () => clock.now().getTime() })
   const program = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore' })
   t.after(async () => { await engine.shutdownActiveExecutions(); store.close(); program.kill('SIGKILL') })
   const { run } = engine.startRun({ owner: 'owner', title: 'Build' })

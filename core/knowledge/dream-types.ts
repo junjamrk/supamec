@@ -4,13 +4,8 @@ import type { ChatModelPort } from '../ports.ts'
 import type { ReadingModels } from '../reading/models.ts'
 import type { KbDreamRunRecord, KbDreamTriggerKind } from '../storage/knowledge-journal.ts'
 import type { ShadowReplayGateResult } from './nightly-gate.ts'
-import type {
-  AceApplyResult,
-  AceDeltaOperation,
-  OrcaTidyUpReport,
-  SkillCandidateResult,
-  SkillToolRegistryLike,
-} from './ace-curator.ts'
+import type { AceApplyResult, AceDeltaOperation, OrcaTidyUpReport, SkillCandidateResult } from './curator/schemas.ts'
+import type { SkillToolRegistryLike } from './curator/skill-distiller.ts'
 import type { DualBrainKB } from './dual-brain.ts'
 import type { BrainKind, SensitivityLevel, TrustTag } from './trust.ts'
 

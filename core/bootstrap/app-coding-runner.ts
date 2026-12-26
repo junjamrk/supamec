@@ -1,6 +1,6 @@
 import { CodingAgentUnavailable, type AppCodingAgentRunner } from '../extensions/app-builds.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
-import type { HarnessEngine } from '../harness/engine.ts'
+import type { HarnessFacade } from '../harness/facade.ts'
 import {
   getRuntimeCapabilities,
   type RuntimeAdapter,
@@ -81,7 +81,7 @@ async function chooseAgent(store: Store, owner: string, runtimes: RuntimeRegistr
 export function createHostCodingAgentRunner({ store, owner, harness, runtimes, nowMs }: {
   readonly store: Store
   readonly owner: string
-  readonly harness: () => HarnessEngine | undefined
+  readonly harness: () => HarnessFacade | undefined
   readonly runtimes: RuntimeRegistry
   readonly nowMs: () => number
 }): AppCodingAgentRunner {

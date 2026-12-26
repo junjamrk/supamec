@@ -1,7 +1,7 @@
 import { resolveEffectiveMemoryScope } from '../harness/agent-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../harness/chief-spec.ts'
 import type { AgentSpec, HarnessRun, HarnessSession } from '../harness/schema.ts'
-import type { HarnessStore } from '../harness/store.ts'
+import type { HarnessStore } from '../harness/store/harness-store.ts'
 import type { BrainFocus } from '../knowledge/scope.ts'
 import type { Store } from '../storage/store.ts'
 import { migratedWorktreePath } from '../workspace/worktree-migration.ts'

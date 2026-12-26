@@ -25,7 +25,7 @@ import {
   type ProviderCeiling,
 } from '../schema.ts'
 import { NO_AGENT_NOTICE, namesNoAgent } from '../agent-binding.ts'
-import { sha256Hex } from '../store.ts'
+import { sha256Hex } from '../store/types.ts'
 import {
   HarnessPolicyError,
   type HarnessCoreState,

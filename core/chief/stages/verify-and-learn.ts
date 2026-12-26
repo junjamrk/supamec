@@ -1,5 +1,5 @@
 import { limitNotice } from '../../harness/turn-limits.ts'
-import { UNVERIFIED_BADGE } from '../../contract/validate.ts'
+import { UNVERIFIED_BADGE } from '../../contract/degrade.ts'
 import type { VerdictViolation } from '../../contract/verdict.ts'
 import { learningSignalSchema, type LearningSignal } from '../../knowledge/signals.ts'
 import { dispatchAsyncPostTurnEvolution } from '../intent-helpers.ts'

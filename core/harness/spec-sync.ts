@@ -12,7 +12,8 @@ import { basename, join, resolve } from 'node:path'
 import { normalizeAgentMemoryScope, type AgentSpecSeed } from './agent-spec.ts'
 import { isChiefSpec } from './chief-spec.ts'
 import type { AgentSpec } from './schema.ts'
-import type { HarnessStore, UpsertAgentSpecInput } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
+import type { UpsertAgentSpecInput } from './store/types.ts'
 import {
   computeAgentSpecContentSha256,
   defaultAgentsDir,

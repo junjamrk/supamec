@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
-import { validateTaskVerificationGrounding } from '../contract/validate.ts'
+import { validateTaskVerificationGrounding } from '../contract/conversational.ts'
 import type { SharedTask } from './schema.ts'
 import {
   isReceiptIndependentAndPassing,
@@ -8,7 +8,7 @@ import {
   type SharedTaskWithVerification,
   type UpdateTaskWithVerificationResult,
 } from './store/sessions-and-tasks.ts'
-import type { HarnessStore } from './store.ts'
+import type { HarnessStore } from './store/harness-store.ts'
 import { HarnessPolicyError, type HarnessCoreState } from './types.ts'
 import type { MailboxRunnerBridge, MailboxRouter } from './mailbox.ts'
 import type { SessionSpawner } from './spawner.ts'

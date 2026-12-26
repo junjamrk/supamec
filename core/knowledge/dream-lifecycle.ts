@@ -7,11 +7,8 @@ import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
 import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
 import type { Store } from '../storage/store.ts'
 import { extractRegressionPhrasesFromDiff } from './nightly-gate.ts'
-import {
-  appendReaddTombstone,
-  isSafeDisclosureRegex,
-  READD_BLOCK_DAYS,
-} from './ace-curator.ts'
+import { appendReaddTombstone, isSafeDisclosureRegex } from './curator/signals-and-delta.ts'
+import { READD_BLOCK_DAYS } from './curator/schemas.ts'
 import type { ClaimsStore } from './claims-store.ts'
 import { revertGitCommit } from './dream-helpers.ts'
 import {

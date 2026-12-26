@@ -1,7 +1,7 @@
 import { resolveEffectiveMemoryScope, type AgentSpec } from '../harness/agent-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../harness/chief-spec.ts'
 import type { HarnessSession } from '../harness/schema.ts'
-import type { HarnessStore } from '../harness/store.ts'
+import type { HarnessStore } from '../harness/store/harness-store.ts'
 import { NO_AGENT_NOTICE } from '../harness/agent-binding.ts'
 import type { ProviderConnections } from '../model/provider-connections.ts'
 import { agentFor } from '../runtime/default-agent.ts'

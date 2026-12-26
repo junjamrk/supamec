@@ -1,5 +1,5 @@
 import { limitNotice, tighterLimit } from '../turn-limits.ts'
-import { createAcpMcpMountConfig } from '../../mcp/server.ts'
+import { createAcpMcpMountConfig } from '../../mcp/server/cli-mount.ts'
 import { normalizeWorkspacePermission, type RuntimeAdapter, type RuntimeSessionHandle } from '../../runtime/adapter.ts'
 import { isAcpAdapterId } from '../../runtime/types.ts'
 import { randomUUID } from 'node:crypto'

@@ -6,9 +6,9 @@ import type { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { collectWorktreeEvidence } from '../harness/coding-evidence.ts'
 import { repositoryTestCommand } from '../harness/host-checks.ts'
-import { HarnessEngine } from '../harness/engine.ts'
+import { HarnessFacade } from '../harness/facade.ts'
 import { ensureHarnessV3Schema } from '../harness/schema.ts'
-import { HarnessStore } from '../harness/store.ts'
+import { HarnessStore } from '../harness/store/harness-store.ts'
 import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
 import { verifySessionToken } from '../security/session-token.ts'
@@ -93,7 +93,7 @@ function startUsageAgent(
   ephemeral = false,
   loadFails = false,
   reportedCostUsd?: number,
-): { engine: HarnessEngine; hStore: HarnessStore; prompts: () => string[]; dir: string } {
+): { engine: HarnessFacade; hStore: HarnessStore; prompts: () => string[]; dir: string } {
   const { dir, hStore } = openHarnessStore(t)
   const script = join(dir, 'usage-agent.mjs')
   const logPath = join(dir, 'prompts.log')
@@ -110,7 +110,7 @@ function startUsageAgent(
     },
     ...(ephemeral ? { ephemeral } : {}),
   }))
-  const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+  const engine = new HarnessFacade({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
   hStore.upsertAgentSpec({
     owner: OWNER, specId: 'coder', name: 'coder', description: 'coder', role: 'custom', runtimeId: 'acp:usage',
     model: '', tools: [], sandboxTier: 'seatbelt_rw', ...(budget ? { budget } : {}),
@@ -265,7 +265,7 @@ describe('ACP agents in the harness', () => {
       async abort() {},
       async dispose() {},
     } satisfies RuntimeAdapter)
-    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
+    const engine = new HarnessFacade({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
     hStore.upsertAgentSpec({
       owner: OWNER, specId: 'long-turn', name: 'Long Turn', description: 'an hour per turn', role: 'custom',
       runtimeId: 'acp:stub', model: '', tools: [], sandboxTier: 'seatbelt_rw', budget: { timeoutMs },
@@ -309,7 +309,7 @@ describe('ACP agents in the harness', () => {
       async abort() {},
       async dispose() {},
     } satisfies RuntimeAdapter)
-    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
+    const engine = new HarnessFacade({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
     hStore.upsertAgentSpec({
       owner: OWNER, specId: 'short-turn', name: 'Short Turn', description: 'two seconds per turn', role: 'custom',
       runtimeId: 'acp:stub', model: '', tools: [], sandboxTier: 'seatbelt_rw', budget: { timeoutMs },
@@ -359,7 +359,7 @@ describe('ACP agents in the harness', () => {
         async abort() {},
         async dispose() {},
       } satisfies RuntimeAdapter)
-      const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+      const engine = new HarnessFacade({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
       hStore.upsertAgentSpec({
         owner: OWNER, specId: 'priced', name: 'Priced', description: 'reports a cost', role: 'custom',
         runtimeId: 'acp:priced', model: '', tools: [], sandboxTier: 'seatbelt_rw', budget: { maxCostUsd: 1 },
@@ -399,7 +399,7 @@ describe('ACP agents in the harness', () => {
       async abort() {},
       async dispose() {},
     } satisfies RuntimeAdapter)
-    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
+    const engine = new HarnessFacade({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, sessionTokenSecret: secret })
     hStore.upsertAgentSpec({
       owner: OWNER, specId: 'broken', name: 'Broken', description: 'never starts', role: 'custom',
       runtimeId: 'acp:stub', model: '', tools: [], sandboxTier: 'seatbelt_rw',
@@ -420,7 +420,7 @@ describe('ACP agents in the harness', () => {
     writeFileSync(script, PERMISSION_AGENT, 'utf8')
     const registry = new RuntimeRegistry()
     registry.register(new AcpRuntimeAdapter({ id: 'acp:mock', command: process.execPath, args: [script], env: { MOCK_LOG: join(dir, 'answer.json') } }))
-    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 50 })
+    const engine = new HarnessFacade({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 50 })
 
     const { run } = engine.startRun({ owner: OWNER, title: 'wakeup while blocked' })
     const spawned = await engine.spawn({
@@ -455,7 +455,7 @@ describe('ACP agents in the harness', () => {
     writeFileSync(script, PERMISSION_AGENT, 'utf8')
     const registry = new RuntimeRegistry()
     registry.register(new AcpRuntimeAdapter({ id: 'acp:mock', command: process.execPath, args: [script], env: { MOCK_LOG: logPath } }))
-    const engine = new HarnessEngine({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+    const engine = new HarnessFacade({ store: hStore, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
 
     const { run } = engine.startRun({ owner: OWNER, title: 'ACP approval' })
     const spawned = await engine.spawn({
