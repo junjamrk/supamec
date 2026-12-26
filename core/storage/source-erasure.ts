@@ -12,12 +12,27 @@ export interface ErasureReport {
 export interface SourceErasureDeps {
   owner: string
   member?: string
-  loops?: { eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number }
+  /** The id its items, matters and per-item state are filed under. */
+  sourceId?: string
+  loops?: {
+    eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number
+    eraseBySource?(owner: string, sourceId: string): number
+  }
+  /** Drafts that answer these messages, and the copies of them kept with what was sent. */
+  outbound?: { eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number }
   /** Facts learned from the conversations being forgotten. */
   facts?: { eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number }
 }
 
 const BATCH = 400
+
+/** Derived rows that name their message without a foreign key. */
+const NAMED_BY_MESSAGE = [
+  ['observe_decisions', 'anchor'], ['shadow_drafts', 'inbound_event_id'], ['ambient_observations', 'event_id'],
+  ['perception_judgments', 'event_id'], ['session_missed_replies', 'event'],
+  ['timers', "payload_json->>'$.basis'"], ['outbox_schedule_queue', "payload_json->>'$.alert.message'"],
+  ['attention_ledger', "payload_json->>'$.ref'"],
+] as const
 
 /**
  * Forgets everything a connector contributed: events no other connector also received, every row
@@ -77,6 +92,11 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
       db.prepare('DELETE FROM event_mailbox WHERE owner=? AND source_id=? AND (? IS NULL OR account_id=?)')
         .run(deps.owner, connector, member, member)
     }
+    if (hasTable(db, 'inbox_entries')) {
+      report.derivedRows += Number(db.prepare(`DELETE FROM inbox_entries WHERE owner=? AND payload_json->>'$.receipt.connector'=?
+        AND (? IS NULL OR payload_json->>'$.receipt.member'=?)`).run(deps.owner, connector, member, member).changes)
+    }
+    report.derivedRows += deps.outbound?.eraseBySourceRefs(deps.owner, forgotten) ?? 0
     const keys = new Set<string>()
     if (hasTable(db, 'account_checkpoints')) {
       for (const row of db.prepare(`DELETE FROM account_checkpoints WHERE connector=?
@@ -90,9 +110,11 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
       const drop = db.prepare(`DELETE FROM ${table} WHERE ${column}=?`)
       for (const key of keys) report.derivedRows += Number(drop.run(key).changes)
     }
+    let labelled: string[] = []
     if (hasTable(db, 'account_labels')) {
-      report.derivedRows += Number(db.prepare('DELETE FROM account_labels WHERE connector=? AND (? IS NULL OR session_owner=?)')
-        .run(connector, member, member).changes)
+      labelled = db.prepare('DELETE FROM account_labels WHERE connector=? AND (? IS NULL OR session_owner=?) RETURNING ref')
+        .all(connector, member, member).map(row => String(row.ref))
+      report.derivedRows += labelled.length
     }
 
     const touchedStreams = new Set<string>()
@@ -103,6 +125,9 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
       for (const { table, column } of referencing) {
         report.derivedRows += Number(db.prepare(`DELETE FROM ${table} WHERE ${column} IN (${marks})`).run(...chunk).changes ?? 0)
       }
+      for (const [table, column] of NAMED_BY_MESSAGE) {
+        if (hasTable(db, table)) report.derivedRows += Number(db.prepare(`DELETE FROM ${table} WHERE ${column} IN (${marks})`).run(...chunk).changes)
+      }
       if (hasTable(db, 'situation_episodes')) {
         report.episodes += eraseEpisodes(db, deps.owner, chunk)
       }
@@ -112,6 +137,13 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
       for (const row of db.prepare(`SELECT DISTINCT stream FROM events WHERE id IN (${marks})`).all(...chunk) as Array<{ stream: string }>) touchedStreams.add(row.stream)
       report.events += Number(db.prepare(`DELETE FROM events WHERE id IN (${marks})`).run(...chunk).changes ?? 0)
     }
+    if (deps.sourceId) {
+      report.loops += deps.loops?.eraseBySource?.(deps.owner, deps.sourceId) ?? 0
+      for (const table of ['source_items', 'source_item_states', 'inbox_cursors']) {
+        if (hasTable(db, table)) db.prepare(`DELETE FROM ${table} WHERE owner=? AND source_id=?`).run(deps.owner, deps.sourceId)
+      }
+    }
+    eraseUnlabelled(db, labelled)
     report.derivedRows += eraseOrphanedBehaviourSignals(db, deps.owner, touchedStreams)
     report.situations = pruneEmptySituations(db, deps.owner)
     db.exec(nested ? 'RELEASE source_erasure' : 'COMMIT')
@@ -124,6 +156,15 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
 
 function hasTable(db: DatabaseSync, name: string): boolean {
   return Boolean(db.prepare(`SELECT 1 FROM sqlite_master WHERE type='table' AND name=?`).get(name))
+}
+
+/** Titles of rooms and names of people that no other connected account knows. */
+function eraseUnlabelled(db: DatabaseSync, refs: readonly string[]) {
+  const unknown = `IN (SELECT value FROM json_each(?) WHERE value NOT IN (SELECT ref FROM account_labels))`
+  const list = JSON.stringify(refs)
+  db.prepare(`DELETE FROM stream_alias WHERE canonical ${unknown}`).run(list)
+  db.prepare(`DELETE FROM conversations WHERE ref ${unknown}`).run(list)
+  db.prepare(`DELETE FROM participants WHERE ref ${unknown}`).run(list)
 }
 
 function eraseEpisodes(db: DatabaseSync, owner: string, events: string[]) {

@@ -761,6 +761,32 @@ export class OutboundStore {
     })
   }
 
+  /**
+   * Forgets what these messages left in the outbound history. An answer nobody received goes with the message it
+   * answered. A claimed one stays as the record of what the owner's account said, without the incoming words.
+   */
+  eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number {
+    if (!sourceRefs.length) return 0
+    return this.write(() => {
+      const refs = JSON.stringify(sourceRefs)
+      const rows = this.db.prepare(`WITH refs(ref) AS (SELECT value FROM json_each(?))
+        SELECT data FROM personal_outbound_intents WHERE owner = ? AND (
+          EXISTS(SELECT 1 FROM json_tree(data) n WHERE n.value IN (SELECT ref FROM refs))
+          OR (json_valid(source_ref) AND EXISTS(SELECT 1 FROM json_tree(source_ref) n WHERE n.value IN (SELECT ref FROM refs))))`)
+        .all(refs, requireText(owner, 'owner'))
+      const audits = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbound_review_audits'").get()
+      for (const row of rows) {
+        const { reviewEvidence: _evidence, scopedFacts: _facts, ...record } = decodeIntent(String(row.data))
+        if (record.submittedAt === null) {
+          this.db.prepare('DELETE FROM personal_outbound_intents WHERE owner = ? AND idempotency_key = ?').run(owner, record.idempotencyKey)
+        } else this.persistUpdate(record)
+        // The reviewer quotes the conversation it judged.
+        if (audits) this.db.prepare('DELETE FROM outbound_review_audits WHERE owner = ? AND intent_key = ?').run(owner, record.idempotencyKey)
+      }
+      return rows.length
+    })
+  }
+
   listUnattendedExpiredCandidates(owner: string, cutoffMs: number): OutboundIntentRecord[] {
     const normalizedOwner = requireText(owner, 'owner')
     const cutoff = validTime(cutoffMs)

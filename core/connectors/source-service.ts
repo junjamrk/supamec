@@ -36,7 +36,7 @@ interface SourceHost extends SourceCatalog {
   vault: SecretVault
   router?: OutboundChannelRouter
   mount(name: string, connector: UserSessionConnector, accountId: Ref, version: string, onConnectionChange: () => void): Feed
-  erase(name: string, member: string): void
+  erase(name: string, member: string, sourceId: string): void
   busy?(name: string): boolean
   /** Set while chat triage is refused for this connector. */
   triage?(connectorId: string): SourceTriage | undefined
@@ -457,7 +457,7 @@ export class SourceService {
         await this.stop(entry)
         await mounted?.link.connector.revoke()
         await adapter.setup.disconnect({ vault })
-        if (prior) this.host.erase(adapter.connectorId, prior.member)
+        if (prior) this.host.erase(adapter.connectorId, prior.member, id)
         store.remove(id)
         apply(entry, { type: 'retired' })
         return { source: this.listing(entry) }
