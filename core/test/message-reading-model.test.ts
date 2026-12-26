@@ -277,7 +277,7 @@ test('reply-dropped: a reply refused because something it used changed is writte
   assert.ok(core.replies(row.id).some(({ state }) => state !== 'denied') || core.reading(row.id)!.deep_wait, 'No reply, and nothing says so')
 })
 
-test('not-counted: a live message of a conversation kept on this Mac is shown as not read', { expectFailure: /not mentioned/ }, async t => {
+test('not-counted: a live message of a conversation kept on this Mac is shown as not read', async t => {
   const core = await desk(t)
   await core.connect()
   // What the reader answers when a conversation must stay on this Mac.

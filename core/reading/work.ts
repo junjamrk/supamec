@@ -290,6 +290,15 @@ export class ReadingWork {
     for (const id of job.ids) update.run(reason, job.scope, job.version, id)
   }
 
+  /** Nothing in this conversation will be read, so each live message still to be read says why. */
+  withhold(key: WorkKey, reason: WaitReason, batch: ChatBatching, now: number, embedded: boolean) {
+    for (;;) {
+      const jobs = this.next(key, batch, now, embedded).filter(job => job.lane === 'live' && (job.stage === 'judge' || job.stage === 'deep'))
+      if (!jobs.length) return
+      for (const job of jobs) this.wait(job, reason)
+    }
+  }
+
   /**
    * What this answer was based on changed while the agent was thinking. The message still needs one, so it is asked
    * again at once from the material as it is now. A withdrawn grant or a mute is found before anything is sent.

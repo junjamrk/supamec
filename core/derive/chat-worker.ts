@@ -777,6 +777,10 @@ export class ChatWorker {
   private arm() {
     if(this.stopped)return
     const now=this.clock.now().getTime()
+    if(this.refused.size)for(const l of this.lanes){
+      const version=this.refused.has(l.key) && this.versions.get(l.key)
+      if(version)this.work.withhold({scope:l.key,version},'privacy',this.batching,now,!!this.model)
+    }
     if(this.slots.live.running && this.slots.history.running)return
     const jobs=this.lanes.flatMap(l=>{
       const version=this.versions.get(l.key)
