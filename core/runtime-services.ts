@@ -2,7 +2,7 @@ import type { PersonCard, PersonHandle } from './people-ports.ts'
 import type { DepthLevel, DepthState } from './reading/depth.ts'
 import type { ReadingModels } from './reading/models.ts'
 import type { AgentJudge } from './reading/agent-judge.ts'
-import type { ReadingDraft } from './reading/draft.ts'
+import type { ReadingDraft, StagedReply } from './reading/draft.ts'
 import type { ProviderConnections } from './model/provider-connections.ts'
 import type { ProgramDirectory } from './runtime/programs.ts'
 import type { ProgramAssistants } from './runtime/program-assistants.ts'
@@ -48,7 +48,7 @@ export class RuntimeServices {
     identity(owner: string): string
   }
   taskLedger?: () => import('./personal/ledger.ts').PersonalLedger | undefined
-  readingDraft?: (draft: ReadingDraft) => Promise<string | undefined>
+  readingDraft?: (draft: ReadingDraft) => Promise<StagedReply>
   connections?: ProviderConnections
   programs?: ProgramDirectory
   programAssistants?: ProgramAssistants

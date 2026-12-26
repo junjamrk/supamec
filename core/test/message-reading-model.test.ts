@@ -260,7 +260,7 @@ test('edited: a live message sent again with other text stays live', async t => 
   assert.equal(edit()!.lane, 'live', 'It was read as history')
 })
 
-test('reply-dropped: a reply refused because something it used changed is written again', { expectFailure: /nothing says so/ }, async t => {
+test('reply-dropped: a reply refused because something it used changed is written again', async t => {
   const core = await desk(t)
   await core.connect()
   const { services } = core.store.context, draft = services.readingDraft!
