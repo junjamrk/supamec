@@ -527,5 +527,5 @@ CalledFinished ==
                         /\ s[h].queue = "none" /\ s[h].exec = "none"
   /\ \E h \in Tasks : s[h].sess = "waiting"
   /\ "stage" \in Break \/ \A h \in Tasks : s[h].task # "blocked"
-FinishedMeansDone == CalledFinished => \A h \in Tasks : s[h].task # "blocked" 
+FinishedMeansDone == CalledFinished => \A h \in Tasks : s[h].task # "blocked"
 =============================================================================

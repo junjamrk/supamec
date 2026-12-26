@@ -180,4 +180,3 @@ export async function submitFallbackWrite(
   const result = await reconcileFallbackMessage(client, input.openChatId, receiptId, input.tenant)
   return { result, receiptId }
 }
-

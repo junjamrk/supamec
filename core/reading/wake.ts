@@ -64,4 +64,3 @@ export function wakeReason(store: Store, row: Arrival, open?: () => 'open' | 'cl
 }
 
 export type WakeReason = ReturnType<typeof wakeReason>
-

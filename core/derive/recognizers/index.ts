@@ -201,4 +201,3 @@ export function recognizeBotEvent(
   }
   return { signals, matched: false, unrecognizedTemplates }
 }
-

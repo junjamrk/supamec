@@ -97,4 +97,3 @@ export function readingEstimator(db: DatabaseSync, owner: string, now: number, t
     return own ? average(own, 'source', size) : fallback
   }
 }
-

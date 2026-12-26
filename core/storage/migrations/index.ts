@@ -386,4 +386,3 @@ export const MIGRATIONS: readonly Migration[] = [
   sessionListedMigration,
   inboxFailureCountMigration,
 ] as const
-

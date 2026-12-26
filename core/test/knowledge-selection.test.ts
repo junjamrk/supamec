@@ -50,4 +50,3 @@ it('treats audience as a set across duplicate deliveries and applies the current
   assert.deepEqual(selectClaims([restricted,restated,visible],query,c=>c.id!==restricted.id).map(c => c.value),['48h'])
   assert.deepEqual(values([approved,revision({ validTo: query.validAt })]),[])
 })
-

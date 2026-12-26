@@ -221,4 +221,3 @@ export function scopedReplySituation(db: DatabaseSync, episode: EpisodeRecord, r
     .all(episode.owner, episode.streamId, replyTo, episode.accountId ?? null, episode.audienceScope)
   return rows.length === 1 && typeof rows[0]?.id === 'string' ? rows[0].id : null
 }
-

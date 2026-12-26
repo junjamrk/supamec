@@ -379,4 +379,3 @@ export function extractVerifiedBundleToTempDir(verified: VerifiedAppBundle, pare
     throw err
   }
 }
-

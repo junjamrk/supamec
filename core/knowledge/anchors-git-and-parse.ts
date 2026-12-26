@@ -250,4 +250,3 @@ export function findRenamedPathViaGit(workspaceRoot: string, oldRelPath: string)
   }
   return null
 }
-

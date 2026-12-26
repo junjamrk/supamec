@@ -20,4 +20,3 @@ export function copyMirrorSnapshot(source: string, copy: string): boolean {
   }
   return members.every((suffix, i) => before[i] === signature(source + suffix));
 }
-

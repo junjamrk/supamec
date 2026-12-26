@@ -333,4 +333,3 @@ export function readCounterpartyMarkdown(params: {
   }
   return parts.length > 0 ? parts.join('\n\n') : null
 }
-

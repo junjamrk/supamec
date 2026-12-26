@@ -214,4 +214,3 @@ export class DeferredAgencyCoordinator {
     return card
   }
 }
-

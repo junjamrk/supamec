@@ -25,7 +25,7 @@ function directConversation(clock: VirtualClock) {
   const live = new AsyncEventQueue<Change>()
   const connector = source.adapter.connect(undefined as never) as unknown as Record<string, unknown>
   Object.assign(connector, {
-    deliveryMode: 'push', 
+    deliveryMode: 'push',
     watch: (_cursor: unknown, signal?: AbortSignal) => { signal?.addEventListener('abort', () => live.close()); return live },
     historyHead: async () => sent.length,
     backfill: async (stream?: string) => ({ items: sent.filter(row => !stream || row.stream === stream), gaps: [] }),

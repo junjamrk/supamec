@@ -1,7 +1,9 @@
 # 整体架构问题与目标差距审计（Architecture Gap Audit）
 
-日期：2026-12-22  
-基准分支与提交：`feat/session-model-connect-reading` @ `41efadb`  
+日期：2026-12-22
+
+基准分支与提交：`feat/session-model-connect-reading` @ `41efadb`
+
 关联前置设计：[07-session-model-design.md](./07-session-model-design.md)、[08-session-model-technical.md](./08-session-model-technical.md)、[09-connect-and-usage.md](./09-connect-and-usage.md)
 
 本文档基于对当前仓库全量核心代码、审计报告（`.audit/`）及 2026 年前沿 Agent 架构基准的逐行核对，系统性梳理当前项目偏离最初设想的**整体架构根因**，并逐层对照：**理想目标态应该是什么样**、**代码现状实际是什么样（附精确路径与行号）**、**到底缺少什么或哪里写反了**，以及**由此引发的系统级问题**。
