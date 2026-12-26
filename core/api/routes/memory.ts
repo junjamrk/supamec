@@ -119,6 +119,7 @@ async function handleDreamRoute(ctx: ApiRouteContext, dreamSubPath: readonly str
     return true
   }
   if (dreamSubPath.length === 2 && dreamSubPath[1] === 'keep') {
+    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
     if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
     const dreamId = dreamSubPath[0]!
     const run = deps.store.knowledgeJournal.getDreamRun(owner, dreamId)

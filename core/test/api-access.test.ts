@@ -67,9 +67,7 @@ async function everyRoute(ids: { runId: string; sessionId: string; specId: strin
 
 // What an agent's own credential may change: its run's tasks and board, its notes, and a dry run that changes nothing.
 const AGENTS_MAY_WRITE = ['createHarnessTask', 'dryRunHarnessSpec', 'postHarnessBoard', 'spawnHarnessAgent',
-  'updateHarnessTask', 'updateHarnessTaskViaPost', 'verifyHarnessTask', 'writeMemory',
-  // Has no owner check yet: any agent can mark a nightly change as kept.
-  'keepDream']
+  'updateHarnessTask', 'updateHarnessTaskViaPost', 'verifyHarnessTask', 'writeMemory']
 
 it('no route answers without a valid credential, and no web page can write with the owner\'s', async t => {
   const d = await bootAcpDaemon(t)
