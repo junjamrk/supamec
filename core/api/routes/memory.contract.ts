@@ -243,6 +243,7 @@ const memoryWriteRequest = z.object({
   value: z.string().trim().min(1).max(2000),
   reason: z.string().trim().max(300).optional(),
   sourceRef: z.string().trim().max(256).optional(),
+  brain: brainKindSchema.optional().describe('Who may read it: `work` is given to every assistant, `private` stays with the owner. Without it the entry is private. The profile sections are always private.'),
   provenance: provenanceSchema.optional(),
 }).strict()
 

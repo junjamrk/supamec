@@ -31,7 +31,7 @@ import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
 import type { PersonalAccess } from '../api/routes/personal.ts'
-import type { CheckedWatchSource, PersonalAgent } from '../personal/agent.ts'
+import type { CheckedWatchSource } from '../personal/agent.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { AmbientEngagement } from '../proactivity/ambient-engagement.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
@@ -420,16 +420,12 @@ export function createEngine(configured: EngineOptions) {
         memoryRouter,
         skillLoader,
         ...(options.skills?.userSkillsDir ? { skillsDir: options.skills.userSkillsDir } : {}),
-        ...(triageChatModel ? { triageDistill: { model: triageChatModel } } : {}),
         nowMs: () => options.clock.now().getTime(),
       })
       store.context.services.evolutionService = evolutionService
       active.activeEvolutionService = evolutionService
       active.activePerceptionBridge = proactivity.perceptionBridge
       lifecycle.defer('evolution_service_flush', () => evolutionService.flush())
-      if (outboundGate) {
-        outboundGate.setEvolutionService(evolutionService)
-      }
 
       workspaceSensor = new ActiveWorkspaceSensor({ sensitiveApps: () => store.context.packRegistry.allSensitiveAppNames(),
         hookBus,

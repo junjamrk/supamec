@@ -1,7 +1,5 @@
 import { z } from 'zod'
-import type { DraftEditIntakeSignal } from '../../outbound/gate-types.ts'
 import type { PostTurnEvolutionPayload } from '../../chief/stage-types.ts'
-import type { ChatModelPort } from '../../ports.ts'
 
 export const TOMBSTONE_DURATION_DAYS = 14
 export const TOMBSTONE_DURATION_MS = TOMBSTONE_DURATION_DAYS * 86_400_000
@@ -11,7 +9,6 @@ export const PROMOTION_MIN_ADOPTIONS = 3
 export const PROMOTION_MIN_POSITIVE_RATE = 0.8
 export const GLOBAL_MIN_DISTINCT_SCOPES = 2
 export const CIRCUIT_BREAKER_CONSECUTIVE_FAILURES = 2
-export const QUICK_DISMISSAL_DWELL_MS = 2500
 
 export const EVOLUTION_SOURCE_KINDS = [
   'style_rule',
@@ -32,15 +29,6 @@ export const EVOLUTION_RULE_STATUSES = [
 
 export type EvolutionRuleStatus = (typeof EVOLUTION_RULE_STATUSES)[number]
 export const evolutionRuleStatusSchema = z.enum(EVOLUTION_RULE_STATUSES)
-
-export interface RuleEvidence {
-  kind: 'approved_format'; taskId: string; reference: string; version: string
-}
-export interface RuleFeedbackResult {
-  credited: boolean
-  reason: string
-  transitionedTo: EvolutionRuleStatus | null
-}
 
 export const EVOLUTION_EVENT_KINDS = [
   'observed',
@@ -156,21 +144,9 @@ export interface ImplicitObservationInput {
   sourceKind: EvolutionSourceKind
   ruleText: string
   title?: string
-  isSensitiveRedaction?: boolean
   occurrenceCount?: number
   signalKind?: string
   payload?: Record<string, unknown>
-  nowMs?: number
-}
-
-export interface QuickDismissalSignal {
-  owner: string
-  scopeKey: string
-  ref?: string
-  ruleId?: string
-  category?: string
-  dwellMs: number
-  note?: string
   nowMs?: number
 }
 
@@ -180,17 +156,6 @@ export interface PostTurnEvolutionContext extends PostTurnEvolutionPayload {
   verdictDowngrade?: boolean
 }
 
-export interface DraftEditedEvolutionSignal extends DraftEditIntakeSignal {
-  appliedRuleIds?: readonly string[]
-}
-
 export type EnqueuedEvolutionEvent =
   | { kind: 'post_turn'; payload: PostTurnEvolutionContext }
-  | { kind: 'draft_edited'; payload: DraftEditedEvolutionSignal }
-  | { kind: 'quick_dismissal'; payload: QuickDismissalSignal }
   | { kind: 'observation'; payload: ImplicitObservationInput }
-
-export interface EvolutionTriageDistillPort {
-  model: ChatModelPort
-  dailyQuota?: number
-}

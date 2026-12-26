@@ -12,11 +12,6 @@ import type { ChiefToolContext, ChiefToolTraceLike, SensitivityLevel } from '../
 
 const VALID_TRUST_TAG_SET = immutableSet<string>(TRUST_TAGS)
 
-function inferSensitivityFromRecord(rec: { project: string; key: string; sourceRef: string }): SensitivityLevel {
-  const combined = `${rec.project}\0${rec.key}\0${rec.sourceRef}`
-  return /\b(?:l4|private-brain|private_brain|secret|credential|password)\b/iu.test(combined) ? 'l4' : 'normal'
-}
-
 function parsePersistedToolJson(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
@@ -186,8 +181,7 @@ export function rehydrateChiefStateFromPersistedTools(
         const item = rawItem as Record<string, unknown>
         const sourceRef = typeof item.sourceRef === 'string' ? item.sourceRef : ''
         opts.citedTrustTags.add(sourceRef.startsWith('dream:') ? 'agent_dreamed' : sourceRef.startsWith('im:') ? 'third_party_untrusted' : 'owner_verified')
-        const recSens = inferSensitivityFromRecord({ project: String(item.project ?? ''), key: String(item.key ?? ''), sourceRef })
-        if (recSens === 'l4') opts.recordTurnTaint('l4', ['memory:l4'])
+        if (item.brain !== 'work' || item.sensitivity === 'l4') opts.recordTurnTaint('l4', ['memory:l4'])
         else if (sourceRef.startsWith('ref:') && opts.baseCtx.streamSensitivity) {
           opts.recordTurnTaint(opts.baseCtx.streamSensitivity(sourceRef as Ref), [`stream:${sourceRef}`])
         }

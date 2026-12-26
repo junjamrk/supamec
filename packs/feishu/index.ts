@@ -7,7 +7,7 @@ import {
   buildScopedPackChildEnv,
   type CanonicalToolDescriptor,
   type Clock,
-  detectCommitmentCues,
+  detectStructuredMoneyCues,
   type EgressBroker,
   evaluatePackOutboundSafety,
   extractOpText,
@@ -364,7 +364,7 @@ export interface FeishuChannelWriterOptions {
 function collectFeishuRedLines(base: readonly string[], text: string): string[] {
   const redLines: string[] = [...base]
   if (text) {
-    if (detectCommitmentCues(text).length > 0 && !redLines.includes('commitment')) redLines.push('commitment')
+    if (detectStructuredMoneyCues(text).length > 0 && !redLines.includes('commitment')) redLines.push('commitment')
     if (hasMentionAllCue(text) && !redLines.includes('large_audience')) redLines.push('large_audience')
   }
   return redLines

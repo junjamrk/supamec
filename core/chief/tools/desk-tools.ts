@@ -7,9 +7,8 @@ import { NoteRefusedError } from '../../knowledge/assistant-notes.ts'
 import { inspectClueFramesAndReadiness } from '../../knowledge/fixed-context-data.ts'
 import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
 import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
-import { inferMemorySensitivity } from '../../knowledge/memory/signals.ts'
 import { isSafeProfileField } from '../../knowledge/owner-profile.ts'
-import { extractMemoryTrustTags, isPrivateMemoryScope, type BrainKind, type MemoryCitation, type TrustTag } from '../../knowledge/trust.ts'
+import { brainForMemory, extractMemoryTrustTags, isPrivateMemoryScope, memorySensitivity, type BrainKind, type MemoryCitation, type TrustTag } from '../../knowledge/trust.ts'
 import type { CreateDraftInput } from '../../outbound/gate.ts'
 import { OutboundError, type ProvenanceItem } from '../../outbound/intents.ts'
 import type { MemorySection } from '../../storage/owner-memory.ts'
@@ -309,7 +308,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
 
   const manageMemory: McpShapeTool<z.infer<typeof manageMemorySchema>> = {
     name: 'manage_memory',
-    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；其余写入只成为当前助手自己的笔记，只有它之后的运行读到，绝不改写本人记忆或规则。例外：主人在本轮告诉你某个人（或他自己）的事时，填 about、quote、key（简短话题，如「出差」）和 value（用主人的语言写事实，相对日期换成具体日期），它会记到那个人的页面，之后给那个人拟稿时用得上。',
+    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；其余写入只成为当前助手自己的笔记，只有它之后的运行读到，绝不改写本人记忆或规则。例外：主人在本轮告诉你某个人（或他自己）的事，或要求以后一直照做的规矩时，填 about、quote、key（简短话题，如「出差」）和 value（用主人的语言写事实或规矩，相对日期换成具体日期），它会记到那个人的页面（规矩记到「关于你」），之后答话和拟稿时用得上。',
     inputSchema: manageMemorySchema,
     readOnly: false,
     async execute(input, ctx) {
@@ -323,7 +322,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
       const scope = { caller: access.caller, maxSensitivity: access.maxSens, project: access.projectSlug }
       const allowed = (row: MemoryFields, maxSensitivity: SensitivityLevel = access.maxSens) => {
         if (maxSensitivity === 'l4') return true
-        const sensitivity = row.brain === 'private' || isPrivateMemoryScope(row.project) ? 'l4' : inferMemorySensitivity(row)
+        const sensitivity = row.brain === 'private' || isPrivateMemoryScope(row.project) ? 'l4' : memorySensitivity(row)
         return isMemoryRecordAllowed({ ...row, sourceRef: row.sourceRef ?? '', sensitivity }, { ...ctx, maxSensitivity })
       }
       const canChange = (row: MemoryFields) => (!scope.project || row.project === scope.project) && allowed(row)
@@ -387,8 +386,10 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
           throw error
         }
       }
+      // A session that reads nothing private has nothing private to file. Any other keeps what it files private.
+      const brain = brainForMemory({ section, project, brain: access.maxSens === 'normal' ? 'work' : 'private' })
       const record = {
-        owner: ctx.owner, section, project, key, value,
+        owner: ctx.owner, section, project, key, value, brain,
         reason: input.reason, sourceRef: input.sourceRef, origin: ctx.origin, at,
       }
       if (!canChange(record)) return { ok: false, blocked: true }

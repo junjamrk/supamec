@@ -19,6 +19,15 @@ export function isPrivateMemoryScope(scope?: string | null): boolean {
   return scope === 'private' || scope?.startsWith('private:') === true
 }
 
+export function brainForMemory(memory: { section: string; project?: string; brain?: BrainKind }): BrainKind {
+  const personal = memory.section === 'user' || memory.section === 'soul' || isPrivateMemoryScope(memory.project)
+  return memory.brain === 'work' && !personal ? 'work' : 'private'
+}
+
+export function memorySensitivity(memory: { brain?: BrainKind; sensitivity?: SensitivityLevel }): SensitivityLevel {
+  return memory.sensitivity ?? (memory.brain === 'work' ? 'normal' : 'l4')
+}
+
 export interface MemoryCitation {
   trustTag: TrustTag
   sensitivity?: SensitivityLevel

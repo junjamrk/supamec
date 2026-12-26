@@ -10,8 +10,8 @@ import { splitCodeIdentifier } from '../cjk-fts.ts'
 import type { ClaimStatus, KbClaimRecord } from '../claims-store.ts'
 import type { BrainCallerKind, DualBrainKB } from '../dual-brain.ts'
 import type { MemFS } from '../memfs.ts'
-import { allowedBrainsForCaller, canAccessBrainSensitivity, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
-import { inferMemorySensitivity } from './signals.ts'
+import { detectL4OrSecretLeak } from '../memfs-guards.ts'
+import { allowedBrainsForCaller, brainForMemory, canAccessBrainSensitivity, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
 import type { MemoryConflictGroup, RetrievedClaimHit, SupersededProvenance } from './types.ts'
 
 export type { MemoryConflictGroup, RetrievedClaimHit, SupersededProvenance }
@@ -237,7 +237,6 @@ export function migrateOwnerMemoryOnStartupImpl(
     const value = String(r.value)
     const sourceRef = String(r.source_ref ?? 'owner_memory:migrated')
     const updatedAtIso = new Date(Number(r.updated_at || deps.nowMs())).toISOString()
-    const sensitivity = inferMemorySensitivity({ section, project, key, value, source_ref: sourceRef, sensitivity: r.sensitivity })
     if (section === 'user') {
       humanAdditions.push(`- [${project}] **${key}**: ${value} _(migrated ${updatedAtIso})_`)
       migratedCore += 1
@@ -245,11 +244,11 @@ export function migrateOwnerMemoryOnStartupImpl(
       soulAdditions.push(`- [${project}] **${key}**: ${value} _(migrated ${updatedAtIso})_`)
       migratedCore += 1
     } else {
-      const targetBrain: BrainKind = sensitivity === 'l4' ? 'private' : 'work'
+      // These rows predate the brains and say nothing about who may read them.
       deps.claims.reconcileClaim({
-        owner: rowOwner, brain: targetBrain, subjectId: project || 'global',
+        owner: rowOwner, brain: 'private', subjectId: project || 'global',
         predicate: section === 'fact' ? 'invariant' : 'decision', qualifier: key, value,
-        effect: 'changes', trustTag: 'owner_verified', sensitivity,
+        effect: 'changes', trustTag: 'owner_verified', sensitivity: 'l4',
         occurredAt: updatedAtIso, recordedAt: updatedAtIso, sourceRef,
       })
       migratedClaims += 1
@@ -313,9 +312,8 @@ export function listCompatMemoryImpl(
   const migrated = (workDb?.prepare("SELECT value FROM kb_meta WHERE key = 'owner_memory_migrated_v3'").get() as { value?: string } | undefined)?.value === '1'
   if (!migrated && deps.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_memory'").get()) {
     for (const rec of deps.store.ownerMemory.listMemory(owner, opts)) {
-      const sens = inferMemorySensitivity(rec)
-      if (!canAccessBrainSensitivity(sens, maxSensitivity, isExternal)) continue
-      out.push({ ...rec, brain: sens === 'l4' ? 'private' : 'work', sensitivity: sens })
+      if (!canAccessBrainSensitivity('l4', maxSensitivity, isExternal)) continue
+      out.push({ ...rec, brain: 'private', sensitivity: 'l4' })
     }
   }
   return out
@@ -330,8 +328,8 @@ export function writeCompatMemoryImpl(
   const value = input.value.trim()
   const sourceRef = input.sourceRef ?? 'owner:local'
   const atIso = new Date(input.at).toISOString()
-  const inferredSens = inferMemorySensitivity({ section: input.section, project, key, value, sourceRef })
-  const targetBrain: BrainKind = (input.section === 'user' || input.section === 'soul' || inferredSens === 'l4') ? 'private' : 'work'
+  const secret = detectL4OrSecretLeak([project, key, sourceRef, value].join('\0')).leaked
+  const targetBrain = secret ? 'private' : brainForMemory({ section: input.section, project, brain: input.brain })
   const sensitivity: SensitivityLevel = targetBrain === 'private' ? 'l4' : 'normal'
   let writtenClaimId: string | undefined
   if (input.section === 'user' || input.section === 'soul') {

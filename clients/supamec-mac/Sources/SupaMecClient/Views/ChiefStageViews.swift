@@ -671,8 +671,8 @@ struct PersonalAgentChatView: View {
         let id = UUID().uuidString
         input.local.append(DeskChiefMessage(id: id + ":fact", own: true, at: Date(), text: text, ref: nil))
         var reply = DeskChiefMessage(id: id + ":kept", own: false, at: Date(),
-                                     text: sessionText(kept == nil ? "remember_queued" : "remembered", ["fact": fact]), ref: nil)
-        reply.remembered = kept.map { ($0, fact) }
+                                     text: sessionText(kept.map { $0.brain == .private ? "remembered_private" : "remembered" } ?? "remember_queued", ["fact": fact]), ref: nil)
+        reply.remembered = kept.map { ($0.id, fact) }
         input.local.append(reply)
         await memory.fetchMemoryFromCore()
       }
@@ -682,14 +682,14 @@ struct PersonalAgentChatView: View {
   }
 
   /// A preference the owner states in the composer, written to the Brain as the web writes it (data/actions.js memoryAction).
-  /// Returns the memory's id, or nil when it waits for the owner's confirmation in the Brain.
-  private func remember(_ fact: String) async throws -> String? {
+  /// Every assistant may read it. Returns the memory, or nil when it waits for the owner's confirmation in the Brain.
+  private func remember(_ fact: String) async throws -> MemoryRecord? {
     let slug = fact.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? String($0) : "-" }.joined()
       .split(separator: "-").joined(separator: "-").prefix(48)
     let key = "mac." + (slug.isEmpty ? "note" : String(slug)) + "." + String(Int(Date().timeIntervalSince1970 * 1000), radix: 36)
     switch try await context.client.send(CoreAPI.writeMemory(WriteMemoryBody(
-      section: .memory, project: "global", key: key, value: String(fact.prefix(2000)), reason: "owner_mac"))) {
-    case .memoryWriteApplied(let response): return response.record.id
+      section: .memory, project: "global", key: key, value: String(fact.prefix(2000)), reason: "owner_mac", brain: .work))) {
+    case .memoryWriteApplied(let response): return response.record
     case .memoryWriteQueued: return nil
     }
   }

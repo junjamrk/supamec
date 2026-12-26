@@ -28,13 +28,11 @@ export interface DraftEditDiffAnalysis {
   toneTrims: string[]
   formattingShifts: string[]
   structuralPrinciples: string[]
-  sensitiveRedactions: string[]
   summaryRules: string[]
   isInstanceSpecificOnly: boolean
 }
 
 const BULLET_OR_NUMBERED_LINE_RE = /^\s*(?:[-*+]|\d+[.)])\s+/u
-const SENSITIVE_NUMBER_OR_ENTITY_RE = /(?:[$¥€]\s*\d+(?:[.,]\d+)?|\d+(?:\.\d+)?%|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b|internal[-_][a-z0-9_-]+|<\/?private\b[^>]*>|\[L4\]|\bl4[-_]only\b|内部代号|薪资|报价|底价|成本|secret|token)/giu
 
 function splitSentencesAndLines(text: string): string[] {
   const out: string[] = []
@@ -137,15 +135,7 @@ export function analyzeDraftEditDiff(originalText: string, editedText: string): 
   if (headings(editLines) !== headings(origLines)) formattingShifts.push('Heading count changed')
   const structuralPrinciples: string[] = []
   const anchors = /https?:\/\/|\b(?:PR|MR|Issue)\s*[#!]\d+|\bP(?:50|90|95|99)\b/iu
-  const conditions = /(?:前提是|回滚方案|风险[:：]|\brollback plan\b|\bprecondition\b)/iu
   if (anchors.test(edit) && !anchors.test(orig)) structuralPrinciples.push('Added links, PR/commit refs, or explicit metric evidence')
-  if (conditions.test(edit) && !conditions.test(orig)) structuralPrinciples.push('Added markers for preconditions, risk boundaries, or rollback/fallback')
-  const sensitiveRedactions: string[] = []
-  for (const text of removed) {
-    for (const hit of text.match(SENSITIVE_NUMBER_OR_ENTITY_RE) ?? []) {
-      if (!edit.includes(hit)) sensitiveRedactions.push('Removed a protected value')
-    }
-  }
   const summaryRules = [...toneTrims, ...formattingShifts, ...structuralPrinciples]
   const isInstanceSpecificOnly = summaryRules.length === 0
   return {
@@ -157,7 +147,6 @@ export function analyzeDraftEditDiff(originalText: string, editedText: string): 
     toneTrims,
     formattingShifts,
     structuralPrinciples,
-    sensitiveRedactions: [...new Set(sensitiveRedactions)],
     summaryRules: [...new Set(summaryRules)],
     isInstanceSpecificOnly,
   }
@@ -200,17 +189,18 @@ function extractVerbalCorrectionRules(correctionText: string): string[] {
   return [`[verbal_correction] ${cleaned}`]
 }
 
-const PUBLIC_UNSAFE_STYLE_RE =
-  /(?:Redact or omit sensitive\/specific value|Remove internal\/sensitive clause|Style adjustment:\s*prefer\s*"|Omit unnecessary detail:\s*"|Include preferred phrasing:\s*"|<\/?private\b[^>]*>|\[L4\]|\bL4(?:\s*[:_\-]|_only)\b|\bsensitivity\s*[:=]\s*l4\b|\bconfidential\b|\bsalary\b|[$¥€]\s*\d|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b|内部|机密|私密|薪资|报价|底价|成本|secret|token|password|api[_-]?key)/iu
+/** Shapes a style rule never needs: private markers, amounts, mail addresses and IP addresses. */
+const VALUE_IN_STYLE_RE =
+  /(?:<\/?private\b[^>]*>|\[L4\]|\bL4(?:\s*[:_\-]|_only)\b|\bsensitivity\s*[:=]\s*l4\b|[$¥€]\s*\d|\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b|\b(?:\d{1,3}\.){3}\d{1,3}\b)/iu
 
 /**
- * Filters a learned style rule down to pure structural/tone/formatting directives safe
- * to project into `work-brain/system/style-playbook.md` for all internal & external CLI subagents.
+ * Whether a learned style rule holds no secret or concrete value. Which brain it may enter is decided by the
+ * conversation it was learned in, not by its words.
  */
 export function isPublicSafeStyleRule(rule: string): boolean {
   if (!rule.trim()) return false
   if (detectL4OrSecretLeak(rule).leaked) return false
-  if (PUBLIC_UNSAFE_STYLE_RE.test(rule)) return false
+  if (VALUE_IN_STYLE_RE.test(rule)) return false
   return true
 }
 

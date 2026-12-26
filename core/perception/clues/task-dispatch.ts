@@ -5,7 +5,7 @@ import type { HarnessEngine } from '../../harness/engine.ts'
 import { isWritableWorkspacePermission } from '../../harness/helper-spec.ts'
 import type { Store } from '../../storage/store.ts'
 import { CanvasConflict, fingerprint, lineSchema, TaskLines } from '../../storage/task-lines.ts'
-import { detectCommitmentCues, hasSensitiveText } from '../../outbound/intent-policy.ts'
+import { detectStructuredMoneyCues, hasSensitiveText } from '../../outbound/intent-policy.ts'
 import type { taskCanvas } from './task-canvas.ts'
 
 const id = lineSchema.shape.from
@@ -67,7 +67,7 @@ function plan(
     if (board.needsOwner.includes(cardId)) throw new CanvasConflict(409, '请先处理冲突或待审核的回复')
     if (card.unverifiedWait || card.waitingFor.some(parent => !remaining.has(parent)))
       throw new CanvasConflict(409, '还有组外前件未办完')
-    if (!request.acknowledgedRedLines && (hasSensitiveText(card.title) || detectCommitmentCues(card.title).length))
+    if (!request.acknowledgedRedLines && (hasSensitiveText(card.title) || detectStructuredMoneyCues(card.title).length))
       throw new CanvasConflict(409, '这组任务涉及敏感内容、金额或承诺，请本人先核对')
   }
   while (remaining.size) {

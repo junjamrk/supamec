@@ -23,7 +23,6 @@ export {
   expandQueryLocally,
   formatMemoryTag,
   formatRelativeDateFrame,
-  inferMemorySensitivity,
   LOCAL_BILINGUAL_SYNONYMS,
   PROMPT_SLOT_RATIOS,
   WRRF_K,

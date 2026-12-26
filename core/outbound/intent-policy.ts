@@ -395,14 +395,6 @@ export function detectStructuredMoneyCues(text: string): string[] {
   return [...new Set(cues)]
 }
 
-/**
- * Backwards-compatible export retained for SDK & callers; checks ONLY objective structured
- * currency payloads (retired prose COMMITMENT_PATTERNS per Plan-to-Nine D2).
- */
-export function detectCommitmentCues(text: string): string[] {
-  return detectStructuredMoneyCues(text)
-}
-
 export function hasMentionAllCue(text: string): boolean {
   return MENTION_ALL_PATTERN.test(text)
 }

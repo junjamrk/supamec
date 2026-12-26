@@ -18,7 +18,7 @@ it('an agent chief never sees the owner\'s private notes, by any tool or in its 
   const core = await bootAcpDaemon(t)
   await savePage(core, 'private', 'notes/pay', 'Compensation target: Zanzibar level.')
   await savePage(core, 'work', 'notes/team', 'The compensation review is in June, says Okapi.')
-  const saved = await core.api('POST', '/api/memory', { section: 'fact', project: 'personal', key: 'compensation_salary', value: 'Salary Quetzal' })
+  const saved = await core.api('POST', '/api/memory', { section: 'fact', project: 'personal', key: 'agreed', value: 'Quetzal level' })
   assert.equal(saved.body.record?.brain, 'private', JSON.stringify(saved.body))
   for (const [scopeKey, ruleText] of [['private:household', 'Use our nickname Xylophone'], ['global', 'Call the launch Marmot']]) {
     core.daemon.evolutionService()!.applyExplicitRule({ owner: OWNER, scopeKey: scopeKey!, sourceKind: 'preference', ruleText: ruleText! })

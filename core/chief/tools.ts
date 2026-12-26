@@ -33,7 +33,6 @@ import type {
 } from '../tools/registry.ts'
 import { modelSchema } from '../tools/tool-shelf.ts'
 import { createClueChiefTools, createDeskChiefTools } from './tools/desk-tools.ts'
-import { wrapDeskToolsWithExplicitRuleProvenance } from './tools/desk-helpers.ts'
 import { createHarnessChiefTools } from './tools/harness-tools.ts'
 import { createOwnerChiefTools } from './tools/owner-tools.ts'
 import { createKbChiefTools } from './tools/kb-tools.ts'
@@ -216,7 +215,6 @@ export interface ChiefToolContext {
   readonly mcpClientHub?: { toChiefTools(): readonly McpShapeTool[] }
   readonly workspaceSensor?: { getLatest(owner: string): unknown }
   readonly evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
-  readonly injectedEvolutionRules?: readonly import('../knowledge/evolution/causal-attribution.ts').AppliedRuleSnapshot[]
   readonly perceptionBridge?: import('../proactivity/perception-bridge.ts').PerceptionBridge
   readonly egressBroker?: unknown
   readonly egressSessionToken?: string
@@ -251,15 +249,13 @@ export interface ChiefToolContext {
 }
 
 export function createChiefTools(): readonly McpShapeTool[] {
-  return wrapDeskToolsWithExplicitRuleProvenance(createDeskChiefTools())
+  return createDeskChiefTools()
 }
 
 export function createExtendedChiefTools(): readonly McpShapeTool[] {
   return [
-    ...wrapDeskToolsWithExplicitRuleProvenance([
-      ...createDeskChiefTools(),
-      ...createClueChiefTools(),
-    ]),
+    ...createDeskChiefTools(),
+    ...createClueChiefTools(),
     ...createKbChiefTools(),
     ...createHarnessChiefTools(),
     ...createOwnerChiefTools(),

@@ -601,10 +601,6 @@ export function recordApproveSignals(
     (existing.originalBody !== undefined && currentText !== existing.originalBody)
     || approval.edited === true
   const scopeKey = existing.contextScopeKey ?? existing.contactRef ?? existing.target
-  if (wasEdited && (ctx.styleMemfs || ctx.stylePlaybookPath)) {
-    // Imported lazily or passed via callback? No, style-learner is already imported cleanly.
-    // Handled in caller or directly below via parameter if needed.
-  }
   if (ctx.policyGate) {
     if (wasEdited) {
       const originalText = existing.originalBody ?? null

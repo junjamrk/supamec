@@ -6,7 +6,7 @@ import { it } from 'node:test'
 import { Store } from '../storage/store.ts'
 import { bootAcpDaemon, OWNER } from './acp-daemon-fixture.ts'
 
-it('memories kept by an older version are still there after an upgrade, once each, and private ones only in the private brain', async (t) => {
+it('memories kept by an older version are still there after an upgrade, once each, and only in the private brain', async (t) => {
   const state = join(realpathSync(mkdtempSync(join(tmpdir(), 'brain-upgrade-'))), '.mec')
   mkdirSync(state, { recursive: true, mode: 0o700 })
   // Before the brain existed, memories were rows of their own.
@@ -18,5 +18,5 @@ it('memories kept by an older version are still there after an upgrade, once eac
 
   const core = await bootAcpDaemon(t, {}, state)
   const items = (await core.api('GET', '/api/memory')).body.items as { key: string, value: string, brain?: string }[]
-  assert.deepEqual(items.map(item => [item.key, item.value, item.brain]).sort(), [['deploy_day', 'Wednesday', 'work'], ['salary_band', 'Band seven', 'private']])
+  assert.deepEqual(items.map(item => [item.key, item.value, item.brain]).sort(), [['deploy_day', 'Wednesday', 'private'], ['salary_band', 'Band seven', 'private']])
 })

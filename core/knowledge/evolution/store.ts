@@ -3,7 +3,6 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { GenerationRecord } from '../../learning/generations.ts'
 import { requireSkillReplay, type SkillReplay } from '../../learning/replay-coordinator.ts'
 import { ensureSelfEvolutionSchema } from '../../storage/migrations/043-self-evolution-probation.ts'
-import { withStoreSavepoint } from '../../storage/savepoint.ts'
 import {
   collectVerifiedScopesAcrossSiblings,
   computeRuleSignatureKey,
@@ -32,8 +31,6 @@ import {
   type EvolutionSourceKind,
   type ExplicitRuleInput,
   type ImplicitObservationInput,
-  type RuleEvidence,
-  type RuleFeedbackResult,
 } from './types.ts'
 
 export {
@@ -210,11 +207,11 @@ export class EvolutionStore {
       this.logEvent({ ruleId: existing.ruleId, owner: input.owner, eventKind: 'observed', scopeKey, fromStatus: existing.status, toStatus: existing.status, detail: { signalKind: input.signalKind ?? 'implicit', occurrenceCount: nextOcc }, nowMs: now })
       return { outcome: 'updated', rule: this.getRule(input.owner, existing.ruleId)! }
     }
-    const requiredOccurrences = (input.sourceKind === 'disclosure_rule' || input.isSensitiveRedaction) ? PROBATION_MIN_OCCURRENCES_SENSITIVE : PROBATION_MIN_OCCURRENCES_DEFAULT
+    const requiredOccurrences = input.sourceKind === 'disclosure_rule' ? PROBATION_MIN_OCCURRENCES_SENSITIVE : PROBATION_MIN_OCCURRENCES_DEFAULT
     const occCount = this.bumpPendingOccurrence(input.owner, scopeKey, signatureKey, now, input.occurrenceCount ?? 1)
     if (occCount < requiredOccurrences) return { outcome: 'accumulating', occurrenceCount: occCount, requiredOccurrences, signatureKey }
 
-    const mergedPayload: Record<string, unknown> = { ...(input.payload ?? {}), ...(input.title ? { title: input.title } : {}), signatureKey, ...(input.isSensitiveRedaction ? { isSensitiveRedaction: true } : {}), verifiedScopes: [] }
+    const mergedPayload: Record<string, unknown> = { ...(input.payload ?? {}), ...(input.title ? { title: input.title } : {}), signatureKey, verifiedScopes: [] }
     const evalResult = await evaluateRegression({ owner: input.owner, scopeKey, sourceKind: input.sourceKind, ruleText: input.ruleText, payload: mergedPayload, nowMs: now })
     if (!evalResult.passed) {
       this.clearPendingOccurrence(input.owner, scopeKey, signatureKey)
@@ -299,29 +296,6 @@ export class EvolutionStore {
     return created
   }
 
-  recordEvidence(owner: string, scopeKey: string, ruleId: string, ruleText: string, evidence: RuleEvidence): RuleFeedbackResult {
-    const skip = (reason: string): RuleFeedbackResult => ({ credited: false, reason, transitionedTo: null })
-    return withStoreSavepoint(this.db, () => {
-      const rule = this.getRule(owner, ruleId)
-      if (!rule || rule.status === 'tombstoned' || rule.ruleText !== ruleText) return skip('inactive_or_stale_rule')
-      if (rule.scopeKey !== scopeKey && rule.scopeKey !== 'global') return skip('wrong_scope')
-      if (rule.sourceKind !== 'style_rule' && rule.sourceKind !== 'preference') {
-        return skip('independent_result_required')
-      }
-      // Replays of the same task or a renamed task with the same versioned artifact count once.
-      const duplicate = this.db.prepare(`
-        SELECT 1 FROM evolution_rule_events
-        WHERE owner = ? AND rule_id = ? AND event_kind IN ('adopted_positive', 'adopted_negative')
-          AND (json_extract(detail_json,'$.evidence.taskId') = ?
-            OR (json_extract(detail_json,'$.evidence.reference') = ?
-              AND json_extract(detail_json,'$.evidence.version') = ?)) LIMIT 1
-      `).get(owner, ruleId, evidence.taskId, evidence.reference, evidence.version)
-      if (duplicate) return skip('duplicate_evidence')
-      const { transitionedTo } = this.commitAdoption(rule, { positive: true, scopeKey, reason: evidence.kind }, evidence)
-      return { credited: true, reason: 'verified', transitionedTo }
-    })
-  }
-
   recordAdoption(owner: string, ruleId: string, opts: { positive: boolean; scopeKey?: string; verdictDowngrade?: boolean; reason?: string; nowMs?: number }): { rule: EvolutionRuleRecord | null; transitionedTo: EvolutionRuleStatus | null } {
     const existing = this.getRule(owner, ruleId)
     if (!existing) return { rule: null, transitionedTo: null }
@@ -329,7 +303,7 @@ export class EvolutionStore {
     return this.commitAdoption(existing, opts)
   }
 
-  private commitAdoption(existing: EvolutionRuleRecord, opts: { positive: boolean; scopeKey?: string; verdictDowngrade?: boolean; reason?: string; nowMs?: number }, evidence?: RuleEvidence): { rule: EvolutionRuleRecord | null; transitionedTo: EvolutionRuleStatus | null } {
+  private commitAdoption(existing: EvolutionRuleRecord, opts: { positive: boolean; scopeKey?: string; verdictDowngrade?: boolean; reason?: string; nowMs?: number }): { rule: EvolutionRuleRecord | null; transitionedTo: EvolutionRuleStatus | null } {
     const { owner, ruleId } = existing
     const now = Math.trunc(opts.nowMs ?? this.nowMs())
     const opScope = (opts.scopeKey ?? '').trim() || existing.scopeKey
@@ -350,11 +324,10 @@ export class EvolutionStore {
       const nextPositive = existing.positiveCount + 1
       // A skill is only verified for the scope that was replayed.
       const skill = isSkillRule(existing.sourceKind, existing.payload)
-      const keepScope = evidence || skill
-      const { distinctScopes, verifiedScopes } = keepScope
+      const { distinctScopes, verifiedScopes } = skill
         ? { distinctScopes: existing.distinctScopes, verifiedScopes: [] }
         : collectVerifiedScopesAcrossSiblings(this.db, existing, opScope)
-      const nextPayload = keepScope ? existing.payload : { ...existing.payload, verifiedScopes }
+      const nextPayload = skill ? existing.payload : { ...existing.payload, verifiedScopes }
       const rate = nextPositive / nextAdoption
       const promoted = !skill && existing.status === 'probation' &&
         nextAdoption >= PROMOTION_MIN_ADOPTIONS && rate >= PROMOTION_MIN_POSITIVE_RATE
@@ -362,7 +335,7 @@ export class EvolutionStore {
       const nextScopeKey = verifiedScopes.length >= GLOBAL_MIN_DISTINCT_SCOPES ? 'global' : existing.scopeKey
       this.db.prepare('UPDATE evolution_rules SET status = ?, scope_key = ?, adoption_count = ?, positive_count = ?, consecutive_failures = 0, distinct_scopes_json = ?, payload_json = ?, updated_at = ? WHERE owner = ? AND rule_id = ?')
         .run(nextStatus, nextScopeKey, nextAdoption, nextPositive, JSON.stringify(distinctScopes), JSON.stringify(nextPayload), now, owner, ruleId)
-      this.logEvent({ ruleId, owner, eventKind: 'adopted_positive', scopeKey: opScope, fromStatus: existing.status, toStatus: nextStatus, detail: { adoptionCount: nextAdoption, positiveCount: nextPositive, reason: opts.reason, evidence }, nowMs: now })
+      this.logEvent({ ruleId, owner, eventKind: 'adopted_positive', scopeKey: opScope, fromStatus: existing.status, toStatus: nextStatus, detail: { adoptionCount: nextAdoption, positiveCount: nextPositive, reason: opts.reason }, nowMs: now })
       if (promoted) this.logEvent({ ruleId, owner, eventKind: 'promoted', scopeKey: nextScopeKey, fromStatus: existing.status, toStatus: 'active', detail: { adoptionCount: nextAdoption, positiveRate: Number(rate.toFixed(4)) }, nowMs: now })
       if (nextScopeKey === 'global' && existing.scopeKey !== 'global') this.logEvent({ ruleId, owner, eventKind: 'scope_generalized', scopeKey: 'global', fromStatus: existing.status, toStatus: nextStatus, detail: { distinctScopes, verifiedScopes }, nowMs: now })
       const updated = this.getRule(owner, ruleId)!
@@ -376,7 +349,7 @@ export class EvolutionStore {
     const tombUntil = shouldTrip ? now + TOMBSTONE_DURATION_MS : existing.tombstonedUntil
     this.db.prepare('UPDATE evolution_rules SET status = ?, adoption_count = ?, consecutive_failures = ?, tombstoned_until = ?, updated_at = ? WHERE owner = ? AND rule_id = ?')
       .run(nextStatus, nextAdoption, nextFailures, tombUntil, now, owner, ruleId)
-    this.logEvent({ ruleId, owner, eventKind: 'adopted_negative', scopeKey: opScope, fromStatus: existing.status, toStatus: nextStatus, detail: { consecutiveFailures: nextFailures, reason: opts.reason ?? 'negative_feedback', evidence }, nowMs: now })
+    this.logEvent({ ruleId, owner, eventKind: 'adopted_negative', scopeKey: opScope, fromStatus: existing.status, toStatus: nextStatus, detail: { consecutiveFailures: nextFailures, reason: opts.reason ?? 'negative_feedback' }, nowMs: now })
     if (shouldTrip) this.logEvent({ ruleId, owner, eventKind: 'tombstoned', scopeKey: opScope, fromStatus: existing.status, toStatus: 'tombstoned', detail: { trigger: '2_strike_circuit_breaker', consecutiveFailures: nextFailures, tombstonedUntil: tombUntil }, nowMs: now })
     const updated = this.getRule(owner, ruleId)!
     if (shouldTrip) this.hooks.onTombstoned?.(updated, now)

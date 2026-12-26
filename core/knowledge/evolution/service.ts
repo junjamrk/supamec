@@ -14,22 +14,14 @@ import {
 } from '../nightly-gate.ts'
 import type { ReplayReport } from '../../learning/replay-coordinator.ts'
 import type { SkillLoader } from '../../skills/loader.ts'
-import {
-  EvolutionTriageBudget,
-  mineDraftEditedSignals,
-  minePostTurnSignals,
-  mineQuickDismissalSignals,
-  type SessionTurnSnapshot,
-} from './miners.ts'
+import { minePostTurnSignals, type MinedSignalPlan } from './miners.ts'
 import { applyEvolutionRuleSideEffects, revertEvolutionRuleSideEffects } from './helpers.ts'
-import type { RuleFeedbackResult, RuleEvidence } from './types.ts'
 import {
   EvolutionStore,
   toEvolutionRuleApiView,
   type ObserveImplicitResult,
 } from './store.ts'
 import type {
-  DraftEditedEvolutionSignal,
   EnqueuedEvolutionEvent,
   EvolutionRegressionCheckInput,
   EvolutionRegressionCheckResult,
@@ -39,7 +31,6 @@ import type {
   EvolutionRuleRecord,
   EvolutionRuleStatus,
   EvolutionSourceKind,
-  EvolutionTriageDistillPort,
   ExplicitRuleInput,
   ImplicitObservationInput,
   PostTurnEvolutionContext,
@@ -61,7 +52,6 @@ export interface EvolutionServiceDeps {
   skillsDir?: string
   regressionDir?: string
   tombstoneFilePath?: string
-  triageDistill?: EvolutionTriageDistillPort
   regressionEvaluator?: EvolutionRegressionEvaluator
   nowMs?: () => number
 }
@@ -77,12 +67,9 @@ export class EvolutionService {
   replay?: EvolutionReplay
   private readonly regressionDir?: string
   private readonly tombstoneFilePath?: string
-  private readonly triageBudget?: EvolutionTriageBudget
   private readonly customEvaluator?: EvolutionRegressionEvaluator
   private readonly nowMs: () => number
-  private readonly sessionHistory = new Map<string, SessionTurnSnapshot>()
   private readonly pendingQueue: EnqueuedEvolutionEvent[] = []
-  private readonly seenDraftEdits = new Set<string>()
   private drainScheduled = false
   private drainChain: Promise<void> = Promise.resolve()
 
@@ -95,7 +82,6 @@ export class EvolutionService {
     this.skillLoader = deps.skillLoader
     this.regressionDir = deps.regressionDir
     this.tombstoneFilePath = deps.tombstoneFilePath
-    this.triageBudget = deps.triageDistill ? new EvolutionTriageBudget(deps.triageDistill) : undefined
     this.customEvaluator = deps.regressionEvaluator
     this.nowMs = deps.nowMs ?? (() => Date.now())
     this.store = new EvolutionStore(deps.db, {
@@ -203,19 +189,8 @@ export class EvolutionService {
         try {
           if (item.kind === 'observation') {
             await this.observeImplicit(item.payload)
-          } else if (item.kind === 'draft_edited') {
-            const plan = mineDraftEditedSignals(item.payload)
-            await this.executeMinedPlan(item.payload.owner, plan, item.payload.at)
-          } else if (item.kind === 'quick_dismissal') {
-            const plan = mineQuickDismissalSignals(item.payload)
-            await this.executeMinedPlan(item.payload.owner, plan, item.payload.nowMs ?? this.nowMs())
-          } else if (item.kind === 'post_turn') {
-            const plan = await minePostTurnSignals({
-              payload: item.payload,
-              sessionHistory: this.sessionHistory,
-              triageBudget: this.triageBudget,
-            })
-            await this.executeMinedPlan(item.payload.owner, plan, item.payload.dispatchedAtMs || this.nowMs())
+          } else {
+            await this.executeMinedPlan(item.payload.owner, minePostTurnSignals(item.payload), item.payload.dispatchedAtMs || this.nowMs())
           }
         } catch {
           // Async evolution must never crash host runtime
@@ -226,11 +201,7 @@ export class EvolutionService {
 
   private async executeMinedPlan(
     owner: string,
-    plan: {
-      observations: ImplicitObservationInput[]
-      negativeRuleIds: Array<{ ruleId: string; scopeKey: string; reason: string }>
-      verdictDowngradeRuleIds: Array<{ ruleId: string; scopeKey: string; reason: string }>
-    },
+    plan: MinedSignalPlan,
     nowMs: number,
   ): Promise<void> {
     for (const vd of plan.verdictDowngradeRuleIds) {
@@ -239,14 +210,6 @@ export class EvolutionService {
         scopeKey: vd.scopeKey,
         verdictDowngrade: true,
         reason: vd.reason,
-        nowMs,
-      })
-    }
-    for (const neg of plan.negativeRuleIds) {
-      this.recordAdoption(owner, neg.ruleId, {
-        positive: false,
-        scopeKey: neg.scopeKey,
-        reason: neg.reason,
         nowMs,
       })
     }
@@ -259,18 +222,6 @@ export class EvolutionService {
 
   enqueuePostTurnEvolution(payload: PostTurnEvolutionContext): void {
     this.pendingQueue.push({ kind: 'post_turn', payload })
-    this.scheduleDrain()
-  }
-
-  enqueueDraftEdited(signal: DraftEditedEvolutionSignal): void {
-    const dedupeKey = `${signal.owner}\0${signal.idempotencyKey}\0${signal.at}`
-    if (this.seenDraftEdits.has(dedupeKey)) return
-    if (this.seenDraftEdits.size >= 200) {
-      const oldest = this.seenDraftEdits.values().next().value
-      if (oldest !== undefined) this.seenDraftEdits.delete(oldest)
-    }
-    this.seenDraftEdits.add(dedupeKey)
-    this.pendingQueue.push({ kind: 'draft_edited', payload: signal })
     this.scheduleDrain()
   }
 
@@ -298,20 +249,6 @@ export class EvolutionService {
   applyExplicitRule(input: ExplicitRuleInput): EvolutionRuleApiView {
     const created = this.store.applyExplicitRule(input)
     return toEvolutionRuleApiView(created)
-  }
-
-  recordApprovedFormat(owner: string, scopeKey: string, ruleId: string, ruleText: string, taskId: string, receipt: string): RuleFeedbackResult {
-    return this.recordEvidence(owner, scopeKey, ruleId, ruleText, {
-      kind: 'approved_format', taskId, reference: receipt, version: '1',
-    })
-  }
-
-  private recordEvidence(owner: string, scopeKey: string, ruleId: string, ruleText: string, evidence: RuleEvidence): RuleFeedbackResult {
-    const result = this.store.recordEvidence(owner, scopeKey, ruleId, ruleText, evidence)
-    if (result.credited || result.reason === 'verified_failure') {
-      this.logAttribution(owner, ruleId, scopeKey, result.credited ? 'used_approved' : 'rejected')
-    }
-    return result
   }
 
   private logAttribution(owner: string, ruleId: string, scopeKey: string, outcome: 'used_approved' | 'edited' | 'rejected', nowMs = this.nowMs()) {

@@ -53,7 +53,7 @@ describe('forgetting something', () => {
   it('takes it out of the page, the notes and the next turn at once, and keeps the rest', async (t) => {
     const core = await bootAcpDaemon(t)
     const remember = async (value: string) => (await send(core, 'POST', '/api/memory', {
-      section: 'memory', project: 'global', key: `mac.${crypto.randomUUID()}`, value, reason: 'owner_mac',
+      section: 'memory', project: 'global', key: `mac.${crypto.randomUUID()}`, value, brain: 'work', reason: 'owner_mac',
     })).record.id as string
     const id = await remember('周四下午不排上线')
     await remember('周报每周一早上发')
