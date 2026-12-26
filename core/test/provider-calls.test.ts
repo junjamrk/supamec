@@ -101,6 +101,10 @@ it('connecting a key, changing it and reconnecting locally keeps the owner in ch
   const bound = await state()
   assert.deepEqual([bound.thinking.model, bound.reading.model, bound.shadow.model], ['m', 'second', 'm'])
   await ask('after replacing the key')
+  // An upstream echo can straddle two ACP updates. Neither the streamed answer nor its history may contain the key.
+  const echo = await d.ask(script({ op: 'say', chunks: [nextKey.slice(0, 9), nextKey.slice(9)] }))
+  assert.ok(!JSON.stringify(echo.body).includes(nextKey))
+  assert.ok(!(await d.conversation()).some(text => text.includes(nextKey)))
   const helper = await d.api('POST', '/api/harness/specs', {
     spec_id: 'reviewer', name: 'Reviewer', role: 'assistant', runtime_id: 'default', workspace_permission: 'read_only',
   })
