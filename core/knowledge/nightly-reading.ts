@@ -34,7 +34,7 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
   const nightlyReading = input.reader ?? host.nightlyReading
   const reader = () => input.reader?.models ?? store.context.services.readingModels
   const { owner } = input
-  const scope = nightlyScope(store, owner, brain, nightlyReading?.streamSensitivity)
+  const scope = nightlyScope(store, owner, brain, nightlyReading?.streamSensitivity, now)
   const details = { store, dualBrain, owner, scope, streamSensitivity: nightlyReading?.streamSensitivity }
   const evidence = await dreamEvidence(details, brain)
   const report = maintenanceReceipt(store, owner, 'nightly:' + brain)

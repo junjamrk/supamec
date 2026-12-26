@@ -38,7 +38,7 @@ import {
 } from './dream-types.ts'
 import { maintenanceReceipt } from './maintenance.ts'
 import type { NightlyReading } from './nightly-reading.ts'
-import { runDreamInWorktree } from './dream-worktree.ts'
+import { runDreamInWorktree, settleDreamRun } from './dream-worktree.ts'
 import { DualBrainKB, runGit } from './dual-brain.ts'
 import {
   ProposalApplier,
@@ -136,6 +136,14 @@ export class DreamEngine {
 
   private getDb(): DatabaseSync | undefined {
     return this.store.rawDb
+  }
+
+  /** Core calls this as it starts, before any run of its own: a run still open belongs to a Core that stopped. */
+  async settleInterruptedRuns(owner: string): Promise<void> {
+    for (const run of this.store.knowledgeJournal.listDreamRuns(owner, { status: 'running', limit: 200 })) {
+      const brain = inferBrainFromBranch(run.branchName)
+      await this.dualBrain.memfs.gitLocks.run(brain, () => settleDreamRun({ store: this.store, dualBrain: this.dualBrain }, run, 'Core stopped during the run'), this.dualBrain.repoDirFor(brain))
+    }
   }
 
   runL0RealtimeChecks(owner: string, brain: BrainKind = 'work', nowMs = this.nowMs()): L0RealtimeCheckResult {

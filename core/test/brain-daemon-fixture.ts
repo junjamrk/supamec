@@ -68,8 +68,7 @@ function judge(request: DecisionRequest): Answers {
  * Core booted from `createSuperAgentDaemon` with default settings and an agent Chief (no model key).
  * Only the reader's answers are scripted; that is where the owner's own agent would run.
  */
-export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => unknown) {
-  const stateDir = mkdtempSync(join(tmpdir(), 'supamec-brain-'))
+export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => unknown, stateDir = mkdtempSync(join(tmpdir(), 'supamec-brain-'))) {
   const calls: ReaderCall[] = []
   const clock = new VirtualClock('2026-12-24T09:00:00.000Z')
   const conversation = directConversation(clock)
@@ -100,7 +99,7 @@ export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => un
       if (ctx.stillAllowed?.() === false) return { status: 'unavailable', reason: 'permission' }
       const call = { purpose: task.purpose, instruction: task.instruction, evidence: JSON.stringify(task.evidence), output: task.output }
       calls.push(call)
-      const answers = task.output.parse(answer(call))
+      const answers = task.output.parse(await answer(call))
       return { status: 'answered', judge: 'scripted', answers, call: 'call', usage: { model: 'scripted', input: 1, output: 1, cached: 0 } }
     },
   } as unknown as ReadingModels

@@ -6,7 +6,7 @@ import { ensureBrainMemoryControlsSchema } from '../storage/migrations/100-brain
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import type { Store } from '../storage/store.ts'
 import type { ClaimsStore, ClaimStatus, KbClaimRecord } from './claims-store.ts'
-import { isContentOrSlugTombstoned } from './claims-store/mutations.ts'
+import { citedMessages, forgottenSourceToken, isContentOrSlugTombstoned } from './claims-store/mutations.ts'
 import { escapeSqlLike, isMemoryPausedInDb } from './claims-store/read.ts'
 import { normalizePageSlug, persistBrainBootFingerprint } from './dual-brain-pages.ts'
 import type { DualBrainKB } from './dual-brain.ts'
@@ -156,6 +156,7 @@ export async function executeCascadingForget(params: {
   if (tombstoneTokens.length === 0) {
     tombstoneTokens.push(targetQuery.toLowerCase())
   }
+  tombstoneTokens.push(...citedMessages(db, preMatchedClaims.map(m => m.claimId)).map(forgottenSourceToken))
 
   const tombstoneId = `fgt_${randomUUID().replace(/-/g, '').slice(0, 16)}`
   // 2. Run core-DB atomic purges & tombstones BEFORE irreversible disk file deletion!

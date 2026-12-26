@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
 import type { Store } from '../storage/store.ts'
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import {
@@ -23,8 +24,8 @@ import { consolidateAboutYouAndPeople } from './about-you.ts'
 import { referencesScopedPage } from './claims-store/scope.ts'
 import {
   appendProposalSection,
-  collectDreamInputs,
   createLlmDreamConsolidator,
+  dreamEvidence,
   insertOwnerLockedLearningProposal,
   isDreamConsolidationAllowed,
   isOwnerLockedPage,
@@ -38,6 +39,7 @@ import {
   DREAM_FACT_PROMOTION,
   formatDreamBriefSummary,
   formatMorningNoteSummary,
+  inferBrainFromBranch,
   MAX_NIGHTLY_DREAM_EDITS,
   normalizeEvalScore,
   type DreamConsolidator,
@@ -59,6 +61,7 @@ import {
 import { detectL4OrSecretLeak, validateMemfsWrite } from './memfs.ts'
 import { sanitizeStylePlaybookContent } from './memory/signals.ts'
 import { maintenanceKey, maintenanceReceipt } from './maintenance.ts'
+import { nightlyScope } from './nightly-scope.ts'
 import { prepareNightly, type NightlyReading } from './nightly-reading.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
@@ -76,6 +79,38 @@ export interface DreamWorktreeHost {
   shadowSampleLimit: number
   toolRegistry?: SkillToolRegistryLike
   persistMorningNote: (owner: string, brain: BrainKind, morningNote: string, atMs: number) => void
+}
+
+const countPages = (files: readonly string[]) =>
+  files.filter(f => f !== 'MEMORY.md' && f !== 'SOUL.md' && !isShardedTopicIndexRel(f) && f.endsWith('.md')).length
+
+function dropWorktree(repoDir: string, { worktreePath, branchName }: { worktreePath: string, branchName: string }): void {
+  try { if (existsSync(worktreePath)) runGit(repoDir, ['worktree', 'remove', '--force', worktreePath]) } catch {
+    rmSync(worktreePath, { recursive: true, force: true })
+    try { runGit(repoDir, ['worktree', 'prune']) } catch { /* ignore */ }
+  }
+  try { runGit(repoDir, ['branch', '-D', branchName]) } catch { /* ignore */ }
+}
+
+/** Records a run that ended before it wrote down its result. Its commit is in the history only if it was merged. */
+export function settleDreamRun(host: Pick<DreamWorktreeHost, 'store' | 'dualBrain'>, run: KbDreamRunRecord, why: string): void {
+  const repoDir = host.dualBrain.repoDirFor(inferBrainFromBranch(run.branchName))
+  dropWorktree(repoDir, run)
+  let headSha: string | undefined
+  try {
+    headSha = runGit(repoDir, [
+      'log', '--first-parent', '--reverse', '--format=%H', '--fixed-strings', `--grep=${run.dreamId}`, `${run.baseSha}..HEAD`,
+    ]).split('\n')[0]
+  } catch { /* A history without the run's base holds no merge of it. */ }
+  if (!headSha) {
+    host.store.knowledgeJournal.updateDreamRun(run.owner, run.dreamId, { status: 'failed', diffSummary: why })
+    return
+  }
+  const filesChanged = runGit(repoDir, ['diff', '--name-only', run.baseSha, headSha]).split('\n').map(s => s.trim()).filter(Boolean)
+  host.store.knowledgeJournal.updateDreamRun(run.owner, run.dreamId, {
+    status: 'committed', headSha, filesChanged, pagesUpdated: countPages(filesChanged),
+    diffSummary: runGit(repoDir, ['diff', '--stat', run.baseSha, headSha]),
+  })
 }
 
 export async function runDreamInWorktree(
@@ -105,6 +140,11 @@ export async function runDreamInWorktree(
     const scheduled = layer === 'L2_nightly' && input.modelPort !== null && !input.consolidate &&
       !input.consolidations && !input.deltas && (host.nightlyReading ||
         (input.modelPort && db?.prepare("SELECT 1 FROM sqlite_schema WHERE name='reading_maintenance'").get()))
+    const lastForget = () => db?.prepare('SELECT max(rowid) AS id FROM memory_forget_tombstones WHERE owner=?').get(input.owner)?.id ?? null
+    const forgetAtStart = lastForget()
+    /** Why this run may no longer change memory. What it proposes was read before the owner decided otherwise. */
+    const withdrawn = () => host.store.knowledgeJournal.isMemoryPaused(input.owner).paused ? 'memory_paused' as const
+      : lastForget() !== forgetAtStart ? 'forgotten_meanwhile' as const : undefined
     const nightly = scheduled ? await prepareNightly(host, brain, input, now) : undefined
     const modelPort = nightly ? nightly.model : input.modelPort
     const effectiveEvalRunner = input.evalRunner ?? host.defaultEvalRunner
@@ -117,6 +157,7 @@ export async function runDreamInWorktree(
             store: host.store,
             dualBrain: host.dualBrain,
             owner: input.owner,
+            streamSensitivity: host.nightlyReading?.streamSensitivity, nowMs: now,
             maxPages: layer === 'L1_session_end' ? 3 : 5,
           })
         : undefined)
@@ -140,13 +181,7 @@ export async function runDreamInWorktree(
       worktreePath, status: 'running', evalScoreBefore, createdAt: now,
     })
 
-    const cleanupWorktree = () => {
-      try { if (existsSync(worktreePath)) runGit(repoDir, ['worktree', 'remove', '--force', worktreePath]) } catch {
-        rmSync(worktreePath, { recursive: true, force: true })
-        try { runGit(repoDir, ['worktree', 'prune']) } catch { /* ignore */ }
-      }
-      try { runGit(repoDir, ['branch', '-D', branchName]) } catch { /* ignore */ }
-    }
+    const cleanupWorktree = () => dropWorktree(repoDir, { worktreePath, branchName })
 
     try {
       runGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
@@ -332,15 +367,13 @@ export async function runDreamInWorktree(
         && !input.deltas
         && !consolidatorProducedChanges
         && (!nightly || nightly.allowed())
+        && !withdrawn()
         && db
         && claims
       ) {
-        const bundle = nightly?.evidence.bundle ?? collectDreamInputs({
-          store: host.store,
-          claims,
-          owner: input.owner,
-          brain,
-        })
+        const { bundle } = nightly?.evidence ?? await dreamEvidence({
+          store: host.store, dualBrain: host.dualBrain, owner: input.owner, streamSensitivity: host.nightlyReading?.streamSensitivity, nowMs: now,
+        }, brain)
         const detDeltas = reflectSignalsDeterministically(bundle, {
           maxDeltas: layer === 'L1_session_end' ? 3 : 8,
         })
@@ -364,12 +397,13 @@ export async function runDreamInWorktree(
         }
       }
 
-      const skills = nightly ? ('skills' in nightly ? nightly.skills : undefined) : { model: modelPort, allowed: () => true }
+      const skills = nightly ? ('skills' in nightly ? nightly.skills : undefined) : { model: modelPort, allowed: () => !withdrawn() }
       if (layer === 'L2_nightly' && claims && brain === 'work' && skills?.allowed()) {
         try {
           // Keep the same authorized records across normalization, candidate building and replay.
           const recorded = claims.queryLearningSignals({ owner: input.owner, brain, kind: 'harness_trajectory', limit: 500 })
-          const trajectories = nightly ? recorded.filter(nightly.scope.signal) : recorded
+          const scope = nightly?.scope ?? nightlyScope(host.store, input.owner, brain, host.nightlyReading?.streamSensitivity, now)
+          const trajectories = recorded.filter(scope.signal)
           const progress = nightly && maintenanceReceipt(host.store, input.owner, 'skills:' + brain)
           const runs = maintenanceKey(trajectories.map(signal => signal.signalId))
           if (trajectories.length >= 2 && !progress?.matches(runs)) {
@@ -386,8 +420,8 @@ export async function runDreamInWorktree(
               enableHarness2Compose: true,
               includeMarkdown: true,
             })
-            if (skills.model) progress?.save(runs, null, now)
-            await host.store.context.services.evolutionService?.replay?.run()
+            if (skills.model && skills.allowed()) progress?.save(runs, null, now)
+            if (skills.allowed()) await host.store.context.services.evolutionService?.replay?.run()
           }
         } catch {
           // Non-fatal nightly skill distillation & shadow replay
@@ -440,7 +474,7 @@ export async function runDreamInWorktree(
         }
       }
 
-      if ((layer === 'L2_nightly' || layer === 'L1_session_end') && claims && (!nightly || nightly.allowed())) {
+      if ((layer === 'L2_nightly' || layer === 'L1_session_end') && claims && (!nightly || nightly.allowed()) && !withdrawn()) {
         for (const sigId of pendingSignalsToMark.map(s => s.signalId)) {
           const sigRow = db?.prepare('SELECT kind, scope_key, payload_json FROM learning_signals WHERE signal_id = ?')
             .get(sigId) as { kind?: string, scope_key?: string | null, payload_json?: string } | undefined
@@ -520,7 +554,7 @@ export async function runDreamInWorktree(
         .split(/\r?\n/u)
         .map(s => s.trim())
         .filter(Boolean)
-      const pagesUpdated = rawFiles.filter(f => f !== 'MEMORY.md' && f !== 'SOUL.md' && !isShardedTopicIndexRel(f) && f.endsWith('.md')).length
+      const pagesUpdated = countPages(rawFiles)
       const diffSummary = runGit(worktreePath, ['diff', '--stat', baseSha, dreamSha])
 
       let evalScoreAfter: number | null = null
@@ -638,6 +672,13 @@ export async function runDreamInWorktree(
         }
       }
 
+      const reason = withdrawn()
+      if (reason) {
+        cleanupWorktree()
+        inserted = host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, { status: 'failed', diffSummary: reason })!
+        return { skipped: true, ...(reason === 'memory_paused' ? { reason } : {}), layer, run: inserted }
+      }
+
       const finish = (sha: string) => db && candidates.length
         ? withStoreSavepoint(db, () => recordResult(sha))
         : recordResult(sha)
@@ -711,11 +752,7 @@ export async function runDreamInWorktree(
       await nightly?.finish(pendingSignalsToMark.map(signal => signal.signalId))
       return result
     } catch (error) {
-      cleanupWorktree()
-      host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, {
-        status: 'failed',
-        diffSummary: error instanceof Error ? error.message : String(error),
-      })
+      settleDreamRun(host, inserted, error instanceof Error ? error.message : String(error))
       throw error
     }
   }, repoDir)

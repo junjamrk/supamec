@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { collectReflectorInputs } from '../knowledge/curator/signals-and-delta.ts'
+import { nightlyScope } from '../knowledge/nightly-scope.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { Store } from '../storage/store.ts'
 import { readingSource } from './reading-source-fixture.ts'
@@ -20,7 +21,7 @@ describe('the "this Mac only" switch', () => {
     const store = new Store(engine.db.location()!)
     t.after(() => store.close())
     new UnifiedMatterLedger(store.rawDb).upsertMatter({ owner: engine.owner, title: '看发布单', status: 'pending_owner', sessionIds: [room] })
-    const readAtNight = () => collectReflectorInputs({ store, claims: store.claims, owner: engine.owner, brain: 'work' }).obligations.length
+    const readAtNight = () => collectReflectorInputs({ store, claims: store.claims, owner: engine.owner, brain: 'work', scope: nightlyScope(store, engine.owner, 'work') }).obligations.length
     assert.equal(readAtNight(), 1)
 
     assert.equal((await engine.call('PATCH', '/api/sources/feishu.test/policy', { localOnly: true })).status, 200)

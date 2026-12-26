@@ -3,11 +3,10 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { isLocalOnlyStream } from '../../connectors/local-only.ts'
 import type { Store } from '../../storage/store.ts'
 import { segmentForCjkFts } from '../cjk-fts.ts'
 import { ClaimsStore, type LearningSignalRecord } from '../claims-store.ts'
-import { matterStreams, openMatters } from '../fixed-context-data.ts'
+import { matterStreams, openMatters, staysOnThisMac } from '../fixed-context-data.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind, SensitivityLevel } from '../trust.ts'
 import type { NightlyScope } from '../nightly-scope.ts'
@@ -380,7 +379,7 @@ export function collectReflectorInputs(opts: {
   owner: string
   brain: BrainKind
   streamSensitivity?: (stream: string) => SensitivityLevel
-  scope?: NightlyScope
+  scope: NightlyScope
   limit?: number
 }): ReflectorInputBundle {
   const isPrivate = opts.brain === 'private'
@@ -393,7 +392,7 @@ export function collectReflectorInputs(opts: {
     brain: opts.brain,
     unprocessedOnly: true,
     limit: cap,
-  }).filter(sig => (!opts.scope || opts.scope.signal(sig)) &&
+  }).filter(sig => opts.scope.signal(sig) &&
     (isPrivate || (sig.sensitivity !== 'l4' && (!sig.scopeKey || opts.streamSensitivity?.(sig.scopeKey) !== 'l4'))))
 
   const learningSignals: LearningSignalRecord[] = [...primarySignals]
@@ -406,7 +405,7 @@ export function collectReflectorInputs(opts: {
       limit: cap,
     }).filter(sig =>
       !seenIds.has(sig.signalId)
-      && (!opts.scope || opts.scope.signal(sig))
+      && opts.scope.signal(sig)
       && sig.sensitivity !== 'l4'
       && PRIVATE_SYSTEM_SIGNAL_KINDS.has(sig.kind),
     )
@@ -429,7 +428,7 @@ export function collectReflectorInputs(opts: {
       `).all(cap) as Array<Record<string, unknown>>
       for (const r of eventRows) {
         const stream = String(r.stream)
-        if (opts.scope && !opts.scope.reference(String(r.id))) continue
+        if (!opts.scope.reference(String(r.id))) continue
         const sens = opts.streamSensitivity ? opts.streamSensitivity(stream) : 'normal'
         if (!isPrivate && sens === 'l4') continue
         const rawText = String(r.plain_text ?? '')
@@ -455,10 +454,8 @@ export function collectReflectorInputs(opts: {
     try {
       for (const matter of openMatters(opts.store, opts.owner, Date.now())) {
         const streams = matterStreams(opts.store, opts.owner, matter)
-        if (opts.scope && ![...streams, ...matter.counterpartRefs].every(opts.scope.reference)) continue
-        if (!isPrivate && (detectL4OrSecretLeak(matter.title).leaked || streams.some(stream => opts.streamSensitivity?.(stream) === 'l4') ||
-            // A declared source names its own conversations, so only its own switch says that it stays on this Mac.
-            [...streams, ...matter.sessionIds, ...matter.sourceIds].some(key => isLocalOnlyStream(db, opts.owner, key)))) continue
+        if (![...streams, ...matter.sessionIds, ...matter.sourceIds, ...matter.entityRefs, ...matter.counterpartRefs].every(opts.scope.reference)) continue
+        if (!isPrivate && (staysOnThisMac(opts.store, opts.owner, matter) || detectL4OrSecretLeak(matter.title).leaked || streams.some(stream => opts.streamSensitivity?.(stream) === 'l4'))) continue
         obligations.push({
           id: matter.matterId,
           state: matter.status,
@@ -474,7 +471,7 @@ export function collectReflectorInputs(opts: {
     }
   }
 
-  // 4. Harness trajectories (from learning_signals + harness_runs if present)
+  // 4. Harness trajectories (from learning_signals)
   const harnessTrajectories: ReflectorInputBundle['harnessTrajectories'] = []
   for (const sig of learningSignals) {
     if (sig.kind !== 'harness_trajectory') continue
@@ -505,39 +502,12 @@ export function collectReflectorInputs(opts: {
       summary: stripInjectedMemoryBlocks(String(p.summary ?? p.goal ?? '')).slice(0, 400),
     })
   }
-  if (db) {
-    try {
-      const runRows = db.prepare(`
-        SELECT run_id, title, goal, state
-        FROM harness_runs
-        WHERE owner = ? AND state IN ('waiting', 'stopped')
-        ORDER BY updated_at DESC
-        LIMIT 10
-      `).all(opts.owner) as Array<Record<string, unknown>>
-      for (const rr of runRows) {
-        if (opts.scope && !opts.scope.trajectory(String(rr.run_id))) continue
-        const title = String(rr.title ?? '')
-        const goal = String(rr.goal ?? '')
-        if (!isPrivate && detectL4OrSecretLeak(`${title}\n${goal}`).leaked) continue
-        harnessTrajectories.push({
-          signalId: `hrun_${String(rr.run_id)}`,
-          runId: String(rr.run_id),
-          patternSlug: normalizeTrajectoryPatternSlug({ goal: title || goal, summary: goal }),
-          verified: false,
-          steps: [],
-          summary: `${title}: ${goal}`.slice(0, 400),
-        })
-      }
-    } catch {
-      // harness_runs table optional
-    }
-  }
 
   // 5. Active ignore_rules
   const ignoreRules: ReflectorInputBundle['ignoreRules'] = []
   try {
     for (const r of opts.store.personal.rules.list(opts.owner).slice(0, 25)) {
-      if (opts.scope && !opts.scope.reference(r.project)) continue
+      if (![r.project, r.origin].every(opts.scope.reference)) continue
       if (!isPrivate && detectL4OrSecretLeak(r.description).leaked) continue
       ignoreRules.push({
         id: r.id,
@@ -551,19 +521,17 @@ export function collectReflectorInputs(opts: {
     // ignore_rules optional
   }
 
-  // 6. Legacy owner_memory + open candidates (filtered for brain sensitivity)
+  // 6. Owner memories + open candidates. Where each is kept decides; a record that does not say is private.
   const ownerMemory = opts.store.ownerMemory.listMemory(opts.owner).filter((m) => {
     if (isPrivate) return true
-    const combined = `${m.project}\0${m.key}\0${m.sourceRef}\0${m.value}`
-    if (/\b(?:l4|private[-_]brain|secret|credential|password)\b/iu.test(combined) || detectL4OrSecretLeak(combined).leaked) {
-      return false
-    }
+    if (m.brain !== 'work' || m.sensitivity !== 'normal') return false
+    if (detectL4OrSecretLeak(`${m.project}\0${m.key}\0${m.sourceRef}\0${m.value}`).leaked) return false
     if (m.sourceRef.startsWith('ref:')) {
       if (!opts.streamSensitivity) return false
       return opts.streamSensitivity(m.sourceRef) === 'normal'
     }
     return true
-  }).slice(0, 40).filter(m => !opts.scope || [m.project, m.sourceRef].every(opts.scope.reference)).map(m => ({
+  }).slice(0, 40).filter(m => [m.project, m.sourceRef].every(opts.scope.reference)).map(m => ({
     section: m.section,
     project: m.project,
     key: m.key,
@@ -575,9 +543,8 @@ export function collectReflectorInputs(opts: {
     if (isPrivate) return true
     if (!c.stream || !c.stream.startsWith('ref:')) return false
     if (!opts.streamSensitivity || opts.streamSensitivity(c.stream) !== 'normal') return false
-    const combined = `${c.project}\0${c.title}\0${c.quote}\0${c.reason}`
-    return !/\b(?:l4|private[-_]brain|secret|credential|password)\b/iu.test(combined) && !detectL4OrSecretLeak(combined).leaked
-  }).slice(0, 25).filter(c => !opts.scope ||
+    return !detectL4OrSecretLeak(`${c.project}\0${c.title}\0${c.quote}\0${c.reason}`).leaked
+  }).slice(0, 25).filter(c =>
     [c.stream, c.sender, c.anchor, ...c.evidence.map(e => e.ref)].every(opts.scope.reference)).map(c => ({
     title: c.title.slice(0, 160),
     sourceKind: c.sourceKind,

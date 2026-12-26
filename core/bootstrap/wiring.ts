@@ -421,6 +421,7 @@ export async function wireCoreSubsystems(params: {
     deviceStateProvider: readDeviceStateFromPresence,
     toolRegistry: toolPlane,
   })
+  await dreamEngine.settleInterruptedRuns(ownerForKnowledge).catch(error => config?.onError?.(error))
 
   const diffService = new DiffService({
     store: store.harness,

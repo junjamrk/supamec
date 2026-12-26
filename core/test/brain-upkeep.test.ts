@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { bootBrain } from './brain-daemon-fixture.ts'
@@ -30,8 +31,7 @@ async function upkeep(t: TestContext, notes: (evidence: string) => string[]) {
 }
 
 describe('the nightly upkeep run', () => {
-  // Forgetting leaves a block that imports respect and the nightly notes do not.
-  it('does not bring back what the owner forgot, though the conversation still says it', { expectFailure: /the forgotten fact is back/ }, async (t) => {
+  it('does not bring back what the owner forgot, though the conversation still says it', async (t) => {
     const lines = ['The codename is Bluebird.', 'The launch is in March.']
     const brain = await upkeep(t, evidence => lines.filter(line => evidence.includes(line)))
     await brain.night(...lines)
@@ -42,6 +42,48 @@ describe('the nightly upkeep run', () => {
     await brain.night('See you.')
     assert.match(await brain.page(), /March/u)
     assert.doesNotMatch(await brain.page(), /Bluebird/u, 'the forgotten fact is back')
+  })
+
+  it('changes no page when the owner pauses memory while the agent is still answering', async (t) => {
+    const brain: Awaited<ReturnType<typeof bootBrain>> = await bootBrain(t, async (call) => {
+      if (call.purpose === 'nightly') return { deltas: [{ op: 'ADD_BULLET', slug: 'projects/launch', title: 'Launch', text: 'The launch is in March.' }] }
+      // The run asks for this last, with the page change already prepared.
+      if (call.purpose === 'skill_review') await brain.api('/api/memory/pause', { body: { paused: true } })
+      return { text: 'release-check' }
+    })
+    brain.connectReader()
+    for (const release of [1, 2]) brain.store.claims.recordLearningSignal({
+      owner: brain.owner, kind: 'harness_trajectory', brain: 'work', createdAt: brain.clock.now().toISOString(),
+      payload: { goal: `Check release ${release}`, steps: ['open', 'read'], outcome: 'success', completed: true },
+    })
+    await brain.runNightly()
+    assert.ok(brain.calls.some(call => call.purpose === 'skill_review'))
+    await brain.api('/api/memory/pause', { body: { paused: false } })
+    assert.doesNotMatch(JSON.stringify((await brain.api('/api/memory/search?q=launch')).sections), /March/u)
+  })
+
+  it('lists a night that was merged when Core died before writing it down, and can undo it', async (t) => {
+    const brain = await upkeep(t, () => ['The launch is in March.'])
+    const left = mkdtempSync(join(tmpdir(), 'supamec-brain-'))
+    const journal = brain.store.knowledgeJournal, record = journal.updateDreamRun.bind(journal)
+    journal.updateDreamRun = (owner, id, patch) => {
+      // Core dies here: another one starts on what is on disk.
+      if (patch.pagesUpdated) {
+        brain.store.rawDb.exec(`VACUUM INTO '${join(left, 'super-agent.sqlite')}'`)
+        cpSync(join(brain.stateDir, 'brains'), join(left, 'brains'), { recursive: true })
+      }
+      return record(owner, id, patch)
+    }
+    await brain.night('Morning.')
+
+    const next = await bootBrain(t, () => ({ deltas: [] }), left)
+    const says = async () => JSON.stringify((await next.api('/api/memory/search?q=launch')).sections)
+    assert.match(await says(), /March/u)
+    const { items } = await next.api('/api/learning/feed') as { items: { id: string, canUndo: boolean }[] }
+    const night = items.find(item => item.canUndo)
+    assert.ok(night, 'the change is in the pages and cannot be undone')
+    await next.api(`/api/learning/feed/${night.id}/undo`, { body: {} })
+    assert.doesNotMatch(await says(), /March/u)
   })
 
   it('throws away a night that contradicts what the owner said, and keeps the next good one', async (t) => {

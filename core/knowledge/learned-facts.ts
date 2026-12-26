@@ -4,6 +4,7 @@ import type { ReadingModels, UnavailableReason } from '../reading/models.ts'
 import type { Store } from '../storage/store.ts'
 import { isShareablePublicLine, PERSON_FACT, PERSON_NOTE } from './about-you.ts'
 import type { KbClaimRecord } from './claims-schema.ts'
+import { isPrivateSession } from './nightly-scope.ts'
 import type { SensitivityLevel } from './trust.ts'
 
 /** What a person said about themselves, or the owner said about anyone, waiting to be turned into facts. */
@@ -198,10 +199,10 @@ const conversationStatements: Source = Object.assign((input: LearnFactsInput, af
 /** Questions and remarks the owner typed to the Chief. Automations and wake-ups have no visible question. */
 const chiefStatements: Source = Object.assign((input: LearnFactsInput, after: number) => {
   const { store, owner } = input
-  const rows = store.rawDb.prepare(`SELECT rowid AS cursor, request_id, main_question, created_at FROM durable_requests
+  const rows = store.rawDb.prepare(`SELECT rowid AS cursor, request_id, session_id, main_question, created_at FROM durable_requests
     WHERE owner=? AND scope='chief_ask' AND main_question<>'' AND status='completed' AND rowid>? ORDER BY rowid LIMIT ?`)
     .all(owner, after, BATCH)
-  const statements = rows.map((row): Statement => ({
+  const statements = rows.filter(row => !isPrivateSession(store, String(row.session_id))).map((row): Statement => ({
     cursor: Number(row.cursor), from: 'owner', toChief: true, at: new Date(Number(row.created_at)).toISOString(),
     sourceRef: `chief:${String(row.request_id)}`, quote: String(row.main_question).slice(0, 1_200), current: () => true,
   }))
