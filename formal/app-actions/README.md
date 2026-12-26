@@ -77,8 +77,8 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `WorkerSends`, `WorkerIsHeldBack`, `AnswerComes`, `AnswerLost` | `AppOutboundWrites.redeem`, `AppActionExecutor.settleLateAnswer`, `net.write` in `app-process-rpc.ts`, `forwardApprovedAppWrite` in `core/security/egress-broker/app-egress.ts` |
 | `WorkerReplies`, `ActionTimesOut` | `settleExecution` in `app-action-settlement.ts`, then `AppActionGate.runExecutingDispatch` |
 | `WorkerFileSaved`, `OtherFileSaved`, `Reload` | `AppHotReloader.watchApp`, `reconcile`, and `onWorkerChanged` in `directory-app-runtime.ts` |
-| `Restart` | the constructor of `AppActionGate`, `isBeingRun` in `app-action-helpers.ts`, `AppActionGate.settle`, `AppActionLedger.settleInterruptedAction` |
-| `Counted`, `Spent`, `UnknownOther`, `Drifted` | `getDailyMonetarySpend`, `findUnresolvedAction` in `app-action-ledger.ts`; `hasActionSnapshotDrifted` in `app-action-helpers.ts` |
+| `Restart` | the constructor of `AppActionGate`, `isBeingRun` in `app-action-gate.ts`, `AppActionGate.settle`, `AppActionLedger.settleInterruptedAction` |
+| `Counted`, `Spent`, `UnknownOther`, `Drifted` | `getDailyMonetarySpend`, `findUnresolvedAction` in `app-action-ledger.ts`; `hasActionSnapshotDrifted` in `app-action-gate.ts` |
 | `queue`, `Quiet` | `AppProcessHost.enqueueLifecycle`. A job that need not wait ends in the same turn of the event loop |
 
 ## Bounds and assumptions

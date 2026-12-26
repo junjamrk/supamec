@@ -1,5 +1,5 @@
 import type { AppPublishAuditReport, DirectoryAppManifest } from '../contracts/plan-to-nine.ts'
-import { isLiveMonetaryAction } from './app-action-helpers.ts'
+import { isLiveMonetaryAction } from './app-action-policy.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import { isDomainAllowed, validateAppDirectory, type ValidatedAppDirectory } from './directory-app-manifest.ts'
 

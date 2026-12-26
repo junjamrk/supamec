@@ -17,11 +17,10 @@ git diff 957c3b88 -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verif
 
 Covered code, last confirmed against the model at **sync commit `957c3b88`**:
 
-- `core/extensions/app-action-gate.ts`: all of `AppActionGate`
+- `core/extensions/app-action-gate.ts`: all of `AppActionGate`, `hasActionSnapshotDrifted`, `makeExecutionLease`, `isBeingRun`, `isStillProcess`, `resolveDraftConfirmation`
 - `core/extensions/app-action-executor.ts`: all of `AppActionExecutor`
 - `core/extensions/app-action-settlement.ts`: `settleExecution`
 - `core/extensions/app-action-ledger.ts`: `claimActionOutcome`, `updateActionOutcome`, `setOutboundIntent`, `settleInterruptedAction`, `findUnresolvedAction`, `getDailyMonetarySpend`
-- `core/extensions/app-action-helpers.ts`: `hasActionSnapshotDrifted`, `makeExecutionLease`, `isBeingRun`, `isStillProcess`, `resolveDraftConfirmation`
 - `core/extensions/app-action-policy.ts`: `leavesThisMac`, `resolveActionLevel`
 - `core/extensions/app-outbound-writes.ts`: `issue`, `redeem`, `refusedByServer`
 - `core/extensions/app-process-host.ts`: `enqueueLifecycle`, `runScheduledSourcePoll`, `wakeAppProcessUnlocked`, `spawnWorker`, `handleProcessExit`, `invokeWorkerAction`, `actionsEnded`, `restartAppProcess`, `notifyPermissionsUpdated`, `shutdownAppProcess`, `stopIdleAppProcess`, `stopIdleAppProcessUnlocked`, `resetIdleTimer`, and the timeouts at the top
