@@ -575,7 +575,7 @@ export class SlackUserConnector implements UserSessionConnector {
     return channel ? this.postDelay(channel, this.now()) : 0
   }
 
-  async write(target: Ref, op: Op, key: string, grant: string, automaticAudience?: readonly Ref[]): Promise<WriteResult> {
+  async write(target: Ref, op: Op, key: string, grant: string, automaticAudience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult> {
     const channel = this.channel(target)
     if (!channel || !this.writable || grant !== this.grant || !this.active() ||
         typeof key !== 'string' || !key.trim() || key.length > 512) return { state: 'denied' }
@@ -598,13 +598,15 @@ export class SlackUserConnector implements UserSessionConnector {
       if (previous.post.channel !== channel || previous.post.thread !== thread || previous.post.textHash !== textHash) return { state: 'denied' }
       return previous.result
     }
-    const post = { channel, thread, textHash, clientId: outboundKey(this.grant + ':' + key) }
-    const result = this.#deliver(post, text, automaticAudience)
+    const post: Post = { channel, thread, textHash, clientId: outboundKey(this.grant + ':' + key) }
+    const result = this.#deliver(post, text, automaticAudience, canWrite)
     this.#deliveries.set(key, { post, result })
-    return result
+    const answer = await result
+    if (answer.state === 'denied' && post.sentAt === undefined) this.#deliveries.delete(key)
+    return answer
   }
 
-  async #deliver(post: Post, text: string, automaticAudience?: readonly Ref[]): Promise<WriteResult> {
+  async #deliver(post: Post, text: string, automaticAudience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult> {
     const { channel, thread } = post
     try {
       await this.identity(true)
@@ -616,7 +618,7 @@ export class SlackUserConnector implements UserSessionConnector {
       }
       if (automaticAudience && !await this.sameAudience(channel, room, automaticAudience)) return { state: 'denied' }
       const now = this.now()
-      if (!this.active() || this.postDelay(channel, now) > 0) return { state: 'denied' }
+      if (!this.active() || this.postDelay(channel, now) > 0 || canWrite?.() === false) return { state: 'denied' }
       this.#lastPost.set(channel, now)
       post.sentAt = now
       const sent = await slackCall(this.#api, 'chat.postMessage', {

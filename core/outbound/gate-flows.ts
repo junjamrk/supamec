@@ -26,8 +26,8 @@ import {
   isKnowledgeStale,
   isLinkedDraftStale,
   recordApproveSignals,
-  recordOutcome,
-  reconcileSubmitted,
+  askOutcome,
+  settleOpenSend,
   type GateContext,
   runtimeDefaults,
 } from './gate-helpers.ts'
@@ -173,7 +173,7 @@ function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?:
   const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
   if (!runtimeMode.liveWrites) return 'observe_mode_active'
   // 过了无人看管的保留期，说明本人早已离开这段对话。休眠可以落在任何一次等待里，所以领取发送权的事务也问这一条。
-  if (sourceAuto && now - intent.createdAt > UNATTENDED_EXPIRATION_MS) return 'auto_undo_overdue'
+  if (now - intent.createdAt > UNATTENDED_EXPIRATION_MS) return 'auto_undo_overdue'
   const matterBlock = boundMatterBlockReason(ctx, intent)
   if (matterBlock) return matterBlock
   const blocked = autoBlockReason(ctx, intent, now)
@@ -455,7 +455,17 @@ async function submitAuto(
   ctx.breaker.recordAutoSend(owner, at, target)
   const outcome = await dispatchSubmitted(ctx, claim.intent, {
     connector: ctx.autoSendConnector, opOverride: op, sendChannel: channel, checkedSourceWriter: writer,
+    deliveryBlock: () => {
+      const matter = boundMatterBlockReason(ctx, intent)
+      if (matter) return matter
+      if (ctx.nowMs() - intent.createdAt > UNATTENDED_EXPIRATION_MS) return 'auto_undo_overdue'
+      if (ctx.store.isStopped(owner) || !ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx)).liveWrites ||
+          writer !== ctx.channelRouter?.getWriter(channel) || !finalPermit()) return 'session_not_allowed'
+    },
   })
+  if (outcome.state === 'draft' || outcome.revertedReason === 'matter_resolved') {
+    return { executed: false, intent: outcome, reason: outcome.revertedReason }
+  }
   if (outcome.state !== 'confirmed') ctx.breaker.recordFailure(owner, ctx.nowMs(), target)
   return { executed: true, intent: outcome }
 }
@@ -503,11 +513,10 @@ export async function runApproveAndSubmitFlow(
   ) {
     return existing
   }
+  // An approval can arrive before the startup sweep. Only an abandoned claim needs a read-back.
   if (existing.state === 'submitted') {
-    // A source writer can still be obtaining read-back evidence. Only startup recovery reconciles it.
-    if (isSourceIntent(existing)) return existing
-    const reconciled = await reconcileSubmitted(ctx, existing)
-    return recordOutcome(ctx, owner, existing.idempotencyKey, reconciled)
+    if (ctx.sending.has(key)) return existing
+    return settleOpenSend(ctx, existing, await askOutcome(ctx, existing))
   }
 
   if (existing.sourceAuto && existing.autonomy === 'auto_undo' &&
@@ -619,7 +628,7 @@ export async function runApproveAndSubmitFlow(
       throw new OutboundError(423, 'stopped', 'Outbound is in observe mode; switch to live mode to send')
     }
     if (writer !== ctx.channelRouter?.getWriter(actualChannel)) return false
-    return permit() === true
+    return !boundMatterBlockReason(ctx, existing) && permit() === true
   }
   const claim = ctx.store.claimSubmission(existing, expected, opOverride, approvedAt, manualGuard, approval.acknowledgedRedLines)
   if (!claim.claimed) return claim.intent
@@ -628,9 +637,11 @@ export async function runApproveAndSubmitFlow(
 
   const outcome = await dispatchSubmitted(ctx, claim.intent, {
     sendChannel: actualChannel, opOverride, checkedSourceWriter: writer,
+    deliveryBlock: () => boundMatterBlockReason(ctx, existing)
+      ?? (existing.sourceReply?.task && !permit() ? 'session_not_allowed' : undefined),
   })
 
-  if (!chat || outcome.state !== 'confirmed') return outcome
+  if (!chat || outcome.state !== 'confirmed' || outcome.revertedReason === 'matter_resolved') return outcome
   try {
     const replaces = existing.sourceReply?.replaces
     if (existing.sourceRef.startsWith('["session",') && !replaces) return outcome
@@ -716,15 +727,8 @@ export async function recoverOnStartupFlow(
   const report: RecoveryReport = { reconciled: [], submitted: [], reverted: [], paused: [] }
 
   for (const intent of ctx.store.listIntents(owner, { state: 'submitted' })) {
-    const isAutoChannel =
-      (intent.autonomy !== undefined && isAutoLevel(intent.autonomy))
-      || (intent.sendChannel !== undefined && (
-        intent.sendChannel === defaultAutoChannel(ctx)
-        || intent.sendChannel === ctx.channelRouter?.getDefaults().riskAutoChannel
-      ))
-    const conn = isAutoChannel ? ctx.autoSendConnector : ctx.connector
-    const result = await reconcileSubmitted(ctx, intent, conn)
-    report.reconciled.push(recordOutcome(ctx, owner, intent.idempotencyKey, result))
+    if (ctx.sending.has(intent.idempotencyKey)) continue
+    report.reconciled.push(settleOpenSend(ctx, intent, await askOutcome(ctx, intent)))
   }
 
   const resolver = deps?.currentSnapshot ?? ctx.snapshotProvider

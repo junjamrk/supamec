@@ -40,13 +40,13 @@ export class SourceDelivery {
     this.writer = {
       channelId: channel,
       autoSendDelayMs: target => link.connector.autoSendDelayMs?.(target) ?? 0,
-      write: async (intent, grant, automaticAudience) => {
+      write: async (intent, grant, automaticAudience, canWrite) => {
         const { op, idempotencyKey: key } = intent
         if (!this.active || !op || !key || (op.kind !== 'send' && op.kind !== 'reply')) return { state: 'denied' }
         const target = intent.target as Ref
         if (!grant || grant !== grantFor(link, target)) return { state: 'denied' }
-        return this.track(this.verify(target).then(ok => ok && this.active
-          ? link.connector.write(target, op, key, link.version, automaticAudience)
+        return this.track(this.verify(target).then(ok => ok && this.active && (!canWrite || canWrite())
+          ? link.connector.write(target, op, key, link.version, automaticAudience, canWrite)
           : { state: 'denied' as const }))
       },
       reconcile: async (key, sent) => {

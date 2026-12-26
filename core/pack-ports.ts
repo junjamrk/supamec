@@ -95,7 +95,8 @@ export interface ChannelWriter {
   previewDiff?(intent: ActionIntent): Promise<ChannelWriterPreview> | ChannelWriterPreview
   redlineCheck?(intent: ActionIntent): Promise<ChannelWriterRedlineResult> | ChannelWriterRedlineResult
   autoSendDelayMs?(target: Ref): number
-  write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
+  /** After any async preflight, a false canWrite must deny the write before it leaves this host. */
+  write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult>
   reconcile?(idempotencyKey: string, sent?: import('./ports.ts').SentRecord): Promise<WriteResult>
 }
 

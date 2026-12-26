@@ -7,7 +7,7 @@ import type { Store } from '../storage/store.ts'
 
 /** Why the newest messages here have no badge, no draft or an open matter the owner would expect to be closed. */
 export const readingNotice = z.object({
-  code: z.enum(['drafts_paused', 'reading_limited', 'paused', 'local_only', 'no_agent', 'failed', 'arrival_retry', 'not_closed']),
+  code: z.enum(['drafts_paused', 'reading_limited', 'paused', 'local_only', 'no_agent', 'failed', 'arrival_retry', 'not_closed', 'prerequisite']),
   count: z.number().int().positive(),
   until: z.number().int().optional().describe('When the reading allowance renews, in epoch milliseconds.'),
   text: z.string().optional(),
@@ -17,6 +17,7 @@ export type ReadingNotice = z.infer<typeof readingNotice>
 const RECENT_MS = 2 * 86_400_000
 const codeOf: Record<string, ReadingNotice['code']> = {
   paused: 'paused', privacy: 'local_only', no_reading_source: 'no_agent',
+  prerequisite: 'prerequisite',
   permission: 'failed', unsupported: 'failed', deadline: 'failed', invalid_response: 'failed', provider_error: 'failed',
 }
 
@@ -24,7 +25,8 @@ export function readingNotices(store: Store, owner: string, session: string, now
   const since = now - RECENT_MS
   // A message the owner has answered since needs no explanation.
   const waiting = store.rawDb.prepare(`SELECT COALESCE(i.judge_wait,i.deep_wait) reason, i.judge_wait IS NOT NULL unjudged, count(*) n
-    FROM reading_items i WHERE i.owner=? AND i.session=? AND i.lane='live' AND i.rules IS NULL AND i.received>=?
+    FROM reading_items i WHERE i.owner=? AND i.session=? AND i.lane='live' AND i.rules IS NULL
+      AND (i.received>=? OR i.deep_wait='prerequisite') AND i.resolved_at IS NULL
       AND (i.judge_wait IS NOT NULL OR i.deep_wait IS NOT NULL)
       AND NOT EXISTS (SELECT 1 FROM events e WHERE e.stream=i.stream AND e.occurred_at>i.occurred AND e.data->>'isSelf'=1)
     GROUP BY reason,unjudged`).all(owner, session, since)

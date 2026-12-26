@@ -62,7 +62,7 @@ export class ChatWorker {
     try { this.resumeTasks(owner); return await this.readBatch.followUp(owner, late) } finally { this.following = false }
   }
   resumeTasks(owner:string) {
-    if(!this.stopped && resumeTasks(this.store,owner))this.arm()
+    if(!this.stopped && resumeTasks(this.store,owner,this.clock.now().getTime()))this.arm()
   }
   private readonly readBatch: ReturnType<typeof createBatchReader>
   private readonly work:ReadingWork

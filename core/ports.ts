@@ -74,8 +74,9 @@ export interface UserSessionConnector {
   backfill(stream: Ref, from: string, to: string, page?: string): Promise<Page<Change>>
   /** 同一目标仍需等候的毫秒数。仅供自动回复在最终复核前安排发送，写入仍须独立校验。 */
   autoSendDelayMs?(target: Ref): number
-  /** The internal audience authorized by the gate. If present, reject any change observed before posting. */
-  write(target: Ref, op: Op, idempotencyKey: string, grant: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
+  /** Confirm the automatic audience and call canWrite after the last await before posting.
+   * If it returns false, post nothing and return denied. */
+  write(target: Ref, op: Op, idempotencyKey: string, grant: string, automaticAudience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult>
   /** Did this message arrive? `sent` answers for an earlier process. With it, throw when the source could not be read:
    * `unknown` means the source was read and does not show the message. */
   reconcile(idempotencyKey: string, sent?: SentRecord): Promise<WriteResult>
