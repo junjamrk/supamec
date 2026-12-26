@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import { expiresUnattended, recordVisibilityPulse, undoStatusOf } from './undo.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
-import type { Op, OutboundOp } from '../domain.ts'
+import type { OutboundOp } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
 import type { WriteResult } from '../ports.ts'
 import {
@@ -20,10 +20,8 @@ import {
   extractDomainIntentText,
   extractOpText,
   hasMentionAllCue,
-  isSourceIntent,
   normalizeBinding,
   outboundKey,
-  parseOp,
   requireText,
   sameOutcome,
   VALID_STATES,
@@ -663,44 +661,6 @@ export class OutboundStore {
       })
       this.fireFollowUpTimer(normalizedOwner, saved.sourceReply?.followUp?.timerId, timestamp)
       return saved
-    })
-  }
-
-  editDraftBody(owner: string, key: string, newOp: Op, at: number): OutboundIntentRecord {
-    const normalizedOwner = requireText(owner, 'owner')
-    const normalizedKey = requireText(key, 'idempotencyKey')
-    const parsedOp = parseOp(newOp)
-    const timestamp = validTime(at)
-    return this.write(() => {
-      const current = this.readIntent(normalizedOwner, normalizedKey)
-      if (!current) {
-        throw new OutboundError(404, 'not_found', 'Outbound intent not found')
-      }
-      if (current.state !== 'draft') {
-        throw new OutboundError(409, 'invalid_state', `Cannot edit intent in state ${current.state}`)
-      }
-      if (current.op.kind === 'action' || parsedOp.kind === 'action') {
-        throw new OutboundError(409, 'invalid_state', 'Review a new action instead of editing message text')
-      }
-      if (isDeepStrictEqual(current.op, parsedOp)) return current
-      const originalBody = current.originalBody ?? extractOpText(current.op)
-      const knownContact = !current.redLines.some(hit => hit.code === 'first_contact')
-      const redLines = evaluateRedLines({
-        ...current, op: parsedOp, ownerHasSentToTarget: knownContact, ownerHasPostedInTarget: knownContact,
-      })
-      for (const hit of current.redLines) {
-        if (!redLines.some(next => next.code === hit.code)) redLines.push(hit)
-      }
-      const { effectiveText: _text, ...draft } = current
-      return this.persistUpdate({
-        ...draft,
-        ...(isSourceIntent(draft) && { draftRevision: draft.draftRevision + 1 }),
-        ...(draft.autonomy && isAutoLevel(draft.autonomy) ? { autonomy: 'ask' } : {}),
-        redLines,
-        op: parsedOp,
-        originalBody,
-        updatedAt: timestamp,
-      })
     })
   }
 

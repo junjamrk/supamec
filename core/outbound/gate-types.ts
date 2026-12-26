@@ -5,7 +5,7 @@ import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
 import type { ContrastiveStyleLearningResult, DraftEditDiffAnalysis } from '../knowledge/curator/style-learner.ts'
 import type { MemFS } from '../knowledge/memfs.ts'
-import type { MemoryAttributionLedger, MemoryAttributionSourceKind } from '../knowledge/memory/attribution.ts'
+import type { MemoryAttributionSourceKind } from '../knowledge/memory/attribution.ts'
 import type { BrainKind } from '../knowledge/trust.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import type { ScopeKey, UnifiedPolicyGate } from '../policy/gate.ts'
@@ -75,9 +75,7 @@ export interface OutboundGateDeps {
   openLoops?: UnifiedLoopLedger
   styleMemfs?: MemFS
   stylePlaybookPath?: string
-  attributionLedger?: MemoryAttributionLedger
   evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
-  onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
   autoSendConnector?: OutboundConnector
   /** D4: Clean-context independent out-of-band reviewer invoked before any `auto_undo`/`silent_auto` dispatch. */
   independentReviewer?: IndependentReviewerPort
@@ -106,12 +104,6 @@ export interface DraftEditIntakeSignal {
 export type CreateDraftResult = OutboundIntentRecord & {
   driftWarning?: OutboundDriftWarning
   previewDiff?: ChannelWriterPreview
-}
-
-export interface PreviewIntentResult {
-  readonly intent: OutboundIntentRecord
-  readonly preview: ChannelWriterPreview | null
-  readonly driftWarning?: OutboundDriftWarning
 }
 
 export interface CreateDraftInput {

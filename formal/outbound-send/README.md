@@ -28,7 +28,7 @@ The first run downloads the pinned checker and a Java runtime into a per-user ca
 | Rule | In plain words |
 |---|---|
 | `SentAtMostOnce` | The source is called at most once for one stored draft, across restarts. |
-| `NotAfterCancel`, `NotAfterEdit`, `NotAfterStop` | Nothing is claimed after the owner cancelled it, edited it, or stopped all sending, even if sending was resumed. |
+| `NotAfterCancel`, `NotAfterStop` | Nothing is claimed after the owner cancelled it or stopped all sending, even if sending was resumed. |
 | `NotAfterLevelChange` | Nothing goes by itself after the conversation was lowered or muted, even if that was undone. |
 | `NotWhileObserving` | Nothing is claimed while live sending is off. |
 | `NotAfterNewerMessage` | A reply is not claimed once a newer message is stored. |
@@ -39,7 +39,7 @@ The first run downloads the pinned checker and a Java runtime into a per-user ca
 | `NotAfterThirtyMinutes` | Nothing goes by itself more than 30 minutes after it was written. |
 | `DraftHasAKeeper` | Every pending draft is with the owner, or being worked on, or the timer or the sweep will take it. |
 | `OneReviewAtATime` | A draft is with one reviewer at a time. |
-| `NotExpiredUnseen` | A draft the product took on and gave back, or the owner edited, never expires by the clock. |
+| `NotExpiredUnseen` | A draft the product took on and gave back never expires by the clock. |
 | `UnknownGetsAsked` | When the outcome of a send is unknown, the source has answered about it or the sweep will ask. |
 | `SecondCopyOnlyAfterAsking` | A second copy is delivered only after the source was asked about the first and did not show it. |
 | `AskedDraftCanBeSent` | A reply on the owner's list can be sent while nothing about the conversation has changed. |
@@ -95,7 +95,7 @@ One step of the model is one stretch of code without an `await`, or one commit w
 | `CountAndCall` | `breaker.ts` `recordAutoSend`, `recordHumanIntervention`; `gate-helpers.ts` `dispatchSubmitted`, same tick |
 | `SourceAnswers`, `RecordOutcome` | `core/connectors/source-delivery.ts` `write`; `gate-helpers.ts` `recordOutcome`; `intents.ts` `markOutcome` |
 | `HandBack` | `gate-flows.ts` `autoRefusal`; `intents.ts` `downgradeToAsk` |
-| `OwnerCancels`, `OwnerEdits` | `gate.ts` `rejectDraft`; `intents.ts` `markRejectedExplicit`, `editDraftBody`. Disconnecting a source ends its unclaimed drafts the same way, by removing them in one transaction: `intents.ts` `eraseBySourceRefs` |
+| `OwnerCancels` | `gate.ts` `rejectDraft`; `intents.ts` `markRejectedExplicit`. Disconnecting a source ends its unclaimed drafts the same way, by removing them in one transaction: `intents.ts` `eraseBySourceRefs` |
 | `OwnerSetsLevel` | `core/sessions/state.ts` `SessionPreferences.apply` (level and mute both move `autonomy_at`) |
 | `OwnerStops`, `OwnerResumes`, `OwnerObserves` | `intents.ts` `setStopped`; `gate.ts` `setRuntimeMode` |
 | `OwnerApproves` | `gate-flows.ts` `runApproveAndSubmitFlow`; `gate.ts` `approveAndSubmit` |
@@ -117,7 +117,7 @@ One conversation, two drafts, one newer message, two runs of the send flow at on
 - Whether a rule decides rightly: message text, red lines, disclosure rules, money, group rosters, the reviewer's judgement. The model asks only whether they are asked again at the claim. A closed matter, a revoked rule or a lowered dial is refused at the same place as live sending being off, and is not modelled separately.
 - A message the source has and Core has not stored. `confirmHead` asks the source before the claim; one that arrives after that question cannot be seen.
 - Timer follow-ups. They do not discard a waiting reply, so a reply and a follow-up can both go in one conversation, up to the breaker's limit. The promise above does not forbid it.
-- A draft that replaces another (`replaces`), channels that are not a source, and `mark_sent` and `abandon`.
+- A draft that replaces another (`replaces`). It is how the owner's edit reaches Core: the words of a stored draft never change, the new words are a new draft with its own key, and its claim closes the old one. Channels that are not a source, and `mark_sent` and `abandon`.
 - The breaker's cooldown: in the model a locked conversation stays locked until the owner acts.
 - The time between the claim and the source accepting the message. The source is called in the claim's tick, but the connector then checks the account and the room over the network. A Mac that sleeps exactly there can still send late, and a cancel there is too late.
 - Whether a source's answer is right, and the seven days after which the sweep stops asking and the notice goes. Resending asks at any age.
