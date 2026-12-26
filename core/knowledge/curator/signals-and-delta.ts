@@ -378,7 +378,7 @@ export function collectReflectorInputs(opts: {
   owner: string
   brain: BrainKind
   streamSensitivity?: (stream: string) => SensitivityLevel
-  scope?: NightlyScope
+  scope: NightlyScope
   limit?: number
 }): ReflectorInputBundle {
   const isPrivate = opts.brain === 'private'
@@ -391,7 +391,7 @@ export function collectReflectorInputs(opts: {
     brain: opts.brain,
     unprocessedOnly: true,
     limit: cap,
-  }).filter(sig => (!opts.scope || opts.scope.signal(sig)) &&
+  }).filter(sig => opts.scope.signal(sig) &&
     (isPrivate || (sig.sensitivity !== 'l4' && (!sig.scopeKey || opts.streamSensitivity?.(sig.scopeKey) !== 'l4'))))
 
   const learningSignals: LearningSignalRecord[] = [...primarySignals]
@@ -404,7 +404,7 @@ export function collectReflectorInputs(opts: {
       limit: cap,
     }).filter(sig =>
       !seenIds.has(sig.signalId)
-      && (!opts.scope || opts.scope.signal(sig))
+      && opts.scope.signal(sig)
       && sig.sensitivity !== 'l4'
       && PRIVATE_SYSTEM_SIGNAL_KINDS.has(sig.kind),
     )
@@ -427,7 +427,7 @@ export function collectReflectorInputs(opts: {
       `).all(cap) as Array<Record<string, unknown>>
       for (const r of eventRows) {
         const stream = String(r.stream)
-        if (opts.scope && !opts.scope.reference(String(r.id))) continue
+        if (!opts.scope.reference(String(r.id))) continue
         const sens = opts.streamSensitivity ? opts.streamSensitivity(stream) : 'normal'
         if (!isPrivate && sens === 'l4') continue
         const rawText = String(r.plain_text ?? '')
@@ -453,7 +453,7 @@ export function collectReflectorInputs(opts: {
     try {
       const ledger = opts.store.ledger(new Date(0).toISOString())
       for (const ob of [...ledger.pending_me, ...ledger.waiting_other].slice(0, 25)) {
-        if (opts.scope && !ob.streams.every(opts.scope.reference)) continue
+        if (![ob.entityKey, ...ob.streams, ...ob.evidence.map(e => e.ref)].every(opts.scope.reference)) continue
         if (!isPrivate && (detectL4OrSecretLeak(ob.conclusion).leaked ||
             ob.streams.some(stream => opts.streamSensitivity?.(stream) === 'l4'))) continue
         obligations.push({
@@ -470,7 +470,7 @@ export function collectReflectorInputs(opts: {
     }
   }
 
-  // 4. Harness trajectories (from learning_signals + harness_runs if present)
+  // 4. Harness trajectories (from learning_signals)
   const harnessTrajectories: ReflectorInputBundle['harnessTrajectories'] = []
   for (const sig of learningSignals) {
     if (sig.kind !== 'harness_trajectory') continue
@@ -501,39 +501,12 @@ export function collectReflectorInputs(opts: {
       summary: stripInjectedMemoryBlocks(String(p.summary ?? p.goal ?? '')).slice(0, 400),
     })
   }
-  if (db) {
-    try {
-      const runRows = db.prepare(`
-        SELECT run_id, title, goal, state
-        FROM harness_runs
-        WHERE owner = ? AND state IN ('waiting', 'stopped')
-        ORDER BY updated_at DESC
-        LIMIT 10
-      `).all(opts.owner) as Array<Record<string, unknown>>
-      for (const rr of runRows) {
-        if (opts.scope && !opts.scope.trajectory(String(rr.run_id))) continue
-        const title = String(rr.title ?? '')
-        const goal = String(rr.goal ?? '')
-        if (!isPrivate && detectL4OrSecretLeak(`${title}\n${goal}`).leaked) continue
-        harnessTrajectories.push({
-          signalId: `hrun_${String(rr.run_id)}`,
-          runId: String(rr.run_id),
-          patternSlug: normalizeTrajectoryPatternSlug({ goal: title || goal, summary: goal }),
-          verified: false,
-          steps: [],
-          summary: `${title}: ${goal}`.slice(0, 400),
-        })
-      }
-    } catch {
-      // harness_runs table optional
-    }
-  }
 
   // 5. Active ignore_rules
   const ignoreRules: ReflectorInputBundle['ignoreRules'] = []
   try {
     for (const r of opts.store.personal.rules.list(opts.owner).slice(0, 25)) {
-      if (opts.scope && !opts.scope.reference(r.project)) continue
+      if (![r.project, r.origin].every(opts.scope.reference)) continue
       if (!isPrivate && detectL4OrSecretLeak(r.description).leaked) continue
       ignoreRules.push({
         id: r.id,
@@ -557,7 +530,7 @@ export function collectReflectorInputs(opts: {
       return opts.streamSensitivity(m.sourceRef) === 'normal'
     }
     return true
-  }).slice(0, 40).filter(m => !opts.scope || [m.project, m.sourceRef].every(opts.scope.reference)).map(m => ({
+  }).slice(0, 40).filter(m => [m.project, m.sourceRef].every(opts.scope.reference)).map(m => ({
     section: m.section,
     project: m.project,
     key: m.key,
@@ -570,7 +543,7 @@ export function collectReflectorInputs(opts: {
     if (!c.stream || !c.stream.startsWith('ref:')) return false
     if (!opts.streamSensitivity || opts.streamSensitivity(c.stream) !== 'normal') return false
     return !detectL4OrSecretLeak(`${c.project}\0${c.title}\0${c.quote}\0${c.reason}`).leaked
-  }).slice(0, 25).filter(c => !opts.scope ||
+  }).slice(0, 25).filter(c =>
     [c.stream, c.sender, c.anchor, ...c.evidence.map(e => e.ref)].every(opts.scope.reference)).map(c => ({
     title: c.title.slice(0, 160),
     sourceKind: c.sourceKind,

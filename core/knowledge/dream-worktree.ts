@@ -23,8 +23,8 @@ import { consolidateAboutYouAndPeople } from './about-you.ts'
 import { referencesScopedPage } from './claims-store/scope.ts'
 import {
   appendProposalSection,
-  collectDreamInputs,
   createLlmDreamConsolidator,
+  dreamEvidence,
   insertOwnerLockedLearningProposal,
   isDreamConsolidationAllowed,
   isOwnerLockedPage,
@@ -59,6 +59,7 @@ import {
 import { detectL4OrSecretLeak, validateMemfsWrite } from './memfs.ts'
 import { sanitizeStylePlaybookContent } from './memory/signals.ts'
 import { maintenanceKey, maintenanceReceipt } from './maintenance.ts'
+import { nightlyScope } from './nightly-scope.ts'
 import { prepareNightly, type NightlyReading } from './nightly-reading.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
@@ -117,6 +118,7 @@ export async function runDreamInWorktree(
             store: host.store,
             dualBrain: host.dualBrain,
             owner: input.owner,
+            streamSensitivity: host.nightlyReading?.streamSensitivity,
             maxPages: layer === 'L1_session_end' ? 3 : 5,
           })
         : undefined)
@@ -335,12 +337,9 @@ export async function runDreamInWorktree(
         && db
         && claims
       ) {
-        const bundle = nightly?.evidence.bundle ?? collectDreamInputs({
-          store: host.store,
-          claims,
-          owner: input.owner,
-          brain,
-        })
+        const { bundle } = nightly?.evidence ?? await dreamEvidence({
+          store: host.store, dualBrain: host.dualBrain, owner: input.owner, streamSensitivity: host.nightlyReading?.streamSensitivity,
+        }, brain)
         const detDeltas = reflectSignalsDeterministically(bundle, {
           maxDeltas: layer === 'L1_session_end' ? 3 : 8,
         })
@@ -369,7 +368,8 @@ export async function runDreamInWorktree(
         try {
           // Keep the same authorized records across normalization, candidate building and replay.
           const recorded = claims.queryLearningSignals({ owner: input.owner, brain, kind: 'harness_trajectory', limit: 500 })
-          const trajectories = nightly ? recorded.filter(nightly.scope.signal) : recorded
+          const scope = nightly?.scope ?? nightlyScope(host.store, input.owner, brain, host.nightlyReading?.streamSensitivity)
+          const trajectories = recorded.filter(scope.signal)
           const progress = nightly && maintenanceReceipt(host.store, input.owner, 'skills:' + brain)
           const runs = maintenanceKey(trajectories.map(signal => signal.signalId))
           if (trajectories.length >= 2 && !progress?.matches(runs)) {

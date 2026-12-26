@@ -40,7 +40,7 @@ it('an agent chief never sees the owner\'s private notes, by any tool or in its 
 
 /** Everything the nightly run showed the agent that reads for it, which is a program in the cloud. */
 async function shownAtNight(t: TestContext, prepare: (brain: Awaited<ReturnType<typeof bootBrain>>) => unknown) {
-  const brain = await bootBrain(t, () => ({ deltas: [] }))
+  const brain = await bootBrain(t, call => call.purpose === 'learn_facts' ? { facts: [] } : { deltas: [] })
   brain.connectReader()
   await brain.api('/api/memory/pages/work/ops/updates', { method: 'PUT', body: { title: 'Page', compiledTruth: 'Status updates go out on Mondays.' } })
   await prepare(brain)
@@ -70,6 +70,59 @@ it('what the owner wrote about themselves in a version without brains is not cop
   const shown = await shownAtNight(t, brain => brain.store.rawDb.prepare(`INSERT INTO owner_memory(id, owner, section, project, key, value, revision, status, source_ref, updated_at)
     VALUES ('old', ?, 'user', 'global', 'focus', 'Recovering from the Lima surgery', 1, 'active', 'owner:local', 1)`).run(brain.owner))
   assert.doesNotMatch(shown, /Lima/u)
+})
+
+/** A session of an agent on this Mac that has read the private brain. */
+function privateSession({ store, owner }: Awaited<ReturnType<typeof bootBrain>>) {
+  const { runId } = store.harness.createRun({ owner, title: 'Chief' })
+  return store.harness.createSession({
+    runId, role: 'chief', runtimeId: 'internal', cwd: '/', sandboxTier: 'seatbelt_ro', bootEpoch: 'boot', state: 'waiting', taintTags: ['l4', 'kb:private'],
+  }).sessionId
+}
+
+it('the nightly run never shows an agent in the cloud the work of a session that read the private brain', async (t) => {
+  const shown = await shownAtNight(t, brain => brain.store.claims.recordLearningSignal({
+    owner: brain.owner, kind: 'harness_trajectory', brain: 'work', createdAt: brain.clock.now().toISOString(),
+    payload: { sessionId: privateSession(brain), goal: 'Plan around the Okonkwo surgery', outcome: 'success', completed: true },
+  }))
+  assert.doesNotMatch(shown, /Okonkwo/u)
+})
+
+it('the nightly run never shows an agent in the cloud what the owner asked in a private session', async (t) => {
+  const shown = await shownAtNight(t, brain => brain.store.harness.upsertDurableRequest({
+    owner: brain.owner, scope: 'chief_ask', requestId: 'asked', status: 'completed', sessionId: privateSession(brain), mainQuestion: 'When is my Okonkwo surgery?',
+  }))
+  assert.doesNotMatch(shown, /Okonkwo/u)
+})
+
+it('the nightly run never shows an agent in the cloud a to-do from a source kept on this Mac', async (t) => {
+  const shown = await shownAtNight(t, async (brain) => {
+    await brain.connectConversation()
+    await brain.api('/api/sources/feishu.test/policy', { method: 'PATCH', body: { localOnly: true } })
+    const at = brain.clock.now().toISOString()
+    brain.store.saveObligation({
+      id: 'todo', state: 'pending_me', direction: 'owe_other', category: 'request', conclusion: 'Pay the Okonkwo invoice', systemOfRecord: 'feishu',
+      entityKey: brain.conversation.room.replace('/conversation/', '/entity/'), pendingSince: at, evidence: [], streams: [], priority: 'P2', priorityReason: '', history: [],
+    }, at, at)
+  })
+  assert.doesNotMatch(shown, /Okonkwo/u)
+})
+
+it('the run at the end of a session never shows the model what came from a conversation kept on this Mac', async (t) => {
+  const brain = await bootBrain(t, () => ({}))
+  await brain.connectConversation()
+  await brain.api('/api/sources/feishu.test/policy', { method: 'PATCH', body: { localOnly: true } })
+  const eventId = brain.conversation.say('peer', 'Hello')
+  await brain.eventually(() => !!brain.store.rawDb.prepare('SELECT 1 FROM events WHERE id = ?').get(eventId), 'the message')
+  for (const payload of [{ message: 'Never mention the Okonkwo dinner', eventId }, { message: 'Write in short lines' }]) {
+    brain.store.claims.recordLearningSignal({ owner: brain.owner, kind: 'verbal_correction', brain: 'work', scopeKey: 'tone', createdAt: brain.clock.now().toISOString(), payload })
+  }
+  let shown = ''
+  await brain.daemon.dreamEngine()!.runDream({ owner: brain.owner, triggerKind: 'session_end', brain: 'work', modelPort: {
+    model: 'cloud', async turn(request) { shown = JSON.stringify(request); return { text: '{"deltas":[]}', model: 'cloud', toolCalls: [], latencyMs: 1, usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 } } },
+  } })
+  assert.match(shown, /short lines/u)
+  assert.doesNotMatch(shown, /Okonkwo/u)
 })
 
 it('a key cannot be saved in the brain agents read', async (t) => {

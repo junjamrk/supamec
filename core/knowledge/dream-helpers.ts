@@ -32,6 +32,7 @@ import {
   runGit,
 } from './dual-brain.ts'
 import { assertContainedPath, atomicWriteFileSync, detectL4OrSecretLeak } from './memfs.ts'
+import { nightlyScope, type NightlyScope } from './nightly-scope.ts'
 import { referencesScopedPage } from './claims-store/scope.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
@@ -253,7 +254,7 @@ export async function dreamEvidence(options: {
   store: Store
   dualBrain: DualBrainKB
   owner: string
-  scope?: Parameters<typeof collectReflectorInputs>[0]['scope']
+  scope?: NightlyScope
   streamSensitivity?: (stream: Ref) => SensitivityLevel
 }, brain: BrainKind) {
   const isPrivate = brain === 'private'
@@ -263,7 +264,7 @@ export async function dreamEvidence(options: {
     claims,
     owner: options.owner,
     brain,
-    scope: options.scope,
+    scope: options.scope ?? nightlyScope(options.store, options.owner, brain, options.streamSensitivity),
     streamSensitivity: stream => {
       const ref = refSchema.safeParse(stream)
       return ref.success ? options.streamSensitivity?.(ref.data) ?? 'unknown' : 'unknown'

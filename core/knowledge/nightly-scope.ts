@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isLocalOnlyStream } from '../connectors/local-only.ts'
 import { streamSchema, type Ref } from '../domain.ts'
 import type { Store } from '../storage/store.ts'
 import type { LearningSignalRecord } from './claims-store.ts'
@@ -13,6 +14,9 @@ const source = z.object({
   sourceRef: z.string().nullish(),
 })
 
+/** Whether this agent session has read something private, which raises its level for good. */
+export const isPrivateSession = (store: Store, sessionId: string) => store.harness.getSession(sessionId)?.maxSensitivity === 'l4'
+
 // The queue alone can authorize conversation text. A nightly job has neither the
 // connector's message grant nor a reservation against that conversation's lane.
 export function nightlyScope(
@@ -24,8 +28,11 @@ export function nightlyScope(
   const included = new Set<string>()
   function permitted(ref: string) {
     if (store.funnel.isMuted(owner, { stream: ref, sender: ref })) return false
+    if (brain === 'private') return true
+    // An issue or a person of a source kept on this Mac has no conversation to look up.
+    if (isLocalOnlyStream(db, owner, ref)) return false
     const parsed = streamSchema.safeParse(ref)
-    return brain === 'private' || !parsed.success || sensitivity?.(parsed.data) !== 'l4'
+    return !parsed.success || sensitivity?.(parsed.data) !== 'l4'
   }
   function reference(ref: string | null | undefined) {
     if (!ref) return true
@@ -45,6 +52,7 @@ export function nightlyScope(
     if (!parsed.success || !reference(record.scopeKey)) return false
     const { runId, idempotencyKey, ...refs } = parsed.data
     if (!Object.values(refs).every(reference) || (runId && !trajectory(runId))) return false
+    if (brain === 'work' && refs.sessionId && isPrivateSession(store, refs.sessionId)) return false
     if (!idempotencyKey) return true
     const intent = store.outbound.getIntent(owner, idempotencyKey)
     return !!intent && reference(intent.target) &&
