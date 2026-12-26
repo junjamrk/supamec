@@ -651,15 +651,19 @@ export class OutboundGate {
       const now = this.ctx.nowMs()
       const ask = this.sourceAsks.get(key) ?? { at: 0, wait: 60_000 }
       if (!isSourceIntent(intent) || sending.has(key) || submittedAt === null || now - submittedAt > UNCONFIRMED_SEND_MS || now < ask.at) continue
-      let answer: Awaited<ReturnType<typeof askOutcome>>
-      if (sendChannel && channelRouter?.hasWriter(sendChannel)) {
-        this.sourceAsks.set(key, { at: Infinity, wait: ask.wait })
-        answer = await askOutcome(this.ctx, intent)
-        if (!answer) this.sourceAsks.set(key, { at: this.ctx.nowMs() + ask.wait, wait: Math.min(ask.wait * 2, 3_600_000) })
-      }
-      const state = store.getIntent(owner, key)?.state
-      if (state === 'submitted' || (state === 'unknown' && (answer?.state === 'confirmed' || answer?.state === 'denied'))) {
-        recordOutcome(this.ctx, owner, key, answer ?? { state: 'unknown' })
+      const connected = !!sendChannel && channelRouter?.hasWriter(sendChannel) === true
+      const later = () => this.sourceAsks.set(key, { at: this.ctx.nowMs() + ask.wait, wait: Math.min(ask.wait * 2, 3_600_000) })
+      try {
+        if (connected) this.sourceAsks.set(key, { at: Infinity, wait: ask.wait })
+        const answer = connected ? await askOutcome(this.ctx, intent) : undefined
+        if (connected && !answer) later()
+        const state = store.getIntent(owner, key)?.state
+        if (state === 'submitted' || (state === 'unknown' && (answer?.state === 'confirmed' || answer?.state === 'denied'))) {
+          recordOutcome(this.ctx, owner, key, answer ?? { state: 'unknown' })
+        }
+      } catch {
+        // The answer could not be stored. The rest of the sweep still runs, and the source is asked again.
+        later()
       }
     }
   }
