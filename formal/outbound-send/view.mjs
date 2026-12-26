@@ -66,6 +66,10 @@ const labels = {
 };
 
 export function step(action, from, to) {
+  if (action === "PreflightDeclined") {
+    const afterAttempt = Object.keys(from.att).some(a => from.att[a].at === "recording" && to.att[a].at === "idle");
+    return afterAttempt ? "the writer returns an already attempted draft" : "the writer hands it back before posting";
+  }
   if (action === "OwnerSetsLevel") return to.conv.level === "auto" ? "the owner restores the level" : "the owner lowers the level or mutes";
   if (action === "OwnerResends" || action === "SourceAsked") {
     const found = drafts(to).some((d) => from.row[d].state === "unknown" && to.row[d].state === "confirmed");

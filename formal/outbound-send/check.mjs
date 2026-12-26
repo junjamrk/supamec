@@ -38,6 +38,7 @@ const checks = {
   'broken-late': { ...small, OwnerActs: 0, Crashes: 0, Break: ['claimPolicy'], fails: 'NotAfterThirtyMinutes' },
   'broken-late-silent': { ...small, Kinds: ['silent'], OwnerActs: 0, Crashes: 0, Break: ['overdue'], fails: 'NotAfterThirtyMinutes' },
   'broken-handback': { ...small, OwnerActs: 0, Crashes: 0, Break: ['keepReturned'], fails: 'NotExpiredUnseen' },
+  'broken-unwritten': { ...small, OwnerActs: 1, Crashes: 0, Break: ['unwritten'], fails: 'SentAtMostOnce' },
   'broken-ask': { ...small, OwnerActs: 0, Break: ['ask'], fails: 'UnknownGetsAsked' },
   'broken-ask-first': { ...small, Kinds: ['post'], OwnerActs: 3, Break: ['askFirst'], fails: 'SecondCopyOnlyAfterAsking' },
   'broken-link': { ...small, OwnerActs: 1, Crashes: 0, Break: ['link'], fails: 'AskedDraftCanBeSent' },

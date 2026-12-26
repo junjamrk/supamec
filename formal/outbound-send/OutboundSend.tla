@@ -44,7 +44,7 @@ Automatic(l) == l \in {"undo", "silent"}
 Pending(d) == row[d].state = "draft"
 On(d) == {a \in Attempts : att[a].at # "idle" /\ att[a].d = d}
 Free == {a \in Attempts : att[a].at = "idle"}
-(* A row that is no longer a draft never sends again, so what only a claim asks about is forgotten.              *)
+(* The claim consumes the automatic permit. Even a preflight refusal can return only an owner-reviewed draft.    *)
 Settled(r, state) == [r EXCEPT !.state = state, !.age = Elapsed, !.levelMoved = FALSE, !.stopSeen = FALSE]
 (* Code between two awaits: nothing else in Core runs until this attempt reaches its next await.                 *)
 SameTick == \E a \in Attempts : att[a].at = "claimed"
@@ -227,6 +227,18 @@ CountAndCall(a) ==
   /\ row' = [row EXCEPT ![att[a].d].calls = @ + 1]
   /\ UNCHANGED <<reading, core, left>>
 
+(* A channel attempt reserves a call. Only a refusal before the irreversible post releases the reservation.     *)
+(* HeldReplies models the exact checks between claiming and posting. Here any automatic preflight may decline. *)
+PreflightDeclined(a) ==
+  /\ Turn /\ att[a].by # "owner"
+  /\ att[a].at = "sending" \/ (~Has("unwritten") /\ att[a].at = "recording")
+  /\ LET d == att[a].d IN
+     /\ row[d].state = "submitted"
+     /\ row' = [row EXCEPT ![d].state = "draft", ![d].level = "ask", ![d].returned = TRUE,
+                            ![d].calls = IF att[a].at = "sending" THEN @ - 1 ELSE @]
+  /\ End(a)
+  /\ UNCHANGED <<reading, conv, core, left>>
+
 (* The source's answer, or its absence, comes back later. A lost answer does not say whether the message arrived.*)
 SourceAnswers(a, arrived, told) ==
   /\ Turn /\ att[a].at = "sending"
@@ -337,7 +349,8 @@ Crash ==
 (* askOpenSends, in the sweep, once the source is connected. It never sends.                                     *)
 SweepAsks(d) == row[d].state = "unknown" /\ ~row[d].asked /\ Has("ask")
 SourceAsked(d, shown) ==
-  /\ Turn /\ SweepAsks(d) /\ On(d) = {}
+  /\ Turn /\ On(d) = {}
+  /\ SweepAsks(d) \/ (shown /\ Has("ask") /\ row[d].state = "unknown" /\ row[d].asked)
   /\ shown => row[d].copies > 0
   /\ row' = [row EXCEPT ![d].asked = TRUE, ![d].state = IF shown THEN "confirmed" ELSE @]
   /\ UNCHANGED <<att, reading, conv, core, left>>
@@ -359,7 +372,7 @@ Next ==
   \/ \E d \in Drafts, k \in Kinds : ReaderSaves(d, k)
   \/ \E a \in Attempts, d \in Drafts : ClockStarts(a, d) \/ OwnerApproves(a, d)
   \/ \E a \in Attempts : ClockChecks(a) \/ ChecksDone(a) \/ CheckThrows(a) \/ ReviewerApproves(a) \/ ReviewerRefuses(a)
-                         \/ RechecksDone(a) \/ Claim(a) \/ CountAndCall(a) \/ RecordOutcome(a)
+                         \/ RechecksDone(a) \/ Claim(a) \/ CountAndCall(a) \/ PreflightDeclined(a) \/ RecordOutcome(a)
   \/ \E a \in Attempts, arrived \in BOOLEAN, told \in {"confirmed", "unknown", "refused"} : SourceAnswers(a, arrived, told)
   \/ \E d \in Drafts : OwnerCancels(d)
   \/ \E d \in Drafts, shown \in BOOLEAN : OwnerResends(d, shown) \/ SourceAsked(d, shown)
