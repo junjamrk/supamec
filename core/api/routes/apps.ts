@@ -32,15 +32,8 @@ import {
 } from './apps.contract.ts'
 
 export function buildHostScopedAgentRunner(deps: SuperAgentApiDeps) {
-  const router = deps.modelRouter
-  const modelPort = deps.triageModel ?? (router
-    ? {
-        get model() { return router.model },
-        generate: <T>(request: import('../../ports.ts').ModelRequest<T>) => router.generateStructured(request),
-      }
-    : undefined)
   return createHostScopedAgentRunner({
-    modelPort,
+    modelPort: deps.triageModel,
     usageLedger: deps.store.context.services.usage,
   })
 }

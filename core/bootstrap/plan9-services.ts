@@ -23,7 +23,6 @@ import { createAppBuildAnnouncer } from './app-build-announcer.ts'
 import { createAppAlertReader } from './app-alerts.ts'
 import { createAppNoticeDelivery } from './app-notices.ts'
 import { createHostCodingAgentRunner } from './app-coding-runner.ts'
-import { triageModelPort } from './reading.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 const CHIEF_FREE_TOOLS = [
@@ -122,7 +121,7 @@ export function wirePlan9RuntimeServices(params: {
       unifiedInbox?: InboxPort
       inboxSourceRuntime?: { readonly inbox?: InboxPort }
     }
-    const modelPort = triageModelPort(options, config)
+    const modelPort = config?.triageModel
     directoryAppRuntime = getOrCreateDirectoryAppRuntime({
       storeKey: store,
       owner: ownerForKnowledge,

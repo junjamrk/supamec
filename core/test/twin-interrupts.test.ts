@@ -79,7 +79,7 @@ it('asks the agent when the facts leave it open, and interrupts only on a quoted
   const ask = async (worse: boolean, quote: string) => {
     const lab = chat(t, 'normal')
     const seen: DecisionRequest[] = []
-    lab.store.context.services.judge = new AgentJudge({ fallback: () => undefined, models: () => ({
+    lab.store.context.services.judge = new AgentJudge({ models: () => ({
       describe: () => ({ available: true }),
       async decide(request: DecisionRequest) {
         seen.push(request)

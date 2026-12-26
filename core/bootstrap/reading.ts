@@ -14,7 +14,6 @@ import { SourceStore } from '../connectors/source-store.ts'
 import { restartPeopleProjection } from './people.ts'
 import { eraseSourceEvents } from '../storage/source-erasure.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
-import type { ModelPort, ModelRequest } from '../ports.ts'
 import type { Store } from '../storage/store.ts'
 import type { createSourcesAndWorkspaceWatcher } from './connectors.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
@@ -24,17 +23,6 @@ interface SourceSetup {
   ownerForKnowledge: string
   store: Store
   refs: MutableBootRefs
-}
-
-/** The key-based model for typed questions, for hosts where no agent can run. */
-export function triageModelPort(options: EngineOptions, config: PersonalWorkerOptions | undefined): ModelPort | undefined {
-  if (config?.triageModel) return config.triageModel
-  const router = options.modelRouters?.triage ?? options.modelRouter
-  if (!router) return undefined
-  return {
-    get model() { return router.model },
-    generate: <T>(req: ModelRequest<T>) => router.generateStructured(req),
-  }
 }
 
 /** Recover reservations before creating any router. Attach programs and chat intake
@@ -47,9 +35,7 @@ export function prepareReading({ options, store, ownerForKnowledge, refs }: Sour
   store.context.services.usage = usage
   usage.limits.arm(options.clock, () => store.context.services.resumeReading('limits'))
 
-  store.context.services.judge = new AgentJudge({
-    models: () => store.context.services.readingModels, fallback: () => triageModelPort(options, config),
-  })
+  store.context.services.judge = new AgentJudge({ models: () => store.context.services.readingModels })
 
   function connectModels() {
     if (options.providerAccess && options.paths) {

@@ -138,7 +138,7 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
   /** The owner answers in their own words, and `verdict` is what the agent makes of it next to the draft. */
   async function answer(body: string, verdict: 'same' | 'different' | undefined) {
     const asked: DecisionRequest[] = []
-    store.context.services.judge = new AgentJudge({ fallback: () => undefined, models: () => ({
+    store.context.services.judge = new AgentJudge({ models: () => ({
       describe: () => ({ available: true }),
       async decide(request: DecisionRequest) {
         asked.push(request)

@@ -1,4 +1,4 @@
-import { askReadingAgent } from './reading/agent-structured.ts'
+import { readingAgentPort } from './reading/agent-structured.ts'
 import { desktopJournal } from './computer/access.ts'
 import { createMacProvider } from './computer/mac.ts'
 import { readMecEnv } from './bootstrap/legacy-compat.ts'
@@ -38,7 +38,6 @@ import {
   parseCoreCliArgs,
   readOrCreateToken,
   wrapGracefulChiefModel,
-  wrapGracefulTriageModel,
   type AssembledPersonalHost,
   type BootCoreOptions,
   type CoreCliOverrides,
@@ -298,7 +297,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
         model: roleModel(role),
         getUsage: () => context.services.usage,
         getPrograms: () => context.services.programs,
-        askAgent: request => askReadingAgent(context.services.readingModels, request),
         modelPresets: () => context.packRegistry.modelRoutingPresets(),
         maxDailyCalls: cfg.gateway.maxDailyCalls,
         maxDailyTokens: cfg.gateway.maxDailyTokens,
@@ -311,8 +309,7 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   const hasToken = options.hasModelCredentials
     ?? (() => !roleRouters.chief.needsCredentials() || hasConfiguredProviderToken({ stateDir, hasSecret: providerAccess.has }))
 
-  const triageModel = options.triageModel ?? wrapGracefulTriageModel(roleRouters.triage.structured,
-    () => hasToken() || context.services.readingModels?.available() === true)
+  const triageModel = options.triageModel ?? readingAgentPort(() => context.services.readingModels)
   const chiefModel = options.chiefModel ?? {
     ...wrapGracefulChiefModel(roleRouters.chief, hasToken, cfg.gateway.firstParty),
     isFirstPartyForModel(model: string) {
