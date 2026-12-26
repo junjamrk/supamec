@@ -101,6 +101,7 @@ export function prepareDraft(
     targetKind,
     provenance,
     op,
+    text: input.outwardText,
     inbound,
     ...(parsedDomainIntent !== undefined ? { domainIntent: parsedDomainIntent } : {}),
     audience,

@@ -323,6 +323,11 @@ export class UnifiedInbox implements InboxPort {
     })
   }
 
+  /** False once the entry was erased or taken over while the batch was being worked through. */
+  holds(leaseId: string, inboxId: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM inbox_entries WHERE inbox_id = ? AND lease_id = ? AND status = 'leased'").get(inboxId, leaseId))
+  }
+
   commitBatchFenced(input: InboxBatchCommitInput & { readonly nextWindowDelayMs?: number }): {
     readonly affectedRows: number
     readonly leaseStillOwned: boolean

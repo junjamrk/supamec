@@ -78,6 +78,7 @@ export class InboxWorker {
       const failed: Array<{ inboxId: string; error: string }> = []
       const verdicts: Array<{ entry: InboxEntry; outcome: Exclude<ArrivalOutcome, { state: 'later' }> }> = []
       for (const entry of lease.entries) {
+        if (!inbox.holds(lease.leaseId, entry.inboxId)) continue
         try {
           const outcome = await handle(entry)
           if (outcome.state === 'later') {

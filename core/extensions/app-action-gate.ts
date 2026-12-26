@@ -22,6 +22,7 @@ import {
   hasActionSnapshotDrifted,
   isBeingRun,
   makeExecutionLease,
+  outwardText,
   resolveDraftConfirmation,
 } from './app-action-helpers.ts'
 
@@ -305,6 +306,7 @@ export class AppActionGate {
       target: destination, grantVersion: install.snapshotSha256, audience: [],
       provenance: [{ kind: 'entity', ref: destination, sensitivity: 'normal' }],
       knowledgeRevisions: [], requestedLevel, actionIntent,
+      outwardText: leavesThisMac(tier) ? outwardText(request.args) : '',
     })
   }
 
