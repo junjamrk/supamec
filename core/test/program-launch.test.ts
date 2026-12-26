@@ -1,10 +1,17 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { HarnessEngine } from '../harness/engine.ts'
+import { AcpRuntimeAdapter, type AcpAgentConfig } from '../runtime/acp-adapter.ts'
+import { RuntimeRegistry } from '../runtime/adapter.ts'
+import { ProgramDirectory } from '../runtime/programs.ts'
+import { installProgram, managedCommand } from '../runtime/programs/install.ts'
 import { programLaunch, spawnCodexSubscription, spawnWithProtectedSettings } from '../runtime/programs/launch.ts'
+import { Store } from '../storage/store.ts'
 import { noSandbox } from './runner-limits.ts'
 
 function home(t: TestContext, links = false) {
@@ -98,4 +105,68 @@ describe('程序启动保护', () => {
     assert.equal(launch.command, '/usr/bin/sandbox-exec')
     assert.deepEqual(launch.args.slice(-2), ['/bin/echo', 'hi'])
   })
+})
+
+const executable = (path: string, body: string) => {
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, body, { mode: 0o700 })
+}
+
+/** The Codex found on this Mac, driven as an assistant. The program that answers is a stand-in; how it is found and started is not. */
+async function codexAssistant(t: TestContext, mode?: string) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-assistant-'))), log = join(root, 'acp.log'), started = join(root, 'started')
+  const previous = { HOME: process.env.HOME, MEC_STATE_DIR: process.env.MEC_STATE_DIR, PATH: process.env.PATH }
+  const store = new Store(join(root, 'state.sqlite'))
+  t.after(() => { store.close(); Object.assign(process.env, previous); rmSync(root, { recursive: true, force: true }) })
+  for (const name of ['home', 'state', 'work']) mkdirSync(join(root, name))
+  Object.assign(process.env, { HOME: join(root, 'home'), MEC_STATE_DIR: join(root, 'state'), PATH: join(root, 'bin') })
+  executable(join(root, 'bin', 'codex'), "#!/bin/sh\ncase \"$1\" in --version) echo 'codex 0.180.0' ;; *) echo 'Logged in' ;; esac\n")
+  executable(join(root, 'bin', 'codex-acp'), `#!/bin/sh
+echo "$INITIAL_AGENT_MODE" >> "${started}"
+exec "${process.execPath}" "${fileURLToPath(new URL('./acp-stub-agent.mjs', import.meta.url))}"
+`)
+  let codex: AcpAgentConfig | undefined
+  await new ProgramDirectory({ isolated: true, bundled: false, reconcile(_, agents) { codex = agents.find(entry => entry.id === 'acp:codex') } }).refresh()
+  assert.ok(codex, 'Codex was found')
+  const registry = new RuntimeRegistry()
+  registry.register(new AcpRuntimeAdapter({ ...codex, ...(mode && { mode }), env: { ...codex.env, STUB_LOG: log, STUB_MODES: 'read-only,agent' } }))
+  const engine = new HarnessEngine({ store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: false })
+  const { run } = engine.startRun({ owner: 'owner', title: 'codex' })
+  const { sessions: [session] } = await engine.spawn({
+    runId: run.runId, mode: 'single', runtimeId: 'acp:codex', sandboxTier: 'seatbelt_rw', cwd: join(root, 'work'), role: 'coder',
+    prompt: 'List three defects', autoStart: true, skipCanaryProbe: true, postResultToBoard: false,
+  })
+  const idle = async () => assert.equal(await engine.waitForSessionIdle(session!.sessionId, 8_000), true)
+  await idle()
+  return {
+    ask: async (text: string) => { await engine.steerSession(session!.sessionId, text, 'steer'); await idle() },
+    seen: () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { session?: string, mode?: string }),
+    startedIn: () => readFileSync(started, 'utf8').trim().split('\n'),
+  }
+}
+
+it('a follow-up to a Codex assistant continues the same Codex session', { skip: noSandbox }, async t => {
+  const { ask, seen } = await codexAssistant(t)
+  await ask('Now fix the second one')
+  assert.deepEqual(seen().flatMap(entry => entry.session ?? []), ['session/new', 'session/load'])
+})
+
+it('Codex starts read-only even where the owner allowed more, so its first start writes nothing into their settings', { skip: noSandbox }, async t => {
+  const { startedIn, seen } = await codexAssistant(t, 'agent')
+  assert.deepEqual([...new Set(startedIn())], ['read-only'])
+  assert.deepEqual(seen().flatMap(entry => entry.mode ?? []), ['agent'])
+})
+
+it('an agent installed by the product works again after Node moved and it is installed once more', { skip: process.platform !== 'darwin' }, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'node-moved-')))
+  t.after(() => { rmSync(root, { recursive: true, force: true }) })
+  const files = join(root, 'programs', 'pi', 'node_modules'), command = join(root, 'programs', 'pi', 'bin', 'pi')
+  for (const path of ['@earendil-works/pi-coding-agent/dist/bundle/cli.js', 'pi-acp/dist/index.js']) executable(join(files, path), '')
+  await installProgram(root, 'pi', true)
+  assert.equal(managedCommand(root, 'pi'), command)
+  executable(command, readFileSync(command, 'utf8').replaceAll(process.execPath, join(root, 'moved', 'node')))
+  assert.equal(managedCommand(root, 'pi'), undefined)
+  await installProgram(root, 'pi', true)
+  assert.equal(managedCommand(root, 'pi'), command)
+  assert.ok(existsSync(command))
 })

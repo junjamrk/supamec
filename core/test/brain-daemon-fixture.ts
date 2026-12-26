@@ -17,9 +17,10 @@ import { readingSource } from './reading-source-fixture.ts'
 
 export interface ReaderCall { purpose: string, instruction: string, evidence: string, output: Extraction<unknown>['output'] }
 
-/** A direct conversation with "Peer" whose messages the test sends one by one. */
+/** A direct conversation with "Peer", and a group they share, whose messages the test sends one by one. */
 function directConversation(clock: VirtualClock) {
   const source = readingSource('', 'dm')
+  const group = source.room.replace(/oc_chat_1$/u, 'oc_group_1') as Change['stream']
   const sent: Change[] = []
   const live = new AsyncEventQueue<Change>()
   const connector = source.adapter.connect(undefined as never) as unknown as Record<string, unknown>
@@ -27,16 +28,21 @@ function directConversation(clock: VirtualClock) {
     deliveryMode: 'push', 
     watch: (_cursor: unknown, signal?: AbortSignal) => { signal?.addEventListener('abort', () => live.close()); return live },
     historyHead: async () => sent.length,
-    backfill: async () => ({ items: [...sent], gaps: [] }),
+    backfill: async (stream?: string) => ({ items: sent.filter(row => !stream || row.stream === stream), gaps: [] }),
+    streams: async () => ({ items: [...new Set([source.room, ...sent.map(row => row.stream)])], gaps: [] }),
+    conversation: async (ref: string) => ({ ref, kind: ref === group ? 'group' : 'dm', title: ref === group ? 'Test group' : 'Test conversation', members: [source.me, source.peer] }),
   })
   source.adapter.connect = () => connector as never
-  const say = (from: 'peer' | 'owner', text: string, extra: Partial<Change> = {}) => {
+  /** `room: 'group'` sends to the group they share. Anything else given replaces that part of the message. */
+  const say = (from: 'peer' | 'owner', text: string, { room = 'dm', ...extra }: Partial<Change> & { room?: 'dm' | 'group' } = {}) => {
+    const stream = room === 'group' ? group : source.room
     const n = sent.length + 1
     const id = source.msgRef.replace(/om_1$/u, `om_${n}`) as Change['id']
     const change: Change = {
-      id, kind: 'message.created', stream: source.room, author: from === 'peer' ? source.peer : source.me, authorKind: 'human',
-      isSelf: from === 'owner', occurredAt: clock.now().toISOString(), cursor: JSON.stringify([source.room, n, id]),
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] }, ...extra,
+      id, kind: 'message.created', stream, author: from === 'peer' ? source.peer : source.me, authorKind: 'human',
+      isSelf: from === 'owner', occurredAt: clock.now().toISOString(), cursor: JSON.stringify([stream, n, id]),
+      // In a group, a message that asks the owner names them.
+      content: { blocks: [{ type: 'text', spans: [...(room === 'group' ? [{ type: 'mention' as const, ref: source.me, label: '@Owner' }] : []), { type: 'text', text }] }] }, ...extra,
     }
     sent.push(change)
     live.push(change)

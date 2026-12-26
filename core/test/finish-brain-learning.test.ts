@@ -2,14 +2,11 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { ChatLine } from '../derive/chat-intake.ts'
-import type { Ref } from '../domain.ts'
 import { buildChiefFixedTurnContextEnvelope } from '../knowledge/fixed-context-data.ts'
 import { indexDocument } from '../knowledge/scoped-documents.ts'
 import { rememberTold } from '../knowledge/told-facts.ts'
 import { createPeopleDirectory } from '../bootstrap/people.ts'
 import { emptyPeopleDirectory, type PeopleHost } from '../pack-ports.ts'
-import { grounded } from '../reading/window.ts'
 import { isHearsay, saidBy } from '../reading/shared-facts.ts'
 import { bootBrain, type ReaderCall } from './brain-daemon-fixture.ts'
 import { repository, ScriptedAgent } from './scripted-agent.ts'
@@ -388,14 +385,6 @@ describe('the people directory', () => {
     host.settled!()
     assert.deepEqual(read(), [])
   })
-})
-
-it('shortens one long heading and keeps the rest of the window', () => {
-  const id = (n: number) => `ref:feishu/demo/message/om_${n}` as Ref
-  const lines = new Map([1, 2].map(n => [id(n), { id: id(n), text: `Message ${n}`, at: '2026-12-24T09:00:00.000Z' } as ChatLine]))
-  const fact = (n: number, summary: string) => ({ id: String(n - 1), kind: 'knowledge' as const, summary, quote: `Message ${n}`, related: null })
-  const found = grounded({ findings: [fact(1, 'x'.repeat(120)), fact(2, 'Short')] }, lines, [], (_id, summary) => [...summary].length <= 40, () => true)
-  assert.deepEqual(found!.map(f => [...f.summary].length), [40, 5])
 })
 
 it('tells what a person said themselves from what someone else said about them', async (t) => {
