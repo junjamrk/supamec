@@ -2,12 +2,12 @@ import { isScopedPage } from '../scope.ts'
 import { RRF_K } from './fusion.ts'
 import { createHash, randomBytes } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { Obligation } from '../../domain.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import { estimateTokens, truncateToTokenBudget } from '../../model/tokens.ts'
 import type { Store } from '../../storage/store.ts'
 import { CjkFtsIndex, segmentForCjkFts, splitCodeIdentifier } from '../cjk-fts.ts'
 import { type DualBrainKB } from '../dual-brain.ts'
+import { openMatters } from '../fixed-context-data.ts'
 import { detectL4OrSecretLeak, MEMFS_LIMITS, type MemFS } from '../memfs.ts'
 import { parseDualZonePage } from '../dual-brain-pages.ts'
 import { isPrivateMemoryScope, type BrainKind, type SensitivityLevel, type TrustTag } from '../trust.ts'
@@ -458,10 +458,11 @@ export function buildAssembledPromptFromRetrieval(params: {
   sourceLastSyncedAt?: Record<string, string | number>
   owner?: string
   scopeKey?: string
+  maxSensitivity?: SensitivityLevel
+  mattersAttached?: boolean
 }): {
   promptText: string
   dateFrame: string
-  obligations: { pendingMe: Obligation[]; waitingOther: Obligation[] }
   warnings: string[]
   appliedRuleIds: string[]
   budget: {
@@ -474,11 +475,8 @@ export function buildAssembledPromptFromRetrieval(params: {
   const { deps, caller, brainsQueried, claims, sections, anchors, conflicts, nowMs, nowIso } = params
   const assemblyNonce = randomBytes(6).toString('hex')
   const dateFrame = `Current Date: ${formatRelativeDateFrame(nowMs, nowMs)} (${nowIso})`
-  const midnight = new Date(nowMs)
-  midnight.setUTCHours(0, 0, 0, 0)
-  const ledger = deps.store.ledger(midnight.toISOString())
-  const pendingMe = ledger.pending_me
-  const waitingOther = ledger.waiting_other
+  const matters = params.mattersAttached ? [] : openMatters(deps.store, params.owner ?? 'owner', nowMs,
+    { caller: caller === 'owner' ? 'owner' : 'external', maxSensitivity: params.maxSensitivity ?? 'l4' })
 
   const warnings: string[] = []
   for (const ah of anchors) {
@@ -571,11 +569,12 @@ export function buildAssembledPromptFromRetrieval(params: {
   }
 
   const claimBlocks: string[] = []
-  if (pendingMe.length > 0 || waitingOther.length > 0) {
-    const obLines: string[] = []
-    for (const ob of pendingMe.slice(0, 8)) obLines.push(`- [pending_me|${ob.priority}] ${ob.id}: ${ob.conclusion}${ob.dueAt ? ` (due ${ob.dueAt})` : ''} [${ob.entityKey}]`)
-    for (const ob of waitingOther.slice(0, 8)) obLines.push(`- [waiting_other|${ob.priority}] ${ob.id}: ${ob.conclusion}${ob.dueAt ? ` (due ${ob.dueAt})` : ''} [${ob.entityKey}]`)
-    claimBlocks.push(`<obligations source="sql_deterministic">\n${obLines.join('\n')}\n</obligations>`)
+  if (matters.length > 0) {
+    const waiting = matters.filter(matter => matter.status === 'waiting_other')
+    const mine = matters.filter(matter => matter.status !== 'waiting_other')
+    const lines = [...mine.slice(0, 8), ...waiting.slice(0, 8)].map(matter =>
+      `- [${matter.status}] ${matter.matterId}: ${matter.title}${matter.dueAtMs ? ` (due ${new Date(matter.dueAtMs).toISOString()})` : ''}`)
+    claimBlocks.push(`<obligations source="sql_deterministic">\n${lines.join('\n')}\n</obligations>`)
   }
   const conflictedClaimIds = new Set<string>()
   for (const group of conflicts) {
@@ -647,7 +646,6 @@ export function buildAssembledPromptFromRetrieval(params: {
   return {
     promptText: parts.join('\n\n'),
     dateFrame,
-    obligations: { pendingMe, waitingOther },
     warnings,
     appliedRuleIds,
     budget: { totalBudgetTokens, allocated: baseAlloc, used, totalUsedTokens: used.core + used.claims + used.sections + used.anchors },

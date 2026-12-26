@@ -30,10 +30,6 @@ function readFunnel(deps: SuperAgentApiDeps, owner: string, now: Date, nowMs: nu
     const mat = deps.ledger.readMaterialized(owner, now)
     return { funnel: mat.funnel, lastCheckedAt: mat.lastCheckedAt }
   }
-  const midnight = new Date(now)
-  midnight.setHours(0, 0, 0, 0)
-  const raw = deps.store.ledger(midnight.toISOString())
-  const obs = [...raw.pending_me, ...raw.waiting_other, ...raw.done_today, ...raw.life]
   const cands = deps.store.funnel.listCandidates(owner).filter(c =>
     (c.state === 'open' || c.state === 'promoted')
     && !deps.store.funnel.isMuted(owner, {
@@ -43,7 +39,7 @@ function readFunnel(deps: SuperAgentApiDeps, owner: string, now: Date, nowMs: nu
     }),
   )
   const stats = deps.store.funnel.observeStats(owner)
-  return { funnel: buildFunnelView(obs, cands, nowMs, stats.sensitivityBlocked, deps.store.context.packRegistry.allUrgentCategories()), lastCheckedAt: null }
+  return { funnel: buildFunnelView([], cands, nowMs, stats.sensitivityBlocked, deps.store.context.packRegistry.allUrgentCategories()), lastCheckedAt: null }
 }
 
 function upsertPresenceCurrentRow(
@@ -207,30 +203,10 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       reply(res, getDesk, enrichDesk(deps.ledger.readDesk(owner, now)))
       return true
     }
-    const midnight = new Date(now)
-    midnight.setHours(0, 0, 0, 0)
-    const raw = deps.store.ledger(midnight.toISOString())
-    const obs = [...raw.pending_me, ...raw.waiting_other, ...raw.done_today, ...raw.life]
-    const cands = deps.store.funnel.listCandidates(owner).filter(c =>
-      (c.state === 'open' || c.state === 'promoted')
-      && !deps.store.funnel.isMuted(owner, {
-        stream: c.stream,
-        ...(c.sender ? { sender: c.sender } : {}),
-        ...(c.template ? { template: c.template } : {}),
-      }),
-    )
-    const stats = deps.store.funnel.observeStats(owner)
-    const funnel = buildFunnelView(obs, cands, nowMs, stats.sensitivityBlocked, deps.store.context.packRegistry.allUrgentCategories())
     const desk = buildDeskView(deps.store, owner, {
-      groups: {
-        snoozed: [],
-        pending_me: raw.pending_me.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
-        waiting_other: raw.waiting_other.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
-        done_today: raw.done_today.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
-        life: raw.life.map(o => ({ ...o, owner, project: 'default', sourceTitle: { zh: '', en: '' } })),
-      },
+      groups: { snoozed: [], pending_me: [], waiting_other: [], done_today: [], life: [] },
       ignored: [],
-      funnel: funnel as unknown as Parameters<typeof buildDeskView>[2]['funnel'],
+      funnel: readFunnel(deps, owner, now, nowMs).funnel as unknown as Parameters<typeof buildDeskView>[2]['funnel'],
     })
     reply(res, getDesk, enrichDesk(desk))
     return true

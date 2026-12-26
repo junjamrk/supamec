@@ -27,6 +27,7 @@ import {
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { MemFS, MemfsPreCommitError } from '../knowledge/memfs.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { learningSignalSchema, normalizeDraftEditedPayload } from '../knowledge/signals.ts'
 import type { ChatModelPort } from '../ports.ts'
@@ -230,25 +231,9 @@ describe('M2-A · 4-Layer Sleep-Time ACE Dream & Embedding-Free Eval Harness v3'
       false,
       '2026-12-06T01:00:00.000Z',
     )
-    store.saveObligation(
-      {
-        id: 'ob_dream_1',
-        direction: 'owe_other',
-        category: 'review',
-        conclusion: 'Review MR!42 rate-limiter changes',
-        systemOfRecord: 'codebase',
-        entityKey: 'mr:42',
-        pendingSince: '2026-12-05T10:00:00.000Z',
-        evidence: [],
-        streams: [],
-        priority: 'P1',
-        priorityReason: 'release',
-        history: [],
-        state: 'pending_me',
-      },
-      '2026-12-06T01:00:00.000Z',
-      '2026-12-06T01:00:00.000Z',
-    )
+    new UnifiedMatterLedger(store.rawDb).upsertMatter({
+      owner: OWNER, matterId: 'ob_dream_1', title: 'Review MR!42 rate-limiter changes', status: 'pending_owner', entityRefs: ['mr:42'],
+    })
 
     // Seed learning signals for L0/L1/L3
     router.claims.recordLearningSignal({

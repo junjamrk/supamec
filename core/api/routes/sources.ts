@@ -143,7 +143,6 @@ function buildSourceServices(ctx: ApiRouteContext) {
       db,
       owner: ctx.owner,
       vault: ctx.deps.vault,
-      loopLedger: ctx.deps.openLoops ?? ctx.deps.store.openLoops,
       nowMs,
     }),
     { ...(ctx.deps.vault ? { vault: ctx.deps.vault } : {}) },

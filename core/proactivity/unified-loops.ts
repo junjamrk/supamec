@@ -346,54 +346,6 @@ export class UnifiedLoopLedger extends LoopRecords {
       .all(owner ?? null, owner ?? null).map(r => this.mapUnifiedLoop(r))
   }
 
-  static obligationsForMessage(db: DatabaseSync, event: string, stream: string): string[] {
-    const hasOpenLoops = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='open_loops'").get(),
-    )
-    if (!hasOpenLoops) return []
-    const hasEntityLinks = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_links'").get(),
-    )
-    const entityLinkMatchSql = hasEntityLinks
-      ? 'OR EXISTS(SELECT 1 FROM entity_links WHERE loop_id = open_loops.loop_id AND entity_key = ?)'
-      : ''
-    const params: string[] = hasEntityLinks
-      ? [event, event, event, stream, stream]
-      : [event, event, stream, stream]
-    return db.prepare(`
-      SELECT COALESCE(origin_id, loop_id) AS id
-      FROM open_loops
-      WHERE (origin_source = 'obligations' OR kind = 'obligation')
-        AND (
-          EXISTS(
-            SELECT 1
-            FROM json_each(CASE WHEN json_type(metadata_json, '$.obligation.evidence') = 'array' THEN json_extract(metadata_json, '$.obligation.evidence') ELSE '[]' END)
-            WHERE json_extract(value, '$.ref') = ? AND json_extract(value, '$.kind') = 'event'
-          )
-          OR source_ref = ?
-          ${entityLinkMatchSql}
-        )
-        AND (
-          stream = ?
-          OR EXISTS(
-            SELECT 1
-            FROM json_each(CASE WHEN json_type(metadata_json, '$.obligation.streams') = 'array' THEN json_extract(metadata_json, '$.obligation.streams') ELSE '[]' END)
-            WHERE value = ?
-          )
-        )
-      ORDER BY id
-    `).all(...params).map(row => String(row.id))
-  }
-
-  obligationRecords(): UnifiedLoopRecord[] {
-    return this.db.prepare(`
-      SELECT * FROM open_loops
-      WHERE (origin_source = 'obligations' OR kind = 'obligation')
-        AND state IN ('done', 'pending_me', 'waiting_other')
-      ORDER BY COALESCE(origin_id, loop_id) ASC
-    `).all().map(r => this.mapUnifiedLoop(r))
-  }
-
   applyThreadMessage(input: ThreadMessageInput): ThreadTransitionResult {
     const classification = input.answered === undefined ? 'waiting' : input.answered ? 'answered' : 'not_answered'
     const now = input.msgTs

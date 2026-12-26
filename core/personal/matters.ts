@@ -210,6 +210,7 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       readonly statuses?: readonly MatterStatus[]
       readonly sessionId?: string
       readonly clueFrameId?: string
+      readonly entityRef?: string
       readonly includeResolvedSinceMs?: number
     } = {},
   ): readonly MatterRecord[] {
@@ -234,6 +235,10 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     if (filter.clueFrameId) {
       clauses.push('clue_frame_id = ?')
       params.push(filter.clueFrameId)
+    }
+    if (filter.entityRef) {
+      clauses.push('EXISTS(SELECT 1 FROM json_each(entity_refs_json) WHERE value = ?)')
+      params.push(filter.entityRef)
     }
 
     const rows = this.db.prepare(

@@ -12,7 +12,6 @@ import { z } from 'zod'
 import { VoicePackService } from '../../packs/voice/index.ts'
 import { Capabilities } from '../capabilities.ts'
 import { VirtualClock } from '../clock.ts'
-import { formatRef } from '../domain.ts'
 import { agentSpecSchema } from '../harness/agent-spec.ts'
 import { SANDBOX_PRIVILEGE_RANK } from '../harness/schema.ts'
 import { HookBus } from '../hooks/bus.ts'
@@ -22,7 +21,6 @@ import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
-import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { ActiveWorkspaceSensor } from '../proactivity/workspace-sensor.ts'
 import { PtyRuntimeAdapter } from '../runtime/pty-adapter.ts'
 import { buildSeatbeltEgressProfile } from '../runtime/sandbox/seatbelt.ts'
@@ -73,69 +71,6 @@ function makeMockAcpChild(): ChildProcess {
 }
 
 describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy Sim', () => {
-  it('UnifiedLoopLedger manages 8-state lifecycle, LoopLedgerPort, and unifies v2 obligations + watches', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'r5-loops-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-    const nowMs = Date.parse('2026-12-07T08:00:00.000Z')
-    const nowIso = new Date(nowMs).toISOString()
-
-    // Seed obligation in open_loops via saveObligation with owner
-    store.saveObligation({
-      id: 'ob_legacy_1',
-      owner: OWNER,
-      direction: 'owe_other',
-      entityKey: formatRef({ platform: 'lark', tenant: 't', kind: 'entity', nativeId: 'doc_1' }),
-      state: 'pending_me',
-      category: 'approval',
-      conclusion: 'Approve Q4 infra budget',
-      systemOfRecord: 'lark',
-      pendingSince: new Date(nowMs - 10_000).toISOString(),
-      evidence: [],
-      streams: [],
-      priority: 'P1',
-      priorityReason: 'seed',
-      history: [{ state: 'pending_me', occurredAt: new Date(nowMs - 10_000).toISOString(), reason: 'seed', evidence: [] }],
-    } as Parameters<Store['saveObligation']>[0], new Date(nowMs - 10_000).toISOString(), nowIso)
-
-    const ledger = new UnifiedLoopLedger(store.rawDb, { packKv: store.packKv, nowMs: () => nowMs })
-    const openLoops = new OpenLoopsEngine(store.rawDb, { packKv: store.packKv, nowMs: () => nowMs })
-
-    // 1. State machine: detected -> pre_researching -> pending_me -> answered_unverified -> done -> reopened
-    const created = ledger.upsertRecord({
-      owner: OWNER,
-      dedupeKey: 'thread:dm_1:review',
-      stream: 'dm_1',
-      state: 'pending_me',
-      unifiedState: 'detected',
-      direction: 'i_owe',
-      title: 'Review release checklist',
-    })
-    assert.equal(created.unifiedState, 'detected')
-    assert.equal(ledger.transitionState(OWNER, created.loopId, 'pre_researching').loop?.unifiedState, 'pre_researching')
-    assert.equal(ledger.transitionState(OWNER, created.loopId, 'pending_me').loop?.unifiedState, 'pending_me')
-    assert.equal(ledger.transitionState(OWNER, created.loopId, 'answered_unverified').loop?.unifiedState, 'answered_unverified')
-    assert.equal(ledger.transitionState(OWNER, created.loopId, 'done', { resolution: 'verified' }).loop?.unifiedState, 'done')
-    assert.equal(ledger.transitionState(OWNER, created.loopId, 'snoozed').ok, false)
-    assert.equal(ledger.transitionState(OWNER, created.loopId, 'pending_me').loop?.unifiedState, 'pending_me')
-
-    // 2. LoopLedgerPort + v2 unification
-    const portRes = ledger.upsertLoop({
-      owner: OWNER,
-      kind: 'commitment',
-      title: 'Share benchmark metrics',
-      summary: 'Send p99 numbers to team',
-      sourceRef: 'voice:mtg-1',
-    })
-    const unified = openLoops.listUnifiedLoops(OWNER)
-    assert.ok(unified.some((l) => l.loopId === created.loopId))
-    assert.ok(unified.some((l) => l.loopId === portRes.loopId))
-    assert.ok(unified.some((l) => l.originSource === 'obligations' && l.loopId === 'v2_ob:ob_legacy_1'))
-    assert.equal(ledger.resolveLoop(OWNER, portRes.loopId, 'sent'), true)
-    assert.ok(!ledger.listOpenLoops(OWNER).some((l) => l.loopId === portRes.loopId))
-  })
-
   it('DeferredAgencyCoordinator persists to deferred_agency_cards, hydrates across restart, and aborts via AbortController on owner reply', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'r5-deferred-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -450,121 +385,6 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(parsedCfg.tools.capture_active_window.defaultPolicy, 'require_approval')
     assert.ok(detectToolEnvironment().recommendedPacks.includes('coding'))
     assert.equal(createCaptureActiveWindowTool().defaultPolicy, 'require_approval')
-  })
-
-  it('regression: UnifiedLoopLedger assigns waiting_other for waiting_for loops, preserves v2 conclusion titles, dedupes capability projections, and omits closed watches', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'r5-reg-loops-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-    const nowMs = Date.parse('2026-12-07T10:00:00.000Z')
-    const nowIso = new Date(nowMs).toISOString()
-
-    const dualBrain = new DualBrainKB({ baseDir: join(dir, 'brains'), store, nowMs: () => nowMs })
-    t.after(() => dualBrain.close())
-    const ledger = new UnifiedLoopLedger(store.rawDb, { packKv: store.packKv, nowMs: () => nowMs })
-    const voice = new VoicePackService({ getReadingModels: () => voiceStyleFixture(store, { directions: ['i_owe', 'owed_to_me'] }), dualBrain, store, loopLedger: ledger, nowMs: () => nowMs })
-
-    // 1. Voice dual-track (self vs remote): remote waiting_for commitment must become waiting_other, not pending_me
-    await voice.ingestStreamChunk({
-      owner: OWNER,
-      meetingId: 'mtg_reg_dual',
-      title: 'Reg Sync',
-      selfSpeaker: 'Me',
-      track: 'self',
-      speaker: 'Me',
-      seq: 1,
-      startMs: 1000,
-      text: "I'll send the spec tonight",
-    })
-    await voice.ingestStreamChunk({
-      owner: OWNER,
-      meetingId: 'mtg_reg_dual',
-      track: 'remote',
-      speaker: 'Bob',
-      seq: 1,
-      startMs: 2000,
-      text: 'I will share the load report by Friday',
-    })
-    await voice.finalizeStreamedMeeting(OWNER, 'mtg_reg_dual', { nowMs })
-    const voiceLoops = ledger.listUnifiedLoops(OWNER).filter((l) => l.sourceRef === 'voice:mtg_reg_dual')
-    const selfLoop = voiceLoops.find((l) => l.kind === 'commitment')
-    const remoteLoop = voiceLoops.find((l) => l.kind === 'waiting_for')
-    assert.ok(selfLoop && remoteLoop)
-    assert.equal(selfLoop.state, 'pending_me')
-    assert.equal(remoteLoop.state, 'waiting_other')
-    assert.equal(remoteLoop.unifiedState, 'waiting_other')
-
-    // 2. Obligation conclusion title preserved & capability-projected open_loop deduplicated
-    const entityRaw = formatRef({ platform: 'lark', tenant: 't', kind: 'entity', nativeId: 'doc_raw' })
-    store.saveObligation({
-      id: 'ob_raw_title',
-      owner: OWNER,
-      direction: 'owe_other',
-      entityKey: entityRaw,
-      state: 'pending_me',
-      category: 'approval',
-      conclusion: 'Approve Q4 infra budget',
-      systemOfRecord: 'lark',
-      pendingSince: nowIso,
-      evidence: [],
-      streams: [],
-      priority: 'P1',
-      priorityReason: 'seed',
-      history: [{ state: 'pending_me', occurredAt: nowIso, reason: 'seed', evidence: [] }],
-    } as Parameters<Store['saveObligation']>[0], nowIso, nowIso)
-
-    const entityDup = formatRef({ platform: 'lark', tenant: 't', kind: 'entity', nativeId: 'doc_dup' })
-    store.saveObligation({
-      id: 'ob_dup_1',
-      owner: OWNER,
-      direction: 'owe_other',
-      entityKey: entityDup,
-      state: 'pending_me',
-      category: 'approval',
-      conclusion: 'Sign vendor SOW',
-      systemOfRecord: 'lark',
-      pendingSince: nowIso,
-      evidence: [],
-      streams: [],
-      priority: 'P1',
-      priorityReason: 'seed',
-      history: [{ state: 'pending_me', occurredAt: nowIso, reason: 'seed', evidence: [] }],
-    } as Parameters<Store['saveObligation']>[0], nowIso, nowIso)
-    ledger.upsertRecord({
-      owner: OWNER,
-      stream: entityDup,
-      dedupeKey: `cap:approval:${entityDup}`,
-      state: 'pending_me',
-      direction: 'i_owe',
-      title: 'Sign vendor SOW',
-      entityKeys: [entityDup],
-      nowMs,
-    })
-
-    // 3. Closed watch must not surface as active waiting_other loop
-    ledger.upsertRecord({
-      loopId: 'watch:watch_closed_reg',
-      owner: OWNER,
-      stream: 'pr:99',
-      dedupeKey: 'legacy:watches:' + OWNER + ':watch_closed_reg',
-      state: 'done',
-      unifiedState: 'done',
-      kind: 'watch',
-      direction: 'waiting_on',
-      title: 'Closed watch',
-      entityKey: 'pr:99',
-      originSource: 'watches',
-      originId: 'watch_closed_reg',
-      nowMs,
-    })
-
-    const allUnified = ledger.listUnifiedLoops(OWNER)
-    const rawItem = allUnified.find((l) => l.loopId === 'v2_ob:ob_raw_title')
-    assert.equal(rawItem?.title, 'Approve Q4 infra budget')
-    const dupHits = allUnified.filter((l) => l.sourceRef === entityDup || l.stream === entityDup)
-    assert.equal(dupHits.length, 1)
-    assert.equal(allUnified.some((l) => l.loopId === 'watch:watch_closed_reg' && l.state !== 'done'), false)
   })
 
   it('regression: ToolRegistry rejects same-source duplicate registration even after cross-source auto-namespacing', () => {

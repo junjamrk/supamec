@@ -7,7 +7,7 @@ import type { PersonalAgent } from '../personal/agent.ts'
 import { handlePersonalResource, type PersonalAccess } from './routes/personal.ts'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { apiEventSchema, ledgerResponse } from './schemas.ts'
+import { apiEventSchema } from './schemas.ts'
 import type { ApiEvent } from './schemas.ts'
 import { apiErrorSchema, sseFrame } from './contract.ts'
 import { getHealth, getStatus } from './router.contract.ts'
@@ -259,11 +259,6 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
     if (path.length === 3) {
       switch (path[2]) {
         case 'health': return json(res, getHealth.spec.response, { ok: true })
-        case 'ledger': {
-          const today = clock.now()
-          today.setHours(0, 0, 0, 0)
-          return json(res, ledgerResponse, store.ledger(today.toISOString()))
-        }
         case 'status':
           await Promise.all(sources.map(source => source.refresh()))
           return json(res, getStatus.spec.response, {

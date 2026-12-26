@@ -49,6 +49,7 @@ it('what every turn attaches stays small on an install with years of content, an
   assert.ok(full.length < 6_500, `${full.length} characters`)
   assert.match(full, /里斯本[^]*The whole page: memory_read/u)
   assert.match(full, /事项 1：[^]*more open: list_matters/u)
+  assert.equal(full.split('事项 1：').length - 1, 1, 'an open matter is listed once')
   assert.doesNotMatch(full, /事项 2：/u, 'a finished matter is not attached')
 
   const { sessions } = (await d.api('GET', '/api/sessions')).body

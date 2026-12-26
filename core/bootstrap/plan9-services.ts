@@ -84,7 +84,6 @@ export function wirePlan9RuntimeServices(params: {
       db: store.rawDb,
       owner: ownerForKnowledge,
       ...(options.security?.vault ? { vault: options.security.vault } : {}),
-      loopLedger: store.openLoops,
       clock: options.clock,
       onError: err => config?.onError?.(err),
     }),
