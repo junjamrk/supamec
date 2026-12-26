@@ -219,7 +219,7 @@ async function polled(t: TestContext, history: 'approved' | 'declined') {
   return core
 }
 
-test('late: a message a polled source shows one poll late is read as live', { expectFailure: /read as history/ }, async t => {
+test('late: a message a polled source shows one poll late is read as live', async t => {
   const core = await polled(t, 'approved')
   const row = await core.writes('Where is the checklist?'), hidden = core.source.rows.pop()!
   await core.passes(10)
@@ -228,7 +228,7 @@ test('late: a message a polled source shows one poll late is read as live', { ex
   assert.equal(core.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('lost: a message a polled source shows late is stored, or the missing time is recorded', { expectFailure: /never fetched: connected, restarted/ }, async t => {
+test('lost: a message a polled source shows late is stored, or the missing time is recorded', async t => {
   const core = await polled(t, 'declined')
   const connected = await core.writes('Where is the checklist?')
   let hidden = core.source.rows.pop()!

@@ -72,7 +72,8 @@ export class SourceRunner {
   private onRegistered?: (source:string,member:Ref,stream:Ref,version:string)=>void
   private privateEvents?: SourceRunnerConfig['privateEvents']
   private hookBus?: HookBus
-  private pollWatermark = Number.POSITIVE_INFINITY
+  /** When the poll that caught up began. A poll finds what is new since then, however late the source shows it. */
+  private caughtUpAt = Number.POSITIVE_INFINITY
   private configuredInitialSyncMode?: InitialSyncMode
   private mailbox?: EventMailboxStore
   private unifiedInbox?: UnifiedInbox
@@ -429,11 +430,11 @@ export class SourceRunner {
         await this.scan(canonical, newStreamFrom, until, { watermark: newStreamFrom, cursor: undefined }, baselineOnly)
         return []
       }
-      const liveFromMs = Math.max(bounds.baselineAtMs ?? 0, Date.parse(saved.source_updated_at))
+      const liveFromMs = Math.max(bounds.baselineAtMs ?? 0, Date.parse(saved.source_updated_at) - overlapMs)
       if (liveFromMs >= untilMs) return []
       const { history } = await this.connector.probe(canonical)
       if (history === 'none') { await this.verifySession(); return [] }
-      await this.scan(canonical, new Date(liveFromMs).toISOString(), until, { watermark: saved.source_updated_at, cursor: saved.cursor ?? undefined }, baselineOnly)
+      await this.scan(canonical, new Date(liveFromMs).toISOString(), until, { watermark: saved.source_updated_at, cursor: saved.cursor ?? undefined }, baselineOnly, undefined, undefined, true)
       return []
     }
     const extend = Boolean(archive && !hasArchiveInit)
@@ -478,7 +479,7 @@ export class SourceRunner {
       return []
     }
     try {
-      await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined }, baselineOnly, scanMaxItems, budgetTracking)
+      await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined }, baselineOnly, scanMaxItems, budgetTracking, !isInitialBackfill && !isCompletedNewLive)
     } catch (error) {
       if (this.stopped || !this.isCursorExpiredError(error)) throw error
       await this.scan(canonical, initialFrom, until, { watermark: initialFrom, cursor: undefined }, baselineOnly, scanMaxItems, budgetTracking)
@@ -486,7 +487,10 @@ export class SourceRunner {
     markArchiveInit()
     return repairableGapWindowsBefore(this.store.gaps(this.cursorSource), canonical, from)
   }
-  private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }, baselineOnly = false, maxItems?: number, budgetTracking?: { resolvedSourceId: string; fallbackMaxItems: number }) {
+  private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }, baselineOnly = false, maxItems?: number, budgetTracking?: { resolvedSourceId: string; fallbackMaxItems: number }, continues = false) {
+    // A scan that continues the last one finds what the source did not show then. Any other also finds what was there before.
+    const arrivedLive = (row: Change) => this.isPollMode && Number.isFinite(this.caughtUpAt) &&
+      (continues || Date.parse(row.occurredAt) >= this.caughtUpAt)
     const reported = new Map<string, Gap>()
     let page: string | undefined, cursor = forward?.cursor, scannedItems = 0
     const pages = new Set<string>()
@@ -531,7 +535,7 @@ export class SourceRunner {
           const canonicalRow = { ...row, stream }
           if (!duplicateOfficialIds.has(row.id)) {
             const reported = row.kind === 'message.created' && revised.has(JSON.stringify([row.stream, row.author, row.id]))
-            const { shouldWake } = this.ingest(row, stream, !!forward && this.isPollMode && Date.parse(row.occurredAt) >= this.pollWatermark, at, { suppressWake: baselineOnly, reported })
+            const { shouldWake } = this.ingest(row, stream, arrivedLive(row), at, { suppressWake: baselineOnly, reported })
             if (baselineOnly) {
               baselineEntries.push({
                 owner: this.effectiveOwner(),
@@ -611,7 +615,7 @@ export class SourceRunner {
     this.sessionOwner=member.owner
     this.grantVersion=member.grantVersion
     this.cursorSource=this.store.accountCheckpoint(this.name,member.owner)
-    this.pollWatermark = Number.POSITIVE_INFINITY
+    this.caughtUpAt = Number.POSITIVE_INFINITY
     const until = this.clock.now().toISOString()
     const abort = new AbortController()
     let session: Session
@@ -667,7 +671,7 @@ export class SourceRunner {
     }
     session.buffer = undefined
     if (this.isPollMode) {
-      this.pollWatermark = Date.parse(until)
+      this.caughtUpAt = Date.parse(until)
       if (!this.stopped) this.connector.commitPoll?.()
       this.link = (await this.connector.status()).link
     }
@@ -705,7 +709,6 @@ export class SourceRunner {
     const pollBounds = this.resolveHistoryBounds()
     configureConnectorConsentWindow(this.connector, pollBounds, Date.parse(until))
     await this.runBackfillPass(until, pollBounds, false)
-    this.pollWatermark = Date.parse(until)
     if (!this.stopped) this.connector.commitPoll?.()
     this.link = (await this.connector.status()).link
   }
