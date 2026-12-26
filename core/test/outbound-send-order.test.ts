@@ -20,6 +20,7 @@ import { handleInbound } from '../sessions/inbound.ts'
 import type { UserSessionConnector } from '../ports.ts'
 import { sessionDirectory } from '../sessions/providers.ts'
 import { SessionPreferences } from '../sessions/state.ts'
+import { unconfirmedNotices } from '../sessions/unconfirmed-sends.ts'
 import { Store } from '../storage/store.ts'
 import { officeSession } from '../../packs/office-sources/session.ts'
 import { SlackUserConnector } from '../../packs/slack/connector.ts'
@@ -130,6 +131,12 @@ function lab(t: TestContext) {
         const draft = await deliveryDraft(store, sourceService as never, entry, 'Weekly summary.', sourceRef, 'ask', 'scheduled')
         await prepareDelivery(gate, { ...draft, runId: 'automation-1', sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,
           provenance: [{ kind: 'entity', ref: sourceRef as Ref, sensitivity: 'unknown' }] }, entry)
+      },
+      /** What the conversation says to the owner about a message nobody confirmed. */
+      told: async () => {
+        const directory = await sessionDirectory(deps, owner)
+        const { record, seed } = directory.get(directory.attribute({ stream: dm })[0]!)!
+        return { attention: record.attention, notices: unconfirmedNotices(store, owner, seed as never, now()).map(({ title }) => title) }
       },
       approve: ({ idempotencyKey, draftRevision, knowledgeRevisions, audience, grantVersion }: OutboundIntentRecord) =>
         gate.approveAndSubmit(owner, idempotencyKey, { draftRevision, knowledgeRevisions, audience, grantVersion, acknowledgedRedLines: true }),
@@ -319,6 +326,9 @@ describe('findings of the model, replayed', () => {
     const { core } = await stoppedWhileSending(t, false, false)
     await core.gate.sweepAutoUndo(owner)
     assert.equal(core.draft().state, 'unknown')
+    const told = await core.told()
+    assert.equal(told.attention, 'needs')
+    assert.match(told.notices.join(), /可能已经发出/)
     const { intent } = await core.gate.resendUnknown(owner, core.draft().idempotencyKey)
     assert.equal(core.onTheOwnersList(), 1)
     assert.equal((await core.approve(intent)).state, 'confirmed')
