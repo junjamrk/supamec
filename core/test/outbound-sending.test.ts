@@ -315,3 +315,51 @@ it('a draft built on a fact that has changed says so and leaves the words to the
   assert.deepEqual(gate.getIntent(owner, row.idempotencyKey)?.op, { kind: 'send', text })
   assert.equal(gate.createDraft(draft('周五 18:00 灰度发版。', { situationId: 'release' })).driftWarning, undefined)
 })
+
+it('a second approval cannot settle a send while its channel is still answering', async t => {
+  const accepted = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  const { gate, policy, automatic, approve } = desk(t, {
+    autoSendConnector: {
+      async write() {
+        accepted.resolve()
+        await answer.promise
+        return { state: 'confirmed', receipt: ref('message', 'accepted') }
+      },
+      reconcile: async () => ({ state: 'unknown' }),
+    },
+  })
+  policy.setDial(owner, contact, 'autonomyLevel', 'silent_auto')
+  const send = gate.executeAutoSend(automatic('The blue one.'))
+  await accepted.promise
+  const pending = gate.listIntents(owner)[0]!
+  const again = await approve(gate, pending)
+  await gate.sweepAutoUndo(owner)
+  answer.resolve()
+  assert.equal((await send).intent.state, 'confirmed')
+  assert.equal(again.state, 'submitted')
+})
+
+it('the automatic channel can settle a lost receipt after a restart without sending again', async t => {
+  let written = 0
+  let connected = false
+  const { gate, policy, automatic, stop, boot } = desk(t, {
+    autoSendConnector: {
+      async write() { written++; return { state: 'unknown' } },
+      async reconcile() {
+        if (!connected) throw new Error('Offline')
+        return { state: 'confirmed', receipt: ref('message', 'received') }
+      },
+    },
+  })
+  policy.setDial(owner, contact, 'autonomyLevel', 'silent_auto')
+  const { intent } = await gate.executeAutoSend(automatic('The blue one.'))
+  assert.equal(intent.state, 'unknown')
+  stop()
+  const again = boot().gate
+  await again.recoverOnStartup(owner)
+  connected = true
+  await again.sweepAutoUndo(owner)
+  assert.equal(again.getIntent(owner, intent.idempotencyKey)?.receipt, ref('message', 'received'))
+  assert.equal(written, 1)
+})

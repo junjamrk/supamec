@@ -81,8 +81,8 @@ export class OutboundGate {
   /** Automatic sends being checked or reviewed in this process. A draft in neither has nobody working on it. */
   private readonly undoRuns = new Map<string, Promise<ExecuteAutoUndoResult>>()
   private readonly silentRuns = new Set<string>()
-  /** When to ask a source again about a send nobody confirmed. One that has answered is not asked again by the sweep. */
-  private readonly sourceAsks = new Map<string, { at: number; wait: number }>()
+  /** Backoff and in-flight checks for writes without receipts. */
+  private readonly outcomeChecks = new Map<string, { at: number; wait: number }>()
 
   constructor(deps: OutboundGateDeps) {
     const ttl = deps.approvalTtlMs ?? RECOVERY_APPROVAL_TTL_MS
@@ -446,24 +446,25 @@ export class OutboundGate {
     return results
   }
 
-  /** Core stopped before the source answered, or the answer was lost. Asks once the source is connected, never resends. */
+  /** Core stopped before the writer answered, or the receipt was lost. Never repeats a write. */
   private async askOpenSends(owner: string): Promise<void> {
     const { store, channelRouter, sending } = this.ctx
     for (const intent of store.listIntents(owner, { state: ['submitted', 'unknown'] })) {
       const { idempotencyKey: key, submittedAt, sendChannel } = intent
       const now = this.ctx.nowMs()
-      const ask = this.sourceAsks.get(key) ?? { at: 0, wait: 60_000 }
-      if (!isSourceIntent(intent) || sending.has(key) || submittedAt === null || now - submittedAt > UNCONFIRMED_SEND_MS || now < ask.at) continue
-      const connected = !!sendChannel && channelRouter?.hasWriter(sendChannel) === true
-      const later = () => this.sourceAsks.set(key, { at: this.ctx.nowMs() + ask.wait, wait: Math.min(ask.wait * 2, 3_600_000) })
+      const ask = this.outcomeChecks.get(key) ?? { at: 0, wait: 60_000 }
+      if (sending.has(key) || submittedAt === null || now - submittedAt > UNCONFIRMED_SEND_MS || now < ask.at) continue
+      const connected = !isSourceIntent(intent) || !!sendChannel && channelRouter?.hasWriter(sendChannel) === true
+      const later = () => this.outcomeChecks.set(key, { at: this.ctx.nowMs() + ask.wait, wait: Math.min(ask.wait * 2, 3_600_000) })
       try {
-        if (connected) this.sourceAsks.set(key, { at: Infinity, wait: ask.wait })
+        if (connected) this.outcomeChecks.set(key, { at: Infinity, wait: ask.wait })
         const answer = connected ? await askOutcome(this.ctx, intent) : undefined
-        if (connected && !answer) later()
+        if (connected && (!answer || answer.state === 'unknown')) later()
         const state = store.getIntent(owner, key)?.state
         if (state === 'submitted' || (state === 'unknown' && (answer?.state === 'confirmed' || answer?.state === 'denied'))) {
           recordOutcome(this.ctx, owner, key, answer ?? { state: 'unknown' })
         }
+        if (answer && answer.state !== 'unknown') this.outcomeChecks.delete(key)
       } catch {
         // The answer could not be stored. The rest of the sweep still runs, and the source is asked again.
         later()

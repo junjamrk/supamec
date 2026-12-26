@@ -140,18 +140,6 @@ export function downgradePlanToManual(
   }
 }
 
-export async function safeReconcile(
-  idempotencyKey: string,
-  connector: OutboundConnector,
-): Promise<WriteResult> {
-  try {
-    const raw = await connector.reconcile(idempotencyKey)
-    return writeResultSchema.parse(raw)
-  } catch {
-    return { state: 'unknown' }
-  }
-}
-
 // Old records can carry a business intent alongside a synthetic send/conversation.
 // Prefer the stored action and registered channel over that legacy envelope.
 export function isChatDelivery(ctx: GateContext, intent: OutboundIntentRecord,
@@ -264,27 +252,23 @@ export function recordOutcome(
   return saved
 }
 
-export async function reconcileSubmitted(
-  ctx: GateContext,
-  intent: OutboundIntentRecord,
-  connector: OutboundConnector = ctx.connector,
-): Promise<WriteResult> {
-  const fallback = !isSourceIntent(intent) && isChatDelivery(ctx, intent) ? connector : undefined
-  if (!ctx.channelRouter) return fallback ? safeReconcile(intent.idempotencyKey, fallback) : { state: 'unknown' }
+/** Only the original channel can settle a write. Undefined means it could not be asked. */
+export async function askOutcome(
+  ctx: GateContext, intent: OutboundIntentRecord, connector?: OutboundConnector,
+): Promise<WriteResult | undefined> {
+  const source = isSourceIntent(intent)
+  const channel = intent.sendChannel
+  if (source && (!channel || !ctx.channelRouter?.hasWriter(channel))) return
+  const automatic = intent.autonomy && isAutoLevel(intent.autonomy)
+    || channel && (channel === defaultAutoChannel(ctx) || channel === ctx.channelRouter?.getDefaults().riskAutoChannel)
+  const fallback = !source && isChatDelivery(ctx, intent)
+    ? connector ?? (automatic ? ctx.autoSendConnector : ctx.connector)
+    : undefined
   try {
-    return await ctx.channelRouter.reconcile(intent, { fallbackConnector: fallback })
-  } catch {
-    return { state: 'unknown' }
-  }
-}
-
-/** What the channel says became of a claimed draft. Undefined when it could not be asked. */
-export async function askOutcome(ctx: GateContext, intent: OutboundIntentRecord): Promise<WriteResult | undefined> {
-  if (!isSourceIntent(intent)) return reconcileSubmitted(ctx, intent)
-  if (!intent.sendChannel || !ctx.channelRouter?.hasWriter(intent.sendChannel)) return undefined
-  try {
-    const answer = await ctx.channelRouter.reconcile(intent)
-    return answer.state === 'unsupported' ? { state: 'unknown' } : answer
+    const answer = ctx.channelRouter
+      ? await ctx.channelRouter.reconcile(intent, { fallbackConnector: fallback })
+      : fallback && writeResultSchema.parse(await fallback.reconcile(intent.idempotencyKey))
+    return answer?.state === 'unsupported' ? { state: 'unknown' } : answer
   } catch {
     return undefined
   }
@@ -348,7 +332,7 @@ async function dispatchClaimed(
     ) {
       result = { state: 'denied' }
     } else {
-      result = await reconcileSubmitted(ctx, { ...intent, sendChannel }, conn)
+      result = await askOutcome(ctx, { ...intent, sendChannel }, conn) ?? { state: 'unknown' }
     }
   }
   return recordOutcome(ctx, intent.owner, intent.idempotencyKey, result, {

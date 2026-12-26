@@ -27,7 +27,7 @@ import {
   isLinkedDraftStale,
   recordApproveSignals,
   recordOutcome,
-  reconcileSubmitted,
+  askOutcome,
   type GateContext,
   runtimeDefaults,
 } from './gate-helpers.ts'
@@ -503,12 +503,8 @@ export async function runApproveAndSubmitFlow(
   ) {
     return existing
   }
-  if (existing.state === 'submitted') {
-    // A source writer can still be obtaining read-back evidence. Only startup recovery reconciles it.
-    if (isSourceIntent(existing)) return existing
-    const reconciled = await reconcileSubmitted(ctx, existing)
-    return recordOutcome(ctx, owner, existing.idempotencyKey, reconciled)
-  }
+  // The writer may still be delivering. Recovery checks abandoned claims without issuing another write.
+  if (existing.state === 'submitted') return existing
 
   if (existing.sourceAuto && existing.autonomy === 'auto_undo' &&
       undoStatusOf(ctx.store.rawDb, existing, ctx.nowMs()).phase !== 'elapsed') {
@@ -717,14 +713,9 @@ export async function recoverOnStartupFlow(
   const report: RecoveryReport = { reconciled: [], submitted: [], reverted: [], paused: [] }
 
   for (const intent of ctx.store.listIntents(owner, { state: 'submitted' })) {
-    const isAutoChannel =
-      (intent.autonomy !== undefined && isAutoLevel(intent.autonomy))
-      || (intent.sendChannel !== undefined && (
-        intent.sendChannel === defaultAutoChannel(ctx)
-        || intent.sendChannel === ctx.channelRouter?.getDefaults().riskAutoChannel
-      ))
-    const conn = isAutoChannel ? ctx.autoSendConnector : ctx.connector
-    const result = await reconcileSubmitted(ctx, intent, conn)
+    if (ctx.sending.has(intent.idempotencyKey)) continue
+    const result = await askOutcome(ctx, intent) ?? { state: 'unknown' }
+    if (ctx.store.getIntent(owner, intent.idempotencyKey)?.state !== 'submitted') continue
     report.reconciled.push(recordOutcome(ctx, owner, intent.idempotencyKey, result))
   }
 
