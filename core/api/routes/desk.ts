@@ -258,7 +258,7 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
     })
 
     if (path.length === 3 && req.method === 'GET') {
-      const activePacks = deps.packRegistry?.list().filter(pack => !deps.appMarket?.owns(pack)) ?? []
+      const activePacks = deps.packRegistry?.list() ?? []
       const activeById = new Map(activePacks.map(p => [p.id, p]))
       const items = activePacks.map(pack => formatPackSummary(pack, true))
       const available: Array<ReturnType<typeof formatPackSummary>> = [...items]
@@ -282,11 +282,6 @@ export async function handleDeskRoutes(resource: string, ctx: ApiRouteContext): 
       }
       const packId = path[3]
       const action = path[4]
-      const selected = deps.packRegistry.get(packId)
-      if (selected && deps.appMarket?.owns(selected)) {
-        respond(res, 409, { error: 'Manage this application through the application catalog' })
-        return true
-      }
       const runtime = deps.packRegistry.runtime
       if (!runtime) {
         respond(res, 503, { error: 'Pack runtime is unavailable on this host' })

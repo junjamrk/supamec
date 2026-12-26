@@ -219,11 +219,3 @@ export function automationAuthority(db: DatabaseSync, owner: string, routineId: 
     binding: binding ? () => binding.get(owner, routineId, agentSpecId) : undefined,
   }
 }
-
-export function packRunsSince(db: DatabaseSync, owner: string, pack: string, since: number) {
-  const used = db.prepare(`
-      SELECT COUNT(*) AS n FROM automation_runs a JOIN pack_routine_owners r
-      ON r.owner = a.owner AND r.id = a.routine_id WHERE a.owner = ? AND r.pack = ?
-      AND a.started_at > ? AND a.state != 'failed'`).get(owner, pack, since)
-  return Number(used?.n)
-}

@@ -12,7 +12,7 @@ import { sessionStreams } from './streams.ts'
 import { unconfirmedSends } from './unconfirmed-sends.ts'
 
 type Dependencies = Pick<SuperAgentApiDeps,
-  'store' | 'ledger' | 'clock' | 'sourceService' | 'learning' | 'harness' | 'appMarket'>
+  'store' | 'ledger' | 'clock' | 'sourceService' | 'learning' | 'harness'>
 
 function knowledge(deps: Dependencies, owner: string): SessionSeed {
   const proposals = deps.store.ops.listLearningProposals(owner, { status: 'open' })
@@ -91,7 +91,7 @@ export async function sessionDirectory(deps: Dependencies, owner: string) {
     { list: actor => agentSeeds(deps.store.rawDb, deps.harness, actor, pending, suppliedAssistants(deps, actor)) },
     { list: actor => [knowledge(deps, actor)] },
     { list: () => streams },
-    { list: actor => applicationSeeds(deps.appMarket, actor) },
+    { list: actor => applicationSeeds(deps.store.context.services.directoryAppRuntime, actor) },
   ]
   return new SessionDirectory(owner, providers, state)
 }

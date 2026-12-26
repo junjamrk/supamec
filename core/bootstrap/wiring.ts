@@ -166,7 +166,6 @@ export async function wireCoreSubsystems(params: {
       registeredPackIds.add(loadedPack.id)
     }
   }
-  for (const app of options.appMarket?.mount(ownerForKnowledge) ?? []) packRegistry.register(app)
   const bootstrapPacks = new Map((options.packs ?? []).map(pack => [pack.id, pack]))
   const packRuntime = new ScenarioPackRuntime(packRegistry, store.rawDb, ownerForKnowledge,
     async id => {
@@ -247,8 +246,7 @@ export async function wireCoreSubsystems(params: {
 
   const lazyDirectoryAppPort = createLazyDirectoryAppLoaderPort(
     ownerForKnowledge,
-    () => (store.context.services as unknown as { directoryAppRuntime?: DirectoryAppRuntime }).directoryAppRuntime
-      ?? options.appMarket?.getDirectoryRuntime(),
+    () => store.context.services.directoryAppRuntime,
   )
   const pluginsDir = options.pluginsDir
     ?? (options.dbPath !== ':memory:' ? join(dirname(options.dbPath), 'plugins') : undefined)

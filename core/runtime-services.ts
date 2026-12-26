@@ -25,6 +25,8 @@ export class RuntimeServices {
   judge?: AgentJudge
   /** The owner's inbox, its worker, and what hangs off them. One per store. */
   inboxSourceRuntime?: import('./connectors/inbox-runtime.ts').InboxSourceRuntime
+  /** The owner's installed apps and their processes. */
+  directoryAppRuntime?: import('./extensions/directory-app-runtime.ts').DirectoryAppRuntime
   briefGroup?: (owner: string, title: string) => Promise<string>
   readingLane?: (owner: string, scope: string, version: string) => import('./derive/chat-cross-room.ts').ChatLane | undefined
   readingDepth?: {
@@ -72,6 +74,7 @@ export class RuntimeServices {
     this.modelRouter = undefined
     this.readingModels = undefined
     this.judge = undefined
+    this.directoryAppRuntime = undefined
     this.briefGroup = undefined
     this.readingLane = undefined
     this.readingDepth = undefined

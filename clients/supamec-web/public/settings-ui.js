@@ -89,9 +89,7 @@ export function settingsData({ packs = {}, providers = {}, policy = {}, mcp = {}
 
 const TRUST = {
   'trusted-worker': ['badge-purple', 'settings_trust_worker'],
-  'sandboxed-ui': ['badge-warn', 'settings_trust_ui'],
   declarative: ['badge-neutral', 'package_trust_declarative'],
-  data: ['badge-neutral', 'settings_trust_data'],
 }
 export function settingsPage(ctx, catalog, sourceRequest, resource, extra = {}) {
   const { ws = {}, esc, text, icon, pill, item, group, badge, frame, assistantName } = ctx

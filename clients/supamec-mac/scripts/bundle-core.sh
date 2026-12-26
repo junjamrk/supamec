@@ -36,7 +36,7 @@ cp -R "$npm_dir" "$DEST/lib/node_modules/npm"
 rsync -a --delete \
   --exclude 'test/' --exclude '*.test.ts' --exclude 'tools/eval/fixtures/' --exclude '.DS_Store' \
   "$REPO_ROOT/core" "$REPO_ROOT/packs" "$REPO_ROOT/launchd" "$DEST/app/"
-for app_dir in catalog registry stock-desk examples; do
+for app_dir in registry stock-desk examples; do
   if [[ -d "$REPO_ROOT/apps/$app_dir" ]]; then
     rsync -a --exclude '.DS_Store' "$REPO_ROOT/apps/$app_dir" "$DEST/app/apps/"
   fi

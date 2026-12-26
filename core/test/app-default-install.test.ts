@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
@@ -180,10 +181,32 @@ test('an app that floods Core keeps few topics, may send few notices, and is swi
   assert.match(stopped.subtitle, /3 times in a row.*flooded Core/)
 })
 
-test('the store offers each bundled app once', async t => {
-  const core = await defaultInstall(t)
-  const offered = (await core.get('/api/apps/registry')).body.items.filter((i: any) => i.entry.kind === 'app').map((i: any) => i.entry.id)
-  const older = (await core.get('/api/apps')).body.items.map((app: any) => app.id)
-  assert.ok(offered.includes('ci-repair'))
-  assert.deepEqual(older.filter((id: string) => offered.includes(id)), [])
+test('an app of the old kind no longer runs: the owner is told once, its records are kept, and the rebuilt one installs', async t => {
+  const apps = (state: string) => join(state, 'apps', createHash('sha256').update('owner').digest('hex').slice(0, 32))
+  const installation = randomUUID(), reading = '{"subject":"main","revision":"1"}\n'
+  const first = await defaultInstall(t, state => {
+    for (const dir of ['installed', 'journals']) mkdirSync(join(apps(state), dir), { recursive: true })
+    writeFileSync(join(apps(state), 'installed/build-watch.json'), JSON.stringify({ manifest: { id: 'build-watch', name: '构建观察' }, installation, enabled: true }))
+    writeFileSync(join(apps(state), 'installed/kiln.json'), 'damaged')
+    writeFileSync(join(apps(state), `journals/build-watch-${installation}.jsonl`), reading)
+  })
+  const told = async (core: typeof first) => {
+    const chief = (await core.get('/api/sessions')).body.sessions.find((row: any) => row.kind === 'superagent')
+    const { messages } = (await core.get('/api/sessions/' + encodeURIComponent(chief.id))).body
+    return messages.map((message: any) => message.text).filter((text: string) => text.includes('旧版应用'))
+  }
+  const [watch, kiln, ...more] = (await told(first)).sort((a: string) => a.includes('构建观察') ? -1 : 1)
+  assert.deepEqual(more, [])
+  assert.match(watch, /「构建观察」.*应用市场里有.*\n\n"构建观察".*The market has a rebuilt app/su)
+  assert.match(kiln, /「kiln」.*没有它的新版/u)
+  const kept = join(apps(first.state), 'retired/build-watch')
+  assert.ok(watch.includes(kept))
+  assert.equal(readFileSync(join(kept, 'records.jsonl'), 'utf8'), reading)
+
+  await first.crash()
+  const second = await defaultInstall(t, state => cpSync(first.state, state, { recursive: true, filter: path => !path.endsWith('.sock') }))
+  assert.equal((await told(second)).length, 2, 'not again on the next start')
+  const { entry, registryId } = (await second.get('/api/apps/registry')).body.items.find((item: any) => item.entry.id === 'build-watch')
+  assert.equal((await second.post('/api/apps/registry/install', { registryId, entryId: entry.id, approvedDigest: entry.snapshotSha256 })).status, 201)
+  assert.deepEqual((await second.get('/api/sessions')).body.sessions.filter((row: any) => row.kind === 'app').map((row: any) => row.packId), ['build-watch'])
 })

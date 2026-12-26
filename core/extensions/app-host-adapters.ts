@@ -432,8 +432,7 @@ export function createHostReadSourceBridge(input: {
 
     const hasSourceItems = tableExists(input.db, 'source_items')
     const hasInboxEntries = tableExists(input.db, 'inbox_entries')
-    const hasObservations = tableExists(input.db, 'app_observations')
-    if (!hasSourceItems && !hasInboxEntries && !hasObservations) {
+    if (!hasSourceItems && !hasInboxEntries) {
       throw new Error(`Read-only source storage is unavailable on this host for source '${sourceId}'`)
     }
 
@@ -471,20 +470,6 @@ export function createHostReadSourceBridge(input: {
           observedAt: Number(r.occurred_at_ms),
           status: String(r.status),
           payload: JSON.parse(String(r.payload_json)),
-        })
-      }
-    }
-    if (items.length < bounded && hasObservations) {
-      const obsRows = input.db
-        .prepare('SELECT event_id, subject, observed_at, payload, status FROM app_observations WHERE owner = ? AND source = ? ORDER BY observed_at DESC LIMIT ?')
-        .all(owner, sourceId, bounded - items.length) as Array<Record<string, unknown>>
-      for (const r of obsRows) {
-        items.push({
-          id: String(r.event_id),
-          subject: String(r.subject),
-          observedAt: Number(r.observed_at),
-          status: String(r.status),
-          payload: JSON.parse(String(r.payload)),
         })
       }
     }

@@ -221,7 +221,6 @@ export interface ScenarioPack extends
   readonly version: string
   readonly description?: string
   readonly manifest?: ScenarioManifest
-  readonly observations?: readonly import('./connectors/observation-source.ts').ObservationEntry[]
   readonly packAuthorizedDomains?: readonly string[]
   readonly hooks?: readonly AnyHookRegistration[]
   readonly policyDefaults?: PackPolicyDefaults
@@ -338,8 +337,6 @@ export class ScenarioPackRegistry {
   }
 
   runtime?: {
-    activateApp?(pack: ScenarioPack): Promise<void>
-    retireApp?(pack: ScenarioPack): Promise<void>
     rememberDynamicChoice?(id: string, enabled: boolean): void
     disabledPacks(): Set<string>
     bind(install: (pack: ScenarioPack) => PackRelease | Promise<PackRelease>): Promise<void>
@@ -391,7 +388,7 @@ export class ScenarioPackRegistry {
       throw new Error(`Duplicate ScenarioPack id: ${pack.id}`)
     }
     const manifest = pack.manifest && scenarioManifestSchema.parse(pack.manifest)
-    if (manifest && manifest.id !== pack.id && !pack.id.startsWith('app.' + manifest.id + '.')) {
+    if (manifest && manifest.id !== pack.id) {
       throw new Error('Scenario identifier does not match this registration')
     }
     const grant = opts.skillGrant ?? (this.catalog?.builtinDir && this.catalog.builtinIds.includes(pack.id)

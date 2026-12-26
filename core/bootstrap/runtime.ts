@@ -8,7 +8,6 @@ import { seedAutomations } from '../proactivity/automation-catalog.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { hostTimeZone } from '../clock.ts'
 import { bindRoutineRecovery } from './automation-reading.ts'
-import { ObservationRuntime } from '../extensions/observation-runtime.ts'
 import { packSchedules } from '../proactivity/pack-schedules.ts'
 import { rmSync } from 'node:fs'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
@@ -650,17 +649,6 @@ export function createEngine(configured: EngineOptions) {
         ...refs.sources.filter(source => !source.isPrivate).map(source => source.start()),
         refs.worker?.start(),
       ])
-      const observations=new ObservationRuntime({
-        publishVerified,
-        localWorkflow:options.localWorkflow,
-        store,owner:ownerForKnowledge,clock:options.clock,registry:packRegistry,market:options.appMarket,
-        privateAccess:!!access?.token && access.owner===ownerForKnowledge,configs:options.packConfigs,
-        reserved:Object.keys(runtimeConnectors),scheduler:routineScheduler,decisions:evolutionService.decisions,
-        bridge:proactivity.perceptionBridge,trigger:proactivity.triggerRoutineExecution,inbox:store.context.services.inboxSourceRuntime!,
-        onError:config?.onError ?? (err=>console.error('Observation failed',err)),
-      })
-      lifecycle.defer('observation_sources',()=>observations.close())
-      await observations.start()
       await publishVerified().catch(error => config?.onError?.(error))
       const address = await api.listen(options.apiPort)
       refs.coreMcpServerUrl = `${address}/mcp`

@@ -16,7 +16,6 @@ import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { appSessionId } from '../sessions/applications.ts'
 import { SessionPreferences } from '../sessions/state.ts'
-import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { createAppBuildAnnouncer } from './app-build-announcer.ts'
@@ -24,6 +23,7 @@ import { createAppAlertReader } from './app-alerts.ts'
 import { createAppNoticeDelivery } from './app-notices.ts'
 import { createHostCodingAgentRunner } from './app-coding-runner.ts'
 import { triageModelPort } from './reading.ts'
+import { retireOldApps } from './retired-apps.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 const CHIEF_FREE_TOOLS = [
@@ -115,7 +115,7 @@ export function wirePlan9RuntimeServices(params: {
   servicesBag.appCodingAgentRunner = codingAgentRunner
   let directoryAppRuntime: DirectoryAppRuntime | undefined
   const stateDir = options.paths?.stateDir
-    ?? (options.dbPath !== ':memory:' ? dirname(options.dbPath) : (options.appMarket ? resolveStateDir() : undefined))
+    ?? (options.dbPath !== ':memory:' ? dirname(options.dbPath) : undefined)
   if (stateDir) {
     const extServices = store.context.services as unknown as {
       inboxPort?: InboxPort
@@ -146,7 +146,7 @@ export function wirePlan9RuntimeServices(params: {
       timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
     })
     servicesBag.directoryAppRuntime = directoryAppRuntime
-    options.appMarket?.attachDirectoryRuntime(directoryAppRuntime)
+    retireOldApps({ store, runtime: directoryAppRuntime, nowMs, onError: err => config?.onError?.(err) })
     inboxRuntime.configure({
       onAppEvent: createAppAlertReader({
         store, owner: ownerForKnowledge, clock: options.clock, runtime: () => directoryAppRuntime, refs, onError: err => config?.onError?.(err),

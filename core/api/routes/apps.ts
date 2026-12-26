@@ -8,28 +8,20 @@ import type {
 } from '../../contracts/plan-to-nine.ts'
 import { CodingAgentUnavailable, type AppCodingAgentRunner } from '../../extensions/app-builds.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../../extensions/app-host-adapters.ts'
-import { appAction } from '../../extensions/app-market.ts'
 import { AppSourceDenied, readApprovedSource } from '../../extensions/app-source-read.ts'
-import { eventProtocol, eventReceipt } from '../../extensions/app-events.ts'
 import { AppAgentQuotaError } from '../../extensions/app-agent-bridge.ts'
 import {
   getOrCreateDirectoryAppRuntime,
   type DirectoryAppRuntime,
 } from '../../extensions/directory-app-runtime.ts'
 import { getBrowserGuestSdkEsm, resolveSafeAppAsset } from '../../extensions/app-ui-bundler.ts'
-import { isLoopbackAddress } from '../../mcp/server/http-handler.ts'
 import { OutboundError } from '../../outbound/intents.ts'
-import { isValidCsrfOrigin, isValidLocalHostHeader } from '../../security/http-csrf.ts'
 import { PublisherChangedError } from '../../extensions/app-publishers.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
 import { describePermissions } from '../../extensions/app-plain-permissions.ts'
-import { ObservationConflict } from '../../storage/observations.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
-import { reply, sseFrame } from '../contract.ts'
+import { sseFrame } from '../contract.ts'
 import { ApiError, readJson, readJsonOptional, respond, type ApiRouteContext, type SuperAgentApiDeps } from '../context.ts'
-import {
-  applyAppAction, getAppActivity, listApps, lookupAppEventReceipt, publishAppEvent, reviewApp, setAppProducer,
-} from './apps.contract.ts'
 
 export function buildHostScopedAgentRunner(deps: SuperAgentApiDeps) {
   const router = deps.modelRouter
@@ -50,8 +42,6 @@ export function buildHostReadSourceBridge(deps: SuperAgentApiDeps) {
 }
 
 export function resolveDirectoryAppRuntime(deps: SuperAgentApiDeps, owner: string): DirectoryAppRuntime {
-  const attached = deps.appMarket?.owner === owner ? deps.appMarket.getDirectoryRuntime() : undefined
-  if (attached) return attached
   const stateDir = deps.paths?.stateDir ?? resolveStateDir()
   const extDeps = deps as unknown as {
     inboxPort?: InboxPort
@@ -65,7 +55,7 @@ export function resolveDirectoryAppRuntime(deps: SuperAgentApiDeps, owner: strin
     codingAgentRunner?: AppCodingAgentRunner
     appCodingAgentRunner?: AppCodingAgentRunner
   }
-  const rt = getOrCreateDirectoryAppRuntime({
+  return getOrCreateDirectoryAppRuntime({
     storeKey: deps.store,
     owner,
     stateDir,
@@ -82,10 +72,27 @@ export function resolveDirectoryAppRuntime(deps: SuperAgentApiDeps, owner: strin
     nowMs: () => deps.clock.now().getTime(),
     timeZone: deps.timeZone,
   })
-  if (deps.appMarket?.owner === owner) {
-    deps.appMarket.attachDirectoryRuntime(rt)
+}
+
+/** One tab of an app's page, as both the app route and its session answer it. */
+export function tabSurface(runtime: DirectoryAppRuntime, appId: string, tabId?: string) {
+  const rendered = runtime.renderTabSurface(appId, tabId)
+  return {
+    protocol: rendered.manifest.protocol,
+    appId: rendered.appId,
+    tabId: rendered.tabId,
+    resource: rendered.resource,
+    html: rendered.html,
+    csp: rendered.csp,
+    digest: rendered.snapshotSha256,
+    revision: rendered.revision,
+    tabs: [...rendered.manifest.tabs],
+    actions: [...rendered.manifest.actions],
+    permissions: rendered.approvedPermissions,
+    processState: rendered.processState,
+    eventsUrl: `/api/apps/v2/${encodeURIComponent(appId)}/events`,
+    sdkUrl: '/api/apps/sdk.mjs',
   }
-  return rt
 }
 
 const createAppBodySchema = z.object({
@@ -325,29 +332,12 @@ async function handleDirectoryAppsV2(ctx: ApiRouteContext, runtime: DirectoryApp
   }
 
   if (req.method === 'GET' && path.length === 6 && sub === 'surface') {
-    let rendered
     try {
-      rendered = runtime.renderTabSurface(appId, url.searchParams.get('tab') ?? undefined)
+      respond(res, 200, tabSurface(runtime, appId, url.searchParams.get('tab') ?? undefined))
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       throw new ApiError(msg.includes('not installed') ? 404 : 409, msg)
     }
-    respond(res, 200, {
-      protocol: rendered.manifest.protocol,
-      appId: rendered.appId,
-      tabId: rendered.tabId,
-      resource: rendered.resource,
-      html: rendered.html,
-      csp: rendered.csp,
-      digest: rendered.snapshotSha256,
-      revision: rendered.revision,
-      tabs: rendered.manifest.tabs,
-      actions: rendered.manifest.actions,
-      permissions: rendered.approvedPermissions,
-      processState: rendered.processState,
-      eventsUrl: `/api/apps/v2/${encodeURIComponent(appId)}/events`,
-      sdkUrl: '/api/apps/sdk.mjs',
-    })
     return true
   }
 
@@ -647,7 +637,7 @@ async function handleRegistryRoutes(ctx: ApiRouteContext, runtime: DirectoryAppR
   return true
 }
 
-export async function handleApps(ctx: ApiRouteContext) {
+export async function handleApps(ctx: ApiRouteContext): Promise<boolean> {
   const { req, res, path, deps, auth, owner, url } = ctx
   if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required' }); return true }
 
@@ -661,82 +651,5 @@ export async function handleApps(ctx: ApiRouteContext) {
   if (path[3] === 'builds') return handleAppBuilds(ctx, resolveDirectoryAppRuntime(deps, owner))
   if (path[3] === 'registry') return handleRegistryRoutes(ctx, resolveDirectoryAppRuntime(deps, owner))
 
-  // Version 1 apps: the ones already installed keep working. A bundled one that also exists as a directory app is no longer offered.
-  const market = deps.appMarket
-  if (!market || market.owner !== owner) {
-    respond(res, 503, { error: 'Application catalog unavailable' })
-  } else if (req.method === 'GET' && path.length === 3) {
-    const replaced = new Set(market.getDirectoryRuntime()?.registry.browse({ kind: 'app' }).map(found => found.entry.id))
-    reply(res, listApps, { items: market.list().filter(app => app.installed || !replaced.has(app.id)), catalogDir: market.catalogDir })
-  } else if (req.method === 'GET' && path.length === 5 && path[3] && path[4] === 'activity') {
-    try { reply(res, getAppActivity, market.activity(path[3])) }
-    catch { respond(res, 404, { error: 'Application is inactive' }) }
-  } else if (req.method === 'POST' && path.length === 5 && path[3] && path[4] === 'producer') {
-    const approval = setAppProducer.spec.body.safeParse(await readJson(req))
-    if (!approval.success) { respond(res, 400, { error: 'Invalid producer approval' }); return true }
-    try { reply(res, setAppProducer, await market.producer(path[3], approval.data.digest, approval.data.revoke === true)) }
-    catch { respond(res, 409, { error: 'Unable to change producer grant' }) }
-  } else if (req.method === 'POST' && path.length === 5 && path[3] && path[4] === 'review') {
-    const review = reviewApp.spec.body.safeParse(await readJson(req))
-    if (!review.success) { respond(res, 400, { error: 'Invalid application review' }); return true }
-    try { reply(res, reviewApp, await market.review(path[3], review.data)) }
-    catch (err) { respond(res, 409, { error: err instanceof Error ? err.message : 'Invalid review' }) }
-  } else if (req.method === 'POST' && path.length === 5) {
-    const action = appAction.safeParse(path[4])
-    const receipt = applyAppAction.spec.body.safeParse(await readJson(req))
-    if (!action.success || !receipt.success || !path[3]) {
-      respond(res, 400, { error: 'Invalid application approval' })
-      return true
-    }
-    try {
-      await market.apply(path[3], action.data, receipt.data.digest)
-      reply(res, applyAppAction, { items: market.list(), catalogDir: market.catalogDir })
-    } catch (error) {
-      respond(res, 409, { error: error instanceof Error ? error.message : 'Application change failed' })
-    }
-  } else {
-    respond(res, 404, { error: 'Unknown application operation' })
-  }
-  return true
-}
-
-export async function handleAppEvents(req: IncomingMessage, res: ServerResponse, path: readonly string[],
-    owner: string | undefined, deps: SuperAgentApiDeps) {
-  const fail = (status: number, error: string) => { respond(res, status, { error }); return true }
-  if (!isValidLocalHostHeader(req) || !isValidCsrfOrigin(req) || !isLoopbackAddress(req.socket.remoteAddress)) {
-    return fail(403, 'Local request required')
-  }
-  const market = deps.appMarket, id = path[3], action = path[4]
-  if (req.method !== 'POST' || path.length !== 5 || !id || (action !== 'publish' && action !== 'receipt')) {
-    return fail(404, 'Unknown operation')
-  }
-  const token = req.headers['x-mec-producer']
-  try {
-    if (!market || market.owner !== owner || !market.authorizeProducer(id, token)) return fail(403, 'Producer grant required')
-    const body = await readJson(req)
-    const access = market.authorizeProducer(id, token)
-    if (!access) return fail(403, 'Producer grant required')
-    const { queue, version, digest } = access
-    let result
-    if (action === 'publish') {
-      const { signal } = publishAppEvent.spec.body.parse(body)
-      const now = deps.clock.now().getTime()
-      if (Date.parse(signal.observedAt) > now) return fail(400, 'Future observation')
-      signal.fields = Object.fromEntries(Object.keys(signal.fields).sort().map((k) => [k, signal.fields[k]!]))
-      if (Buffer.byteLength(JSON.stringify(signal)) > 16_384) return fail(413, 'Observation too large')
-      result = queue.publish(signal, now)
-    } else {
-      const { subject, revision } = lookupAppEventReceipt.spec.body.parse(body)
-      result = queue.log.eventReceipt(subject, revision)
-    }
-    if (!result) return fail(404, 'Unknown observation')
-    const route = action === 'publish' ? publishAppEvent : lookupAppEventReceipt
-    reply(res, route, eventReceipt.parse({ protocol: eventProtocol, persisted: true, version, digest, ...result }))
-  } catch (error) {
-    if (error instanceof ApiError) return fail(error.status, error.message)
-    if (error instanceof z.ZodError || error instanceof RangeError) return fail(400, 'Invalid event request')
-    if (error instanceof ObservationConflict) return fail(409, 'Revision conflict')
-    return fail(503, 'Observation unavailable')
-  }
-  return true
+  throw new ApiError(404, 'Unknown application operation')
 }

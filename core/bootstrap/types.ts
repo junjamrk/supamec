@@ -116,8 +116,6 @@ export interface EngineOptions {
   sourceCatalog?: import('../connectors/source-service.ts').SourceCatalog & {
     writeCapable?: boolean
   }
-  appMarket?: import('../extensions/app-market.ts').AppMarket
-  localWorkflow?: import('../extensions/host-workflow.ts').PrepareLocalWorkflow
   context?: CoreContext
   connectors: Record<string, UserSessionConnector>
   connectorFactories?: Readonly<Record<string, (ctx: { db: DatabaseSync; clock: Clock }) => UserSessionConnector>>

@@ -4,7 +4,6 @@ import { join } from 'node:path'
 import { scenarioManifestSchema, sha256Hex, type ScenarioLoaderOptions, type ScenarioManifest } from '../core/sdk/index.ts'
 import { canonicalJson, packSkillPath, readSkillFile } from '../core/sdk/plugin-host.ts'
 
-type DynamicScenario = Extract<ScenarioManifest, { trust: 'trusted-worker' | 'declarative' }>
 
 export const SCENARIO_FILE = 'scenario.json'
 export const APP_V2_FILE = 'app.json'
@@ -98,11 +97,8 @@ export function readScenario(dir: string) {
   if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) throw new Error(`Missing regular ${SCENARIO_FILE} in ${dir}`)
   const raw: unknown = JSON.parse(readFileSync(path, 'utf8'))
   const manifest = scenarioManifestSchema.parse(raw)
-  if (manifest.trust !== 'trusted-worker' && manifest.trust !== 'declarative') {
-    throw new Error(`Unsupported dynamic scenario trust '${manifest.trust}'`)
-  }
   // Sign the supplied fields, including values that schema defaults or trimming would normalize.
-  const { integrity, signature, ...signed } = raw as DynamicScenario
+  const { integrity, signature, ...signed } = raw as ScenarioManifest
   return { manifest, canonical: canonicalJson(signed), source: canonicalJson(raw) }
 }
 
@@ -148,7 +144,7 @@ export function buildCanonicalScenarioSigningPayload(
   return Buffer.from(`supamec.scenario.v1:${manifest.id}@${manifest.version}:${digest.toLowerCase()}`)
 }
 
-function verifySignature(manifest: DynamicScenario, digest: string, keys: ScenarioLoaderOptions['trustedPublicKeys']) {
+function verifySignature(manifest: ScenarioManifest, digest: string, keys: ScenarioLoaderOptions['trustedPublicKeys']) {
   if (!manifest.signature || !keys) return false
   const encoded = manifest.signature.replace(/^ed25519:/u, '')
   const signature = Buffer.from(encoded, 'base64')
