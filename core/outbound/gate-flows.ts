@@ -166,18 +166,15 @@ function boundMatterBlockReason(ctx: GateContext, intent: OutboundIntentRecord):
   return undefined
 }
 
-function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?: CreateDraftInput): string | undefined {
+/** Live permission can change while a channel is checking the account, even after a successful claim. */
+function autoWriteBlock(ctx: GateContext, intent: OutboundIntentRecord, now: number): string | undefined {
   const { owner, target, sourceAuto, sendChannel, autonomy } = intent
-  const now = ctx.nowMs()
-  if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+  const matterBlock = boundMatterBlockReason(ctx, intent)
+  if (matterBlock) return matterBlock
   const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
   if (!runtimeMode.liveWrites) return 'observe_mode_active'
   // 过了无人看管的保留期，说明本人早已离开这段对话。休眠可以落在任何一次等待里，所以领取发送权的事务也问这一条。
   if (now - intent.createdAt > UNATTENDED_EXPIRATION_MS) return 'auto_undo_overdue'
-  const matterBlock = boundMatterBlockReason(ctx, intent)
-  if (matterBlock) return matterBlock
-  const blocked = autoBlockReason(ctx, intent, now)
-  if (blocked) return blocked
   if (intent.redLines.length) return 'red_line_requires_owner_confirmation'
   if (isLinkedDraftStale(ctx, intent, intent.draftRevision, now)) return 'stale_knowledge'
   if (intent.contextScopeKey && intent.contextRev !== undefined && ctx.contextRevProvider &&
@@ -188,17 +185,27 @@ function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?:
     ...intent, category: intent.category ?? 'general', contactRef: intent.contactRef ?? target,
   }))
   if (dials?.initiative.value === 0) return 'initiative_off_blocks_auto_send'
-  if (sourceAuto) {
-    if (channel.endsWith('.desktop')) {
-      const cap = ctx.policyGate?.resolveAutonomy(owner, 'computer_use', 'self').level ?? 'ask'
-      if (!autonomy || stricterLevel(autonomy, cap) !== autonomy) return 'computer_autonomy_lowered'
-    }
-    const current = ctx.policyGate?.resolveAutonomy(
-      owner, outboundAutonomyAction(intent.op, intent.targetKind), outboundAutonomyAudience({ targetKind: intent.targetKind }),
-      { sessionLevel: sourceAuto.sessionLevel, actingModel: sourceAuto.inboundModel },
-    )
-    if (current && autonomy && stricterLevel(autonomy, current.level) !== autonomy) return 'autonomy_lowered'
+  if (!sourceAuto && dials && autonomy && stricterLevel(autonomy, dials.autonomyLevel.value) !== autonomy) {
+    return 'autonomy_lowered'
   }
+  if (sourceAuto && channel.endsWith('.desktop')) {
+    const cap = ctx.policyGate?.resolveAutonomy(owner, 'computer_use', 'self').level ?? 'ask'
+    if (!autonomy || stricterLevel(autonomy, cap) !== autonomy) return 'computer_autonomy_lowered'
+  }
+  const current = ctx.policyGate?.resolveAutonomy(
+    owner, outboundAutonomyAction(intent.op, intent.targetKind, intent.actionKind), outboundAutonomyAudience(intent),
+    sourceAuto ? { sessionLevel: sourceAuto.sessionLevel, actingModel: sourceAuto.inboundModel } : { defaultLevel: autonomy },
+  )
+  if (current && autonomy && stricterLevel(autonomy, current.level) !== autonomy) return 'autonomy_lowered'
+}
+
+function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?: CreateDraftInput): string | undefined {
+  const { owner, target, sourceAuto } = intent
+  const now = ctx.nowMs()
+  if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
+  // The claim consumes one breaker slot. Checking its counters again would count this send against itself.
+  const blocked = autoWriteBlock(ctx, intent, now) ?? autoBlockReason(ctx, intent, now)
+  if (blocked) return blocked
   const anti = evaluateAutoSendAntiPingPong(ctx, {
     ...(input ?? sourceAuto), owner, target, sourceRef: intent.sourceRef, op: intent.op, at: now,
   })
@@ -456,11 +463,9 @@ async function submitAuto(
   const outcome = await dispatchSubmitted(ctx, claim.intent, {
     connector: ctx.autoSendConnector, opOverride: op, sendChannel: channel, checkedSourceWriter: writer,
     deliveryBlock: () => {
-      const matter = boundMatterBlockReason(ctx, intent)
-      if (matter) return matter
-      if (ctx.nowMs() - intent.createdAt > UNATTENDED_EXPIRATION_MS) return 'auto_undo_overdue'
-      if (ctx.store.isStopped(owner) || !ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx)).liveWrites ||
-          writer !== ctx.channelRouter?.getWriter(channel) || !finalPermit()) return 'session_not_allowed'
+      const blocked = autoWriteBlock(ctx, intent, ctx.nowMs())
+      if (blocked) return blocked
+      if (ctx.store.isStopped(owner) || writer !== ctx.channelRouter?.getWriter(channel) || !finalPermit()) return 'session_not_allowed'
     },
   })
   if (outcome.state === 'draft' || outcome.revertedReason === 'matter_resolved') {

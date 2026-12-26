@@ -98,6 +98,7 @@ ReminderSaved ==
   /\ core.up /\ matter.timer = "queued" /\ row["reminder"].state = "missing" /\ ~matter.closed
   /\ row' = [row EXCEPT !["reminder"].state = "draft"]
   /\ UNCHANGED <<reader,matter,writer,posted,clock,core,faults>>
+(* Lowered covers the effective session level, contact or action policy, and turning initiative off. *)
 ChangeConversation ==
   /\ core.up /\ Competing /\ clock \in {"fresh","lowered"}
   /\ clock' \in IF clock = "lowered" THEN {"restored"} ELSE {"lowered","newer","late"}
