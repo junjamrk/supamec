@@ -1,6 +1,6 @@
 import { immutableSet } from '../sdk/collections.ts'
 
-/** Runtimes that run a third-party agent outside Core's own loop; they get the stricter defaults. */
+/** Program runtimes and legacy names that need the external-agent permission defaults. */
 export const EXTERNAL_CLI_RUNTIMES: ReadonlySet<string> = immutableSet([
   'codex',
   'claude',

@@ -190,7 +190,7 @@ export async function dispatchTasks(store: Store, harness: HarnessEngine, owner:
   if (board.version !== request.baseVersion) throw new CanvasConflict(409, '画布已更新')
   const assistant = harness.store.getAgentSpec(assistantId)
   if (!assistant?.enabled || assistant.owner !== owner) throw new CanvasConflict(404, '助手不存在或已停用')
-  if (!harness.canLaunchRuntime(assistant.runtimeId)) throw new CanvasConflict(409, '助手的程序暂不可用')
+  if (!harness.canLaunchRuntime(assistant.runtimeId, assistant.model)) throw new CanvasConflict(409, '助手的程序暂不可用')
 
   const isWritableAssistant = assistant.workspacePermission !== 'read_only'
     && (assistant.sandboxTier === 'seatbelt_rw' || isWritableWorkspacePermission(assistant.workspacePermission))

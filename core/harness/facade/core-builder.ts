@@ -198,7 +198,9 @@ export function createHarnessCoreState(
     if (!runtimeRegistry) return undefined
     const direct = runtimeRegistry.get(runtimeId)
     if (direct) return direct
+    // A named ACP agent is a destination. Its absence never selects the generic ACP adapter.
     const normalized = runtimeId.trim().toLowerCase()
+    if (normalized.startsWith('acp:')) return undefined
     const colonIdx = normalized.indexOf(':')
     if (colonIdx > 0 && colonIdx < normalized.length - 1) {
       const head = normalized.slice(0, colonIdx)

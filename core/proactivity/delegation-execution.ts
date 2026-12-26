@@ -28,10 +28,10 @@ export interface HarnessExecutionPort {
     getSession(sessionId: string): { sessionId: string; runId: string; state: string; bootEpoch?: string; hasLiveExec?: boolean; blockedReason: string | null } | null
     updateSession?(sessionId: string, patch: { state?: 'running' | 'waiting' | 'blocked' | 'stopped'; hasLiveExec?: boolean; abortIntent?: 'interrupt' | 'kill' | 'stop_run' | null; blockedReason?: string | null; summary?: string | null }, nowMs?: number): unknown
     listSessions(filter?: { runId?: string; state?: 'running' | 'waiting' | 'blocked' | 'stopped' }): Array<{ sessionId: string; runId: string; state: string; blockedReason?: string | null }>
-    getAgentSpec(specId: string): { specId: string; runtimeId: string; role: string; enabled?: boolean; version?: number; revision?: number } | null
+    getAgentSpec(specId: string): { specId: string; runtimeId: string; model?: string; role: string; enabled?: boolean; version?: number; revision?: number } | null
   }
   isSessionActivelyExecuting?(sessionId: string): boolean
-  canLaunchRuntime?(runtimeId?: string): boolean
+  canLaunchRuntime?(runtimeId?: string, model?: string): boolean
   hasExecutionBackend?(): boolean
   resolveRuntimeAdapter?(runtimeId: string): unknown
   startRun(input: { owner: string; title: string; originStream?: string; originRef?: string }): { run: { runId: string; state: string; outboxFrozen?: boolean } }
@@ -60,9 +60,9 @@ export type RoutineDelegationOutcome =
   | { kind: 'harness'; status: 'deduplicated' | 'dispatched'; delegationId: string; runId: string | null; sessionId: string | null }
   | { kind: 'unhandled'; promptText: string; triggerNow: number; matchTarget: string }
 
-export function isHarnessRuntimeLaunchable(harness: HarnessExecutionPort, runtimeId: string): boolean {
+export function isHarnessRuntimeLaunchable(harness: HarnessExecutionPort, runtimeId: string, model?: string): boolean {
   if (typeof harness.canLaunchRuntime === 'function') {
-    return harness.canLaunchRuntime(runtimeId)
+    return harness.canLaunchRuntime(runtimeId, model)
   }
   if (runtimeId === 'internal') {
     return Boolean(harness.hasExecutionBackend?.() || harness.resolveRuntimeAdapter?.(runtimeId))
@@ -146,7 +146,7 @@ export async function executeHarnessDelegationFlow(params: {
     swallowError: input.swallowError,
     nowMs: triggerNow,
     execute: async (claim, action) => {
-      if (action === 'retried' && !isHarnessRuntimeLaunchable(harness, targetRuntimeId)) {
+      if (action === 'retried' && !isHarnessRuntimeLaunchable(harness, targetRuntimeId, spec?.model)) {
         throw new Error(
           `No runtime adapter or modelPort configured to retry delegation '${claim.delegationId}' (runtime '${targetRuntimeId}')`,
         )
@@ -542,7 +542,7 @@ export async function recoverRetryableDelegationsFlow(params: {
     const spec = desc.agentSpecId ? harness.store.getAgentSpec(desc.agentSpecId) : null
     if (desc.agentSpecId && spec && spec.enabled === false) continue
     const targetRuntimeId = spec?.runtimeId ?? desc.runtimeId ?? 'internal'
-    if (!isHarnessRuntimeLaunchable(harness, targetRuntimeId)) continue
+    if (!isHarnessRuntimeLaunchable(harness, targetRuntimeId, spec?.model)) continue
 
     const outcome = await executeHarnessDelegationFlow({
       coordinator,

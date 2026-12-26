@@ -75,7 +75,7 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
     if (parsed.data.background) {
       if (assistant === entry.record.foregroundSpecId) throw new ApiError(409, 'Assistant is now in the foreground')
       const spec = deps.harness.store.getAgentSpec(assistant)
-      if (!spec || !hasHelperBinding(spec) || !deps.harness.canLaunchRuntime(spec.runtimeId)) {
+      if (!spec || !hasHelperBinding(spec) || !deps.harness.canLaunchRuntime(spec.runtimeId, spec.model)) {
         throw new ApiError(400, 'Select an assistant with a configured program and model')
       }
     }

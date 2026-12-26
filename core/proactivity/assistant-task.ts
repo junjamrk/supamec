@@ -47,7 +47,7 @@ function checkSession(harness: HarnessEngine, runId: string, session: HarnessSes
   if (!available(run, spec.owner) ||
       !session || session.runId !== runId || session.agentSpecId !== spec.specId || session.parentSessionId ||
       session.kind !== 'worker' || session.state !== 'waiting' || session.hasLiveExec || session.abortIntent ||
-      session.blockedReason || session.stopRequestedAt != null || session.runtimeId !== spec.runtimeId ||
+      session.blockedReason || session.stopRequestedAt != null || session.runtimeId !== harness.agentFor(spec)?.runtimeId ||
       session.workspaceMode !== (spec.workspaceMode ?? 'inherit') || session.sandboxTier !== spec.sandboxTier ||
       (session.workspaceMode === 'inherit' && (session.worktreePath ||
         session.cwd !== harness.resolveCwd({ owner: spec.owner, cwd, defaultCwd: spec.defaultCwd }))) ||
