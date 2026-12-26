@@ -1,6 +1,6 @@
 ---
 name: verify-handed-out-work
-description: Check that every task handed to a helper is done once by a helper that was given it, that dependent tasks wait, that Pause and Stop hold, and that a restart loses nothing silently. Use before finishing any change to core/harness/spawner.ts, launch-queue.ts, run-cockpit.ts, task-completion.ts, mailbox.ts, runner/lifecycle.ts, runner/external-runtime.ts, recoverOnStartup in store/harness-store.ts, or the triggers on shared_tasks and sessions.
+description: Check that every task handed to a helper is done once by a helper that was given it, that dependent tasks wait, that Pause and Stop hold, that a workflow stops with the turn that started it, and that a restart loses nothing silently. Use before finishing any change to core/harness/spawner.ts, workflow.ts, launch-queue.ts, run-cockpit.ts, task-completion.ts, mailbox.ts, runner/lifecycle.ts, runner/external-runtime.ts, recoverOnStartup in store/harness-store.ts, or the triggers on shared_tasks and sessions.
 ---
 
 # Verify work handed to helpers
@@ -12,29 +12,31 @@ The model does not read the code. If you change the code and only rerun the mode
 ## 1. Does the change touch verified code?
 
 ```sh
-git diff b82e3a9c -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-handed-out-work/SKILL.md)
+git diff d0d77d9b -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-handed-out-work/SKILL.md)
 ```
 
-Covered code, last confirmed against the model at **sync commit `b82e3a9c`**:
+Covered code, last confirmed against the model at **sync commit `d0d77d9b`**:
 
 - `core/harness/spawner.ts`: `executeSpawn`
 - `core/harness/spawner-policy.ts`: `launchSpawnedChildSession`, `buildChildLaunchRequest`
 - `core/harness/launch-queue.ts`: all of it
-- `core/harness/runner/lifecycle.ts`: `bindExecutionTokenCleanup`, `launchSession`, `promiseAndStart`, `startQueued`, `startProgram`, `handOver`, `resumeSession`, `resumeSessionReady`, `waitForSessionUnwind`, `shutdownActiveExecutions`, `steerSession`, `interruptSession`, `killSession`, `stopRun`
+- `core/harness/workflow.ts`: `runWorkflow` where it waits, hands out a step or listens to its turn; `isWorking`, `stopSteps`
+- `core/harness/runner/lifecycle.ts`: `turnSignal`, `abortSessionTurnSignal`, `bindExecutionTokenCleanup`, `launchSession`, `promiseAndStart`, `startQueued`, `startProgram`, `handOver`, `resumeSession`, `resumeSessionReady`, `waitForSessionUnwind`, `shutdownActiveExecutions`, `steerSession`, `interruptSession`, `killSession`, `stopRun`
 - `core/harness/runner/external-runtime.ts`: `startExternalAdapterHandle`, `attachExternalRuntimeExecution`
 - `core/harness/runner/shared.ts`: `recordRunningSessionFailure`
 - `core/harness/task-completion.ts`: `shouldAutoRetryAssistantTurn`, `settleClaimedSessionTasksOnSuccess`, `settleFinishedTurns`, `wakeUnlockedDagTasks`
 - `core/harness/verifier-evidence.ts`: `reviewChildWork`, only where it waits
 - `core/harness/run-cockpit.ts`: `pauseHarnessRun`, `resumeHarnessRun`, and `stage` in `buildRunCockpitView`
 - `core/harness/mailbox.ts`: `enqueueWakeup`, `schedule`, `recover`, `scheduleFlush`, `flushWakeups`, `deliver`, `postBoard`
-- `core/harness/facade.ts`: `onSessionTurnSettled`, `onSessionSlotFreed`, `recoverWakeups`, `resumeQueuedLaunches`
+- `core/harness/facade.ts`: `onSessionTurnSettled`, `onSessionSlotFreed`, `recoverWakeups`, `resumeQueuedLaunches`, `beginClosing`
 - `core/harness/store/harness-store.ts`: `recoverOnStartup`, `wasCutOff`, `lastTurn`
 - `core/harness/store/sessions-and-tasks.ts`: `claimTask`, `dispatchBlocker`, `updateSession`, `countActiveGlobalSessions`, `deleteUnclaimedTasks`
 - `core/harness/store/orchestration.ts`: `reserveDispatch`, `hasPendingLaunch`, `isPaused`, `queueContinuation`
 - `core/storage/migrations/066-orchestration.ts`: the triggers `harness_task_dispatch` and `harness_dispatch_stop`
 - `core/runtime/warm-acp-bridge.ts`: `tryAcquireWarmAcpTurn`, where it asks `refusal`
 - `core/runtime/acp-adapter.ts`: `start`, where it asks `mayBegin`
-- `core/bootstrap/runtime.ts`: the calls after `api.listen`, and `harness_and_mcp` on closing
+- `core/mcp/server/core-server.ts`: the signal of a tool call
+- `core/bootstrap/runtime.ts`: the calls after `api.listen`, and `http_api` and `harness_and_mcp` on closing
 - `core/bootstrap/timers-and-routines.ts`: the timer that calls `resumeQueuedLaunches`
 
 Also look for new code that launches or resumes a helper, writes `sessions.state`, `shared_tasks.status` or `harness_pending_launches`, or changes the pause. If neither applies, stop here and say so.
@@ -54,7 +56,7 @@ Write the model from the code before you run it. Do not shape it by what passes.
 
 ```sh
 node formal/handed-out-work/check.mjs
-node --test core/test/handed-out-work-model.test.ts core/test/harness-runs.test.ts
+node --test core/test/handed-out-work-model.test.ts core/test/harness-runs.test.ts core/test/agent-sessions.test.ts
 ```
 
 The first takes about a minute. It must end with "All … checks ended as expected". The first run downloads the checker into a cache outside the repository and honours `HTTPS_PROXY`.
