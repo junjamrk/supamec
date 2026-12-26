@@ -39,8 +39,9 @@ const NAMED_BY_MESSAGE = [
  * that references them by foreign key (found from the schema, so new derived tables are covered),
  * perception episodes built from them, situations left with no evidence, and loops they opened.
  * Events another connected source also delivered stay, since that source still vouches for them.
+ * A declared source has no connector: it delivers items, filed under `sourceId`.
  */
-export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: SourceErasureDeps): ErasureReport {
+export function eraseSourceEvents(db: DatabaseSync, connector: string | null, deps: SourceErasureDeps): ErasureReport {
   const report: ErasureReport = { events: 0, derivedRows: 0, episodes: 0, situations: 0, loops: 0 }
   const nested = db.isTransaction
   db.exec(nested ? 'SAVEPOINT source_erasure' : 'BEGIN IMMEDIATE')
@@ -104,7 +105,7 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
         keys.add(String(row.storage_key))
       }
     }
-    if (!member) keys.add(connector)
+    if (!member && connector) keys.add(connector)
     for (const [table, column] of [['cursors', 'connector'], ['gaps', 'connector'], ['sync_cursors_v2', 'connector_id']] as const) {
       if (!hasTable(db, table)) continue
       const drop = db.prepare(`DELETE FROM ${table} WHERE ${column}=?`)
@@ -139,7 +140,7 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string, deps: Sou
     }
     if (deps.sourceId) {
       report.loops += deps.loops?.eraseBySource?.(deps.owner, deps.sourceId) ?? 0
-      for (const table of ['source_items', 'source_item_states', 'inbox_cursors']) {
+      for (const table of ['inbox_entries', 'source_items', 'source_item_states', 'inbox_cursors']) {
         if (hasTable(db, table)) db.prepare(`DELETE FROM ${table} WHERE owner=? AND source_id=?`).run(deps.owner, deps.sourceId)
       }
     }
