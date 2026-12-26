@@ -237,6 +237,7 @@ test('lost: a late message is fetched even with history declined, including afte
   await core.passes(150)
   const restarted = await core.writes('And the template?')
   hidden = core.source.rows.pop()!
+  await core.passes(90)
   const after = await core.crash()
   await core.passes(90)
   core.source.rows.push(hidden)
@@ -245,7 +246,7 @@ test('lost: a late message is fetched even with history declined, including afte
   await after.eventually(() => after.reading(later.id)?.judged_at, 'a message shown at once')
   assert.equal(after.stored(before.id), false, 'read past the consent boundary')
   assert.ok(after.stored(connected.id), 'never fetched while connected')
-  assert.ok(after.stored(restarted.id), 'never fetched after restart')
+  assert.equal(after.reading(restarted.id)?.lane, 'live', 'lost or treated as history after restart')
 })
 
 test('edited: a live message sent again with other text stays live', async t => {

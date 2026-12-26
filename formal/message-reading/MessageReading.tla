@@ -170,6 +170,7 @@ PollPass ==
 \* A delayed message can move beyond overlapMs and beyond the most recent replay window before the source shows it.
 Age(i) ==
   /\ Quiet /\ Poll /\ m[i].at = "hidden" /\ m[i].old /\ m[i].window < ReplayWindows
+  /\ m[i].fresh \/ m[i].window > 0   \* only the live interval since the first poll is revisited
   /\ Set(i, [m[i] EXCEPT !.window = @ + 1])
   /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
@@ -179,7 +180,7 @@ ReplayPass ==
   LET window == IF left.turn % 2 = 1 THEN 1 ELSE 1 + left.turn \div 2
       last == IF "replay" \in Break THEN 2 ELSE 2 * (ReplayWindows - 1)
   IN /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at = "out" /\ m[i].window > 0
-     /\ m' = [i \in Msgs |-> IF m[i].at = "out" /\ m[i].window = window THEN Stored(m[i], m[i].fresh) ELSE m[i]]
+     /\ m' = [i \in Msgs |-> IF m[i].at = "out" /\ m[i].window = window THEN Stored(m[i], m[i].fresh \/ "replay-lane" \notin Break) ELSE m[i]]
      /\ left' = [left EXCEPT !.turn = IF @ >= last THEN 1 ELSE @ + 1]
      /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
@@ -398,7 +399,7 @@ AskedAtMostThreeTimes == \A i \in Msgs : m[i].tries <= 2
 RetriesEnd == \A i \in Msgs : m[i].failed <= Retries + 1
 
 LiveStaysLive == \A i \in Msgs : m[i].at = "in" /\ m[i].tag => m[i].lane # "history"
-ConnectedMeansLive == \A i \in Msgs : m[i].at = "in" /\ m[i].fresh /\ m[i].edit = "none" => m[i].tag
+ConnectedMeansLive == \A i \in Msgs : m[i].at = "in" /\ (m[i].fresh \/ m[i].window > 0) /\ m[i].edit = "none" => m[i].tag
 EditKeepsLane == "edit became history" \notin offence
 NoReplyDropped == "reply dropped" \notin offence
 

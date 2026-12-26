@@ -52,6 +52,7 @@ const checks = {
   'broken-restart': { ...one, Crashes: 1, Break: ['lane'], fails: 'LiveStaysLive' },
   'broken-reconnect': { ...one, Drops: 1, Slow: 1, Break: ['lane'], fails: 'LiveStaysLive' },
   'broken-late': { ...one, Poll: true, Late: 1, Break: ['late'], fails: 'ConnectedMeansLive' },
+  'broken-replay-lane': { ...one, Poll: true, Crashes: 1, Late: 1, ReplayWindows: 3, Break: ['replay-lane'], fails: 'ConnectedMeansLive' },
   'broken-replay': { ...one, Poll: true, Late: 1, ReplayWindows: 3, Break: ['replay'], SPECIFICATION: 'FairSpec', PROPERTY: 'EveryMessageIsStored', fails: 'EveryMessageIsStored' },
   'broken-sign-in-inbox': { ...one, SignIns: 1, Break: ['grant-inbox'], fails: 'LiveStaysLive' },
   'broken-sign-in-work': { ...one, SignIns: 1, Break: ['grant-work'], fails: 'LiveStaysLive' },

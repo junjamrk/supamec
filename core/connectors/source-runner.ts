@@ -57,6 +57,14 @@ const overlapMs = 60_000
 const replayWindowMs = 3_600_000
 const pollMs = 5_000
 
+interface ScanOptions {
+  forward?: { watermark: string, cursor?: string }
+  baselineOnly?: boolean
+  maxItems?: number
+  budgetTracking?: { resolvedSourceId: string; fallbackMaxItems: number }
+  continues?: boolean
+}
+
 interface Session {
   abort: AbortController
   reader?: AsyncIterator<Change>
@@ -428,14 +436,16 @@ export class SourceRunner {
         const newStreamFrom = new Date(bounds.baselineAtMs).toISOString()
         const { history } = await this.connector.probe(canonical)
         if (history === 'none') { await this.verifySession(); return [] }
-        await this.scan(canonical, newStreamFrom, until, { watermark: newStreamFrom, cursor: undefined }, baselineOnly)
+        await this.scan(canonical, newStreamFrom, until, { forward: { watermark: newStreamFrom }, baselineOnly })
         return []
       }
       const liveFromMs = Math.max(bounds.baselineAtMs ?? 0, Date.parse(saved.source_updated_at) - overlapMs)
       if (liveFromMs >= untilMs) return []
       const { history } = await this.connector.probe(canonical)
       if (history === 'none') { await this.verifySession(); return [] }
-      await this.scan(canonical, new Date(liveFromMs).toISOString(), until, { watermark: saved.source_updated_at, cursor: saved.cursor ?? undefined }, baselineOnly, undefined, undefined, true)
+      await this.scan(canonical, new Date(liveFromMs).toISOString(), until, {
+        forward: { watermark: saved.source_updated_at, cursor: saved.cursor ?? undefined }, baselineOnly, continues: true,
+      })
       return []
     }
     const extend = Boolean(archive && !hasArchiveInit)
@@ -454,7 +464,9 @@ export class SourceRunner {
           if (initialFrom < baselineIso) {
             this.store.transaction(() => this.store.gap(this.cursorSource, canonical, { from: initialFrom, to: baselineIso, reason: INITIAL_HISTORY_CAP_GAP_REASON }, until))
           }
-          await this.scan(canonical, baselineIso, until, { watermark: saved?.source_updated_at ?? baselineIso, cursor: saved?.cursor ?? undefined }, baselineOnly)
+          await this.scan(canonical, baselineIso, until, {
+            forward: { watermark: saved?.source_updated_at ?? baselineIso, cursor: saved?.cursor ?? undefined }, baselineOnly,
+          })
           markArchiveInit()
           return []
         }
@@ -480,15 +492,22 @@ export class SourceRunner {
       return []
     }
     try {
-      await this.scan(canonical, from, until, { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined }, baselineOnly, scanMaxItems, budgetTracking, !isInitialBackfill && !isCompletedNewLive)
+      await this.scan(canonical, from, until, {
+        forward: { watermark: saved?.source_updated_at ?? from, cursor: saved?.cursor ?? undefined },
+        baselineOnly, maxItems: scanMaxItems, budgetTracking, continues: !isInitialBackfill && !isCompletedNewLive,
+      })
     } catch (error) {
       if (this.stopped || !this.isCursorExpiredError(error)) throw error
-      await this.scan(canonical, initialFrom, until, { watermark: initialFrom, cursor: undefined }, baselineOnly, scanMaxItems, budgetTracking)
+      await this.scan(canonical, initialFrom, until, {
+        forward: { watermark: initialFrom }, baselineOnly, maxItems: scanMaxItems, budgetTracking,
+      })
     }
     markArchiveInit()
     return repairableGapWindowsBefore(this.store.gaps(this.cursorSource), canonical, from)
   }
-  private async scan(canonical: Ref, from: string, until: string, forward?: { watermark: string, cursor?: string }, baselineOnly = false, maxItems?: number, budgetTracking?: { resolvedSourceId: string; fallbackMaxItems: number }, continues = false) {
+  private async scan(canonical: Ref, from: string, until: string, options: ScanOptions = {}) {
+    const { forward, baselineOnly, maxItems, budgetTracking, continues } = options
+    const replay = continues && !forward
     // A scan that continues the last one finds what the source did not show then. Any other also finds what was there before.
     const arrivedLive = (row: Change) => this.isPollMode && Number.isFinite(this.caughtUpAt) &&
       (continues || Date.parse(row.occurredAt) >= this.caughtUpAt)
@@ -507,6 +526,7 @@ export class SourceRunner {
       const discarded = maxItems !== undefined && sliced.length < result.items.length ? result.items.slice(sliced.length) : []
       const truncatedInPage = discarded.length > 0
       const rows = sliced.map(row => this.parseChange(row))
+        .filter(row => !replay || (row.occurredAt >= from && row.occurredAt <= until))
       scannedItems += rows.length
       const hitItemCap = maxItems !== undefined && scannedItems >= maxItems && (truncatedInPage || Boolean(result.next))
       if (hitItemCap) {
@@ -536,7 +556,7 @@ export class SourceRunner {
           const canonicalRow = { ...row, stream }
           if (!duplicateOfficialIds.has(row.id)) {
             // An old window may contain the original but not its later edit. It cannot establish a new revision.
-            const reported = row.kind === 'message.created' && (!forward || revised.has(JSON.stringify([row.stream, row.author, row.id])))
+            const reported = row.kind === 'message.created' && (replay || revised.has(JSON.stringify([row.stream, row.author, row.id])))
             const { shouldWake } = this.ingest(row, stream, arrivedLive(row), at, { suppressWake: baselineOnly, reported })
             if (baselineOnly) {
               baselineEntries.push({
@@ -700,32 +720,40 @@ export class SourceRunner {
     if (bounds.status === 'approved' && !this.stopped) {
       markSourceHistoryCompleted(this.store.rawDb, this.effectiveOwner(), bounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
     }
-    if (this.isPollMode && !applyBaselineMode) {
-      for (const stream of streams) await this.replayLate(stream, Date.parse(until))
+    if (this.isPollMode) {
+      for (const stream of streams) await this.replayLate(stream, Date.parse(until), applyBaselineMode)
     }
     for (const gap of repairs) {
       if (this.stopped) return
-      await this.scan(gap.stream, gap.from, gap.to, undefined, gap.baselineOnly)
+      await this.scan(gap.stream, gap.from, gap.to, { baselineOnly: gap.baselineOnly })
     }
   }
   /** Between forward polls, revisit the last hour and then one older hour in turn. A source need not publish
    * in timestamp order. Only an entire successful page sequence advances this separate, grant-bound cursor. */
-  private async replayLate(stream: Ref, now: number) {
+  private async replayLate(stream: Ref, now: number, connecting: boolean) {
     if (!this.sessionOwner || !this.grantVersion || this.stopped) return
     const key = [this.effectiveOwner(), this.name, this.sessionOwner, this.grantVersion, stream] as const
     const db = this.store.rawDb
+    if (connecting) {
+      // Remember the first live window even if Core dies before its first poll.
+      db.prepare(`INSERT OR IGNORE INTO reading_poll_replay
+        (owner,source,member,version,stream,baseline_ms,due_ms,recent,older_until_ms)
+        VALUES(?,?,?,?,?,?,?,1,NULL)`).run(...key, now, now + overlapMs)
+      return
+    }
     const saved = db.prepare(`SELECT baseline_ms,due_ms,recent,older_until_ms FROM reading_poll_replay
       WHERE owner=? AND source=? AND member=? AND version=? AND stream=?`).get(...key)
     if (saved && Number(saved.due_ms) > now) return
     const { baselineAtMs } = this.resolveHistoryBounds()
-    const floor = Math.max(baselineAtMs ?? 0, Number(saved?.baseline_ms ?? baselineAtMs ?? this.caughtUpAt))
+    const floor = Math.max(baselineAtMs ?? 0, Number(saved?.baseline_ms ?? this.caughtUpAt))
     const edge = now - overlapMs
     const recentStart = Math.max(floor, edge - replayWindowMs)
     const recent = saved?.recent !== 0 || recentStart === floor
     const to = recent ? edge : Math.min(recentStart, Number(saved?.older_until_ms ?? recentStart))
     const from = Math.max(floor, to - replayWindowMs)
     if (from < to && (await this.connector.probe(stream)).history === 'range') {
-      await this.scan(stream, new Date(from).toISOString(), new Date(to).toISOString())
+      // These are continuations of earlier live polls, including after a restart.
+      await this.scan(stream, new Date(from).toISOString(), new Date(to).toISOString(), { continues: true })
     }
     if (this.stopped) return
     const older = recent ? saved?.older_until_ms ?? null : from === floor ? null : from
