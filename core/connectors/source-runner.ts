@@ -54,6 +54,7 @@ import type { Change, Conversation, Ref } from '../domain.ts'
 import type { Store } from '../storage/store.ts'
 
 const overlapMs = 60_000
+const replayWindowMs = 3_600_000
 const pollMs = 5_000
 
 interface Session {
@@ -534,7 +535,8 @@ export class SourceRunner {
           const stream = mapped[i]!
           const canonicalRow = { ...row, stream }
           if (!duplicateOfficialIds.has(row.id)) {
-            const reported = row.kind === 'message.created' && revised.has(JSON.stringify([row.stream, row.author, row.id]))
+            // An old window may contain the original but not its later edit. It cannot establish a new revision.
+            const reported = row.kind === 'message.created' && (!forward || revised.has(JSON.stringify([row.stream, row.author, row.id])))
             const { shouldWake } = this.ingest(row, stream, arrivedLive(row), at, { suppressWake: baselineOnly, reported })
             if (baselineOnly) {
               baselineEntries.push({
@@ -698,10 +700,38 @@ export class SourceRunner {
     if (bounds.status === 'approved' && !this.stopped) {
       markSourceHistoryCompleted(this.store.rawDb, this.effectiveOwner(), bounds.resolvedSourceId, Date.parse(until), this.grantVersion, Date.parse(until))
     }
+    if (this.isPollMode && !applyBaselineMode) {
+      for (const stream of streams) await this.replayLate(stream, Date.parse(until))
+    }
     for (const gap of repairs) {
       if (this.stopped) return
       await this.scan(gap.stream, gap.from, gap.to, undefined, gap.baselineOnly)
     }
+  }
+  /** Between forward polls, revisit the last hour and then one older hour in turn. A source need not publish
+   * in timestamp order. Only an entire successful page sequence advances this separate, grant-bound cursor. */
+  private async replayLate(stream: Ref, now: number) {
+    if (!this.sessionOwner || !this.grantVersion || this.stopped) return
+    const key = [this.effectiveOwner(), this.name, this.sessionOwner, this.grantVersion, stream] as const
+    const db = this.store.rawDb
+    const saved = db.prepare(`SELECT baseline_ms,due_ms,recent,older_until_ms FROM reading_poll_replay
+      WHERE owner=? AND source=? AND member=? AND version=? AND stream=?`).get(...key)
+    if (saved && Number(saved.due_ms) > now) return
+    const { baselineAtMs } = this.resolveHistoryBounds()
+    const floor = Math.max(baselineAtMs ?? 0, Number(saved?.baseline_ms ?? baselineAtMs ?? this.caughtUpAt))
+    const edge = now - overlapMs
+    const recentStart = Math.max(floor, edge - replayWindowMs)
+    const recent = saved?.recent !== 0 || recentStart === floor
+    const to = recent ? edge : Math.min(recentStart, Number(saved?.older_until_ms ?? recentStart))
+    const from = Math.max(floor, to - replayWindowMs)
+    if (from < to && (await this.connector.probe(stream)).history === 'range') {
+      await this.scan(stream, new Date(from).toISOString(), new Date(to).toISOString())
+    }
+    if (this.stopped) return
+    const older = recent ? saved?.older_until_ms ?? null : from === floor ? null : from
+    db.prepare(`INSERT OR REPLACE INTO reading_poll_replay
+      (owner,source,member,version,stream,baseline_ms,due_ms,recent,older_until_ms)
+      VALUES(?,?,?,?,?,?,?,?,?)`).run(...key, floor, now + overlapMs, Number(!recent || recentStart === floor), older)
   }
   private async pollSync() {
     if (!this.isPollMode || !this.session || this.session.catchingUp || this.stopped) return

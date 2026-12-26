@@ -26,6 +26,7 @@ export const colors = { 'Outside Core': 'blue', 'Under way': 'yellow', Waits: 'o
 
 const labels = {
   Write: 'the other person writes', Appears: 'the source shows it', Edit: 'the other person edits it', EditStored: 'the new text is stored',
+  Age: 'the message is outside the last poll', ReplayPass: 'a prior hour is checked',
   Connect: 'the source connects', ScanEnds: 'the scan is done', Push: 'the source pushes it', PollPass: 'the next poll', Drop: 'the connection drops',
   WorkerWaits: 'the inbox worker waits for the network', WorkerGoesOn: 'the inbox worker goes on', Handle: 'the inbox worker takes it', Commit: 'the inbox entry is closed',
   Start: 'its turn', MaterialChanges: 'something the agent was given changes', HandedOver: 'the last check', StageEnds: 'the gate has answered',

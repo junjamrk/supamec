@@ -218,32 +218,36 @@ async function polled(t: TestContext, history: 'approved' | 'declined') {
   return core
 }
 
-test('late: a message a polled source shows one poll late is read as live', async t => {
+test('late: a message still hidden when its minute of overlap has passed is read as live', async t => {
   const core = await polled(t, 'approved')
   const row = await core.writes('Where is the checklist?'), hidden = core.source.rows.pop()!
+  await core.clock.advanceBy(2 * 3_600_000)
   await core.passes(10)
   core.source.rows.push(hidden)
   await core.eventually(() => core.reading(row.id)?.judged_at, 'the message to be read')
   assert.equal(core.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('lost: a message a polled source shows late is stored, or the missing time is recorded', async t => {
+test('lost: a late message is fetched even with history declined, including after a restart', async t => {
   const core = await polled(t, 'declined')
+  const before = await core.writes('Before permission')
+  before.occurredAt = '2026-12-24T08:59:59.000Z'
   const connected = await core.writes('Where is the checklist?')
   let hidden = core.source.rows.pop()!
-  await core.passes(10)
-  core.source.rows.push(hidden)
   await core.passes(90)
+  core.source.rows.push(hidden)
+  await core.passes(150)
   const restarted = await core.writes('And the template?')
   hidden = core.source.rows.pop()!
   const after = await core.crash()
-  await core.passes(10)
-  core.source.rows.push(hidden)
   await core.passes(90)
+  core.source.rows.push(hidden)
+  await core.passes(150)
   const later = await core.writes('Is this still read?')
   await after.eventually(() => after.reading(later.id)?.judged_at, 'a message shown at once')
-  const missing = after.store.allGaps().length ? [] : Object.entries({ connected, restarted }).filter(([, row]) => !after.stored(row.id)).map(([when]) => when)
-  assert.ok(!missing.length, 'never fetched: ' + missing.join(', '))
+  assert.equal(after.stored(before.id), false, 'read past the consent boundary')
+  assert.ok(after.stored(connected.id), 'never fetched while connected')
+  assert.ok(after.stored(restarted.id), 'never fetched after restart')
 })
 
 test('edited: a live message sent again with other text stays live', async t => {

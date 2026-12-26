@@ -19,6 +19,8 @@ const one = { ...calm, Msgs: [1] }
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
 const checks = {
   code: {},
+  'code-replay': { ...one, Crashes: 1, Drops: 1, Poll: true, Late: 1, ReplayWindows: 3 },
+  replayed: { ...one, Crashes: 1, Drops: 1, Poll: true, Late: 1, ReplayWindows: 3, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryMessageIsStored' },
   'code-poll': { Poll: true, Late: 1 },
   'code-resent': { Resent: true, Crashes: 0 },
   'code-changes': { Changes: 3, Edits: 0, Slow: 0 },
@@ -45,6 +47,7 @@ const checks = {
   'broken-restart': { ...one, Crashes: 1, Break: ['lane'], fails: 'LiveStaysLive' },
   'broken-reconnect': { ...one, Drops: 1, Slow: 1, Break: ['lane'], fails: 'LiveStaysLive' },
   'broken-late': { ...one, Poll: true, Late: 1, Break: ['late'], fails: 'ConnectedMeansLive' },
+  'broken-replay': { ...one, Poll: true, Late: 1, ReplayWindows: 3, Break: ['replay'], SPECIFICATION: 'FairSpec', PROPERTY: 'EveryMessageIsStored', fails: 'EveryMessageIsStored' },
   'broken-lost': { ...one, Poll: true, Late: 1, Break: ['overlap'], fails: 'NothingSkipped' },
   'broken-edited': { ...one, Resent: true, Edits: 1, Break: ['edit'], fails: 'EditKeepsLane' },
   'broken-reply-dropped': { ...one, Changes: 1, Break: ['dropped'], fails: 'NoReplyDropped' },

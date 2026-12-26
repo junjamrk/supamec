@@ -14,6 +14,7 @@ CONSTANTS
   Private,       \* the conversation is kept on this Mac and the reader is not local
   DuringScan,    \* messages may be written while the source is still going through its history
   Crashes, Drops, Slow, Failures, Changes, Edits, Late,   \* how often each of these may happen
+  ReplayWindows, \* zero or more hours of delayed arrivals, the first of them checked every other pass
   Retries,       \* how often a failed call is tried again by time (retryWaits)
   Break          \* checks taken out of the code, to see a rule fail. {} is the code as it is
 
@@ -22,6 +23,7 @@ VARIABLES
   \*   at the source:
   \*     at        "unsent", "hidden" (written, the source does not show it yet), "out" (shown, not in Core), "in" (stored)
   \*     fresh     written while the source was connected, and that connection has lasted since
+  \*     window    0 inside the forward overlap, then the number of the hour a replay can find it in
   \*     old       its time is before the start of the last finished poll
   \*     gap       a recorded gap covers its time, so repairKnownGap asks for it
   \*     passed    the saved position is past it although it is not stored, so nothing asks for it again
@@ -52,14 +54,14 @@ VARIABLES
 
 vars == <<m, blind, conn, managed, worker, refused, job, left, offence>>
 
-New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none",
+New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, window |-> 0, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none",
         lane |-> "none", judged |-> FALSE, reads |-> 0, deep |-> FALSE, wait |-> "none", replies |-> 0, tries |-> 0, failed |-> 0, retry |-> FALSE]
 Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, gone |-> FALSE]
 
 Init ==
   /\ m = [i \in Msgs |-> New]
   /\ blind = FALSE /\ conn = "off" /\ managed = FALSE /\ worker = "idle" /\ refused = FALSE /\ job = Free
-  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late]
+  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1]
   /\ offence = {}
 
 Spend(what) == left[what] > 0 /\ left' = [left EXCEPT ![what] = @ - 1]
@@ -84,7 +86,7 @@ Write(i) ==
      \/ Poll /\ Spend("late") /\ Set(i, [m[i] EXCEPT !.at = "hidden", !.fresh = conn # "off"])
   /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
-\* The source shows a message it did not show before. This takes less than the minute by which polls overlap.
+\* The source shows a message it did not show before.
 Appears(i) ==
   /\ Quiet /\ m[i].at = "hidden"
   /\ Set(i, [m[i] EXCEPT !.at = "out"])
@@ -126,7 +128,7 @@ Unseen(r) == [r EXCEPT !.old = TRUE, !.passed = "overlap" \in Break]
 \* The scan has stored what was written before this connection, as history. Then ready(), which clears "permission", and
 \* on the first connection SourceService sets entry.mounted and resumeProjections registers, in one stretch.
 ScanEnds ==
-  LET read == [i \in Msgs |-> IF m[i].fresh \/ m[i].passed THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], FALSE)
+  LET read == [i \in Msgs |-> IF m[i].fresh \/ m[i].passed \/ m[i].window > 0 THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], FALSE)
                                ELSE IF m[i].at = "hidden" THEN Unseen(m[i]) ELSE m[i]]
       ready == [i \in Msgs |-> IF read[i].wait = "permission" THEN [read[i] EXCEPT !.wait = "none", !.retry = FALSE] ELSE read[i]]
   IN /\ Quiet /\ conn = "scan" /\ conn' = "on" /\ managed' = TRUE
@@ -142,10 +144,26 @@ Push(i) ==
 
 \* pollSync: everything the source shows. What was not there in the scan before is live, whatever its time (`continues`).
 PollPass ==
-  /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at \in {"out", "hidden"} /\ ~m[i].passed
-  /\ m' = [i \in Msgs |-> IF m[i].passed THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], ~m[i].old \/ "late" \notin Break)
+  /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at \in {"out", "hidden"} /\ ~m[i].passed /\ m[i].window = 0
+  /\ m' = [i \in Msgs |-> IF m[i].passed \/ m[i].window > 0 THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], ~m[i].old \/ "late" \notin Break)
                           ELSE IF m[i].at = "hidden" THEN Unseen(m[i]) ELSE m[i]]
   /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
+
+\* A delayed message can move beyond overlapMs and beyond the most recent replay window before the source shows it.
+Age(i) ==
+  /\ Quiet /\ Poll /\ m[i].at = "hidden" /\ m[i].old /\ m[i].window < ReplayWindows
+  /\ Set(i, [m[i] EXCEPT !.window = @ + 1])
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
+
+\* replayLate reads one complete range and only then advances its cursor. With three windows the order is 1, 2, 1, 3.
+\* An interruption before the cursor write simply revisits a range whose events already have immutable ids.
+ReplayPass ==
+  LET window == IF left.turn % 2 = 1 THEN 1 ELSE 1 + left.turn \div 2
+      last == IF "replay" \in Break THEN 2 ELSE 2 * (ReplayWindows - 1)
+  IN /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at = "out" /\ m[i].window > 0
+     /\ m' = [i \in Msgs |-> IF m[i].at = "out" /\ m[i].window = window THEN Stored(m[i], m[i].fresh) ELSE m[i]]
+     /\ left' = [left EXCEPT !.turn = IF @ >= last THEN 1 ELSE @ + 1]
+     /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
 \* The new text is stored: the old row is excluded and the edit takes its place (withdrawn, replaceRevision, received).
 \* An edit the source reports arrives like a message. One found because the text differs keeps the lane of what it replaces.
@@ -297,7 +315,8 @@ Next ==
   \/ \E i \in Msgs : Write(i)
   \/ \E i \in Msgs : Appears(i)
   \/ \E i \in Msgs : Edit(i)
-  \/ Connect \/ ScanEnds \/ PollPass \/ Drop
+  \/ \E i \in Msgs : Age(i)
+  \/ Connect \/ ScanEnds \/ PollPass \/ ReplayPass \/ Drop
   \/ \E i \in Msgs : Push(i)
   \/ \E i \in Msgs : EditStored(i)
   \/ WorkerWaits \/ WorkerGoesOn
@@ -313,7 +332,7 @@ Spec == Init /\ [][Next]_vars
 
 (* What the source, Core and the agent do without the owner. *)
 FairSpec ==
-  /\ Spec /\ WF_vars(Connect) /\ WF_vars(ScanEnds) /\ WF_vars(PollPass) /\ WF_vars(WorkerGoesOn)
+  /\ Spec /\ WF_vars(Connect) /\ WF_vars(ScanEnds) /\ WF_vars(PollPass) /\ WF_vars(ReplayPass) /\ WF_vars(WorkerGoesOn)
   /\ WF_vars(Answered) /\ WF_vars(HandedOver) /\ WF_vars(StageEnds)
   /\ \A i \in Msgs : /\ WF_vars(Appears(i)) /\ WF_vars(Push(i)) /\ WF_vars(EditStored(i)) /\ WF_vars(Handle(i)) /\ WF_vars(Commit(i))
                      /\ SF_vars(Start(i)) /\ WF_vars(ReadHistory(i)) /\ WF_vars(TriedAgain(i))
