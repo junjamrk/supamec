@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { describe, it, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { VirtualClock } from '../clock.ts'
@@ -146,4 +148,22 @@ it('a build that is quiet for minutes is not killed, and a helper whose program 
   assert.deepEqual([now(quiet), now(gone)], [['running', true], ['blocked', false]])
   assert.equal(program.exitCode ?? program.signalCode, null)
   store.harness.updateSession(quiet, { state: 'stopped', hasLiveExec: false, pid: null }, clock.now().getTime())
+})
+
+it('stopping Core immediately after cancelling a streamed reply persists the interruption', async t => {
+  const d = await bootAcpDaemon(t)
+  const turn = new AbortController()
+  const question = script({ op: 'say', chunks: Array<string>(200).fill('test'), ms: 100 })
+  const fetching = fetch(d.url + '/api/chief/ask', {
+    method: 'POST', signal: turn.signal,
+    headers: { 'content-type': 'application/json', authorization: 'Bearer finish-token' },
+    body: JSON.stringify({ question, mainConversation: true, stream: true, requestId: randomUUID() }),
+  }).then(r => r.text()).catch(() => {})
+  await until(() => d.log().some(e => e.prompt), 'the agent to start answering')
+  turn.abort()
+  await fetching
+  await d.stop()
+  const db = new DatabaseSync(join(d.state, 'super-agent.sqlite'), { readOnly: true })
+  t.after(() => db.close())
+  assert.ok(db.prepare("SELECT 1 FROM harness_events WHERE kind = 'session.interrupted'").get())
 })

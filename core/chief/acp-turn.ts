@@ -32,9 +32,12 @@ export async function executeChiefAcpTurn(
   if (!previous || activeSessions.has(sessionId)) throw new Error('Chief session unavailable')
   const active: ActiveSessionEntry = { harness, runId, aborted: false }
   activeSessions.set(sessionId, active)
+  // Cancelling the agent can outlive its last event. Keep the request open until the
+  // harness has also saved the interruption, before shutdown closes the store.
+  let interruption: Promise<unknown> | undefined
   const abort = () => {
     active.aborted = true
-    void harness.interruptSession(sessionId).catch(err => {
+    interruption ??= harness.interruptSession(sessionId).catch(err => {
       process.stderr.write(`[supamec][acp-turn] interruptSession failed (${sessionId}): ${err instanceof Error ? err.message : String(err)}\n`)
     })
   }
@@ -168,6 +171,7 @@ export async function executeChiefAcpTurn(
     result.errorMessage = error instanceof Error ? error.message : String(error)
   } finally {
     input.abortSignal?.removeEventListener('abort', abort)
+    if (interruption) await interruption
     activeSessions.delete(sessionId)
     // Mark any tool calls still open when the turn ended abnormally as failed (never ok: true).
     if (recordedToolCalls && activeToolCalls.size > 0) {

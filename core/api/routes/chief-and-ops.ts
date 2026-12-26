@@ -301,7 +301,8 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
         res.write(': connected\n\n')
         try {
           for await (const chunk of deps.chief.askStream({ ...askInput, abortSignal: abortController.signal }, askCtx)) {
-            if (closed || res.writableEnded) break
+            // Drain the cancelled turn so the server still waits for its cleanup during shutdown.
+            if (closed || res.writableEnded) continue
             if (chunk.type === 'done' && chunk.result) {
               const enriched = enrichChiefAskResult(chunk.result, deps)
               const payload = {
