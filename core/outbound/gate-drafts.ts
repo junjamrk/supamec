@@ -27,10 +27,8 @@ import {
   evaluateRedLines,
   extractDomainIntentText,
   extractOpText,
-  OutboundError,
-  type OutboundIntentRecord,
-  type ProvenanceItem,
-} from './intents.ts'
+} from './intent-policy.ts'
+import { OutboundError, type OutboundIntentRecord, type ProvenanceItem } from './intent-types.ts'
 import { applyAiCloneSuffix, type SendTransportPlan } from './send-plan.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
 

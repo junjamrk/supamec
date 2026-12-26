@@ -10,7 +10,7 @@ import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
 import { isSafeProfileField } from '../../knowledge/owner-profile.ts'
 import { brainForMemory, extractMemoryTrustTags, isPrivateMemoryScope, memorySensitivity, type BrainKind, type MemoryCitation, type TrustTag } from '../../knowledge/trust.ts'
 import type { CreateDraftInput } from '../../outbound/gate.ts'
-import { OutboundError, type ProvenanceItem } from '../../outbound/intents.ts'
+import { OutboundError, type ProvenanceItem } from '../../outbound/intent-types.ts'
 import type { MemorySection } from '../../storage/owner-memory.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 import {

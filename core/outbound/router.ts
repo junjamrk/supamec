@@ -18,7 +18,8 @@ import {
 import { writeResultSchema, type ManualDelivery, type SentRecord, type UserSessionConnector, type WriteResult } from '../ports.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import { scanOutboundDrift } from './drift-guard.ts'
-import { extractDomainIntentText, extractOpText, type OutboundIntentRecord } from './intents.ts'
+import { extractDomainIntentText, extractOpText } from './intent-policy.ts'
+import { type OutboundIntentRecord } from './intent-types.ts'
 
 /** The claim stored target, words and time before the source was called. That is what a restarted source looks for. */
 function sentRecord({ target, op, effectiveText, grantVersion: grant, submittedAt }: OutboundIntentRecord): SentRecord | undefined {

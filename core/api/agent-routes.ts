@@ -16,7 +16,7 @@ import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import { reply } from './contract.ts'
 import { HarnessPolicyError } from '../harness/types.ts'
 import { handleOutboundRoute } from '../outbound/http.ts'
-import { OutboundError } from '../outbound/intents.ts'
+import { OutboundError } from '../outbound/intent-types.ts'
 import type { PersonalAccess } from './routes/personal.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import {

@@ -28,7 +28,7 @@ import { isSensitivityPermitted, sensitivityFromTaintTags } from '../../harness/
 import type { DualBrainKB } from '../../knowledge/dual-brain.ts'
 import type { MemoryCitation, MemoryCitationLike, TrustTag } from '../../knowledge/trust.ts'
 import type { OutboundGate } from '../../outbound/gate.ts'
-import { OutboundError } from '../../outbound/intents.ts'
+import { OutboundError } from '../../outbound/intent-types.ts'
 import type { PersonalLedger } from '../../personal/ledger.ts'
 import type { PolicyGatePort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'

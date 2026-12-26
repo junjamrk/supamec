@@ -1,124 +1,416 @@
-import { consumeFollowUpTimer } from '../reading/follow-up.ts'
-import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { expiresUnattended, recordVisibilityPulse, undoStatusOf } from './undo.ts'
-import { isAutoLevel } from '../policy/autonomy.ts'
-import type { OutboundOp } from '../domain.ts'
-import { writeResultSchema } from '../ports.ts'
-import type { WriteResult } from '../ports.ts'
+import { isDeepStrictEqual } from 'node:util'
 import {
-  actionKindFromDomainIntent,
+  actionIntentSchema,
+  domainActionIntentSchema,
+  domainActionIntentToActionIntent,
+  type OutboundOp,
+} from '../domain.ts'
+import {
+  creationSnapshot,
+  evaluateRedLines,
+  normalizeAudience,
+  normalizeKnowledge,
+  normalizeProvenance,
+  normalizeRedLines,
+  normalizeWarnings,
+  parseOp,
+  parseOutboundTarget,
+  deriveActionOp,
+  requireResendIndex,
+  requireRevision,
+  requireText,
+  validTime,
   bindingOf,
   bindingsMatch,
-  computeIntentIdempotencyKey,
-  creationSnapshot,
-  deriveChannelIdempotencyKey,
-  deriveOpFromDomainIntent,
-  detectStructuredMoneyCues,
-  evaluateGroupAudience,
-  evaluateRedLines,
-  extractDomainIntentText,
   extractOpText,
-  hasMentionAllCue,
   normalizeBinding,
-  outboundKey,
-  requireText,
   sameOutcome,
   VALID_STATES,
-  validTime,
 } from './intent-policy.ts'
 import {
-  decodeIntent,
-  getAllowRiskAutoSendDb,
-  getChannelDb,
-  getOutboundRuntimeConfigDb,
-  hasV2SchemaDb,
-  hasV3SchemaDb,
-  insertDraftInTxDb,
-  listChannelsDb,
-  persistIntentUpdateDb,
-  readIntentDb,
-  readStopRowDb,
-  registerChannelDb,
-  setAllowRiskAutoSendDb,
-  setOutboundRuntimeConfigDb,
-  type OutboundRuntimeConfigRecord,
-  type UpdateOutboundRuntimeConfigInput,
-} from './intent-store-channels.ts'
-import {
-  CHANNELS_AND_POLICY_TABLES_SQL,
-  ensurePolicyAndChannelsSchema,
   OutboundError,
-  outboundMigration,
-  outboundV2Migration,
-  policyAndChannelsMigration,
-  type ApprovalBinding,
-  type AudienceWarning,
-  type AudienceWarningCode,
+  type AppliedRuleSnapshot,
   type ChannelRecord,
-  type GroupAudienceInput,
-  type IntentFilter,
-  type IntentIdempotencyKeyInput,
-  type NormalizedApprovalBinding,
-  type OutboundActionKind,
-  type OutboundErrorCode,
-  type OutboundErrorStatus,
   type OutboundIntentRecord,
-  type OutboundState,
-  type ProvenanceItem,
-  type RedLineCode,
-  type RedLineHit,
-  type RedLineInput,
   type SaveDraftIntentInput,
-  type Sensitivity,
   type StopState,
-  type TargetKind,
+  type ApprovalBinding,
+  type IntentFilter,
+  type OutboundState,
 } from './intent-types.ts'
-
-export {
-  actionKindFromDomainIntent,
-  bindingOf,
-  bindingsMatch,
-  CHANNELS_AND_POLICY_TABLES_SQL,
-  computeIntentIdempotencyKey,
-  deriveChannelIdempotencyKey,
-  deriveOpFromDomainIntent,
-  detectStructuredMoneyCues,
-  ensurePolicyAndChannelsSchema,
-  evaluateGroupAudience,
-  evaluateRedLines,
-  extractDomainIntentText,
-  extractOpText,
-  hasMentionAllCue,
-  normalizeBinding,
-  OutboundError,
-  outboundKey,
-  outboundMigration,
-  outboundV2Migration,
-  policyAndChannelsMigration,
-  type ApprovalBinding,
-  type AudienceWarning,
-  type AudienceWarningCode,
-  type ChannelRecord,
-  type GroupAudienceInput,
-  type IntentFilter,
-  type IntentIdempotencyKeyInput,
-  type NormalizedApprovalBinding,
-  type OutboundActionKind,
-  type OutboundErrorCode,
-  type OutboundErrorStatus,
-  type OutboundIntentRecord,
+import { consumeFollowUpTimer } from '../reading/follow-up.ts'
+import { expiresUnattended, recordVisibilityPulse, undoStatusOf } from './undo.ts'
+import { isAutoLevel } from '../policy/autonomy.ts'
+import { writeResultSchema, type WriteResult } from '../ports.ts'
+import {
+  hasV3SchemaDb,
+  listChannelsDb,
+  getChannelDb,
+  registerChannelDb,
+  assertChannelRegisteredDb,
+  readStopRowDb,
+  getAllowRiskAutoSendDb,
+  setAllowRiskAutoSendDb,
   type OutboundRuntimeConfigRecord,
-  type OutboundState,
-  type ProvenanceItem,
-  type RedLineCode,
-  type RedLineHit,
-  type RedLineInput,
-  type SaveDraftIntentInput,
-  type Sensitivity,
-  type StopState,
-  type TargetKind,
   type UpdateOutboundRuntimeConfigInput,
+  getOutboundRuntimeConfigDb,
+  setOutboundRuntimeConfigDb,
+} from './settings.ts'
+
+export function hasV2SchemaDb(db: DatabaseSync): boolean {
+  const hasEcho = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_echo_registry'").get(),
+  )
+  if (!hasEcho) return false
+  return Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_breaker_v2'").get(),
+  )
+}
+
+export function hasAppliedRulesColumnDb(db: DatabaseSync): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 FROM pragma_table_info('personal_outbound_intents') WHERE name='applied_rules_json'").get(),
+  )
+}
+
+export function normalizeAppliedRules(
+  items: readonly AppliedRuleSnapshot[] | undefined,
+): AppliedRuleSnapshot[] | undefined {
+  if (items === undefined) return undefined
+  const seen = new Set<string>()
+  const out: AppliedRuleSnapshot[] = []
+  for (const item of items) {
+    if (!item || typeof item.ruleId !== 'string') continue
+    const ruleId = item.ruleId.trim()
+    if (!ruleId || seen.has(ruleId)) continue
+    seen.add(ruleId)
+    out.push({
+      ruleId,
+      ruleText: typeof item.ruleText === 'string' ? item.ruleText.trim() : '',
+      scopeKey: typeof item.scopeKey === 'string' && item.scopeKey.trim() ? item.scopeKey.trim() : 'owner',
+      ...(typeof item.sourceKind === 'string' && item.sourceKind.trim() ? { sourceKind: item.sourceKind.trim() } : {}),
+      ...(typeof item.statusAtGeneration === 'string' && item.statusAtGeneration.trim()
+        ? { statusAtGeneration: item.statusAtGeneration.trim() }
+        : {}),
+      ...(typeof item.ruleRevision === 'number' && Number.isFinite(item.ruleRevision)
+        ? { ruleRevision: Math.trunc(item.ruleRevision) }
+        : {}),
+      ...(item.provenance === 'explicit_generation' || item.provenance === 'scope_at_creation'
+        ? { provenance: item.provenance }
+        : {}),
+      ...(typeof item.verifiedEffective === 'boolean' ? { verifiedEffective: item.verifiedEffective } : {}),
+    })
+  }
+  return out
+}
+
+export function decodeIntent(data: string): OutboundIntentRecord {
+  const intent = JSON.parse(data) as OutboundIntentRecord
+  if (intent.appliedRules !== undefined) {
+    intent.appliedRules = normalizeAppliedRules(intent.appliedRules)
+  }
+  if (intent.targetKind) return intent
+  intent.targetKind = 'unknown'
+  if ((intent.state === 'draft' || intent.state === 'approved') && !intent.redLines.some(hit => hit.code === 'first_contact')) {
+    intent.redLines.push(...evaluateRedLines({ target: intent.target, targetKind: 'unknown', provenance: [] }))
+    delete intent.acknowledgedRedLines
+  }
+  return intent
+}
+
+export function readIntentDb(db: DatabaseSync, owner: string, key: string): OutboundIntentRecord | null {
+  if (hasAppliedRulesColumnDb(db)) {
+    const row = db
+      .prepare('SELECT data, applied_rules_json FROM personal_outbound_intents WHERE owner = ? AND idempotency_key = ?')
+      .get(owner, key) as { data?: string; applied_rules_json?: string } | undefined
+    if (!row?.data) return null
+    const decoded = decodeIntent(String(row.data))
+    if (decoded.appliedRules === undefined && typeof row.applied_rules_json === 'string') {
+      try {
+        const parsed = JSON.parse(row.applied_rules_json) as unknown
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          decoded.appliedRules = normalizeAppliedRules(parsed as AppliedRuleSnapshot[])
+        }
+      } catch { /* ignore malformed column fallback */ }
+    }
+    return decoded
+  }
+  const row = db
+    .prepare('SELECT data FROM personal_outbound_intents WHERE owner = ? AND idempotency_key = ?')
+    .get(owner, key)
+  return row ? decodeIntent(String(row.data)) : null
+}
+
+export function persistIntentUpdateDb(db: DatabaseSync, record: OutboundIntentRecord): OutboundIntentRecord {
+  const normalizedRecord: OutboundIntentRecord = record.appliedRules !== undefined
+    ? { ...record, appliedRules: normalizeAppliedRules(record.appliedRules) }
+    : record
+  const data = JSON.stringify(normalizedRecord)
+  const hasAppliedCol = hasAppliedRulesColumnDb(db)
+  const appliedRulesJson = JSON.stringify(normalizedRecord.appliedRules ?? [])
+  if (hasV3SchemaDb(db) && hasAppliedCol) {
+    db.prepare(`
+      UPDATE personal_outbound_intents
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?,
+          run_id = ?, visible_at = ?, expired = ?, rejected_explicit = ?, original_body = ?,
+          kb_page_shas_json = ?, claim_revisions_json = ?, action_intent_json = ?, applied_rules_json = ?
+      WHERE owner = ? AND idempotency_key = ?
+    `).run(
+      normalizedRecord.state,
+      normalizedRecord.approvedAt,
+      normalizedRecord.submittedAt,
+      normalizedRecord.resolvedAt,
+      normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
+      data,
+      normalizedRecord.runId ?? null,
+      normalizedRecord.visibleAt ?? null,
+      normalizedRecord.expired ? 1 : 0,
+      normalizedRecord.rejectedExplicit ? 1 : 0,
+      normalizedRecord.originalBody ?? null,
+      normalizedRecord.kbPageShas ? JSON.stringify(normalizedRecord.kbPageShas) : null,
+      normalizedRecord.claimRevisions ? JSON.stringify(normalizedRecord.claimRevisions) : null,
+      normalizedRecord.actionIntent ? JSON.stringify(normalizedRecord.actionIntent) : null,
+      appliedRulesJson,
+      normalizedRecord.owner,
+      normalizedRecord.idempotencyKey,
+    )
+  } else if (hasV3SchemaDb(db)) {
+    db.prepare(`
+      UPDATE personal_outbound_intents
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?,
+          run_id = ?, visible_at = ?, expired = ?, rejected_explicit = ?, original_body = ?,
+          kb_page_shas_json = ?, claim_revisions_json = ?, action_intent_json = ?
+      WHERE owner = ? AND idempotency_key = ?
+    `).run(
+      normalizedRecord.state,
+      normalizedRecord.approvedAt,
+      normalizedRecord.submittedAt,
+      normalizedRecord.resolvedAt,
+      normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
+      data,
+      normalizedRecord.runId ?? null,
+      normalizedRecord.visibleAt ?? null,
+      normalizedRecord.expired ? 1 : 0,
+      normalizedRecord.rejectedExplicit ? 1 : 0,
+      normalizedRecord.originalBody ?? null,
+      normalizedRecord.kbPageShas ? JSON.stringify(normalizedRecord.kbPageShas) : null,
+      normalizedRecord.claimRevisions ? JSON.stringify(normalizedRecord.claimRevisions) : null,
+      normalizedRecord.actionIntent ? JSON.stringify(normalizedRecord.actionIntent) : null,
+      normalizedRecord.owner,
+      normalizedRecord.idempotencyKey,
+    )
+  } else if (hasAppliedCol) {
+    db.prepare(`
+      UPDATE personal_outbound_intents
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?, applied_rules_json = ?
+      WHERE owner = ? AND idempotency_key = ?
+    `).run(
+      normalizedRecord.state,
+      normalizedRecord.approvedAt,
+      normalizedRecord.submittedAt,
+      normalizedRecord.resolvedAt,
+      normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
+      data,
+      appliedRulesJson,
+      normalizedRecord.owner,
+      normalizedRecord.idempotencyKey,
+    )
+  } else {
+    db.prepare(`
+      UPDATE personal_outbound_intents
+      SET state = ?, approved_at = ?, submitted_at = ?, resolved_at = ?, updated_at = ?, draft_revision = ?, data = ?
+      WHERE owner = ? AND idempotency_key = ?
+    `).run(
+      normalizedRecord.state,
+      normalizedRecord.approvedAt,
+      normalizedRecord.submittedAt,
+      normalizedRecord.resolvedAt,
+      normalizedRecord.updatedAt,
+      normalizedRecord.draftRevision,
+      data,
+      normalizedRecord.owner,
+      normalizedRecord.idempotencyKey,
+    )
+  }
+  return JSON.parse(data) as OutboundIntentRecord
+}
+
+export function insertDraftInTxDb(db: DatabaseSync, input: SaveDraftIntentInput, at: number): OutboundIntentRecord {
+  const owner = requireText(input.owner, 'owner')
+  const idempotencyKey = requireText(input.idempotencyKey, 'idempotencyKey')
+  const draftId = input.draftId === undefined ? undefined : requireText(input.draftId, 'draftId')
+  const v3 = hasV3SchemaDb(db)
+  if (v3 && input.sendChannel !== undefined) {
+    assertChannelRegisteredDb(db, input.sendChannel)
+  }
+  const parsedDomainIntent = input.domainIntent !== undefined
+    ? domainActionIntentSchema.parse(input.domainIntent)
+    : undefined
+  const parsedActionIntent = input.actionIntent !== undefined
+    ? actionIntentSchema.parse(input.actionIntent)
+    : (parsedDomainIntent !== undefined ? domainActionIntentToActionIntent(parsedDomainIntent) : undefined)
+  if (v3 && parsedActionIntent !== undefined) {
+    assertChannelRegisteredDb(db, parsedActionIntent.channel)
+  }
+  if (input.op.kind === 'action' && (!parsedActionIntent || parsedActionIntent.channel !== input.sendChannel
+      || !isDeepStrictEqual(deriveActionOp(parsedActionIntent), input.op))) {
+    throw new OutboundError(400, 'invalid_state', 'Action descriptor does not match its writer intent')
+  }
+  const candidate: OutboundIntentRecord = {
+    owner,
+    idempotencyKey,
+    project: requireText(input.project, 'project'),
+    sourceRef: requireText(input.sourceRef, 'sourceRef'),
+    ...(draftId !== undefined ? { draftId } : {}),
+    draftRevision: requireRevision(input.draftRevision),
+    resendIndex: requireResendIndex(input.resendIndex),
+    target: parseOutboundTarget(input.target, input.op),
+    targetKind: input.targetKind,
+    op: parseOp(input.op),
+    knowledgeRevisions: normalizeKnowledge(input.knowledgeRevisions),
+    audience: normalizeAudience(input.audience),
+    grantVersion: requireText(input.grantVersion, 'grantVersion'),
+    provenance: normalizeProvenance(input.provenance),
+    redLines: normalizeRedLines(input.redLines),
+    audienceWarnings: normalizeWarnings(input.audienceWarnings),
+    ...(input.actionKind !== undefined ? { actionKind: input.actionKind } : {}),
+    ...(input.contextScopeKey !== undefined ? { contextScopeKey: requireText(input.contextScopeKey, 'contextScopeKey') } : {}),
+    ...(input.contextRev !== undefined ? { contextRev: input.contextRev } : {}),
+    ...(input.contactRef !== undefined ? { contactRef: requireText(input.contactRef, 'contactRef') } : {}),
+    ...(input.category !== undefined ? { category: requireText(input.category, 'category') } : {}),
+    ...(input.autonomy !== undefined ? { autonomy: input.autonomy } : {}),
+    ...(input.sourceAuto ? { sourceAuto: input.sourceAuto } : {}),
+    ...(input.sourceReply && { sourceReply: input.sourceReply }),
+    ...(input.sendChannel !== undefined ? { sendChannel: input.sendChannel } : {}),
+    ...(input.isChildSession !== undefined ? { isChildSession: input.isChildSession } : {}),
+    ...(input.memoryTrustTags !== undefined ? { memoryTrustTags: [...new Set(input.memoryTrustTags)].sort() } : {}),
+    ...(input.effectiveText !== undefined ? { effectiveText: input.effectiveText } : {}),
+    ...(input.jitterMs !== undefined ? { jitterMs: input.jitterMs } : {}),
+    ...(input.banRiskWarning !== undefined ? { banRiskWarning: input.banRiskWarning } : {}),
+    ...(input.runId !== undefined ? { runId: requireText(input.runId, 'runId') } : {}),
+    ...(input.visibleAt !== undefined ? { visibleAt: input.visibleAt } : {}),
+    ...(input.expired !== undefined ? { expired: input.expired } : {}),
+    ...(input.rejectedExplicit !== undefined ? { rejectedExplicit: input.rejectedExplicit } : {}),
+    ...(input.originalBody !== undefined ? { originalBody: input.originalBody } : {}),
+    ...(input.kbPageShas !== undefined
+      ? { kbPageShas: Array.isArray(input.kbPageShas) ? [...input.kbPageShas] : { ...(input.kbPageShas as Record<string, string>) } }
+      : {}),
+    ...(input.claimRevisions !== undefined
+      ? { claimRevisions: Array.isArray(input.claimRevisions) ? [...input.claimRevisions] : { ...(input.claimRevisions as Record<string, string>) } }
+      : {}),
+    ...(parsedActionIntent !== undefined ? { actionIntent: parsedActionIntent } : {}),
+    ...(parsedDomainIntent !== undefined ? { domainIntent: parsedDomainIntent } : {}),
+    ...(input.appliedRules !== undefined ? { appliedRules: normalizeAppliedRules(input.appliedRules) } : {}),
+    ...(input.matterId !== undefined ? { matterId: input.matterId } : {}),
+    ...(input.drafterContextId !== undefined ? { drafterContextId: input.drafterContextId } : {}),
+    ...(input.scopedFacts !== undefined ? { scopedFacts: [...input.scopedFacts] } : {}),
+    ...(input.reviewEvidence !== undefined ? { reviewEvidence: [...input.reviewEvidence] } : {}),
+    state: 'draft',
+    createdAt: at,
+    approvedAt: null,
+    submittedAt: null,
+    resolvedAt: null,
+    updatedAt: at,
+  }
+  const existing = readIntentDb(db, owner, idempotencyKey)
+  if (existing) {
+    if (!isDeepStrictEqual(creationSnapshot(existing), creationSnapshot(candidate))) {
+      throw new OutboundError(409, 'conflict', 'Idempotency key already used with a different payload')
+    }
+    return existing
+  }
+  const data = JSON.stringify(candidate)
+  const hasAppliedCol = hasAppliedRulesColumnDb(db)
+  if (v3 && hasAppliedCol) {
+    db.prepare(`
+      INSERT INTO personal_outbound_intents(
+        owner, idempotency_key, project, source_ref, draft_id, draft_revision,
+        target, state, approved_at, submitted_at, resolved_at, updated_at, data,
+        run_id, visible_at, expired, rejected_explicit, original_body,
+        kb_page_shas_json, claim_revisions_json, action_intent_json, applied_rules_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      candidate.owner,
+      candidate.idempotencyKey,
+      candidate.project,
+      candidate.sourceRef,
+      candidate.draftId ?? null,
+      candidate.draftRevision,
+      candidate.target,
+      candidate.state,
+      candidate.approvedAt,
+      candidate.submittedAt,
+      candidate.resolvedAt,
+      candidate.updatedAt,
+      data,
+      candidate.runId ?? null,
+      candidate.visibleAt ?? null,
+      candidate.expired ? 1 : 0,
+      candidate.rejectedExplicit ? 1 : 0,
+      candidate.originalBody ?? null,
+      candidate.kbPageShas ? JSON.stringify(candidate.kbPageShas) : null,
+      candidate.claimRevisions ? JSON.stringify(candidate.claimRevisions) : null,
+      candidate.actionIntent ? JSON.stringify(candidate.actionIntent) : null,
+      JSON.stringify(candidate.appliedRules ?? []),
+    )
+  } else if (v3) {
+    db.prepare(`
+      INSERT INTO personal_outbound_intents(
+        owner, idempotency_key, project, source_ref, draft_id, draft_revision,
+        target, state, approved_at, submitted_at, resolved_at, updated_at, data,
+        run_id, visible_at, expired, rejected_explicit, original_body,
+        kb_page_shas_json, claim_revisions_json, action_intent_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      candidate.owner,
+      candidate.idempotencyKey,
+      candidate.project,
+      candidate.sourceRef,
+      candidate.draftId ?? null,
+      candidate.draftRevision,
+      candidate.target,
+      candidate.state,
+      candidate.approvedAt,
+      candidate.submittedAt,
+      candidate.resolvedAt,
+      candidate.updatedAt,
+      data,
+      candidate.runId ?? null,
+      candidate.visibleAt ?? null,
+      candidate.expired ? 1 : 0,
+      candidate.rejectedExplicit ? 1 : 0,
+      candidate.originalBody ?? null,
+      candidate.kbPageShas ? JSON.stringify(candidate.kbPageShas) : null,
+      candidate.claimRevisions ? JSON.stringify(candidate.claimRevisions) : null,
+      candidate.actionIntent ? JSON.stringify(candidate.actionIntent) : null,
+    )
+  } else {
+    db.prepare(`
+      INSERT INTO personal_outbound_intents(
+        owner, idempotency_key, project, source_ref, draft_id, draft_revision,
+        target, state, approved_at, submitted_at, resolved_at, updated_at, data
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      candidate.owner,
+      candidate.idempotencyKey,
+      candidate.project,
+      candidate.sourceRef,
+      candidate.draftId ?? null,
+      candidate.draftRevision,
+      candidate.target,
+      candidate.state,
+      candidate.approvedAt,
+      candidate.submittedAt,
+      candidate.resolvedAt,
+      candidate.updatedAt,
+      data,
+    )
+  }
+  return JSON.parse(data) as OutboundIntentRecord
 }
 
 export class OutboundStore {

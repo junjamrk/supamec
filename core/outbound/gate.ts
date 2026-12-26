@@ -1,7 +1,7 @@
 import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
-import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
+import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './settings.ts'
 import type { OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
@@ -49,7 +49,8 @@ import {
   type UnknownResolutionAction,
 } from './gate-types.ts'
 import { logOutcome } from './outcome-log.ts'
-import { computeIntentIdempotencyKey, extractDomainIntentText, extractOpText, OutboundError, type IntentFilter, type OutboundIntentRecord, type StopState } from './intents.ts'
+import { computeIntentIdempotencyKey, extractDomainIntentText, extractOpText } from './intent-policy.ts'
+import { OutboundError, type IntentFilter, type OutboundIntentRecord, type StopState } from './intent-types.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import { UNCONFIRMED_SEND_MS } from './intent-types.ts'
 import type { OutboundChannelRouter } from './router.ts'

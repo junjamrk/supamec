@@ -15,7 +15,7 @@ import {
   type DirectoryAppRuntime,
 } from '../../extensions/directory-app-runtime.ts'
 import { getBrowserGuestSdkEsm, resolveSafeAppAsset } from '../../extensions/app-ui-bundler.ts'
-import { OutboundError } from '../../outbound/intents.ts'
+import { OutboundError } from '../../outbound/intent-types.ts'
 import { PublisherChangedError } from '../../extensions/app-publishers.ts'
 import { assertPublicHttps } from '../../security/public-https.ts'
 import { describePermissions } from '../../extensions/app-plain-permissions.ts'

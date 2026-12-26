@@ -31,7 +31,7 @@ import {
 } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
-import { ensurePolicyAndChannelsSchema } from '../outbound/intents.ts'
+import { ensurePolicyAndChannelsSchema } from '../outbound/intent-types.ts'
 import type { Store } from '../storage/store.ts'
 import { isShardedTopicIndexRel, runDreamShadowReplayGate } from './nightly-gate.ts'
 import { collectReflectorInputs } from './curator/signals-and-delta.ts'

@@ -17,7 +17,7 @@ import {
 } from '../proactivity/anti-pingpong.ts'
 import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { capPlanByAutonomy } from './autonomy-cap.ts'
-import type { OutboundRuntimeDefaults } from './intent-store-channels.ts'
+import type { OutboundRuntimeDefaults } from './settings.ts'
 import { isSourceIntent } from './intent-policy.ts'
 import type { SourceAutoContext, TargetKind } from './intent-types.ts'
 import type { AutoSendBreaker } from './breaker.ts'
@@ -29,13 +29,9 @@ import type {
   KnowledgeRevisionProvider,
   OutboundConnector,
 } from './gate-types.ts'
-import {
-  evaluateRedLines,
-  extractOpText,
-  OutboundError,
-  type OutboundIntentRecord,
-  type OutboundStore,
-} from './intents.ts'
+import { evaluateRedLines, extractOpText } from './intent-policy.ts'
+import { OutboundError, type OutboundIntentRecord } from './intent-types.ts'
+import { type OutboundStore } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
 import { DEFAULT_SEND_LEVEL, resolveSendPolicy, type SendTransportPlan } from './send-plan.ts'
 

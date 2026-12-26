@@ -82,14 +82,8 @@ export { agreementSchema, signedAgreement } from '../knowledge/git-document.ts'
 export type { ProjectDocument } from '../knowledge/project-document.ts'
 export type { TrustTag } from '../knowledge/trust.ts'
 export type { OutboundConnector, OutboundGate } from '../outbound/gate.ts'
-export {
-  detectStructuredMoneyCues,
-  extractOpText,
-  hasMentionAllCue,
-  OutboundError,
-  type OutboundIntentRecord,
-  outboundKey,
-} from '../outbound/intents.ts'
+export { detectStructuredMoneyCues, extractOpText, hasMentionAllCue, outboundKey } from '../outbound/intent-policy.ts'
+export { OutboundError, type OutboundIntentRecord } from '../outbound/intent-types.ts'
 export {
   acquireSqliteFileLock,
   type CodeEdgeOrigin,

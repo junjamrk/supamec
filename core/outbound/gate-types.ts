@@ -14,10 +14,10 @@ import type {
   ApprovalBinding,
   OutboundActionKind,
   OutboundIntentRecord,
-  OutboundStore,
   ProvenanceItem,
   TargetKind,
-} from './intents.ts'
+} from './intent-types.ts'
+import type { OutboundStore } from './intents.ts'
 import type { OutboundChannelRouter } from './router.ts'
 import type { SendTransportPlan } from './send-plan.ts'
 

@@ -42,15 +42,8 @@ import type {
   SessionPermit,
   SnapshotProvider,
 } from './gate-types.ts'
-import {
-  bindingOf,
-  bindingsMatch,
-  evaluateRedLines,
-  extractOpText,
-  normalizeBinding,
-  OutboundError,
-  type OutboundIntentRecord,
-} from './intents.ts'
+import { bindingOf, bindingsMatch, evaluateRedLines, extractOpText, normalizeBinding } from './intent-policy.ts'
+import { OutboundError, type OutboundIntentRecord } from './intent-types.ts'
 import {
   applyAiCloneSuffixToOp,
   DEFAULT_RISK_AUTO_MIN_JITTER_MS,

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import type { SourceService } from '../connectors/source-service.ts'
 import type { Store } from '../storage/store.ts'
-import type { OutboundIntentRecord } from '../outbound/intents.ts'
+import type { OutboundIntentRecord } from '../outbound/intent-types.ts'
 import type { StreamSeed } from './model.ts'
 
 const channel = z.enum(['needs', 'suggest'])

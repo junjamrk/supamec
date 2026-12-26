@@ -6,7 +6,7 @@ import { resolve as resolvePath, relative as relativePath, isAbsolute as isAbsol
 import { normalizeInitiative, type InitiativeLevel } from '../domain.ts'
 import { autonomyLevels, type AutonomyLevel } from './autonomy.ts'
 import type { EvaluateToolCallInput as PortEvaluateToolCallInput, ToolGateVerdict as PortToolGateVerdict } from '../ports.ts'
-import { OutboundError, type RedLineHit } from '../outbound/intents.ts'
+import { OutboundError, type RedLineHit } from '../outbound/intent-types.ts'
 
 export type ScopeKey = string
 export type { InitiativeLevel }

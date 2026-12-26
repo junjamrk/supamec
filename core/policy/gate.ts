@@ -10,12 +10,12 @@ import {
 } from './autonomy.ts'
 import {
   ensurePolicyAndChannelsSchema,
-  evaluateRedLines,
   OutboundError,
   type OutboundIntentRecord,
   type RedLineHit,
   type RedLineInput,
-} from '../outbound/intents.ts'
+} from '../outbound/intent-types.ts'
+import { evaluateRedLines } from '../outbound/intent-policy.ts'
 import {
   evaluateExplicitRejectionStreak,
   mapLearningProposal,
