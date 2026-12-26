@@ -735,11 +735,12 @@ describe('PR E1 outbound gate', () => {
         assert.equal(abandoned.intent.manualResolution, true)
 
         const u3 = await makeUnknown('ob/resend')
-        const resent = gate.resolveUnknown(OWNER, u3.idempotencyKey, 'resend', 'try again')
+        const resent = await gate.resendUnknown(OWNER, u3.idempotencyKey, 'try again')
         assert.equal(resent.action, 'resend')
         assert.equal(resent.intent.state, 'draft')
         assert.equal(resent.intent.resendIndex, 1)
         assert.notEqual(resent.intent.idempotencyKey, u3.idempotencyKey)
+        assert.ok(resent.action === 'resend')
         assert.equal(resent.previous.state, 'denied')
         assert.equal(resent.previous.resubmittedAs, resent.intent.idempotencyKey)
         assert.equal(writeCalls.length, 3)

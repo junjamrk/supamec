@@ -1,11 +1,23 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { AUTO_UNDO_WINDOW_MS } from '../policy/autonomy.ts'
+import { AUTO_UNDO_WINDOW_MS, isAutoLevel } from '../policy/autonomy.ts'
 import type { OutboundIntentRecord } from './intent-types.ts'
 
 export const MAX_PULSE_GAP_MS = 4_000
 
 export function pendingSessionSend(intent: OutboundIntentRecord) {
-  return intent.state === 'draft' && intent.autonomy === 'auto_undo' && !!intent.sourceAuto
+  return intent.autonomy === 'auto_undo' && awaitsAutoSend(intent)
+}
+
+/** The product still has to send this conversation draft or hand it to the owner, whatever its age. */
+export function awaitsAutoSend(intent: OutboundIntentRecord) {
+  return intent.state === 'draft' && !!intent.sourceAuto && !!intent.autonomy && isAutoLevel(intent.autonomy)
+}
+
+/** Only a draft that has asked since it was written expires unattended. One the product took on and gave back, or one
+ * the owner has edited, waits for the owner or for a newer message, because nobody can tell whether they have seen it. */
+export function expiresUnattended(intent: OutboundIntentRecord) {
+  const edited = intent.originalBody !== undefined && 'text' in intent.op && intent.op.text !== intent.originalBody
+  return !awaitsAutoSend(intent) && intent.revertedReason === undefined && !edited
 }
 
 export type UndoStatus =

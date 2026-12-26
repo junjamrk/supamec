@@ -24,7 +24,7 @@ async function matters(t: TestContext) {
   return { ...core, board, card,
     says: async (text: string, verdict: Record<string, string | boolean> = {}, where: 'dm' | 'group' = 'dm', script: Script = {}) => {
       core.configure({ labels: Object.assign(labels, { [text]: verdict }), ...script })
-      const event = core.conversation.say('peer', text, where)
+      const event = core.conversation.say('peer', text, { room: where })
       await core.eventually(() => {
         const row = core.reading(event)
         return !!(row?.deep_at || row?.resolved_at || row?.deep_wait)

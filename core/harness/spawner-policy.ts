@@ -434,7 +434,7 @@ export function buildChildLaunchRequest(params: {
   taskForShard: SharedTask | undefined
   explicitPrompt: string
   resolvedPlaybook: string | undefined
-}): { launchInput: LaunchSessionInput; hasStylePlaybook: boolean } {
+}): LaunchSessionInput {
   const { run, sess, spec, input, taskForShard, explicitPrompt, resolvedPlaybook } = params
   const shardPrompt = taskForShard
     ? `${explicitPrompt ? `${explicitPrompt}\n\n` : ''}Task: ${taskForShard.title}${taskForShard.description ? `\n${taskForShard.description}` : ''}`
@@ -448,42 +448,28 @@ export function buildChildLaunchRequest(params: {
     ? sanitizeAndInjectStylePlaybook(baseChildSystemPrompt, resolvedPlaybook)
     : input.systemPrompt
   return {
-    hasStylePlaybook: Boolean(resolvedPlaybook || effectiveChildSystemPrompt?.includes('<style_playbook>')),
-    launchInput: {
-      prompt: launchPrompt,
-      systemPrompt: effectiveChildSystemPrompt,
-      maxTurns: input.maxTurns,
-      postResultToBoard: input.postResultToBoard,
-      skipCanaryProbe: input.skipCanaryProbe,
-      timeoutMs: input.timeoutMs,
-      ...(input.outputSchema ? { outputSchema: input.outputSchema, strictOutputSchema: input.strictOutputSchema } : {}),
-      ...(taskForShard?.taskId ?? input.assignedTaskId ? { assignedTaskId: taskForShard?.taskId ?? input.assignedTaskId } : {}),
-    },
+    prompt: launchPrompt,
+    systemPrompt: effectiveChildSystemPrompt,
+    maxTurns: input.maxTurns,
+    postResultToBoard: input.postResultToBoard,
+    skipCanaryProbe: input.skipCanaryProbe,
+    timeoutMs: input.timeoutMs,
+    ...(input.outputSchema ? { outputSchema: input.outputSchema, strictOutputSchema: input.strictOutputSchema } : {}),
+    ...(taskForShard?.taskId ?? input.assignedTaskId ? { assignedTaskId: taskForShard?.taskId ?? input.assignedTaskId } : {}),
   }
 }
 
-export async function launchSpawnedChildSession(params: {
-  core: HarnessCoreState
-  launchSession: (sessionId: string, input: LaunchSessionInput) => Promise<HarnessSession>
-  run: HarnessRun
-  sess: HarnessSession
-  spec: AgentSpec | null
-  input: SpawnInput
-  taskForShard: SharedTask | undefined
-  explicitPrompt: string
-  resolvedPlaybook: string | undefined
-}): Promise<HarnessSession> {
-  const { core, launchSession, sess } = params
-  const { launchInput, hasStylePlaybook } = buildChildLaunchRequest(params)
-  if (hasStylePlaybook) {
-    setSessionStylePlaybookState(core, sess.sessionId, { launchedDirectlyBySpawner: true })
-  }
+/** A helper whose program does not start is stopped, and `spawn` takes its batch back. */
+export async function launchSpawnedChildSession(core: HarnessCoreState, sessionId: string, start: () => Promise<HarnessSession>): Promise<HarnessSession> {
+  const styled = core.sessionStyles.get(sessionId)?.stylePlaybook !== undefined
+  if (styled) setSessionStylePlaybookState(core, sessionId, { launchedDirectlyBySpawner: true })
   try {
-    return await launchSession(sess.sessionId, launchInput)
+    return await start()
   } catch (launchErr) {
+    if (core.closed) throw launchErr
     const failAt = core.nowMs()
     core.store.updateSession(
-      sess.sessionId,
+      sessionId,
       {
         state: 'stopped',
         hasLiveExec: false,
@@ -492,11 +478,9 @@ export async function launchSpawnedChildSession(params: {
       },
       failAt,
     )
-    core.store.returnSessionUnusedBudget(sess.sessionId, failAt)
+    core.store.returnSessionUnusedBudget(sessionId, failAt)
     throw launchErr
   } finally {
-    if (hasStylePlaybook) {
-      setSessionStylePlaybookState(core, sess.sessionId, { launchedDirectlyBySpawner: false })
-    }
+    if (styled) setSessionStylePlaybookState(core, sessionId, { launchedDirectlyBySpawner: false })
   }
 }

@@ -1,7 +1,7 @@
 import { consumeFollowUpTimer } from '../reading/follow-up.ts'
 import { isDeepStrictEqual } from 'node:util'
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import { pendingSessionSend, recordVisibilityPulse, undoStatusOf } from './undo.ts'
+import { expiresUnattended, recordVisibilityPulse, undoStatusOf } from './undo.ts'
 import { isAutoLevel } from '../policy/autonomy.ts'
 import type { Op, OutboundOp } from '../domain.ts'
 import { writeResultSchema } from '../ports.ts'
@@ -453,7 +453,9 @@ export class OutboundStore {
         throw new OutboundError(404, 'not_found', 'Outbound intent not found')
       }
       if (sameOutcome(current, parsed) && (cleanError === undefined || current.lastError === cleanError)) return current
-      if (current.state !== 'submitted') {
+      // The source can settle an unknown outcome later. Nothing turns a settled one back.
+      const settles = current.state === 'unknown' && (parsed.state === 'confirmed' || parsed.state === 'denied')
+      if (current.state !== 'submitted' && !settles) {
         throw new OutboundError(409, 'invalid_state', `Cannot record outcome for intent in state ${current.state}`)
       }
       const { receipt: _r, deeplink: _d, degraded: _g, evidence: _e, lastError: _le, ...rest } = current
@@ -776,7 +778,7 @@ export class OutboundStore {
     const out: OutboundIntentRecord[] = []
     for (const row of rows) {
       const rec = decodeIntent(String(row.data))
-      if (rec.createdAt <= cutoff && !rec.expired && !pendingSessionSend(rec)) {
+      if (rec.createdAt <= cutoff && !rec.expired && expiresUnattended(rec)) {
         out.push(rec)
       }
     }

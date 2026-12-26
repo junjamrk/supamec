@@ -5,33 +5,35 @@ description: Check that every task handed to a helper is done once by a helper t
 
 # Verify work handed to helpers
 
-A TLA+ model in `formal/handed-out-work/` describes the steps between handing out a batch, the queue, the helper's program, the host's review, messages, Pause, Stop and a restart. TLC tries every order of those steps. `formal/handed-out-work/README.md` has the rules, the findings, the table from model step to function, and what is left out.
+A TLA+ model in `formal/handed-out-work/` describes the steps between handing out a batch, the queue, the helper's program, the host's review, messages, Pause, Stop and a restart. TLC tries every order of those steps. `formal/handed-out-work/README.md` has the rules, what the model found, the table from model step to function, and what is left out.
 
 The model does not read the code. If you change the code and only rerun the model, a pass means nothing. Follow the steps in order.
 
 ## 1. Does the change touch verified code?
 
 ```sh
-git diff cfc21d8a -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-handed-out-work/SKILL.md)
+git diff b82e3a9c -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-handed-out-work/SKILL.md)
 ```
 
-Covered code, last confirmed against the model at **sync commit `cfc21d8a`**:
+Covered code, last confirmed against the model at **sync commit `b82e3a9c`**:
 
 - `core/harness/spawner.ts`: `executeSpawn`
 - `core/harness/spawner-policy.ts`: `launchSpawnedChildSession`, `buildChildLaunchRequest`
 - `core/harness/launch-queue.ts`: all of it
-- `core/harness/runner/lifecycle.ts`: `bindExecutionTokenCleanup`, `launchSession`, `resumeSession`, `resumeSessionReady`, `executeResumeSessionReady`, `waitForSessionUnwind`, `shutdownActiveExecutions`, `steerSession`, `interruptSession`, `killSession`, `stopRun`
+- `core/harness/runner/lifecycle.ts`: `bindExecutionTokenCleanup`, `launchSession`, `promiseAndStart`, `startQueued`, `startProgram`, `handOver`, `resumeSession`, `resumeSessionReady`, `waitForSessionUnwind`, `shutdownActiveExecutions`, `steerSession`, `interruptSession`, `killSession`, `stopRun`
 - `core/harness/runner/external-runtime.ts`: `startExternalAdapterHandle`, `attachExternalRuntimeExecution`
 - `core/harness/runner/shared.ts`: `recordRunningSessionFailure`
-- `core/harness/task-completion.ts`: `shouldAutoRetryAssistantTurn`, `settleClaimedSessionTasksOnSuccess`, `wakeUnlockedDagTasks`
+- `core/harness/task-completion.ts`: `shouldAutoRetryAssistantTurn`, `settleClaimedSessionTasksOnSuccess`, `settleFinishedTurns`, `wakeUnlockedDagTasks`
 - `core/harness/verifier-evidence.ts`: `reviewChildWork`, only where it waits
 - `core/harness/run-cockpit.ts`: `pauseHarnessRun`, `resumeHarnessRun`, and `stage` in `buildRunCockpitView`
 - `core/harness/mailbox.ts`: `enqueueWakeup`, `schedule`, `recover`, `scheduleFlush`, `flushWakeups`, `deliver`, `postBoard`
-- `core/harness/facade.ts`: `onSessionTurnSettled`, `onSessionSlotFreed`, `resumeQueuedLaunches`
-- `core/harness/store/harness-store.ts`: `recoverOnStartup`
+- `core/harness/facade.ts`: `onSessionTurnSettled`, `onSessionSlotFreed`, `recoverWakeups`, `resumeQueuedLaunches`
+- `core/harness/store/harness-store.ts`: `recoverOnStartup`, `wasCutOff`, `lastTurn`
 - `core/harness/store/sessions-and-tasks.ts`: `claimTask`, `dispatchBlocker`, `updateSession`, `countActiveGlobalSessions`, `deleteUnclaimedTasks`
-- `core/harness/store/orchestration.ts`: `reserveDispatch`, `hasPendingLaunch`
+- `core/harness/store/orchestration.ts`: `reserveDispatch`, `hasPendingLaunch`, `isPaused`, `queueContinuation`
 - `core/storage/migrations/066-orchestration.ts`: the triggers `harness_task_dispatch` and `harness_dispatch_stop`
+- `core/runtime/warm-acp-bridge.ts`: `tryAcquireWarmAcpTurn`, where it asks `refusal`
+- `core/runtime/acp-adapter.ts`: `start`, where it asks `mayBegin`
 - `core/bootstrap/runtime.ts`: the calls after `api.listen`, and `harness_and_mcp` on closing
 - `core/bootstrap/timers-and-routines.ts`: the timer that calls `resumeQueuedLaunches`
 
@@ -55,19 +57,19 @@ node formal/handed-out-work/check.mjs
 node --test core/test/handed-out-work-model.test.ts core/test/finish-harness-runs.test.ts
 ```
 
-The first takes about 45 seconds. It must end with "All … checks ended as expected". The first run downloads the checker into a cache outside the repository and honours `HTTPS_PROXY`.
+The first takes about a minute. It must end with "All … checks ended as expected". The first run downloads the checker into a cache outside the repository and honours `HTTPS_PROXY`.
 
 ## 4. Read the result
 
 - **`UNEXPECTED` with a rule that breaks.** Get its path in plain words with the `/statechart` skill. Give it `formal/handed-out-work/HandedOutWork.tla`, the view `formal/handed-out-work/view.mjs`, an output folder outside the repository, the two variables printed by `sh formal/tools.sh`, and the config printed by `node formal/handed-out-work/check.mjs --cfg <name>`. The view follows helper 1 only; for a path with several helpers leave the view out.
 - **Bug or modelling error?** Go through the path one step at a time in the real code. If every step can happen, it is a bug in the change: report the path, or play it in `core/test/handed-out-work-model.test.ts`. If a step cannot happen, the model is wrong: fix that step and say what was wrong. Never weaken a rule to make it hold.
-- **`UNEXPECTED` on a `finding-*` check that now holds, or a test that fails because it was expected to fail.** The change closed that finding. Make the step in the model do what the code now does, move the rule to the kept rules in `HandedOutWork.cfg` once no other finding breaks it, remove the rule from `found`, its name from `Repair` and its `finding-*` check in `check.mjs`, add a `broken-*` check that takes the new guard out, remove the `expectFailure` mark from the test, and remove the finding from the README.
+- **A bug you fixed.** Make the step do what the code now does, and add a `Break` name and a `broken-*` check that takes the fix out again.
 - **`UNEXPECTED` on a `broken-*` check that holds.** The rule can no longer fail, so its pass proves nothing. Find out why before you go on.
 
 A rule may change only if the promise changed on purpose. Name the evidence for that.
 
 ## 5. Finish
 
-When the model describes the code at your commit and every check ends as expected, update the function names above and the README, and set the sync commit in this file (it appears twice) to the commit that holds the code you confirmed. Do not move it otherwise. In your report, say what you changed in the model, what holds, and which findings remain.
+When the model describes the code at your commit and every check ends as expected, update the function names above and the README, and set the sync commit in this file (it appears twice) to the commit that holds the code you confirmed. Do not move it otherwise. In your report, say what you changed in the model, what holds, and what the model still leaves out.
 
 After changes that skipped this skill, use `/pstack:maintain-formal-verification-skill`.

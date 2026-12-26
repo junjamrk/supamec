@@ -132,11 +132,41 @@ export async function dispatchTasks(store: Store, harness: HarnessEngine, owner:
       })),
     }
   }
+  const recordHandOut = (cardIds: readonly string[], tasks: ReadonlyArray<{ card: string; taskId: string; sessionId: string }>) => {
+    harness.store.upsertDurableRequest({
+      owner,
+      scope: 'harness_spawn',
+      requestId: key,
+      status: 'completed',
+      bootEpoch: harness.bootEpoch,
+      runId,
+      sessionId: tasks[0]?.sessionId ?? null,
+      responseJson: JSON.stringify({
+        cardIds,
+        taskIds: tasks.map(task => task.taskId),
+        sessionIds: tasks.map(task => task.sessionId),
+      }),
+      nowMs: now.getTime(),
+    })
+    for (const task of tasks) {
+      try {
+        matterLedger?.linkHarnessTask({ owner, matterId: task.card, harnessTaskId: task.taskId, nowMs: now.getTime() })
+      } catch { /* matter may come from legacy canvas card without matter row */ }
+    }
+  }
   const prior = (fallbackCards?: readonly string[]) => {
     if (!registry.replay(requestId, request)) return
     const saved = harness.store.getDurableRequest(owner, 'harness_spawn', key)
     if (saved?.runId === runId && saved.status === 'completed' && saved.responseJson) {
-      return parseReplayReceipt(saved.responseJson, fallbackCards ?? request.cards)
+      const known = fallbackCards ?? request.cards
+      if (!(JSON.parse(saved.responseJson) as { cardIds?: string[] }).cardIds) {
+        // Handed out, and not noted on the cards yet: `spawn` below waits for that, unless a crash cut it off.
+        if (saved.bootEpoch === harness.bootEpoch || !known) return
+        const done = parseReplayReceipt(saved.responseJson, known)
+        recordHandOut(known, done.tasks)
+        return done
+      }
+      return parseReplayReceipt(saved.responseJson, known)
     }
     if (saved?.status === 'failed' && harness.store.listTasks(runId).length)
       throw new CanvasConflict(409, '已有部分任务派出，请查原运行')
@@ -202,32 +232,7 @@ export async function dispatchTasks(store: Store, harness: HarnessEngine, owner:
     postResultToBoard: true,
     autoStart: true,
   })
-  const createdTaskIds = created.tasks.map(task => task.taskId)
-  const createdSessionIds = created.sessions.map(session => session.sessionId)
-  harness.store.upsertDurableRequest({
-    owner,
-    scope: 'harness_spawn',
-    requestId: key,
-    status: 'completed',
-    bootEpoch: harness.bootEpoch,
-    runId,
-    sessionId: createdSessionIds[0] ?? null,
-    responseJson: JSON.stringify({
-      cardIds: cards,
-      taskIds: createdTaskIds,
-      sessionIds: createdSessionIds,
-    }),
-    nowMs: now.getTime(),
-  })
-  if (matterLedger) {
-    for (const t of created.tasks) {
-      const cid = byId.get(t.taskId)
-      if (cid) {
-        try {
-          matterLedger.linkHarnessTask({ owner, matterId: cid, harnessTaskId: t.taskId, nowMs: now.getTime() })
-        } catch { /* matter may come from legacy canvas card without matter row */ }
-      }
-    }
-  }
-  return receipt(created.tasks.map(task => task.taskId), created.sessions.map(session => session.sessionId))
+  const done = receipt(created.tasks.map(task => task.taskId), created.sessions.map(session => session.sessionId))
+  recordHandOut(cards, done.tasks)
+  return done
 }

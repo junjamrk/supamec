@@ -1,7 +1,7 @@
-import { drainConcurrencyQueue, enqueueSessionForConcurrency } from './launch-queue.ts'
+import { enqueueSessionForConcurrency, isSessionQueued, queuedLaunch } from './launch-queue.ts'
 import { computeRunCosts, getRunControlRecord, reportedCostUsd, saveRunControlPatch, type RunCosts } from './run-controls.ts'
 import type { HarnessSession } from './schema.ts'
-import { HarnessPolicyError, type HarnessCoreState, type LaunchSessionInput } from './types.ts'
+import { HarnessPolicyError, type HarnessCoreState } from './types.ts'
 
 export type RunCockpitStage =
   | 'planning'
@@ -74,14 +74,19 @@ export async function pauseHarnessRun(params: {
 
   for (const q of core.launchQueue.queued(runId)) core.launchQueue.put({ ...q, reason: 'run_paused' })
 
-  const candidates = core.store.listSessions({ runId }).filter(
-    s => (s.state === 'running' || core.executions.has(s.sessionId) || core.launchingSessions.has(s.sessionId))
-      && s.kind !== 'chief' && s.role !== 'chief_coordinator',
-  )
+  // A program that is still starting is turned back when it is up. One that waits for an approval works too.
+  const works = (s: HarnessSession | null): boolean => s?.state === 'running'
+    || (s?.state === 'blocked' && core.runtimeHandles.has(s.sessionId))
+  const candidates = core.store.listSessions({ runId }).filter(s => works(s) && s.kind !== 'chief' && s.role !== 'chief_coordinator')
   const pausedSessionIds: string[] = []
   for (const s of candidates) {
+    // It may have finished or been stopped while the one before it was interrupted.
+    if (!works(core.store.getSession(s.sessionId))) continue
     try {
-      await interruptSession(s.sessionId, reason)
+      const interrupted = interruptSession(s.sessionId, reason)
+      // Stored before the wait: a crash in it must not leave the helper with nothing to go on with.
+      core.launchQueue.add(queuedLaunch(core, { runId, sessionId: s.sessionId, op: 'resume', launch: { prompt: '' }, reason: 'run_paused' }))
+      await interrupted
       const latest = core.store.getSession(s.sessionId)
       if (latest && latest.state !== 'stopped') {
         pausedSessionIds.push(s.sessionId)
@@ -113,11 +118,9 @@ export async function pauseHarnessRun(params: {
 
 export async function resumeHarnessRun(params: {
   core: HarnessCoreState
-  launchSession: (sessionId: string, input: LaunchSessionInput) => Promise<HarnessSession>
-  resumeSession: (sessionId: string, input?: { prompt?: string }) => Promise<HarnessSession>
   runId: string
 }): Promise<RunCockpitView> {
-  const { core, launchSession, resumeSession, runId } = params
+  const { core, runId } = params
   const run = core.store.getRun(runId)
   if (!run) throw new HarnessPolicyError('not_found', 'I5', `Run not found: ${runId}`)
   if (run.state === 'stopped' || run.outboxFrozen) {
@@ -142,10 +145,7 @@ export async function resumeHarnessRun(params: {
       nowMs: now,
       canonicalSse: { event: 'run.state', payload: { state: nextRunState, paused: false } },
     })
-    drainConcurrencyQueue(core, (item) =>
-      item.op === 'resume'
-        ? resumeSession(item.sessionId, item.launch.prompt ? { prompt: item.launch.prompt } : {})
-        : launchSession(item.sessionId, item.launch))
+    core.onSessionSlotFreed?.()
   }
   return buildRunCockpitView(core, runId)
 }
@@ -193,7 +193,7 @@ export async function enforceRunBudgetCeiling(params: {
   if (!costs.budgetExceeded) return false
   const now = core.nowMs()
   for (const q of core.launchQueue.queued(runId)) {
-    core.launchQueue.remove(q.sessionId)
+    if (!isSessionQueued(core, q.sessionId)) continue
     core.store.updateSession(q.sessionId, { state: 'blocked', blockedReason: 'budget_exceeded' }, now)
   }
   for (const s of core.store.listSessions({ runId, state: 'running' })) {
@@ -270,6 +270,7 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
     review: tasks.filter(t => t.status === 'ready_for_verification').length,
     done: tasks.filter(t => t.status === 'done').length,
   }
+  const hasStoppedTasks = tasks.some(t => t.status === 'blocked')
   const hasUnfinishedTasks = taskCounts.open > 0 || taskCounts.claimed > 0 || taskCounts.review > 0
 
   const costs = computeRunCosts(core, run, sessions)
@@ -278,7 +279,7 @@ export function buildRunCockpitView(core: HarnessCoreState, runId: string): RunC
   let stage: RunCockpitStage = 'executing'
   if (run.state === 'stopped') stage = 'stopped'
   else if (ctrl.paused) stage = 'paused'
-  else if (run.state === 'blocked' || costs.budgetExceeded || (blockedHelpers.length > 0 && activeHelpers.length === 0 && queuedHelpers.length === 0)) stage = 'blocked'
+  else if (run.state === 'blocked' || costs.budgetExceeded || ((blockedHelpers.length > 0 || hasStoppedTasks) && activeHelpers.length === 0 && queuedHelpers.length === 0)) stage = 'blocked'
   else if (taskCounts.review > 0 || helpers.some(s => s.state === 'running' && /verif/iu.test(s.role))) stage = 'verifying'
   else if (taskCounts.total > 0 && taskCounts.done === taskCounts.total && activeHelpers.length === 0 && queuedHelpers.length === 0 && blockedHelpers.length === 0) stage = 'completed'
   else if (hasUnfinishedTasks || activeHelpers.length > 0 || queuedHelpers.length > 0) stage = 'executing'

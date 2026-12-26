@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import type { AppActionManifest } from '../contracts/plan-to-nine.ts'
 import { formatRef, type Ref } from '../domain.ts'
 import { stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
@@ -100,17 +101,21 @@ export function appActionTarget(install: InstalledDirectoryAppRecord, actionId: 
   })
 }
 
-export interface ActionExecutionLease {
+/** Tells this process from an earlier one that had the same number. */
+const THIS_PROCESS = randomUUID()
+
+interface ActionExecutionLease {
   readonly pid: number
+  readonly process: unknown
   readonly gateId: string
   readonly startedAt: number
 }
 
 export function makeExecutionLease(gateId: string, nowMs: number): { readonly _execLease: ActionExecutionLease } {
-  return { _execLease: { pid: process.pid, gateId, startedAt: nowMs } }
+  return { _execLease: { pid: process.pid, process: THIS_PROCESS, gateId, startedAt: nowMs } }
 }
 
-export function readExecutionLease(result: unknown): ActionExecutionLease | null {
+function readExecutionLease(result: unknown): ActionExecutionLease | null {
   if (!result || typeof result !== 'object') return null
   const lease = (result as { _execLease?: unknown })._execLease
   if (!lease || typeof lease !== 'object') return null
@@ -118,10 +123,10 @@ export function readExecutionLease(result: unknown): ActionExecutionLease | null
   if (typeof rec.pid !== 'number' || !Number.isInteger(rec.pid) || rec.pid <= 0 || typeof rec.gateId !== 'string') {
     return null
   }
-  return { pid: rec.pid, gateId: rec.gateId, startedAt: Number(rec.startedAt ?? 0) }
+  return { pid: rec.pid, process: rec.process, gateId: rec.gateId, startedAt: Number(rec.startedAt ?? 0) }
 }
 
-export function isPidAlive(pid: number): boolean {
+function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
@@ -129,6 +134,25 @@ export function isPidAlive(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException)?.code === 'EPERM'
   }
+}
+
+/** Whether the process that had this number at `atMs` still runs. After a restart of the Mac another program may have it. */
+function isStillProcess(pid: number, atMs: number): boolean {
+  if (!isPidAlive(pid)) return false
+  try {
+    const started = execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' } })
+    return !(Date.parse(`${started.trim()} UTC`) > atMs)
+  } catch {
+    // It ended in between, or there is no `ps` to ask.
+    return isPidAlive(pid)
+  }
+}
+
+/** Whether the Core that started this execution still runs, so that its row must be left to it. */
+export function isBeingRun(result: unknown): boolean {
+  const lease = readExecutionLease(result)
+  if (!lease) return false
+  return lease.pid === process.pid ? lease.process === THIS_PROCESS : isStillProcess(lease.pid, lease.startedAt)
 }
 
 /**

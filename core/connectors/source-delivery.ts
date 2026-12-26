@@ -49,7 +49,12 @@ export class SourceDelivery {
           ? link.connector.write(target, op, key, link.version, automaticAudience)
           : { state: 'denied' as const }))
       },
-      reconcile: async key => !this.active ? { state: 'unknown' } : this.track(link.connector.reconcile(key)),
+      reconcile: async (key, sent) => {
+        if (!sent) return this.active ? this.track(link.connector.reconcile(key)) : { state: 'unknown' }
+        // Another account or installation cannot say what this one sent.
+        if (!this.active || sent.grant !== grantFor(link, sent.target)) throw new Error('Source cannot answer for this message')
+        return this.track(link.connector.reconcile(key, { ...sent, grant: link.version }))
+      },
     }
     if (link.writable) router?.registerWriter(this.writer, { kind: 'im', isRiskChannel: link.adapter.risk.level === 'high' })
   }

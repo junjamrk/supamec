@@ -1,6 +1,6 @@
 import type { AppActionManifest } from '../contracts/plan-to-nine.ts'
 import { classifyAction } from './app-action-policy.ts'
-import { settleExecution, type ExecutionResult, type PendingDispatchMeta, type WorkerReply } from './app-action-settlement.ts'
+import { settleExecution, unresolvedReason, type ExecutionResult, type PendingDispatchMeta, type WorkerReply } from './app-action-settlement.ts'
 import { AppOutboundWrites, refusedByServer, type AppWriteRequest, type ObservedWrite } from './app-outbound-writes.ts'
 import type { AppProcessHost } from './app-process-host.ts'
 import { reachableHosts } from './app-process-spawn.ts'
@@ -18,6 +18,8 @@ export interface AppActionExecutorDeps {
 export class AppActionExecutor {
   private readonly deps: AppActionExecutorDeps
   private readonly writes: AppOutboundWrites
+  /** Actions whose request is out while the proxy still waits for the server. */
+  private readonly awaitingAnswer = new Set<string>()
 
   constructor(deps: AppActionExecutorDeps) {
     this.deps = deps
@@ -34,20 +36,29 @@ export class AppActionExecutor {
       return { outcome: 'denied', error: `Action '${action.id}' cannot execute: app '${install.appId}' has no workerEntryPath` }
     }
     const { owner, appId } = install
-    const { writeDomains } = classifyAction(install, action)
+    const { writeDomains, money } = classifyAction(install, action)
     const grant = writeDomains.length === 0 ? undefined : this.writes.issue({
       owner, appId, domains: reachableHosts(writeDomains),
+      // An earlier one may have become unknown since the owner approved this one.
+      heldBack: () => {
+        const unresolved = this.deps.storage.findUnresolvedAction(owner, appId, action.id, money)
+        return unresolved && unresolvedReason(unresolved)
+      },
       onSending: (sent) => {
         const row = this.deps.storage.getAction(owner, meta.actionLogId)
         this.deps.storage.updateActionOutcome(
           owner, meta.actionLogId, 'executing', { ...(row?.result as object | null), _sentWrite: sent }, { expectedOutcome: 'executing' },
         )
+        this.awaitingAnswer.add(meta.actionLogId)
       },
-      onSettled: (observed) => this.settleLateAnswer(owner, meta.actionLogId, observed),
+      onSettled: (observed) => {
+        this.awaitingAnswer.delete(meta.actionLogId)
+        this.settleLateAnswer(owner, meta.actionLogId, observed)
+      },
     })
     let reply: WorkerReply
     try {
-      const { handled, data } = await this.deps.processHost.invokeWorkerAction(appId, action.id, meta.args, {
+      const { handled, data, reason } = await this.deps.processHost.invokeWorkerAction(appId, meta.snapshotSha256, action.id, meta.args, {
         caller: meta.caller,
         approvedByOwner: meta.approvedByOwner,
         simulatedPaperExecution: meta.simulatedPaperExecution,
@@ -55,7 +66,7 @@ export class AppActionExecutor {
         outboundIntentId,
       }, grant?.token)
       const refused = data && typeof data === 'object' && (data as { ok?: unknown }).ok === false
-      if (!handled) reply = { kind: 'refused', error: `Worker for '${appId}' did not handle action '${action.id}'` }
+      if (!handled) reply = { kind: 'refused', error: reason ?? `Worker for '${appId}' did not handle action '${action.id}'` }
       else if (refused) reply = { kind: 'refused', data, error: String((data as { error?: unknown }).error ?? `Action '${action.id}' rejected by worker`) }
       else reply = { kind: 'done', data }
     } catch (err) {
@@ -74,6 +85,11 @@ export class AppActionExecutor {
     if (happened || refused) {
       this.deps.storage.updateActionOutcome(owner, actionLogId, happened ? 'executed' : 'denied', undefined, { expectedOutcome: 'unknown' })
     }
+  }
+
+  /** The server may still say what happened to this action. */
+  awaitsAnswer(actionLogId: string): boolean {
+    return this.awaitingAnswer.has(actionLogId)
   }
 
   sendWrite(owner: string, appId: string, request: AppWriteRequest): Promise<unknown> {

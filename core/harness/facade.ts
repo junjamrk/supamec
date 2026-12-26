@@ -35,7 +35,7 @@ import {
 } from './run-cockpit.ts'
 import { waitForMcpApproval } from './runner/acp-permissions.ts'
 import { SessionRunner } from './runner/lifecycle.ts'
-import { settleClaimedSessionTasksOnSuccess } from './task-completion.ts'
+import { settleClaimedSessionTasksOnSuccess, settleFinishedTurns } from './task-completion.ts'
 import {
   extractCanonicalRuntimeId,
   INTERNAL_RUNTIMES,
@@ -157,10 +157,7 @@ export class HarnessFacade implements HarnessEngineLike {
       }
     }
     this.core.onSessionSlotFreed = () => {
-      drainConcurrencyQueue(this.core, (item) =>
-        item.op === 'resume'
-          ? this.runner.resumeSession(item.sessionId, item.launch.prompt ? { prompt: item.launch.prompt } : {})
-          : this.runner.launchSession(item.sessionId, item.launch))
+      drainConcurrencyQueue(this.core, sessionId => this.runner.startQueued(sessionId))
     }
 
     registerBuiltinLcmToolsOnFacade(
@@ -194,12 +191,7 @@ export class HarnessFacade implements HarnessEngineLike {
   }
 
   resumeRun(runId: string): Promise<RunCockpitView> {
-    return resumeHarnessRun({
-      core: this.core,
-      launchSession: (sid, inp) => this.launchSession(sid, inp),
-      resumeSession: (sid, inp) => this.resumeSession(sid, inp),
-      runId,
-    })
+    return resumeHarnessRun({ core: this.core, runId })
   }
 
   setRunBudgetCeiling(runId: string, budgetCeilingUsd: number | null): Promise<RunCockpitView> {
@@ -439,7 +431,12 @@ export class HarnessFacade implements HarnessEngineLike {
     return this.mailbox.listPendingWakeups(targetSessionId)
   }
 
-  recoverWakeups(): void { this.mailbox.recover() }
+  /** What was owed when Core last stopped: work a crash cut off, turns that had ended and wake-ups not delivered. */
+  recoverWakeups(): void {
+    this.core.launchQueue.reload()
+    void settleFinishedTurns(this.core, this.dagScheduler)
+    this.mailbox.recover()
+  }
 
   /** Starts what was queued when Core last stopped. Paused runs keep waiting for the owner. */
   resumeQueuedLaunches(): void { this.core.onSessionSlotFreed?.() }

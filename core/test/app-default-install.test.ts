@@ -9,16 +9,16 @@ const probeWorker = `
 const { readFileSync, readdirSync, writeFileSync } = await import('node:' + 'fs')
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-export async function onAction(_id, args) {
+export async function onAction(_id, { state, installed }) {
   const app = resolve(dirname(fileURLToPath(import.meta.url)), '..')
   const attempt = fn => { try { fn(); return 'allowed' } catch (err) { return err.code ?? String(err) } }
   return {
     ok: true,
     own: attempt(() => readFileSync(app + '/app.json')),
     ownWrite: attempt(() => writeFileSync(app + '/app.json.new', 'x')),
-    siblings: attempt(() => readdirSync(resolve(app, '..'))),
-    sibling: attempt(() => readFileSync(resolve(app, '../neighbour/app.json'))),
-    token: attempt(() => readFileSync(resolve(app, '../../../../api-token'))),
+    siblings: attempt(() => readdirSync(installed)),
+    sibling: attempt(() => readFileSync(installed + '/neighbour/app.json')),
+    token: attempt(() => readFileSync(state + '/api-token')),
   }
 }
 `
@@ -46,7 +46,10 @@ test('a worker under ~/.mec reads its own folder and nothing else there', async 
   const core = await defaultInstall(t)
   await installApp(t, core, 'neighbour', {})
   await installApp(t, core, 'probe', { workerEntryPath: 'worker/index.mjs', actions: [probeAction] }, { 'worker/index.mjs': probeWorker })
-  const run = await core.post('/api/apps/v2/probe/actions/invoke', { actionId: 'probe', args: {} })
+  const [tenant] = readdirSync(join(core.state, 'apps')).filter(name => /^[a-f0-9]{32}$/.test(name))
+  const args = { state: core.state, installed: join(core.state, 'apps', tenant!, 'installed') }
+  readFileSync(join(args.installed, 'neighbour/app.json'))
+  const run = await core.post('/api/apps/v2/probe/actions/invoke', { actionId: 'probe', args })
   assert.equal(run.status, 200, JSON.stringify(run.body))
   const { own, ownWrite, siblings, sibling, token } = (run.body.result ?? run.body).data
   assert.equal(own, 'allowed')

@@ -152,5 +152,5 @@ export function computeRunCosts(core: HarnessCoreState, run: HarnessRun, session
 }
 
 function isPending(core: HarnessCoreState, session: HarnessSession): boolean {
-  return core.launchQueue.isPending(session.sessionId)
+  return core.launchQueue.pending(session.sessionId) !== undefined
 }

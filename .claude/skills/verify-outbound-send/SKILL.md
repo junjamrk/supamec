@@ -5,17 +5,18 @@ description: "Recheck that messages sent in the owner's name go out at most once
 
 # Verify sending as the owner
 
-`formal/outbound-send/OutboundSend.tla` models the order of events between an agent writing a reply and the source sending it. TLC tries every order within its bounds. `core/test/outbound-send-order.test.ts` drives the real code through the same steps. Read `formal/outbound-send/README.md` first: the promise, the rules in plain words, the table from model step to function, the bounds and the open findings.
+`formal/outbound-send/OutboundSend.tla` models the order of events between an agent writing a reply and the source sending it. TLC tries every order within its bounds. `core/test/outbound-send-order.test.ts` drives the real code through the same steps. Read `formal/outbound-send/README.md` first: the promise, the rules in plain words, the table from model step to function, the bounds, the repaired findings and what each source can answer after a restart.
 
 ## Does your change touch it?
 
-Last confirmed against the code at commit **`e9cf4b77`**. List what moved since then, your uncommitted work included:
+Last confirmed against the code at commit **`59f6881e`**. List what moved since then, your uncommitted work included:
 
 ```sh
-git diff e9cf4b77 -- \
+git diff 59f6881e -- \
   core/outbound/{gate,gate-flows,gate-helpers,gate-drafts,intents,intent-policy,undo,router,breaker,reviewer}.ts \
   core/sessions/{inbound,authority,delivery,reply-context,cards,state}.ts \
   core/policy/gate.ts core/connectors/source-delivery.ts \
+  packs/{slack,telegram}/connector.ts packs/office-sources/session.ts packs/local-im/index.ts \
   core/bootstrap/{connectors,runtime,timers-and-routines,execute-automation}.ts
 ```
 
@@ -24,11 +25,11 @@ Only these functions are covered. A change elsewhere in those files has no effec
 | File | Covered |
 |---|---|
 | `core/outbound/gate-flows.ts` | `tryExecuteAutoUndoFlow`, `submitAuto`, `atomicFinalGuard`, `autoPolicyBlock`, `autoRefusal`, `executeAutoSendFlow`, `runApproveAndSubmitFlow`, `recoverOnStartupFlow`, `sessionPermits` |
-| `core/outbound/gate.ts` | `executeAutoSend`, `approveAndSubmit`, `rejectDraft`, `startUndoTimers`, `sweepAutoUndo`, `holdFailed`, `resolveUnknown`, `setStop` |
+| `core/outbound/gate.ts` | `executeAutoSend`, `tryExecuteAutoUndo`, `approveAndSubmit`, `rejectDraft`, `startUndoTimers`, `sweepAutoUndo`, `askOpenSends`, `holdFailed`, `resendUnknown`, `setStop` |
 | `core/outbound/intents.ts` | `claimSubmission`, `markApproved`, `markSubmitted`, `markOutcome`, `downgradeToAsk`, `setStopped`, `editDraftBody`, `markRejectedExplicit`, `discardDraft`, `resubmitUnknown` |
-| `core/outbound/` others | `undoStatusOf`, `pendingSessionSend`, `creationSnapshot`, `dispatchSubmitted`, `recordOutcome`, `reconcileSubmitted`, router `dispatch` and `reconcile`, breaker `canAutoSend`, `recordAutoSend`, `recordHumanIntervention` |
+| `core/outbound/` others | `undoStatusOf`, `pendingSessionSend`, `awaitsAutoSend`, `expiresUnattended`, `creationSnapshot`, `askOutcome`, `dispatchSubmitted`, `recordOutcome`, `reconcileSubmitted`, router `dispatch`, `reconcile` and `sentRecord`, breaker `canAutoSend`, `recordAutoSend`, `recordHumanIntervention` |
 | `core/sessions/` | `handleInbound`, `sessionAllowed`, `settingsAllow`, `currentReply`, `pendingCards`, `SessionPreferences.apply` |
-| the rest | `expireUnattendedIntents`, `SourceDelivery` `write` and `reconcile`, `reviewInChat`, and the order in which bootstrap recovers sends, registers sources and starts timers |
+| the rest | `expireUnattendedIntents`, `SourceDelivery` `write` and `reconcile`, `reconcile` with a `SentRecord` in `packs/slack/connector.ts`, `packs/telegram/connector.ts`, `packs/office-sources/session.ts` and `packs/local-im/index.ts`, `reviewInChat`, and the order in which bootstrap recovers sends, registers sources and starts timers |
 
 Also look for new code that writes `personal_outbound_intents` or calls a source writer: `rg "personal_outbound_intents|\.write\(" core --glob '!core/test/**'`. A new writer is a new step.
 
@@ -55,9 +56,11 @@ Do this before you trust a pass:
 Read every counterexample with the pstack `/statechart` skill. `node formal/outbound-send/check.mjs --cfg <check>` prints the path of the config to give it, and `formal/outbound-send/view.mjs` holds the plain-language labels. Keep its output outside the repository.
 
 - **`UNEXPECTED`, a rule breaks.** Follow the path through the functions in the README's table. If the code cannot take one of the steps, the model is wrong: fix the model. If it can, replay it as a test beside the others, one step per action. If the replay shows it, it is a bug in the code. Do not weaken the rule.
-- **`UNEXPECTED`, a `finding-*` now holds.** The model says the defect is gone. Check that the code was repaired and not only the model.
-- **A test marked `expectFailure` passes.** The defect is fixed. Remove the mark, make the repair the normal behaviour in the spec (the matching `Fixed("...")`), and move its rule from `found` in `check.mjs` to `OutboundSend.cfg`.
-- **`expectFailure` fails with another message.** The replay no longer reaches the defect. Repair the replay.
+- **`UNEXPECTED`, a `broken-*` holds.** The guard it takes out no longer matters, or the rule has lost the ability to fail. Find out which before you change anything.
+- **A `finding-*` test fails.** A defect that was repaired is back. The README names the repair and its commit.
+- **A new defect you cannot repair now.** Add its replay with node's `expectFailure` and the message it fails with, and a check in `check.mjs` that names the broken rule in `fails`, so that both report themselves once it is repaired.
+
+A new source that can send as the owner has to answer `reconcile` with a `SentRecord`, or say `unknown`. It throws when it could not be read. The last describe block of the test restarts Slack, Telegram and the office sources that way; add yours there. The local gateways are not in it.
 
 ## When you are done
 

@@ -93,7 +93,7 @@ test('unknown action recovery keeps writer, payload and approval binding even wh
   assert.equal((await gate.approveAndSubmit(owner, draft.idempotencyKey, approval)).state, 'unknown')
   assert.equal((await gate.approveAndSubmit(owner, draft.idempotencyKey, approval)).state, 'unknown')
   assert.equal(calls, 1)
-  const retry = gate.resolveUnknown(owner, draft.idempotencyKey, 'resend').intent
+  const retry = (await gate.resendUnknown(owner, draft.idempotencyKey)).intent
   assert.notEqual(retry.idempotencyKey, draft.idempotencyKey)
   assert.deepEqual(retry.op, draft.op)
   assert.deepEqual(retry.actionIntent, draft.actionIntent)

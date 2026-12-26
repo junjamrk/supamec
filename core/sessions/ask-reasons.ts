@@ -19,7 +19,7 @@ const refused: Record<string, AskReason> = {
   'reviewer_rejected:untrusted_source_influence': 'untrusted',
   'reviewer_rejected:ungrounded_claim': 'unsupported',
   'reviewer_rejected:missing_rule_or_fact_citation': 'unsupported',
-  session_not_allowed: 'unconfirmed', stale_context: 'changed', stale_knowledge: 'changed', stale_approval: 'changed',
+  session_not_allowed: 'unconfirmed', auto_undo_overdue: 'late', stale_context: 'changed', stale_knowledge: 'changed', stale_approval: 'changed',
 }
 
 export function askReasons(row: Pick<OutboundIntentRecord, 'redLines' | 'revertedReason' | 'sourceReply'>): AskReason[] {

@@ -1,4 +1,4 @@
-import { pendingSessionSend } from '../outbound/undo.ts'
+import { expiresUnattended } from '../outbound/undo.ts'
 import { canonicalizePath } from '../runtime/sandbox/env.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -421,7 +421,7 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       const updateStmt = this.db.prepare("UPDATE personal_outbound_intents SET state = 'denied', expired = 1, rejected_explicit = 0, resolved_at = ?, updated_at = ?, data = ? WHERE owner = ? AND idempotency_key = ?")
       for (const row of rows) {
         const rec = JSON.parse(String(row.data)) as OutboundIntentRecord
-        if (rec.createdAt > cutoff || rec.expired || pendingSessionSend(rec)) continue
+        if (rec.createdAt > cutoff || rec.expired || !expiresUnattended(rec)) continue
         const updated: OutboundIntentRecord = { ...rec, state: 'denied', expired: true, rejectedExplicit: false, resolvedAt: nowMs, revertedReason: 'expired_unattended', updatedAt: nowMs }
         updateStmt.run(nowMs, nowMs, JSON.stringify(updated), normalizedOwner, rec.idempotencyKey)
         this.recordLearningSignal({ owner: normalizedOwner, kind: 'draft_expired_unattended', scopeKey: rec.contextScopeKey ?? rec.contactRef ?? rec.target, payload: { idempotencyKey: rec.idempotencyKey, createdAt: rec.createdAt, expiredAt: nowMs }, nowMs })

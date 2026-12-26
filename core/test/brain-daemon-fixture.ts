@@ -33,15 +33,16 @@ function directConversation(clock: VirtualClock) {
     conversation: async (ref: string) => ({ ref, kind: ref === group ? 'group' : 'dm', title: ref === group ? 'Test group' : 'Test conversation', members: [source.me, source.peer] }),
   })
   source.adapter.connect = () => connector as never
-  const say = (from: 'peer' | 'owner', text: string, where: 'dm' | 'group' = 'dm') => {
-    const stream = where === 'group' ? group : source.room
+  /** `room: 'group'` sends to the group they share. Anything else given replaces that part of the message. */
+  const say = (from: 'peer' | 'owner', text: string, { room = 'dm', ...extra }: Partial<Change> & { room?: 'dm' | 'group' } = {}) => {
+    const stream = room === 'group' ? group : source.room
     const n = sent.length + 1
     const id = source.msgRef.replace(/om_1$/u, `om_${n}`) as Change['id']
     const change: Change = {
       id, kind: 'message.created', stream, author: from === 'peer' ? source.peer : source.me, authorKind: 'human',
       isSelf: from === 'owner', occurredAt: clock.now().toISOString(), cursor: JSON.stringify([stream, n, id]),
       // In a group, a message that asks the owner names them.
-      content: { blocks: [{ type: 'text', spans: [...(where === 'group' ? [{ type: 'mention' as const, ref: source.me, label: '@Owner' }] : []), { type: 'text', text }] }] },
+      content: { blocks: [{ type: 'text', spans: [...(room === 'group' ? [{ type: 'mention' as const, ref: source.me, label: '@Owner' }] : []), { type: 'text', text }] }] }, ...extra,
     }
     sent.push(change)
     live.push(change)

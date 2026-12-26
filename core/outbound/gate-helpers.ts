@@ -63,6 +63,8 @@ export interface GateContext {
   requireIndependentReview?: boolean
   observeOnly?: boolean
   observeByDefault?: boolean
+  /** Keys of drafts at a channel right now. Any other submitted draft lost its answer. */
+  sending: Set<string>
   sleep: (ms: number) => Promise<void>
   nowMs: () => number
 }
@@ -276,6 +278,18 @@ export async function reconcileSubmitted(
   }
 }
 
+/** What the channel says became of a claimed draft. Undefined when it could not be asked. */
+export async function askOutcome(ctx: GateContext, intent: OutboundIntentRecord): Promise<WriteResult | undefined> {
+  if (!isSourceIntent(intent)) return reconcileSubmitted(ctx, intent)
+  if (!intent.sendChannel || !ctx.channelRouter?.hasWriter(intent.sendChannel)) return undefined
+  try {
+    const answer = await ctx.channelRouter.reconcile(intent)
+    return answer.state === 'unsupported' ? { state: 'unknown' } : answer
+  } catch {
+    return undefined
+  }
+}
+
 export async function dispatchSubmitted(
   ctx: GateContext,
   intent: OutboundIntentRecord,
@@ -285,6 +299,17 @@ export async function dispatchSubmitted(
     opOverride?: OutboundOp
     sendChannel?: ExtensibleSendChannel
   },
+): Promise<OutboundIntentRecord> {
+  ctx.sending.add(intent.idempotencyKey)
+  try {
+    return await dispatchClaimed(ctx, intent, options)
+  } finally {
+    ctx.sending.delete(intent.idempotencyKey)
+  }
+}
+
+async function dispatchClaimed(
+  ctx: GateContext, intent: OutboundIntentRecord, options: Parameters<typeof dispatchSubmitted>[2],
 ): Promise<OutboundIntentRecord> {
   const conn = options?.connector ?? ctx.connector
   const op = options?.opOverride ?? intent.op

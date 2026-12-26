@@ -9,6 +9,7 @@ import { SessionPreferences } from './state.ts'
 import { agentSeeds } from './runs.ts'
 import { submittedObligations } from './reply-obligations.ts'
 import { sessionStreams } from './streams.ts'
+import { unconfirmedSends } from './unconfirmed-sends.ts'
 
 type Dependencies = Pick<SuperAgentApiDeps,
   'store' | 'ledger' | 'clock' | 'sourceService' | 'learning' | 'harness' | 'appMarket'>
@@ -28,6 +29,7 @@ function streamAttention(deps: Dependencies, owner: string, obligations: readonl
   const submitted = obligations.length && submittedObligations(deps.store, owner)
   const preferences = state.list(owner)
   const cards = Map.groupBy(pendingCards(deps.store, owner), item => item.card.sessionId)
+  const unknown = Map.groupBy(deps.store.outbound.listIntents(owner, { state: 'unknown' }), row => row.project)
   const byStream = Map.groupBy(obligations.flatMap(item => item.streams.map(stream => ({ stream, item }))), r => String(r.stream))
   const unlinked = new Set(obligations.filter(item => item.state === 'pending_me').map(item => item.id))
   const visible = new Set<string>()
@@ -57,6 +59,9 @@ function streamAttention(deps: Dependencies, owner: string, obligations: readonl
       }
       signals[attention] = (signals[attention] ?? 0) + 1
     }
+    const unconfirmed = unconfirmedSends(deps.store, seed, unknown.get('session/' + id) ?? [], deps.clock.now().getTime()).length
+    signals.needs += unconfirmed
+    if (!muted) extra += unconfirmed
     return {
       ...seed, canDeliver: canDeliver(deps.sourceService, seed), signals: muted ? {} : signals,
       ...(pendingObligations.length && { pendingObligations }),

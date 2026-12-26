@@ -28,7 +28,7 @@ function draft(v, d) {
   const runs = attempts(v).filter((run) => run.d === d).map((run) => stages[run.at]);
   if (runs.length) return [...new Set(runs)].sort().join(" and ");
   if (row.state !== "draft") return ends[row.state];
-  if (row.level === "silent") return "Silent draft that nobody is working on";
+  if (row.level === "silent") return "Silent draft waiting for the sweep to hand it over";
   if (row.level === "ask") return "Waiting for the owner";
   return ["In the 60-second undo window", "Undo window over", "More than 30 minutes old", "More than an hour old"][row.age];
 }
@@ -49,6 +49,7 @@ const labels = {
   PostSaved: "a scheduled post is saved for the owner",
   ClockStarts: "the timer or the sweep picks it up",
   CheckThrows: "a check throws an error",
+  OrphanHandedBack: "the sweep hands over a silent draft nobody is working on",
   ReviewerApproves: "the reviewer approves",
   ReviewerRefuses: "the reviewer refuses or fails",
   CountAndCall: "the source is called",
@@ -59,7 +60,6 @@ const labels = {
   OwnerResumes: "the owner resumes sending",
   OwnerObserves: "the owner turns live sending off",
   OwnerApproves: "the owner approves",
-  OwnerResends: "the owner picks resend",
   TimePasses: "time passes",
   Expires: "the five-minute expiry pass runs",
   Crash: "Core stops",
@@ -68,6 +68,10 @@ const labels = {
 
 export function step(action, from, to) {
   if (action === "OwnerSetsLevel") return to.conv.level === "auto" ? "the owner restores the level" : "the owner lowers the level or mutes";
+  if (action === "OwnerResends" || action === "SourceAsked") {
+    const found = drafts(to).some((d) => from.row[d].state === "unknown" && to.row[d].state === "confirmed");
+    return `${action === "OwnerResends" ? "the owner picks resend" : "the sweep asks the source"}, ${found ? "it shows the message" : "it does not show the message"}`;
+  }
   if (action === "SourceAnswers") {
     const run = Object.values(to.att).find((now) => now.at === "recording" && !Object.values(from.att).some((was) => was.d === now.d && was.at === "recording"));
     const arrived = drafts(to).some((d) => to.row[d].copies > from.row[d].copies);

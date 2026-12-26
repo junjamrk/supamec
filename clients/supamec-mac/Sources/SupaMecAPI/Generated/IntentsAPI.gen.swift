@@ -32,7 +32,7 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "intents", intentKey, "reject"], body: body)
   }
 
-  /// Resolves an intent whose delivery is unknown.
+  /// Resolves an intent whose delivery is unknown. Resend asks the channel first and answers mark_sent if the message arrived.
   /// `POST /api/intents/{intentKey}/resolve`
   public static func resolveIntent(intentKey: String, _ body: ResolveIntentBody) -> CoreRequest<ResolveIntentResponse> {
     CoreRequest(method: .post, path: ["api", "intents", intentKey, "resolve"], body: body)

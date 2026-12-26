@@ -172,6 +172,8 @@ function autoPolicyBlock(ctx: GateContext, intent: OutboundIntentRecord, input?:
   if (ctx.store.isStopped(owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
   const runtimeMode = ctx.store.getRuntimeMode(owner, runtimeDefaults(ctx))
   if (!runtimeMode.liveWrites) return 'observe_mode_active'
+  // 过了无人看管的保留期，说明本人早已离开这段对话。休眠可以落在任何一次等待里，所以领取发送权的事务也问这一条。
+  if (sourceAuto && now - intent.createdAt > UNATTENDED_EXPIRATION_MS) return 'auto_undo_overdue'
   const matterBlock = boundMatterBlockReason(ctx, intent)
   if (matterBlock) return matterBlock
   const blocked = autoBlockReason(ctx, intent, now)
@@ -680,10 +682,6 @@ export async function tryExecuteAutoUndoFlow(
     case 'counting':
       return { executed: false, reason: 'undo_window_active', remainingMs: status.remainingMs, intent: current }
     case 'elapsed':
-      // 过了无人看管的保留期才轮到它，说明本人早已离开这段对话：交回询问，不再自动发出。
-      if (current.sourceAuto && ctx.nowMs() - current.createdAt > UNATTENDED_EXPIRATION_MS) {
-        return autoRefusal(ctx, current, 'auto_undo_overdue')
-      }
       return submitAuto(ctx, current)
   }
 }

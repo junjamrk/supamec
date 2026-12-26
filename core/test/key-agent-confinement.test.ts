@@ -9,8 +9,8 @@ import type { RuntimeStartInput } from '../runtime/adapter.ts'
 import { KeyInjectedAgentAdapter } from '../runtime/key-agent-adapter.ts'
 import { configureNativeKeyAgent } from '../runtime/programs/key.ts'
 import { script, type StubStep } from './acp-daemon-fixture.ts'
+import { noSandbox } from './runner-limits.ts'
 
-const skip = process.platform !== 'darwin' && 'Core confines these agents with Seatbelt'
 const key = { baseUrl: 'https://api.example.com/v1', secret: 'sk-test-secret' }
 
 function folder(t: TestContext) {
@@ -43,7 +43,7 @@ const targets = (root: string) => ({
 })
 const attempts = (root: string) => Object.values(targets(root)).map(path => ({ op: 'write', path }) as const)
 
-it('a read-only agent with a pasted key cannot write anywhere', { skip }, async t => {
+it('a read-only agent with a pasted key cannot write anywhere', { skip: noSandbox }, async t => {
   const root = folder(t)
   const { workspace, elsewhere, home } = targets(root)
   t.after(() => rmSync(home, { force: true }))
@@ -51,7 +51,7 @@ it('a read-only agent with a pasted key cannot write anywhere', { skip }, async 
   for (const path of [workspace, elsewhere, home]) assert.equal(existsSync(path), false, path)
 })
 
-it('a writer with a pasted key writes in its workspace and nowhere else', { skip }, async t => {
+it('a writer with a pasted key writes in its workspace and nowhere else', { skip: noSandbox }, async t => {
   const root = folder(t)
   const { workspace, elsewhere, home } = targets(root)
   t.after(() => rmSync(home, { force: true }))
@@ -60,7 +60,7 @@ it('a writer with a pasted key writes in its workspace and nowhere else', { skip
   for (const path of [elsewhere, home]) assert.equal(existsSync(path), false, path)
 })
 
-it('a writer given a worktree writes there and not in the checkout it came from', { skip }, async t => {
+it('a writer given a worktree writes there and not in the checkout it came from', { skip: noSandbox }, async t => {
   const root = folder(t)
   const worktreePath = join(root, 'worktree')
   mkdirSync(worktreePath)

@@ -5,8 +5,9 @@ import type { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import { registerChannelDb } from '../outbound/intent-store-channels.ts'
 import { formatAttentionDay } from '../proactivity/attention-math.ts'
+import { withStoreSavepoint } from '../storage/savepoint.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
-import { readSentWrite } from './app-action-ledger.ts'
+import { readSentWrite, type AppActionLedgerEntry } from './app-action-ledger.ts'
 import { checkAmount, classifyAction, leavesThisMac, resolveActionLevel } from './app-action-policy.ts'
 import { AppActionExecutor, type SendWrite } from './app-action-executor.ts'
 import { unresolvedReason, type ExecutionResult, type PendingDispatchMeta } from './app-action-settlement.ts'
@@ -19,9 +20,8 @@ import {
   appChannelId,
   extractReportedNotional,
   hasActionSnapshotDrifted,
-  isPidAlive,
+  isBeingRun,
   makeExecutionLease,
-  readExecutionLease,
   resolveDraftConfirmation,
 } from './app-action-helpers.ts'
 
@@ -57,7 +57,8 @@ export interface AppActionGateDeps {
   readonly outboundGate?: OutboundGate
   /** Performs an approved write over the network. Absent when this host has no egress proxy. */
   readonly sendWrite?: SendWrite
-  readonly onUnknownOutcome?: (install: InstalledDirectoryAppRecord, action: AppActionManifest) => void
+  /** Called for every action that ends as `unknown`, in the transaction that says so. */
+  readonly onUnknownOutcome?: (entry: AppActionLedgerEntry) => void
   readonly autoUndoWindowMs?: number
   readonly onError?: (context: string, error: unknown) => void
   readonly nowMs?: () => number
@@ -78,13 +79,20 @@ export class AppActionGate {
   constructor(deps: AppActionGateDeps) {
     this.deps = deps
     this.executor = new AppActionExecutor(deps)
-    // #2: Only recover `'executing'` rows whose owning OS process is dead (or legacy rows lacking a lease),
-    // never clobbering active in-flight reservations of another live gate instance in this process!
-    this.deps.storage.failInterruptedExecutingActions(this.deps.owner, (entry) => {
-      const lease = readExecutionLease(entry.result)
-      return !lease || !isPidAlive(lease.pid)
-    })
+    // An action another live gate is running keeps its row.
+    for (const entry of this.deps.storage.listExecutingActions(this.deps.owner)) {
+      if (!isBeingRun(entry.result)) this.settle(() => this.deps.storage.settleInterruptedAction(entry))
+    }
     this.recoverScheduledAutoUndo()
+  }
+
+  /** Ends an execution. An unknown outcome and the notice about it are written together, so neither is lost alone. */
+  private settle(write: () => AppActionLedgerEntry | null): AppActionLedgerEntry | null {
+    return withStoreSavepoint(this.deps.storage.rawDb, () => {
+      const entry = write()
+      if (entry?.outcome === 'unknown') this.deps.onUnknownOutcome?.(entry)
+      return entry
+    })
   }
 
   private rejectDraftIfPending(owner: string, outboundIntentId: string | null | undefined): void {
@@ -127,8 +135,10 @@ export class AppActionGate {
           execRes = { outcome: 'denied', error: err instanceof Error ? err.message : String(err) }
         }
         const desiredOutcome = execRes.outcome
-        if (desiredOutcome === 'denied') this.rejectDraftIfPending(opts.owner, opts.outboundIntentId)
-        const sent = readSentWrite(this.deps.storage.getAction(opts.owner, opts.actionLogId)?.result)
+        const row = this.deps.storage.getAction(opts.owner, opts.actionLogId)
+        const outboundIntentId = row?.outboundIntentId
+        if (desiredOutcome === 'denied') this.rejectDraftIfPending(opts.owner, outboundIntentId)
+        const sent = readSentWrite(row?.result)
         const resultPayload = {
           ...(desiredOutcome === 'executed'
             ? (execRes.data && typeof execRes.data === 'object' ? execRes.data : { data: execRes.data })
@@ -139,10 +149,10 @@ export class AppActionGate {
         const recordedAmount = opts.reservedAmount !== null
           ? Math.max(opts.reservedAmount, settledNotional ?? 0)
           : settledNotional
-        const updated = this.deps.storage.updateActionOutcome(
+        const updated = this.settle(() => this.deps.storage.updateActionOutcome(
           opts.owner, opts.actionLogId, desiredOutcome, resultPayload,
           { day: opts.day, amount: recordedAmount, expectedOutcome: 'executing' },
-        )
+        ))
         settled = true
         const actualOutcome = updated && updated.outcome !== desiredOutcome
           ? (updated.outcome === 'executing' ? 'denied' : updated.outcome)
@@ -151,7 +161,7 @@ export class AppActionGate {
           actionLogId: opts.actionLogId,
           outcome: actualOutcome,
           simulatedPaperExecution: opts.meta.simulatedPaperExecution,
-          ...(opts.outboundIntentId ? { outboundIntentId: opts.outboundIntentId } : {}),
+          ...(outboundIntentId ? { outboundIntentId } : {}),
           ...(execRes.data !== undefined ? { data: execRes.data } : {}),
           ...(execRes.error ? { reason: execRes.error } : {}),
           ...(opts.redLines ? { redLines: opts.redLines } : {}),
@@ -159,15 +169,14 @@ export class AppActionGate {
       } finally {
         if (!settled) {
           try {
-            this.deps.storage.updateActionOutcome(
+            this.settle(() => this.deps.storage.updateActionOutcome(
               opts.owner, opts.actionLogId, 'unknown', undefined, { day: opts.day, expectedOutcome: 'executing' },
-            )
+            ))
           } catch (err) {
             this.deps.onError?.(`settleFallback:${opts.actionLogId}`, err)
           }
         }
         this.inFlightExecutions.delete(opts.actionLogId)
-        if (this.deps.storage.getAction(opts.owner, opts.actionLogId)?.outcome === 'unknown') this.deps.onUnknownOutcome?.(opts.install, opts.action)
       }
     })()
     this.inFlightExecutions.set(opts.actionLogId, work)
@@ -211,6 +220,9 @@ export class AppActionGate {
   /** The owner looked at the account and says whether an action with an unknown outcome took effect. */
   resolveUnknown(input: { readonly owner: string; readonly appId: string; readonly actionLogId: string; readonly happened: boolean }): InvokeDirectoryAppActionResult {
     this.assertOwnerScope(input.owner)
+    if (this.executor.awaitsAnswer(input.actionLogId)) {
+      throw new OutboundError(409, 'invalid_state', 'The server has not answered yet. Its answer settles this action by itself; if none comes, say what happened in a minute')
+    }
     const outcome = input.happened ? 'executed' : 'denied'
     if (!this.deps.storage.claimActionOutcome(input.owner, input.appId, input.actionLogId, 'unknown', outcome)) {
       throw new OutboundError(409, 'invalid_state', 'This action has no unknown outcome to settle')
@@ -250,6 +262,11 @@ export class AppActionGate {
               this.lastWorkerResult.set(key, { outcome: 'denied', error: 'Application or action is no longer active' })
               return { state: 'denied' }
             }
+            // Limits and domains belong to the version too: the ones the owner approved, or none.
+            if (currentInstall.installationId !== install.installationId || currentInstall.snapshotSha256 !== meta.snapshotSha256) {
+              this.lastWorkerResult.set(key, { outcome: 'denied', error: 'The app changed after the action was approved, so nothing was run. Ask for it again' })
+              return { state: 'denied' }
+            }
             const execRes = await this.executor.execute(currentInstall, action, meta, key)
             this.lastWorkerResult.set(key, execRes)
             if (execRes.outcome !== 'executed') return { state: execRes.outcome }
@@ -264,6 +281,45 @@ export class AppActionGate {
     return channelId
   }
 
+  private createDraft(
+    gate: OutboundGate,
+    install: InstalledDirectoryAppRecord,
+    action: AppActionManifest,
+    request: Pick<PendingDispatchMeta, 'caller' | 'args'> & { readonly amount: { readonly currency: string; readonly amount: number } | null },
+    requestedLevel: AutonomyLevel,
+  ) {
+    const tier = classifyAction(install, action)
+    const destination = appActionTarget(install, action.id)
+    const actionIntent: ActionIntent = {
+      channel: this.ensureGateChannel(install), kind: `app.${action.kind}`, target: destination,
+      redLines: leavesThisMac(tier) ? ['business_write'] : [],
+      payload: {
+        appId: install.appId, actionId: action.id, caller: request.caller, args: request.args,
+        simulatedPaperExecution: tier.paper, involvesMoney: tier.money,
+        ...(request.amount && { structuredAmount: { currency: request.amount.currency, amount: request.amount.amount } }),
+      },
+    }
+    return gate.createDraft({
+      owner: install.owner, initiatedBy: request.caller === 'app_ui' ? 'owner' : 'agent',
+      project: `app.${install.appId}`, sourceRef: `app:${install.appId}:${randomUUID()}`,
+      target: destination, grantVersion: install.snapshotSha256, audience: [],
+      provenance: [{ kind: 'entity', ref: destination, sensitivity: 'normal' }],
+      knowledgeRevisions: [], requestedLevel, actionIntent,
+    })
+  }
+
+  /**
+   * An unattended draft expires after half an hour, but a request waits for the owner as long as it is shown.
+   * An expired draft never reached the worker, so the owner's approval continues with a new one for the same request.
+   */
+  private renewDraft(gate: OutboundGate, install: InstalledDirectoryAppRecord, action: AppActionManifest, meta: PendingDispatchMeta): string {
+    const entry = this.deps.storage.getAction(install.owner, meta.actionLogId)!
+    const amount = entry.amount === null ? null : { amount: entry.amount, currency: entry.currency ?? action.monetary.currency ?? 'USD' }
+    const { idempotencyKey } = this.createDraft(gate, install, action, { caller: meta.caller, args: meta.args, amount }, 'ask')
+    this.deps.storage.setOutboundIntent(install.owner, meta.actionLogId, idempotencyKey)
+    return idempotencyKey
+  }
+
   private async dispatchThroughGate(
     install: InstalledDirectoryAppRecord,
     action: AppActionManifest,
@@ -276,6 +332,9 @@ export class AppActionGate {
       return { outcome: 'denied', error: `OutboundGate is unavailable to settle persisted outbound intent '${outboundIntentId}'` }
     }
     if (this.deps.outboundGate && outboundIntentId) {
+      const gate = this.deps.outboundGate
+      const expired = () => meta.approvedByOwner && gate.getIntent(install.owner, outboundIntentId!)?.expired === true
+      if (expired()) outboundIntentId = this.renewDraft(gate, install, action, meta)
       // M2: Always ensure channel writer is registered even after Core restart with a fresh OutboundChannelRouter!
       this.ensureGateChannel(install)
       const draft = this.deps.outboundGate.getIntent(install.owner, outboundIntentId)
@@ -292,7 +351,10 @@ export class AppActionGate {
           acknowledgedRedLines,
         }, { local: !leavesThisMac(classifyAction(install, action)) })
         // Once the worker has run, only its settled result counts, whatever became of the gate's own record.
-        return this.lastWorkerResult.get(outboundIntentId)
+        const result = this.lastWorkerResult.get(outboundIntentId)
+        // It can also expire between the approval and the hand-over.
+        if (!result && expired()) return await this.dispatchThroughGate(install, action, outboundIntentId, meta, acknowledgedRedLines)
+        return result
           ?? { outcome: 'denied', error: `OutboundGate state=${submitted.state}` }
       } catch (err) {
         return this.lastWorkerResult.get(outboundIntentId)
@@ -348,7 +410,7 @@ export class AppActionGate {
       })
     }
     const amountInfo = checked.amount
-    const unresolved = writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, action.id) : null
+    const unresolved = writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, action.id, isLiveMoney) : null
     if (unresolved) {
       return this.recordDenied(input, day, unresolvedReason(unresolved), {
         simulatedPaper: simulatedPaperExecution, involvesMoney: isLiveMoney,
@@ -373,36 +435,13 @@ export class AppActionGate {
     }
 
     const redLines: string[] = []
-    const intentRedLines: ActionIntent['redLines'] = []
-    if (isLiveMoney) {
-      redLines.push('money_or_financial_order')
-      intentRedLines.push('business_write')
-    }
-    if (writesOutside) {
-      redLines.push('business_write')
-      if (!intentRedLines.includes('business_write')) intentRedLines.push('business_write')
-    }
+    if (isLiveMoney) redLines.push('money_or_financial_order')
+    if (writesOutside) redLines.push('business_write')
 
     let outboundIntentId: string | undefined
     let draftRequiresConfirmation = false
     if (this.deps.outboundGate) {
-      const channelId = this.ensureGateChannel(install)
-      const destination = appActionTarget(install, action.id)
-      const actionIntent: ActionIntent = {
-        channel: channelId, kind: `app.${action.kind}`, target: destination, redLines: intentRedLines,
-        payload: {
-          appId: install.appId, actionId: action.id, caller: input.caller, args: input.args,
-          simulatedPaperExecution, involvesMoney: isLiveMoney,
-          ...(amountInfo ? { structuredAmount: { currency: amountInfo.currency, amount: amountInfo.amount } } : {}),
-        },
-      }
-      const draft = this.deps.outboundGate.createDraft({
-        owner: input.owner, initiatedBy: input.caller === 'app_ui' ? 'owner' : 'agent',
-        project: `app.${install.appId}`, sourceRef: `app:${install.appId}:${randomUUID()}`,
-        target: destination, grantVersion: install.snapshotSha256, audience: [],
-        provenance: [{ kind: 'entity', ref: destination, sensitivity: 'normal' }],
-        knowledgeRevisions: [], requestedLevel: effectiveLevel, actionIntent,
-      })
+      const draft = this.createDraft(this.deps.outboundGate, install, action, { caller: input.caller, args: input.args, amount: amountInfo }, effectiveLevel)
       outboundIntentId = draft.idempotencyKey
       const isExternalOrMoney = isLiveMoney || writesOutside
       const resolved = resolveDraftConfirmation(draft, effectiveLevel, redLines, { isExternalOrMoney, simulatedPaperExecution })
@@ -480,7 +519,7 @@ export class AppActionGate {
       action,
       outboundIntentId,
       meta: {
-        actionLogId: execLog.actionLogId, appId: install.appId, actionId: action.id, args: input.args,
+        actionLogId: execLog.actionLogId, appId: install.appId, actionId: action.id, snapshotSha256: install.snapshotSha256, args: input.args,
         caller: input.caller, approvedByOwner: false, simulatedPaperExecution,
         ...(amountInfo ? { authorizedAmount: amountInfo.amount } : {}),
       },
@@ -561,8 +600,9 @@ export class AppActionGate {
       this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
       return { actionLogId, outcome: 'denied', simulatedPaperExecution: entry.simulatedPaper, reason }
     }
-    const unresolved = this.deps.storage.findUnresolvedAction(owner, appId, entry.actionId)
-    if (unresolved && classifyAction(install, action).writesOutside) {
+    const tier = classifyAction(install, action)
+    const unresolved = tier.writesOutside ? this.deps.storage.findUnresolvedAction(owner, appId, entry.actionId, tier.money) : null
+    if (unresolved) {
       const reason = unresolvedReason(unresolved)
       this.rejectDraftIfPending(owner, entry.outboundIntentId)
       this.deps.storage.updateActionOutcome(owner, actionLogId, 'denied', { reason }, { day: executionDay, expectedOutcome: 'executing' })
@@ -589,7 +629,7 @@ export class AppActionGate {
       action,
       outboundIntentId: entry.outboundIntentId ?? undefined,
       meta: {
-        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, args: entry.args,
+        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, snapshotSha256: install.snapshotSha256, args: entry.args,
         caller: entry.caller, approvedByOwner: false, simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
       },
@@ -617,14 +657,13 @@ export class AppActionGate {
     if (entry.outcome === 'executing') {
       const inFlight = this.inFlightExecutions.get(input.actionLogId)
       if (inFlight) return inFlight
-      const lease = readExecutionLease(entry.result)
-      if (lease && isPidAlive(lease.pid)) {
+      if (isBeingRun(entry.result)) {
         throw new OutboundError(409, 'invalid_state', 'Action is currently executing in another active host instance')
       }
-      this.deps.storage.failInterruptedExecutingActions(input.owner, row => row.actionLogId === entry.actionLogId)
+      const settled = this.settle(() => this.deps.storage.settleInterruptedAction(entry))
       return {
         actionLogId: entry.actionLogId,
-        outcome: this.deps.storage.getAction(input.owner, entry.actionLogId)?.outcome === 'unknown' ? 'unknown' : 'denied',
+        outcome: settled?.outcome === 'unknown' ? 'unknown' : 'denied',
         simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.outboundIntentId ? { outboundIntentId: entry.outboundIntentId } : {}),
         reason: 'Action execution was interrupted',
@@ -674,7 +713,7 @@ export class AppActionGate {
     }
 
     const tier = classifyAction(install, action)
-    const unresolved = tier.writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, entry.actionId) : null
+    const unresolved = tier.writesOutside ? this.deps.storage.findUnresolvedAction(input.owner, input.appId, entry.actionId, tier.money) : null
     if (unresolved) throw new OutboundError(409, 'invalid_state', unresolvedReason(unresolved))
     if (tier.money && !entry.involvesMoney) {
       throw new OutboundError(409, 'invalid_state', 'This action now counts as moving money; request it again')
@@ -733,7 +772,7 @@ export class AppActionGate {
       action,
       outboundIntentId: entry.outboundIntentId ?? undefined,
       meta: {
-        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, args: entry.args,
+        actionLogId: entry.actionLogId, appId: install.appId, actionId: action.id, snapshotSha256: install.snapshotSha256, args: entry.args,
         caller: entry.caller, approvedByOwner: true, simulatedPaperExecution: entry.simulatedPaper,
         ...(entry.amount !== null ? { authorizedAmount: entry.amount } : {}),
       },
