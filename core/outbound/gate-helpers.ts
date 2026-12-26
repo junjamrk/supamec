@@ -274,6 +274,17 @@ export async function askOutcome(
   }
 }
 
+/** The writer or a concurrent read-back may have finished while we waited for the channel. */
+export function settleOpenSend(ctx: GateContext, intent: OutboundIntentRecord, answer?: WriteResult): OutboundIntentRecord {
+  const current = ctx.store.getIntent(intent.owner, intent.idempotencyKey)
+  if (!current) return intent
+  if (current.state === 'submitted' || (current.state === 'unknown' &&
+      (answer?.state === 'confirmed' || answer?.state === 'denied'))) {
+    return recordOutcome(ctx, current.owner, current.idempotencyKey, answer ?? { state: 'unknown' })
+  }
+  return current
+}
+
 export async function dispatchSubmitted(
   ctx: GateContext,
   intent: OutboundIntentRecord,

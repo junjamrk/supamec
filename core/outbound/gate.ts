@@ -20,6 +20,7 @@ import {
 } from './gate-flows.ts'
 import {
   askOutcome,
+  settleOpenSend,
   downgradePlanToManual,
   isChatDelivery,
   labelForSend,
@@ -460,11 +461,8 @@ export class OutboundGate {
         if (connected) this.outcomeChecks.set(key, { at: Infinity, wait: ask.wait })
         const answer = connected ? await askOutcome(this.ctx, intent) : undefined
         if (connected && (!answer || answer.state === 'unknown')) later()
-        const state = store.getIntent(owner, key)?.state
-        if (state === 'submitted' || (state === 'unknown' && (answer?.state === 'confirmed' || answer?.state === 'denied'))) {
-          recordOutcome(this.ctx, owner, key, answer ?? { state: 'unknown' })
-        }
-        if (answer && answer.state !== 'unknown') this.outcomeChecks.delete(key)
+        const settled = settleOpenSend(this.ctx, intent, answer)
+        if (settled.state !== 'unknown') this.outcomeChecks.delete(key)
       } catch {
         // The answer could not be stored. The rest of the sweep still runs, and the source is asked again.
         later()

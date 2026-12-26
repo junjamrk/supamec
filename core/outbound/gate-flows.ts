@@ -26,8 +26,8 @@ import {
   isKnowledgeStale,
   isLinkedDraftStale,
   recordApproveSignals,
-  recordOutcome,
   askOutcome,
+  settleOpenSend,
   type GateContext,
   runtimeDefaults,
 } from './gate-helpers.ts'
@@ -513,8 +513,11 @@ export async function runApproveAndSubmitFlow(
   ) {
     return existing
   }
-  // The writer may still be delivering. Recovery checks abandoned claims without issuing another write.
-  if (existing.state === 'submitted') return existing
+  // An approval can arrive before the startup sweep. Only an abandoned claim needs a read-back.
+  if (existing.state === 'submitted') {
+    if (ctx.sending.has(key)) return existing
+    return settleOpenSend(ctx, existing, await askOutcome(ctx, existing))
+  }
 
   if (existing.sourceAuto && existing.autonomy === 'auto_undo' &&
       undoStatusOf(ctx.store.rawDb, existing, ctx.nowMs()).phase !== 'elapsed') {
@@ -726,9 +729,7 @@ export async function recoverOnStartupFlow(
 
   for (const intent of ctx.store.listIntents(owner, { state: 'submitted' })) {
     if (ctx.sending.has(intent.idempotencyKey)) continue
-    const result = await askOutcome(ctx, intent) ?? { state: 'unknown' }
-    if (ctx.store.getIntent(owner, intent.idempotencyKey)?.state !== 'submitted') continue
-    report.reconciled.push(recordOutcome(ctx, owner, intent.idempotencyKey, result))
+    report.reconciled.push(settleOpenSend(ctx, intent, await askOutcome(ctx, intent)))
   }
 
   const resolver = deps?.currentSnapshot ?? ctx.snapshotProvider
