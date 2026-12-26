@@ -1653,7 +1653,7 @@ function renderChiefStage() {
                   <div class="${s.r.isSelf ? 'bubble-human' : 'bubble-neutral'}">
                     <div class="sx-auto-text">${esc(s.r.text)}</div>
                     ${s.r.reference ? `<div class="text-xs mono" style="color:var(--pc-agent);margin-top:4px;">${esc(t('ref_short', { ref: s.r.reference }))}</div>` : ''}
-                    ${workspace.hostFactsBadgesHtml?.(s.r) ?? [s.r.verificationBadge, s.r.slowSourceLabel].filter(Boolean).map(label => `<div class="text-xs muted">${esc(label)}</div>`).join('')}
+                    ${workspace.hostFactsBadgesHtml?.(s.r) ?? [s.r.verificationBadge].filter(Boolean).map(label => `<div class="text-xs muted">${esc(label)}</div>`).join('')}
                   </div>
                   ${showsAppCard(s.r) ? workspace.chiefAppCards.html(s.r, ui.data.workspace.sessions) : ''}
                 </div>

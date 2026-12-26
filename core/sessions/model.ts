@@ -60,7 +60,7 @@ export const messageSchema = z.object({
   text: z.string(), isSelf: z.boolean(), at: z.number().int(),
   /** The kinds of the message's parts that are not text, in order. Absent when there are none. */
   parts: z.array(messagePartKind).optional(),
-  reference: z.string().optional(), verificationBadge: z.string().optional(), slowSourceLabel: z.string().optional(),
+  reference: z.string().optional(), verificationBadge: z.string().optional(),
   appPreview: appPreviewSchema.optional(),
 })
 export type SessionMessage = z.infer<typeof messageSchema>

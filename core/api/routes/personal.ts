@@ -1,6 +1,5 @@
 import type { MemoryRouter } from '../../knowledge/memory-router.ts'
 import { normalizeMecHeaders } from '../../bootstrap/legacy-compat.ts'
-import { confirmCalendarReservation } from '../../outbound/chat-reservation.ts'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { DecisionInputs, PersonalAgent } from '../../personal/agent.ts'
@@ -9,9 +8,7 @@ import type { SavedDecision } from '../../watch/repository.ts'
 import type { Claim } from '../../knowledge/select.ts'
 import { CorrectionError } from '../../knowledge/correction.ts'
 import type { Clock } from '../../clock.ts'
-import type { OutboundGate } from '../../outbound/gate.ts'
-import { OutboundError } from '../../outbound/intents.ts'
-import { messageRefSchema, streamSchema } from '../../domain.ts'
+import { messageRefSchema } from '../../domain.ts'
 import type { MessageContextAPI, MessageAccess } from '../message-context.ts'
 import type { InboxEvents } from '../../notifications/events.ts'
 import type { PersonalLedger } from '../../personal/ledger.ts'
@@ -20,16 +17,16 @@ import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import { reply, type RouteResponse } from '../contract.ts'
 import { respond } from '../context.ts'
 import {
-  actOnObligation, activateRule, correctKnowledge, deleteRule, disableRule, dryRunRule, getAccountFeedStatus, getConversationContext, getDecision,
-  getDecisionReply, getKnowledge, getLedger, getNotification, getObligation, getObligationMessage, getObligationObservation,
-  getObligationRuleProposal, getRule, listAccountChatMessages, listAccountChats, listBriefings, listNotifications, listRules, reserveObligationCalendar,
+  actOnObligation, activateRule, correctKnowledge, deleteRule, disableRule, dryRunRule, getAccountFeedStatus, getDecision,
+  getKnowledge, getLedger, getObligation, getObligationMessage, getObligationObservation,
+  getObligationRuleProposal, getRule, listAccountChats, listBriefings, listNotifications, listRules,
   ruleChangeRequest,
 } from './personal.contract.ts'
 import type { z } from 'zod'
 
 export interface AccountChatsPort {
   read(owner: string, chatId: string | null, cursor: string | null, session: string | null):
-    Promise<RouteResponse<typeof listAccountChats> | RouteResponse<typeof listAccountChatMessages>>
+    Promise<RouteResponse<typeof listAccountChats>>
 }
 
 interface ChatReadErrorShape {
@@ -48,7 +45,6 @@ const ruleId=/^rule_[a-f0-9]{24}$/u
 
 /** Constructed by the local host. Clients cannot select an owner or change evidence visibility. */
 export interface PersonalAccess {
-  calendarAccount?: string
   accountChats?: AccountChatsPort
   feedStatus?: () => {name:string,link:string,ready:boolean,openGaps:number,localVerification:boolean}[]
   messages?: MessageAccess
@@ -68,13 +64,12 @@ function authenticated(received: string | string[] | undefined, expected: string
   return timingSafeEqual(digest(received), digest(expected))
 }
 export async function handlePersonalResource(req: IncomingMessage, res: ServerResponse, path: string[], url: URL,
-  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents, ledger?:PersonalLedger, readBriefings?:()=>Promise<unknown>, outbound?:OutboundGate, memory?: Pick<MemoryRouter, 'readProjectRevision'>): Promise<boolean> {
+  core: PersonalAgent, access: PersonalAccess | undefined, clock: Clock, messages?: MessageContextAPI, events?: InboxEvents, ledger?:PersonalLedger, readBriefings?:()=>Promise<unknown>, memory?: Pick<MemoryRouter, 'readProjectRevision'>): Promise<boolean> {
   normalizeMecHeaders(req.headers)
-  const context = path.length === 5 && path[2] === 'conversations' && path[4] === 'context'
   const feed = path.length===4 && path[2]==='account' && path[3]==='feed'
   const chats = path[2] === 'account' && path[3] === 'chats'
   const ledgerRequest=!!access && (path[2]==='ledger' || path[2]==='obligations' || path[2]==='rules' || path[2]==='matters')
-  if (path[2]!=='briefings' && !ledgerRequest && !context && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
+  if (path[2]!=='briefings' && !ledgerRequest && !feed && !chats && path[2] !== 'decisions' && path[2] !== 'notifications' && path[2] !== 'knowledge') return false
   if (!access || !access.owner) { respond(res, 404, { error: 'Not found' }); return true }
   const port = req.socket.localPort
   const localHost = /^(?:127\.0\.0\.1|localhost)(?::(\d+))?$/i.exec(req.headers.host ?? '')
@@ -114,7 +109,6 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
       if (!m) { respond(res, 404, { error: 'Not found' }); return true }
       respond(res, 200, {
         matter: m,
-        timers: matters.listBoundTimers(access.owner, m.matterId),
         readiness: matters.evaluateReadiness(access.owner, m.matterId),
         relations: matters.listRelations(access.owner, { matterId: m.matterId }),
       })
@@ -165,18 +159,6 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     const detail=path[2]==='obligations'
     const original=detail && path.length===5 && path[4]==='message'
     const observation=detail && path.length===6 && path[4]==='observations' && /^[1-9]\d*$/.test(path[5] ?? '') && Number.isSafeInteger(Number(path[5]))
-    if (detail && ledger && path.length===5 && path[4]==='calendar-reservation' && req.method==='POST') {
-      try {
-        if (req.headers.origin !== undefined && req.headers.origin !== 'http://'+req.headers.host) throw new CorrectionError(403,'Forbidden')
-        if (!access.calendarAccount || !outbound) throw new CorrectionError(503,'Configure a local calendar first')
-        const result = await confirmCalendarReservation(ledger.chats,outbound,access.owner,path[3]!,access.calendarAccount,await readCorrectionBody(req))
-        reply(res,reserveObligationCalendar,result)
-      } catch(error) {
-        if (!(error instanceof CorrectionError || error instanceof OutboundError)) throw error
-        respond(res,error.status,{error:error.message})
-      }
-      return true
-    }
     if (detail && ledger && path.length===5 && path[4]==='actions' && /^[a-f0-9]{64}$/.test(path[3] ?? '') && req.method==='POST') {
       try {
         if(req.headers.origin!==undefined && req.headers.origin!=='http://'+req.headers.host)throw new CorrectionError(403,'Forbidden')
@@ -207,9 +189,8 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
       else respond(res,404,{error:'Not found'})
     } else if(detail) {
       const item=await ledger.inspect(access.owner,path[3]!,()=>clock.now())
-      const calendarAvailable = item && 'systemOfRecord' in item && item.systemOfRecord==='chat' && item.state==='pending_me' && item.dueAt && access.calendarAccount && outbound
       if(!item)respond(res,404,{error:'Not found'})
-      else reply(res,getObligation,calendarAvailable ? {...item,calendarReservationAccount:access.calendarAccount} : item)
+      else reply(res,getObligation,item)
     } else {
       const view=await ledger.read(access.owner,clock.now())
       reply(res,getLedger,getLedger.spec.response.parse({...view.groups,verificationIncomplete:view.verificationIncomplete}))
@@ -223,14 +204,11 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
   }
   if (chats) {
     if (req.method!=='GET') respond(res,405,{error:'Method not allowed'})
-    else if (path.length!==4 && !(path.length===6 && path[5]==='messages')) respond(res,404,{error:'Not found'})
-    else if (!access.accountChats) {
-      if (path.length===4) reply(res,listAccountChats,{enabled:false,items:[],next:null})
-      else respond(res,404,{error:'Not found'})
-    } else {
+    else if (path.length!==4) respond(res,404,{error:'Not found'})
+    else if (!access.accountChats) reply(res,listAccountChats,{enabled:false,items:[],next:null})
+    else {
       try {
-        reply(res,path.length===4 ? listAccountChats : listAccountChatMessages,
-          await access.accountChats.read(access.owner,path[4] ?? null,url.searchParams.get('cursor'),url.searchParams.get('session')))
+        reply(res,listAccountChats,await access.accountChats.read(access.owner,null,url.searchParams.get('cursor'),url.searchParams.get('session')))
       } catch (error) {
         if (!isChatReadError(error)) throw error
         respond(res, error.status, { error: error.code, scope: error.scope })
@@ -285,27 +263,8 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     }
   }
   if (req.method !== 'GET') { respond(res,405,{error:'Method not allowed'}); return true }
-  if (context) {
-    const stream=streamSchema.safeParse(path[3]), event=messageRefSchema.safeParse(url.searchParams.get('event'))
-    const around=messageRefSchema.optional().safeParse(url.searchParams.get('around') ?? undefined)
-    const radius=Number(url.searchParams.get('radius') ?? 6), origin=url.searchParams.get('decision')
-    if (!stream.success || !event.success || !around.success || !Number.isInteger(radius) || radius<0 || radius>25 ||
-        (origin!==null && (!/^[1-9]\d*$/.test(origin) || !Number.isSafeInteger(Number(origin))))) {
-      respond(res,400,{error:'Invalid message context'}); return true
-    }
-    const result=await messages?.context(stream.data,event.data,origin===null?undefined:Number(origin),radius,()=>clock.now().getTime(),around.data)
-    if(result)reply(res,getConversationContext,getConversationContext.spec.response.parse(result))
-    else respond(res,404,{error:'Not found'})
-    return true
-  }
   if (path[2] === 'decisions' && /^[1-9]\d*$/.test(path[3] ?? '') && Number.isSafeInteger(Number(path[3]))) {
     const id=Number(path[3])
-    if(path.length===6 && path[4]==='replies' && /^[1-9]\d*$/.test(path[5]!) && Number.isSafeInteger(Number(path[5]))) {
-      const result=await messages?.reply(id,Number(path[5]),()=>clock.now().getTime())
-      if(result)reply(res,getDecisionReply,getDecisionReply.spec.response.parse(result))
-      else respond(res,404,{error:'Not found'})
-      return true
-    }
     if (path.length!==4) { respond(res,404,{error:'Not found'}); return true }
     const view=await visible(id)
     // Business-only decisions have no conversation to resolve. Keep the single current ACL check.
@@ -316,13 +275,8 @@ export async function handlePersonalResource(req: IncomingMessage, res: ServerRe
     else respond(res,404,{error:'Not found'})
     return true
   }
-  if (path[2] === 'notifications' && path.length === 4) {
-    if (path[3] === 'events' && events) events.subscribe(access.owner, res)
-    else {
-      const item = core.inbox.find(access.owner, path[3]!)
-      if (item && await visible(item.decisionId)) reply(res,getNotification,getNotification.spec.response.parse(item))
-      else respond(res,404,{ error:'Not found' })
-    }
+  if (path[2] === 'notifications' && path.length === 4 && path[3] === 'events' && events) {
+    events.subscribe(access.owner, res)
     return true
   }
   if (path[2] === 'notifications' && path.length === 3) {

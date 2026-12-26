@@ -5,8 +5,10 @@ import {
   resolveDraftRuleProvenance,
   type AppliedRuleSnapshot,
 } from '../../knowledge/evolution/causal-attribution.ts'
+import { resolveSessionBackedStreams } from '../../knowledge/fixed-context-data.ts'
 import { isPrivateMemoryScope, TRUST_TAGS } from '../../knowledge/trust.ts'
 import type { OutboundGate } from '../../outbound/gate.ts'
+import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import type { Store } from '../../storage/store.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
 
@@ -63,16 +65,10 @@ export function isEntityAllowed(entityKey: string, ctx: ChiefToolContext): boole
     if (cand.entityKey !== entityKey) continue
     if (cand.stream && !isStreamAllowed(cand.stream, ctx)) return false
   }
-  const ledgerGroups = ctx.store.ledger('1970-01-01T00:00:00.000Z')
-  const allObs = [
-    ...ledgerGroups.pending_me,
-    ...ledgerGroups.waiting_other,
-    ...ledgerGroups.done_today,
-    ...ledgerGroups.life,
-  ]
-  for (const ob of allObs) {
-    if (ob.entityKey !== entityKey) continue
-    if (ob.streams.some(s => !isStreamAllowed(s, ctx))) return false
+  for (const matter of new UnifiedMatterLedger(ctx.store.rawDb).listMatters(ctx.owner, { entityRef: entityKey })) {
+    // A source's own session key is no chat. It counts only when the owner keeps that source on this Mac.
+    if (resolveSessionBackedStreams(ctx.store, ctx.owner, matter.sessionIds)
+      .some(s => s.startsWith('ref:') ? !isStreamAllowed(s, ctx) : ctx.streamSensitivity?.(s as Ref) === 'l4')) return false
   }
   if (!ctx.entitySensitivity) {
     const level = ctx.streamSensitivity ? ctx.streamSensitivity(entityKey as Ref) : 'unknown'

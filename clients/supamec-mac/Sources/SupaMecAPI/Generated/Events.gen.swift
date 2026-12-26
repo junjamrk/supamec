@@ -96,3 +96,687 @@ extension ApiEvent {
     }
   }
 }
+
+public indirect enum Block: Codable, Hashable, Sendable {
+  case text(Text)
+  case image(Image)
+  case file(File)
+  case quote(Quote)
+  case system(System)
+  case card(Card)
+  case undocumented(JSONValue)
+
+  public init(from decoder: Decoder) throws {
+    switch decoder.discriminator("type") {
+    case "text": self = .text(try Text(from: decoder))
+    case "image": self = .image(try Image(from: decoder))
+    case "file": self = .file(try File(from: decoder))
+    case "quote": self = .quote(try Quote(from: decoder))
+    case "system": self = .system(try System(from: decoder))
+    case "card": self = .card(try Card(from: decoder))
+    default: self = .undocumented(try JSONValue(from: decoder))
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    switch self {
+    case .text(let value): try value.encode(to: encoder)
+    case .image(let value): try value.encode(to: encoder)
+    case .file(let value): try value.encode(to: encoder)
+    case .quote(let value): try value.encode(to: encoder)
+    case .system(let value): try value.encode(to: encoder)
+    case .card(let value): try value.encode(to: encoder)
+    case .undocumented(let value): try value.encode(to: encoder)
+    }
+  }
+}
+
+extension Block {
+  public struct Text: Codable, Hashable, Sendable {
+    public var type: String
+    public var spans: [Span]
+
+    public init(spans: [Span]) {
+      self.type = "text"
+      self.spans = spans
+    }
+  }
+}
+
+extension Block.Text {
+  public indirect enum Span: Codable, Hashable, Sendable {
+    case text(TextValue)
+    case mention(Mention)
+    case link(Link)
+    case undocumented(JSONValue)
+
+    public init(from decoder: Decoder) throws {
+      switch decoder.discriminator("type") {
+      case "text": self = .text(try TextValue(from: decoder))
+      case "mention": self = .mention(try Mention(from: decoder))
+      case "link": self = .link(try Link(from: decoder))
+      default: self = .undocumented(try JSONValue(from: decoder))
+      }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+      switch self {
+      case .text(let value): try value.encode(to: encoder)
+      case .mention(let value): try value.encode(to: encoder)
+      case .link(let value): try value.encode(to: encoder)
+      case .undocumented(let value): try value.encode(to: encoder)
+      }
+    }
+  }
+}
+
+extension Block.Text.Span {
+  public struct TextValue: Codable, Hashable, Sendable {
+    public var type: String
+    public var text: String
+
+    public init(text: String) {
+      self.type = "text"
+      self.text = text
+    }
+  }
+}
+
+extension Block.Text.Span {
+  public struct Mention: Codable, Hashable, Sendable {
+    public var type: String
+    public var ref: String
+    public var label: String
+
+    public init(ref: String, label: String) {
+      self.type = "mention"
+      self.ref = ref
+      self.label = label
+    }
+  }
+}
+
+extension Block.Text.Span {
+  public struct Link: Codable, Hashable, Sendable {
+    public var type: String
+    public var label: String
+    public var url: String
+
+    public init(label: String, url: String) {
+      self.type = "link"
+      self.label = label
+      self.url = url
+    }
+  }
+}
+
+extension Block {
+  public struct Image: Codable, Hashable, Sendable {
+    public var type: String
+    public var ref: String
+    public var alt: String?
+
+    public init(ref: String, alt: String? = nil) {
+      self.type = "image"
+      self.ref = ref
+      self.alt = alt
+    }
+  }
+}
+
+extension Block {
+  public struct File: Codable, Hashable, Sendable {
+    public var type: String
+    public var ref: String
+    public var name: String
+
+    public init(ref: String, name: String) {
+      self.type = "file"
+      self.ref = ref
+      self.name = name
+    }
+  }
+}
+
+extension Block {
+  public struct Quote: Codable, Hashable, Sendable {
+    public var type: String
+    public var ref: String
+    public var text: String
+
+    public init(ref: String, text: String) {
+      self.type = "quote"
+      self.ref = ref
+      self.text = text
+    }
+  }
+}
+
+extension Block {
+  public struct System: Codable, Hashable, Sendable {
+    public var type: String
+    public var text: String
+
+    public init(text: String) {
+      self.type = "system"
+      self.text = text
+    }
+  }
+}
+
+extension Block {
+  public struct Card: Codable, Hashable, Sendable {
+    public var type: String
+    public var title: String
+    public var body: [Block]
+    public var fields: [Field]
+    public var links: [Link]
+
+    public init(title: String, body: [Block], fields: [Field], links: [Link]) {
+      self.type = "card"
+      self.title = title
+      self.body = body
+      self.fields = fields
+      self.links = links
+    }
+  }
+}
+
+extension Block.Card {
+  public struct Field: Codable, Hashable, Sendable {
+    public var label: String
+    public var value: String
+
+    public init(label: String, value: String) {
+      self.label = label
+      self.value = value
+    }
+  }
+}
+
+extension Block.Card {
+  public struct Link: Codable, Hashable, Sendable {
+    public var label: String
+    public var url: String
+
+    public init(label: String, url: String) {
+      self.label = label
+      self.url = url
+    }
+  }
+}
+
+public struct ConnectorStatus: Codable, Hashable, Sendable {
+  public var name: String
+  public var link: Link
+  public var gaps: [Gap]
+  public var error: String?
+
+  public init(name: String, link: Link, gaps: [Gap], error: String? = nil) {
+    self.name = name
+    self.link = link
+    self.gaps = gaps
+    self.error = error
+  }
+}
+
+extension ConnectorStatus {
+  public enum Link: CoreStringEnum {
+    case online
+    case degraded
+    case offline
+    case revoked
+    case undocumented(String)
+
+    public static let wireValues: [(Link, String)] = [
+      (.online, "online"),
+      (.degraded, "degraded"),
+      (.offline, "offline"),
+      (.revoked, "revoked"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension ConnectorStatus {
+  public struct Gap: Codable, Hashable, Sendable {
+    public var from: String
+    public var to: String
+    public var reason: String
+    public var stream: String?
+
+    public init(from: String, to: String, reason: String, stream: String? = nil) {
+      self.from = from
+      self.to = to
+      self.reason = reason
+      self.stream = stream
+    }
+  }
+}
+
+public typealias Fields = [String: JSONValue]
+
+public struct Freshness: Codable, Hashable, Sendable {
+  public var maxAgeSec: Double
+  public var swrSec: Double
+  public var sieSec: Double
+
+  public init(maxAgeSec: Double, swrSec: Double, sieSec: Double) {
+    self.maxAgeSec = maxAgeSec
+    self.swrSec = swrSec
+    self.sieSec = sieSec
+  }
+}
+
+public struct MessageContent: Codable, Hashable, Sendable {
+  public var blocks: [Block]
+
+  public init(blocks: [Block]) {
+    self.blocks = blocks
+  }
+}
+
+public indirect enum Observation: Codable, Hashable, Sendable {
+  case ok(Ok)
+  case error(ErrorValue)
+  case undocumented(JSONValue)
+
+  public init(from decoder: Decoder) throws {
+    switch decoder.discriminator("status") {
+    case "ok": self = .ok(try Ok(from: decoder))
+    case "error": self = .error(try ErrorValue(from: decoder))
+    default: self = .undocumented(try JSONValue(from: decoder))
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    switch self {
+    case .ok(let value): try value.encode(to: encoder)
+    case .error(let value): try value.encode(to: encoder)
+    case .undocumented(let value): try value.encode(to: encoder)
+    }
+  }
+}
+
+extension Observation {
+  public struct Ok: Codable, Hashable, Sendable {
+    public var entityKey: String
+    public var entityType: String
+    public var fields: Fields
+    public var observedAt: String
+    public var evidenceVersion: String?
+    public var source: Source
+    public var freshness: Freshness
+    public var status: String
+
+    public init(entityKey: String, entityType: String, fields: Fields, observedAt: String, evidenceVersion: String? = nil, source: Source, freshness: Freshness) {
+      self.entityKey = entityKey
+      self.entityType = entityType
+      self.fields = fields
+      self.observedAt = observedAt
+      self.evidenceVersion = evidenceVersion
+      self.source = source
+      self.freshness = freshness
+      self.status = "ok"
+    }
+  }
+}
+
+extension Observation.Ok {
+  public struct Source: Codable, Hashable, Sendable {
+    public var capability: String
+    public var command: String
+    public var args: [String]
+
+    public init(capability: String, command: String, args: [String]) {
+      self.capability = capability
+      self.command = command
+      self.args = args
+    }
+  }
+}
+
+extension Observation {
+  public struct ErrorValue: Codable, Hashable, Sendable {
+    public var entityKey: String
+    public var entityType: String
+    public var fields: Fields
+    public var observedAt: String
+    public var evidenceVersion: String?
+    public var source: Source
+    public var freshness: Freshness
+    public var status: String
+    public var error: ObservationError
+
+    public init(entityKey: String, entityType: String, fields: Fields, observedAt: String, evidenceVersion: String? = nil, source: Source, freshness: Freshness, error: ObservationError) {
+      self.entityKey = entityKey
+      self.entityType = entityType
+      self.fields = fields
+      self.observedAt = observedAt
+      self.evidenceVersion = evidenceVersion
+      self.source = source
+      self.freshness = freshness
+      self.status = "error"
+      self.error = error
+    }
+  }
+}
+
+extension Observation.ErrorValue {
+  public struct Source: Codable, Hashable, Sendable {
+    public var capability: String
+    public var command: String
+    public var args: [String]
+
+    public init(capability: String, command: String, args: [String]) {
+      self.capability = capability
+      self.command = command
+      self.args = args
+    }
+  }
+}
+
+public indirect enum ObservationError: Codable, Hashable, Sendable {
+  case authMissingScope(AuthMissingScope)
+  case notFound(NotFound)
+  case timeout(Timeout)
+  case unavailable(Unavailable)
+  case undocumented(JSONValue)
+
+  public init(from decoder: Decoder) throws {
+    switch decoder.discriminator("kind") {
+    case "auth_missing_scope": self = .authMissingScope(try AuthMissingScope(from: decoder))
+    case "not_found": self = .notFound(try NotFound(from: decoder))
+    case "timeout": self = .timeout(try Timeout(from: decoder))
+    case "unavailable": self = .unavailable(try Unavailable(from: decoder))
+    default: self = .undocumented(try JSONValue(from: decoder))
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    switch self {
+    case .authMissingScope(let value): try value.encode(to: encoder)
+    case .notFound(let value): try value.encode(to: encoder)
+    case .timeout(let value): try value.encode(to: encoder)
+    case .unavailable(let value): try value.encode(to: encoder)
+    case .undocumented(let value): try value.encode(to: encoder)
+    }
+  }
+}
+
+extension ObservationError {
+  public struct AuthMissingScope: Codable, Hashable, Sendable {
+    public var kind: String
+    public var scope: String
+    public var message: String
+
+    public init(scope: String, message: String) {
+      self.kind = "auth_missing_scope"
+      self.scope = scope
+      self.message = message
+    }
+  }
+}
+
+extension ObservationError {
+  public struct NotFound: Codable, Hashable, Sendable {
+    public var kind: String
+    public var message: String
+
+    public init(message: String) {
+      self.kind = "not_found"
+      self.message = message
+    }
+  }
+}
+
+extension ObservationError {
+  public struct Timeout: Codable, Hashable, Sendable {
+    public var kind: String
+    public var message: String
+
+    public init(message: String) {
+      self.kind = "timeout"
+      self.message = message
+    }
+  }
+}
+
+extension ObservationError {
+  public struct Unavailable: Codable, Hashable, Sendable {
+    public var kind: String
+    public var message: String
+
+    public init(message: String) {
+      self.kind = "unavailable"
+      self.message = message
+    }
+  }
+}
+
+public struct PublicChange: Codable, Hashable, Sendable {
+  public var id: String
+  public var kind: Kind
+  public var stream: String
+  public var author: String
+  public var occurredAt: String
+  public var conversationKind: ConversationKind?
+  public var forwardedFrom: String?
+  public var replyTo: String?
+  public var thread: String?
+  public var target: String?
+  public var rev: String?
+  public var cursor: String?
+  public var isSelf: Bool
+  public var authorKind: AuthorKind
+  public var content: MessageContent?
+
+  public init(id: String, kind: Kind, stream: String, author: String, occurredAt: String, conversationKind: ConversationKind? = nil, forwardedFrom: String? = nil, replyTo: String? = nil, thread: String? = nil, target: String? = nil, rev: String? = nil, cursor: String? = nil, isSelf: Bool, authorKind: AuthorKind, content: MessageContent? = nil) {
+    self.id = id
+    self.kind = kind
+    self.stream = stream
+    self.author = author
+    self.occurredAt = occurredAt
+    self.conversationKind = conversationKind
+    self.forwardedFrom = forwardedFrom
+    self.replyTo = replyTo
+    self.thread = thread
+    self.target = target
+    self.rev = rev
+    self.cursor = cursor
+    self.isSelf = isSelf
+    self.authorKind = authorKind
+    self.content = content
+  }
+}
+
+extension PublicChange {
+  public enum Kind: CoreStringEnum {
+    case messageCreated
+    case messageRecalled
+    case reactionAdded
+    case readUpdated
+    case messageEdited
+    case sourceObserved
+    case undocumented(String)
+
+    public static let wireValues: [(Kind, String)] = [
+      (.messageCreated, "message.created"),
+      (.messageRecalled, "message.recalled"),
+      (.reactionAdded, "reaction.added"),
+      (.readUpdated, "read.updated"),
+      (.messageEdited, "message.edited"),
+      (.sourceObserved, "source.observed"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension PublicChange {
+  public enum ConversationKind: CoreStringEnum {
+    case dm
+    case group
+    case topic
+    case agent
+    case undocumented(String)
+
+    public static let wireValues: [(ConversationKind, String)] = [
+      (.dm, "dm"),
+      (.group, "group"),
+      (.topic, "topic"),
+      (.agent, "agent"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension PublicChange {
+  public enum AuthorKind: CoreStringEnum {
+    case human
+    case bot
+    case agent
+    case undocumented(String)
+
+    public static let wireValues: [(AuthorKind, String)] = [
+      (.human, "human"),
+      (.bot, "bot"),
+      (.agent, "agent"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+public indirect enum RecordedObservation: Codable, Hashable, Sendable {
+  case ok(Ok)
+  case error(ErrorValue)
+  case undocumented(JSONValue)
+
+  public init(from decoder: Decoder) throws {
+    switch decoder.discriminator("status") {
+    case "ok": self = .ok(try Ok(from: decoder))
+    case "error": self = .error(try ErrorValue(from: decoder))
+    default: self = .undocumented(try JSONValue(from: decoder))
+    }
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    switch self {
+    case .ok(let value): try value.encode(to: encoder)
+    case .error(let value): try value.encode(to: encoder)
+    case .undocumented(let value): try value.encode(to: encoder)
+    }
+  }
+}
+
+extension RecordedObservation {
+  public struct Ok: Codable, Hashable, Sendable {
+    public var entityKey: String
+    public var entityType: String
+    public var fields: Fields
+    public var observedAt: String
+    public var evidenceVersion: String?
+    public var source: Source
+    public var freshness: Freshness
+    public var status: String
+    public var id: Int
+    public var recordedAt: String
+
+    public init(entityKey: String, entityType: String, fields: Fields, observedAt: String, evidenceVersion: String? = nil, source: Source, freshness: Freshness, id: Int, recordedAt: String) {
+      self.entityKey = entityKey
+      self.entityType = entityType
+      self.fields = fields
+      self.observedAt = observedAt
+      self.evidenceVersion = evidenceVersion
+      self.source = source
+      self.freshness = freshness
+      self.status = "ok"
+      self.id = id
+      self.recordedAt = recordedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case entityKey
+      case entityType
+      case fields
+      case observedAt
+      case evidenceVersion
+      case source
+      case freshness
+      case status
+      case id
+      case recordedAt = "recorded_at"
+    }
+  }
+}
+
+extension RecordedObservation.Ok {
+  public struct Source: Codable, Hashable, Sendable {
+    public var capability: String
+    public var command: String
+    public var args: [String]
+
+    public init(capability: String, command: String, args: [String]) {
+      self.capability = capability
+      self.command = command
+      self.args = args
+    }
+  }
+}
+
+extension RecordedObservation {
+  public struct ErrorValue: Codable, Hashable, Sendable {
+    public var entityKey: String
+    public var entityType: String
+    public var fields: Fields
+    public var observedAt: String
+    public var evidenceVersion: String?
+    public var source: Source
+    public var freshness: Freshness
+    public var status: String
+    public var error: ObservationError
+    public var id: Int
+    public var recordedAt: String
+
+    public init(entityKey: String, entityType: String, fields: Fields, observedAt: String, evidenceVersion: String? = nil, source: Source, freshness: Freshness, error: ObservationError, id: Int, recordedAt: String) {
+      self.entityKey = entityKey
+      self.entityType = entityType
+      self.fields = fields
+      self.observedAt = observedAt
+      self.evidenceVersion = evidenceVersion
+      self.source = source
+      self.freshness = freshness
+      self.status = "error"
+      self.error = error
+      self.id = id
+      self.recordedAt = recordedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+      case entityKey
+      case entityType
+      case fields
+      case observedAt
+      case evidenceVersion
+      case source
+      case freshness
+      case status
+      case error
+      case id
+      case recordedAt = "recorded_at"
+    }
+  }
+}
+
+extension RecordedObservation.ErrorValue {
+  public struct Source: Codable, Hashable, Sendable {
+    public var capability: String
+    public var command: String
+    public var args: [String]
+
+    public init(capability: String, command: String, args: [String]) {
+      self.capability = capability
+      self.command = command
+      self.args = args
+    }
+  }
+}

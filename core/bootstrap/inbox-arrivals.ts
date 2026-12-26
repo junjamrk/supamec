@@ -19,7 +19,7 @@ export function bindInboxArrivals({ options, config, owner, store, runtimeConnec
   const vault = options.security?.vault
   const runtime = resolveInboxSourceRuntime(
     store.context.services as unknown as Record<string, unknown>,
-    () => new InboxSourceRuntime({ db: store.rawDb, owner, loopLedger: store.openLoops, clock: options.clock, onError }),
+    () => new InboxSourceRuntime({ db: store.rawDb, owner, clock: options.clock, onError }),
     { ...(vault ? { vault } : {}), onError },
   )
   const items = new ItemReader({ store, registry: runtime.registry, matters: runtime.matterLedger, nowMs })

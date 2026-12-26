@@ -13,6 +13,7 @@ import { getLaunchAgentStatus, installLaunchAgent, uninstallLaunchAgent } from '
 import { reply } from '../contract.ts'
 import { readJsonOptional, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
 import { SourceSampleError } from '../../connectors/source-proposals.ts'
+import { eraseSourceEvents } from '../../storage/source-erasure.ts'
 import { disconnectSource, installSource, listSources } from './sources.contract.ts'
 
 const policyPatchSchema = z.object({
@@ -143,7 +144,6 @@ function buildSourceServices(ctx: ApiRouteContext) {
       db,
       owner: ctx.owner,
       vault: ctx.deps.vault,
-      loopLedger: ctx.deps.openLoops ?? ctx.deps.store.openLoops,
       nowMs,
     }),
     { ...(ctx.deps.vault ? { vault: ctx.deps.vault } : {}) },
@@ -372,6 +372,24 @@ export async function handleSources(ctx: ApiRouteContext): Promise<boolean> {
         if (!(error instanceof SourceSampleError)) throw error
         respond(res, 422, { error: error.message, code: 'source_sample_failed' })
       }
+      return true
+    }
+
+    if (path.length === 4 && path[3] && req.method === 'DELETE') {
+      const { registry } = buildSourceServices(ctx)
+      const source = registry.get(owner, path[3])
+      if (!source || source.declaration.origin === 'builtin') {
+        respond(res, 404, { error: 'Unknown declared source' })
+        return true
+      }
+      const { sourceId } = source
+      const { store } = deps
+      // Whatever is still being fetched finds no source to file its items under.
+      registry.transaction(() => {
+        eraseSourceEvents(store.rawDb, null, { owner, sourceId, loops: store.openLoops, facts: store.claims, outbound: store.outbound })
+        registry.remove(owner, sourceId, deps.vault)
+      })
+      respond(res, 200, { ok: true })
       return true
     }
 

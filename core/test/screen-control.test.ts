@@ -7,7 +7,7 @@ import { ComputerService } from '../computer/service.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { Store } from '../storage/store.ts'
-import { bootAcpDaemon } from './acp-daemon-fixture.ts'
+import { bootAcpDaemon, OWNER as ACP_OWNER } from './acp-daemon-fixture.ts'
 
 const OWNER = 'owner'
 const NOTES = 'com.apple.Notes'
@@ -29,14 +29,16 @@ function mac() {
 
 it('only the apps the owner allowed can be seen, and a click waits for the owner', async t => {
   const { done, provider } = mac()
-  const { api } = await bootAcpDaemon(t, { computerFactory: () => provider, config: { observeOnly: false } as never })
+  const { api, daemon } = await bootAcpDaemon(t, { computerFactory: () => provider, config: { observeOnly: false } as never })
   await api('PUT', '/api/computer', { provider: 'mac' })
   await api('PUT', '/api/computer', { appId: NOTES, allowed: true })
-  const ask = (appId: string, action: object, observationId?: string) => api('POST', '/api/computer/requests', { appId, action, observationId })
-  assert.equal((await ask('com.apple.TextEdit', { kind: 'observe' })).status, 403)
+  const tool = daemon.toolRegistry()!.get('computer_use')!
+  const ask = async (appId: string, action: object, observationId?: string) => await tool.execute({ appId, action, ...(observationId && { observationId }) },
+    { owner: ACP_OWNER, runId: 'r', sessionId: 's', maxSensitivity: 'normal', taintTags: [] } as never) as { observationId: string; state: string }
+  await assert.rejects(ask('com.apple.TextEdit', { kind: 'observe' }))
   assert.deepEqual(done, [])
-  const { observationId } = (await ask(NOTES, { kind: 'observe' })).body
-  assert.equal((await ask(NOTES, { kind: 'click', index: 0 }, observationId)).body.state, 'pending')
+  const { observationId } = await ask(NOTES, { kind: 'observe' })
+  assert.equal((await ask(NOTES, { kind: 'click', index: 0 }, observationId)).state, 'pending')
   assert.deepEqual(done, ['observe'], 'nothing is clicked while the owner has not answered')
   const [asked] = (await api('GET', '/api/computer')).body.pending
   await api('POST', '/api/computer/decisions', { id: asked.id, version: asked.version, decision: 'approve', acknowledgedRedLines: true })

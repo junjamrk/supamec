@@ -3,13 +3,10 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { reply } from '../api/contract.ts'
-import {
-  resolveDraftRuleProvenance,
-} from '../knowledge/evolution/causal-attribution.ts'
 import type { OutboundGate } from './gate.ts'
 import {
-  addOwnerRule, approveIntent, createDraft, getIntent, getOutboundBreaker, getOutboundMode, getOutboundSettings, getOutboundStop, listOwnerRules, listPolicyDials,
-  markIntentVisible, previewIntent, removeOwnerRule, resetPolicyDial, resolveIntent, savePolicyDial, setOutboundStop, setPolicyDial,
+  getOutboundBreaker, getOutboundMode, getOutboundSettings, getOutboundStop, listPolicyDials,
+  markIntentVisible, resolveIntent, setOutboundStop, setPolicyDial,
   updateOutboundMode, updateOutboundSettings,
 } from './http.contract.ts'
 import { OutboundError } from './intents.ts'
@@ -31,11 +28,6 @@ class HttpRequestError extends Error {
     this.status = status
   }
 }
-
-const deleteDialRequestSchema = z.object({
-  scopeKey: z.string().min(1).default('owner'),
-  field: z.string().min(1),
-}).strict()
 
 function authenticated(received: string | string[] | undefined, expected: string): boolean {
   if (!expected || typeof received !== 'string') return false
@@ -104,8 +96,7 @@ export async function handleOutboundRoute(
   if (
     path[1] !== 'api'
     || (
-      resource !== 'drafts'
-      && resource !== 'intents'
+      resource !== 'intents'
       && resource !== 'stop'
       && resource !== 'outbound'
       && !(resource === 'policy' && path[3] === 'dials')
@@ -129,90 +120,6 @@ export async function handleOutboundRoute(
   }
 
   try {
-    if (resource === 'drafts') {
-      if (path.length !== 3) {
-        respond(res, 404, { error: 'Not found' })
-        return true
-      }
-      if (req.method !== 'POST') {
-        respond(res, 405, { error: 'Method not allowed' })
-        return true
-      }
-      const body = await parseBody(req, createDraft.spec.body, 'Invalid draft request')
-      const resolvedScopeKey = body.contextScopeKey ?? body.contactRef ?? body.target
-      const initiatedBy = body.initiatedBy ?? 'owner'
-      const draftText = body.op && 'text' in body.op && typeof body.op.text === 'string' ? body.op.text : undefined
-      const resolvedAppliedRules = resolveDraftRuleProvenance({
-        explicitRules: body.appliedRules?.map((item) => ({
-          ruleId: item.ruleId,
-          ruleText: item.ruleText,
-          scopeKey: item.scopeKey ?? resolvedScopeKey,
-          ...(item.sourceKind !== undefined ? { sourceKind: item.sourceKind } : {}),
-          ...(item.statusAtGeneration !== undefined ? { statusAtGeneration: item.statusAtGeneration } : {}),
-          ...(item.ruleRevision !== undefined ? { ruleRevision: item.ruleRevision } : {}),
-          ...(item.provenance !== undefined ? { provenance: item.provenance } : {}),
-        })),
-        initiatedBy,
-        evolutionService: gate.getEvolutionService(),
-        owner: access.owner,
-        defaultScopeKey: resolvedScopeKey,
-        draftText,
-        scopes: initiatedBy === 'agent'
-          ? [body.contextScopeKey, body.contactRef, body.target, `project:${body.project}`, body.project, ...(body.scopeChain ?? [])]
-          : [resolvedScopeKey, ...(body.scopeChain ?? [])],
-      })
-      const draftInput = {
-        owner: access.owner,
-        initiatedBy: body.initiatedBy ?? 'owner',
-        project: body.project,
-        sourceRef: body.sourceRef,
-        ...(body.draftId !== undefined ? { draftId: body.draftId } : {}),
-        ...(body.draftRevision !== undefined ? { draftRevision: body.draftRevision } : {}),
-        target: body.target,
-        targetKind: body.targetKind,
-        op: body.op,
-        knowledgeRevisions: body.knowledgeRevisions,
-        audience: body.audience,
-        grantVersion: body.grantVersion,
-        ...(body.provenance !== undefined ? { provenance: body.provenance } : {}),
-        ...(body.actionKind !== undefined ? { actionKind: body.actionKind } : {}),
-        ...(body.contextScopeKey !== undefined ? { contextScopeKey: body.contextScopeKey } : {}),
-        ...(body.contextRev !== undefined ? { contextRev: body.contextRev } : {}),
-        ...(body.ownerHasSentToTarget !== undefined ? { ownerHasSentToTarget: body.ownerHasSentToTarget } : {}),
-        ...(body.ownerHasPostedInTarget !== undefined ? { ownerHasPostedInTarget: body.ownerHasPostedInTarget } : {}),
-        ...(body.sourceMembers !== undefined ? { sourceMembers: body.sourceMembers } : {}),
-        ...(body.ownerTenant !== undefined ? { ownerTenant: body.ownerTenant } : {}),
-        ...(body.externalMembers !== undefined ? { externalMembers: body.externalMembers } : {}),
-        ...(body.contactRef !== undefined ? { contactRef: body.contactRef } : {}),
-        ...(body.category !== undefined ? { category: body.category } : {}),
-        ...(body.isChildSession !== undefined ? { isChildSession: body.isChildSession } : {}),
-        ...(body.requestedLevel !== undefined ? { requestedLevel: body.requestedLevel } : {}),
-        ...(body.memoryTrustTags !== undefined ? { memoryTrustTags: body.memoryTrustTags } : {}),
-        ...(body.hasMentionAll !== undefined ? { hasMentionAll: body.hasMentionAll } : {}),
-        ...(body.requestedJitterMs !== undefined ? { requestedJitterMs: body.requestedJitterMs } : {}),
-        ...(body.runId !== undefined ? { runId: body.runId } : {}),
-        ...(body.kbPageShas !== undefined ? { kbPageShas: body.kbPageShas } : {}),
-        ...(body.claimRevisions !== undefined ? { claimRevisions: body.claimRevisions } : {}),
-        ...(body.actionIntent !== undefined ? { actionIntent: body.actionIntent } : {}),
-        ...(body.sendChannel !== undefined ? { sendChannel: body.sendChannel } : {}),
-        ...(body.scopeChain !== undefined ? { scopeChain: body.scopeChain } : {}),
-        ...(body.situationId !== undefined ? { situationId: body.situationId } : {}),
-        ...(resolvedAppliedRules !== undefined ? { appliedRules: resolvedAppliedRules } : {}),
-      }
-      const intent = gate.createDraft(draftInput)
-      const transportPlan = gate.evaluateDraftPlan(draftInput)
-      reply(res, createDraft, {
-        intent,
-        ...(intent.driftWarning !== undefined ? { driftWarning: intent.driftWarning } : {}),
-        redLines: intent.redLines,
-        audienceWarnings: intent.audienceWarnings,
-        autonomy: intent.autonomy ?? transportPlan.level,
-        transportPlan,
-        breaker: gate.getBreakerDetails(access.owner, intent.target),
-      })
-      return true
-    }
-
     if (resource === 'outbound') {
       if (path.length === 4 && path[3] === 'mode') {
         if (req.method === 'GET') {
@@ -234,19 +141,6 @@ export async function handleOutboundRoute(
           return true
         }
         respond(res, 405, { error: 'Method not allowed' })
-        return true
-      }
-      if (path[3] === 'rules') {
-        if (req.method === 'GET' && path.length === 4) {
-          reply(res, listOwnerRules, { rules: [...gate.ownerRules().listRules(access.owner)] })
-        } else if (req.method === 'POST' && path.length === 4) {
-          const { text, sessionId } = await parseBody(req, addOwnerRule.spec.body, 'Invalid rule')
-          reply(res, addOwnerRule, gate.ownerRules().addRule({
-            owner: access.owner, text, ...(sessionId ? { scope: 'session', targetId: sessionId } : { scope: 'global' }),
-          }))
-        } else if (req.method === 'DELETE' && path.length === 5) {
-          reply(res, removeOwnerRule, { removed: gate.ownerRules().removeRule(access.owner, path[4]!) })
-        } else respond(res, 405, { error: 'Method not allowed' })
         return true
       }
       if (path.length === 4 && path[3] === 'reviews') {
@@ -330,25 +224,10 @@ export async function handleOutboundRoute(
         })
         return true
       }
-      if (req.method === 'PUT' || req.method === 'POST') {
-        const route = req.method === 'PUT' ? setPolicyDial : savePolicyDial
-        const body = await parseBody(req, route.spec.body, 'Invalid policy dial request')
+      if (req.method === 'PUT') {
+        const body = await parseBody(req, setPolicyDial.spec.body, 'Invalid policy dial request')
         const dial = policyGate.setDial(access.owner, body.scopeKey, body.field, body.value)
-        reply(res, route, { dial })
-        return true
-      }
-      if (req.method === 'DELETE') {
-        const searchParams = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams
-        const queryField = searchParams.get('field')
-        const queryScope = searchParams.get('scopeKey') ?? 'owner'
-        if (queryField) {
-          const deleted = policyGate.resetDial(access.owner, queryScope, queryField)
-          reply(res, resetPolicyDial, { deleted })
-          return true
-        }
-        const body = await parseBody(req, deleteDialRequestSchema, 'Invalid delete policy dial request')
-        const deleted = policyGate.resetDial(access.owner, body.scopeKey, body.field)
-        reply(res, resetPolicyDial, { deleted })
+        reply(res, setPolicyDial, { dial })
         return true
       }
       respond(res, 405, { error: 'Method not allowed' })
@@ -379,77 +258,6 @@ export async function handleOutboundRoute(
     const key = path[3]
     if (!key || key.length > 256) {
       respond(res, 404, { error: 'Not found' })
-      return true
-    }
-    if (path.length === 4) {
-      if (req.method !== 'GET') {
-        respond(res, 405, { error: 'Method not allowed' })
-        return true
-      }
-      const intent = gate.getIntent(access.owner, key)
-      if (!intent) {
-        respond(res, 404, { error: 'Outbound intent not found', code: 'not_found' })
-        return true
-      }
-      reply(res, getIntent, {
-        intent,
-        draftRevision: intent.draftRevision,
-        state: intent.state,
-        ...(intent.receipt !== undefined ? { receipt: intent.receipt } : {}),
-        ...(intent.deeplink !== undefined ? { deeplink: intent.deeplink } : {}),
-        redLines: intent.redLines,
-        audienceWarnings: intent.audienceWarnings,
-        autonomy: intent.autonomy ?? 'ask',
-        breaker: gate.getBreakerDetails(access.owner, intent.target),
-      })
-      return true
-    }
-    if (path.length === 5 && path[4] === 'approve') {
-      if (req.method !== 'POST') {
-        respond(res, 405, { error: 'Method not allowed' })
-        return true
-      }
-      const body = await parseBody(req, approveIntent.spec.body, 'Invalid approve request')
-      const intent = await gate.approveAndSubmit(access.owner, key, {
-        draftRevision: body.draftRevision,
-        knowledgeRevisions: body.knowledgeRevisions,
-        audience: body.audience,
-        grantVersion: body.grantVersion,
-        ...(body.expectedContextRev !== undefined ? { expectedContextRev: body.expectedContextRev } : {}),
-        ...(body.acknowledgedRedLines !== undefined ? { acknowledgedRedLines: body.acknowledgedRedLines } : {}),
-        ...(body.edited !== undefined ? { edited: body.edited } : {}),
-        ...(body.disclosureCorrected !== undefined ? { disclosureCorrected: body.disclosureCorrected } : {}),
-      })
-      reply(res, approveIntent, {
-        intent,
-        state: intent.state,
-        ...(intent.receipt !== undefined ? { receipt: intent.receipt } : {}),
-        ...(intent.deeplink !== undefined ? { deeplink: intent.deeplink } : {}),
-        breaker: gate.getBreakerDetails(access.owner, intent.target),
-      })
-      return true
-    }
-    if (path.length === 5 && path[4] === 'preview') {
-      if (req.method !== 'POST') {
-        respond(res, 405, { error: 'Method not allowed' })
-        return true
-      }
-      const hasBody = Number(req.headers['content-length'] ?? 0) > 0
-        || req.headers['content-type']?.split(';')[0]?.trim().toLowerCase() === 'application/json'
-      const body = hasBody
-        ? await parseBody(req, previewIntent.spec.body, 'Invalid preview request')
-        : {}
-      const result = await gate.previewIntent(access.owner, key, {
-        ...(body.op !== undefined ? { opOverride: body.op } : {}),
-        ...(body.text !== undefined ? { text: body.text } : {}),
-        ...(body.situationId !== undefined ? { situationId: body.situationId } : {}),
-        ...(body.channel !== undefined ? { channelOverride: body.channel } : {}),
-      })
-      reply(res, previewIntent, {
-        intent: result.intent,
-        preview: result.preview,
-        ...(result.driftWarning !== undefined ? { driftWarning: result.driftWarning } : {}),
-      })
       return true
     }
     if (path.length === 5 && path[4] === 'resolve') {

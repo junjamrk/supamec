@@ -1,18 +1,19 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import type { Duplex, Readable } from 'node:stream'
-import { StringDecoder } from 'node:string_decoder'
 import tls from 'node:tls'
 import type { SessionTokenClaims } from '../session-token.ts'
 import { appReadViolation } from './app-egress.ts'
 import {
+  ANSWER_ENCODING_HEADERS,
   headerAsString,
-  isBinaryOrCompressedResponse,
+  isEncodedAnswer,
   normalizeTargetHost,
   parseAuthorityHostPort,
   sanitizeUpstreamHeaders,
   scrubHeaderRecord,
   scrubSecrets,
+  secretRemover,
 } from './network-policy.ts'
 import {
   authenticateBrokerRequest,
@@ -111,28 +112,11 @@ async function pipeStreamingResponse(
   statusCode: number,
   outHeaders: Record<string, string | string[]>,
   secretsToRedact: readonly string[],
-  skipBodyRedaction: boolean,
   maxResponseBytes: number,
 ): Promise<void> {
-  const activeSecrets = skipBodyRedaction
-    ? []
-    : secretsToRedact.filter((s) => s.length > 0)
-  const maxSecretLen = activeSecrets.reduce((max, s) => Math.max(max, s.length), 0)
-  const keepTailLen = maxSecretLen > 1 ? maxSecretLen - 1 : 0
-
-  if (activeSecrets.length > 0) {
-    // Remove Content-Length and let Node emit Transfer-Encoding: chunked cleanly
-    for (const k of Object.keys(outHeaders)) {
-      if (k.toLowerCase() === 'content-length') {
-        delete outHeaders[k]
-      }
-    }
-  }
-
+  const remover = secretsToRedact.length > 0 ? secretRemover(secretsToRedact) : null
   let headersSent = false
   let totalBytes = 0
-  const decoder = activeSecrets.length > 0 ? new StringDecoder('utf8') : null
-  let carry = ''
 
   await new Promise<void>((resolvePromise, rejectPromise) => {
     let settled = false
@@ -171,22 +155,8 @@ async function pipeStreamingResponse(
         headersSent = true
         res.writeHead(statusCode, outHeaders)
       }
-      if (!decoder || activeSecrets.length === 0) {
-        res.write(buf)
-        return
-      }
-      const combined = carry + decoder.write(buf)
-      const scrubbed = scrubSecrets(combined, activeSecrets)
-      if (keepTailLen > 0 && scrubbed.length > keepTailLen) {
-        const emitLen = scrubbed.length - keepTailLen
-        res.write(scrubbed.slice(0, emitLen), 'utf8')
-        carry = scrubbed.slice(emitLen)
-      } else if (keepTailLen === 0) {
-        if (scrubbed.length > 0) res.write(scrubbed, 'utf8')
-        carry = ''
-      } else {
-        carry = scrubbed
-      }
+      const safe = remover ? remover.push(buf) : buf
+      if (safe.length > 0) res.write(safe)
     })
 
     stream.on('end', () => {
@@ -194,12 +164,7 @@ async function pipeStreamingResponse(
         headersSent = true
         res.writeHead(statusCode, outHeaders)
       }
-      if (decoder && activeSecrets.length > 0) {
-        const tail = scrubSecrets(carry + decoder.end(), activeSecrets)
-        if (tail.length > 0) {
-          res.write(tail, 'utf8')
-        }
-      }
+      if (remover) res.write(remover.end())
       res.end()
       finishResolve()
     })
@@ -388,8 +353,11 @@ export async function handleBrokerHttpRequest(
     return
   }
 
-  const upstreamHeaders = sanitizeUpstreamHeaders(req.headers, cred.extraStripHeaders)
+  const upstreamHeaders = sanitizeUpstreamHeaders(req.headers, [
+    ...cred.extraStripHeaders, ...(cred.credentialInjected ? ANSWER_ENCODING_HEADERS : []),
+  ])
   upstreamHeaders.host = target.url.host
+  if (cred.credentialInjected) upstreamHeaders['accept-encoding'] = 'identity'
   for (const [k, v] of Object.entries(cred.injectedHeaders)) {
     upstreamHeaders[k] = v
   }
@@ -406,6 +374,11 @@ export async function handleBrokerHttpRequest(
       ...(pinnedIps ? { pinnedIps, pinnedIp: pinnedIps[0] } : {}),
     })
 
+    if (cred.credentialInjected && isEncodedAnswer(upstreamRes.headers)) {
+      upstreamRes.stream?.destroy()
+      throw new Error('the server packed its answer although asked not to, so the key could not be removed from it')
+    }
+
     const outHeaders: Record<string, string | string[]> = {}
     if (upstreamRes.headers) {
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
@@ -414,7 +387,6 @@ export async function handleBrokerHttpRequest(
       }
     }
     const scrubbedHeaders = scrubHeaderRecord(outHeaders, cred.injectedSecrets)
-    const skipBodyRedaction = isBinaryOrCompressedResponse(scrubbedHeaders)
 
     if (upstreamRes.stream) {
       ctx.recordAudit({
@@ -439,7 +411,6 @@ export async function handleBrokerHttpRequest(
         upstreamRes.statusCode,
         scrubbedHeaders,
         cred.injectedSecrets,
-        skipBodyRedaction,
         ctx.maxResponseBytes,
       )
       return
@@ -468,19 +439,8 @@ export async function handleBrokerHttpRequest(
       return
     }
 
-    const shouldRedactBody = cred.injectedSecrets.length > 0 && !skipBodyRedaction
-    const safeBody = shouldRedactBody
-      ? Buffer.from(scrubSecrets(rawBody.toString('utf8'), cred.injectedSecrets), 'utf8')
-      : rawBody
-
-    if (shouldRedactBody) {
-      // Strip Content-Length so Node emits Transfer-Encoding: chunked without mismatched length
-      for (const k of Object.keys(scrubbedHeaders)) {
-        if (k.toLowerCase() === 'content-length') {
-          delete scrubbedHeaders[k]
-        }
-      }
-    }
+    const remover = secretRemover(cred.injectedSecrets)
+    const safeBody = Buffer.concat([remover.push(rawBody), remover.end()])
 
     ctx.recordAudit({
       timestamp: new Date(ctx.nowSeconds() * 1000).toISOString(),
@@ -500,12 +460,7 @@ export async function handleBrokerHttpRequest(
     })
 
     res.writeHead(upstreamRes.statusCode, scrubbedHeaders)
-    if (shouldRedactBody) {
-      res.write(safeBody)
-      res.end()
-    } else {
-      res.end(safeBody)
-    }
+    res.end(safeBody)
   } catch (err) {
     const msg = scrubSecrets(
       err instanceof Error ? err.message : 'upstream_error',

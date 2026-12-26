@@ -1,4 +1,3 @@
-import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { SourceHooks } from '../connectors/source-hooks.ts'
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
@@ -195,13 +194,6 @@ export class MessageArchive {
     const receipt=this.db.prepare('SELECT own FROM message_receipts WHERE event=? AND connector=? AND session_owner=?')
       .get(ref,grant.connector,grant.sessionOwner)
     return receipt?{...event,isSelf:Boolean(receipt.own)}:legacy?event:null
-  }
-  related(event: Ref, owner: string) {
-    return this.db.prepare(`SELECT d.id FROM decision_evidence e JOIN decisions d ON d.id=e.decision JOIN watches w ON w.id=d.watch_id
-      WHERE e.ref=? AND w.owner=? ORDER BY d.id DESC`).all(event,owner).map(r=>Number(r.id))
-  }
-  obligations(event: Ref, stream: Ref, allowed: (id: string) => boolean) {
-    return UnifiedLoopLedger.obligationsForMessage(this.db, event, stream).filter(allowed)
   }
   window(stream: Ref, ref: Ref, grant: ContextGrant, mayRead: MayRead, radius: number, legacyAnchor = false) {
     const anchor=this.forAccount(ref,grant,legacyAnchor)

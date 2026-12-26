@@ -308,51 +308,36 @@ export function scrubHeaderRecord(
   return out
 }
 
-export function isBinaryOrCompressedResponse(
-  headers: Record<string, string | string[]> | undefined,
-): boolean {
-  if (!headers) return false
-  const rawEncoding = headerAsString(headers['content-encoding'] ?? headers['Content-Encoding'])
-  if (rawEncoding && rawEncoding.trim().toLowerCase() !== 'identity' && rawEncoding.trim() !== '') {
-    return true
+/** What a program could send to have the answer arrive in a form the key cannot be recognised in. */
+export const ANSWER_ENCODING_HEADERS = ['accept-encoding', 'accept-charset', 'te'] as const
+
+/** Whether an answer arrived packed, so that a key inside it cannot be found. */
+export function isEncodedAnswer(headers: Record<string, string | string[]> = {}): boolean {
+  return Object.entries(headers).some(([name, value]) => {
+    const plain = name.toLowerCase() === 'content-encoding' ? 'identity' : name.toLowerCase() === 'transfer-encoding' ? 'chunked' : undefined
+    return plain !== undefined && [value].flat().join(',').split(',').some(part => !['', 'identity', plain].includes(part.trim().toLowerCase()))
+  })
+}
+
+/**
+ * Takes keys out of an answer as it streams past, whatever kind of file it is. Bytes are compared as bytes and a key is
+ * replaced by as many others, so a binary file stays intact and its stated length stays true.
+ */
+export function secretRemover(secrets: readonly string[]): { push(chunk: Buffer): Buffer; end(): Buffer } {
+  const keys = secrets.filter(secret => secret.length > 0).map(secret => Buffer.from(secret, 'utf8').toString('latin1'))
+  let held = ''
+  return {
+    push(chunk) {
+      let text = held + chunk.toString('latin1')
+      for (const key of keys) text = text.replaceAll(key, '[REDACTED]'.padEnd(key.length, '*').slice(0, key.length))
+      // Hold back only what may be the start of a key, so that a streamed answer is not delayed.
+      let tail = Math.min(text.length, Math.max(0, ...keys.map(key => key.length - 1)))
+      while (tail > 0 && !keys.some(key => key.startsWith(text.slice(-tail)))) tail--
+      held = text.slice(text.length - tail)
+      return Buffer.from(text.slice(0, text.length - tail), 'latin1')
+    },
+    end: () => Buffer.from(held, 'latin1'),
   }
-  const rawCt = headerAsString(headers['content-type'] ?? headers['Content-Type'])
-  if (!rawCt) return false
-  const mime = rawCt.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  if (!mime) return false
-  if (mime.startsWith('text/')) return false
-  if (
-    mime === 'application/json'
-    || mime.endsWith('+json')
-    || mime === 'application/xml'
-    || mime.endsWith('+xml')
-    || mime === 'application/javascript'
-    || mime === 'application/ecmascript'
-    || mime === 'application/x-www-form-urlencoded'
-    || mime === 'application/graphql'
-  ) {
-    return false
-  }
-  if (
-    mime.startsWith('image/')
-    || mime.startsWith('video/')
-    || mime.startsWith('audio/')
-    || mime.startsWith('font/')
-    || mime === 'application/octet-stream'
-    || mime === 'application/pdf'
-    || mime === 'application/zip'
-    || mime === 'application/gzip'
-    || mime === 'application/x-gzip'
-    || mime === 'application/x-tar'
-    || mime === 'application/zstd'
-    || mime === 'application/wasm'
-    || mime === 'application/protobuf'
-    || mime === 'application/x-protobuf'
-    || mime === 'application/msgpack'
-  ) {
-    return true
-  }
-  return false
 }
 
 export function extractSessionTokenFlexible(headers: IncomingHttpHeaders): string | undefined {

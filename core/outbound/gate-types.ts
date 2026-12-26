@@ -167,6 +167,8 @@ export interface CreateDraftInput {
   runId?: string
   kbPageShas?: Readonly<Record<string, string>> | readonly string[]
   claimRevisions?: Readonly<Record<string, string>> | readonly string[]
+  /** What an action sends out. Its own description holds ids Core made, which are not content. */
+  outwardText?: string
   actionIntent?: ActionIntent
   sendChannel?: ExtensibleSendChannel
   scopeChain?: readonly ScopeKey[]

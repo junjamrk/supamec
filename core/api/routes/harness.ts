@@ -1,18 +1,17 @@
 import { installFailure } from '../../runtime/programs/install.ts'
 import { z } from 'zod'
-import { harnessAddAgentRequest, harnessApprovalResolveRequest, harnessBoardPostRequest, harnessCreateRunRequest, harnessStopRunRequest } from '../schemas.ts'
+import { harnessAddAgentRequest, harnessApprovalResolveRequest, harnessCreateRunRequest, harnessStopRunRequest } from '../schemas.ts'
 import { openEventStream, reply, type RouteResponse } from '../contract.ts'
 import {
-  createHarnessRun, createHarnessTask, getHarnessRun, listHarnessApprovals, listHarnessBoardMessages, listHarnessRuns, listHarnessTasks,
+  createHarnessRun, getHarnessRun, listHarnessApprovals, listHarnessRuns,
   provisionProgram, listPrograms, refreshPrograms, setProgramVisibility,
-  postHarnessBoardMessage, probeRuntimes, resolveHarnessApproval, spawnHarnessAgent, stopHarnessRun, streamHarnessRunEvents,
-  updateHarnessTask, verifyHarnessTask, type HarnessEventFrame,
+  probeRuntimes, resolveHarnessApproval, spawnHarnessAgent, stopHarnessRun, streamHarnessRunEvents,
+  type HarnessEventFrame,
 } from './harness.contract.ts'
 import type { DiffService } from '../../harness/diff-service.ts'
 import { isExternalCliRuntime } from '../../harness/schema.ts'
-import type { HarnessEvent, HarnessRun, HarnessSession, TaskStatus, WorkspaceMode } from '../../harness/schema.ts'
+import type { HarnessEvent, HarnessRun, HarnessSession, WorkspaceMode } from '../../harness/schema.ts'
 import type { SharedTaskWithVerification } from '../../harness/store/sessions-and-tasks.ts'
-import { verifierBindingError } from '../../harness/verifier-binding.ts'
 import { COMPUTER_PROVIDERS, getRuntimeCapabilities } from '../../runtime/adapter.ts'
 import { canReadSessionText, delegationActor, refuseDispatch } from '../../harness/delegation-guard.ts'
 import { canDelegate } from '../../sessions/dispatch.ts'
@@ -36,15 +35,7 @@ function withWorktree(deps: { diffService?: DiffService }, session: HarnessSessi
   return summary ? { ...session, ...summary } : session
 }
 
-export type HarnessVerificationBadge = 'verifier_independent' | 'slow_tail_converged'
-
-const SLOW_TAIL_LABEL_RE = /\[慢源超时已收敛:\s*([^\]]+)\]/u
-
-function extractSlowSourceLabel(text: string | null | undefined): string | undefined {
-  if (!text) return undefined
-  const m = SLOW_TAIL_LABEL_RE.exec(text)
-  return m ? `慢源超时已收敛: ${m[1]!.trim()}` : undefined
-}
+export type HarnessVerificationBadge = 'verifier_independent'
 
 function isIndependentTaskReceipt(
   task: SharedTaskWithVerification,
@@ -71,50 +62,17 @@ function isIndependentTaskReceipt(
 function enrichHarnessTask<T extends SharedTaskWithVerification>(
   task: T,
   lookupTask?: (taskId: string) => SharedTaskWithVerification | null | undefined,
-): T & { verificationBadge?: HarnessVerificationBadge; slowSourceLabel?: string } {
-  const slowSourceLabel = extractSlowSourceLabel(task.resultSummary)
-  const verificationBadge: HarnessVerificationBadge | undefined = isIndependentTaskReceipt(task, lookupTask)
-    ? 'verifier_independent'
-    : slowSourceLabel
-      ? 'slow_tail_converged'
-      : undefined
-  return {
-    ...task,
-    ...(verificationBadge ? { verificationBadge } : {}),
-    ...(slowSourceLabel ? { slowSourceLabel } : {}),
-  }
+): T & { verificationBadge?: HarnessVerificationBadge } {
+  return { ...task, ...(isIndependentTaskReceipt(task, lookupTask) ? { verificationBadge: 'verifier_independent' } : {}) }
 }
 
 function enrichHarnessRun(
   run: HarnessRun,
   tasks: readonly SharedTaskWithVerification[],
-  events: readonly HarnessEvent[] = [],
-): HarnessRun & { verificationBadge?: HarnessVerificationBadge; slowSourceLabel?: string } {
-  let slowSourceLabel: string | undefined
-  for (const t of tasks) {
-    slowSourceLabel = extractSlowSourceLabel(t.resultSummary)
-    if (slowSourceLabel) break
-  }
-  if (!slowSourceLabel) {
-    for (const ev of events) {
-      const p = ev.payload && typeof ev.payload === 'object' ? (ev.payload as Record<string, unknown>) : null
-      const direct = typeof p?.slowSourceLabel === 'string' && p.slowSourceLabel.trim() ? p.slowSourceLabel.trim() : undefined
-      slowSourceLabel = direct ?? extractSlowSourceLabel(typeof p?.summary === 'string' ? p.summary : typeof p?.reason === 'string' ? p.reason : undefined)
-      if (slowSourceLabel) break
-    }
-  }
+): HarnessRun & { verificationBadge?: HarnessVerificationBadge } {
   const byId = new Map(tasks.map((t) => [t.taskId, t]))
   const hasIndependent = tasks.some((t) => isIndependentTaskReceipt(t, (id) => byId.get(id)))
-  const verificationBadge: HarnessVerificationBadge | undefined = hasIndependent
-    ? 'verifier_independent'
-    : slowSourceLabel
-      ? 'slow_tail_converged'
-      : undefined
-  return {
-    ...run,
-    ...(verificationBadge ? { verificationBadge } : {}),
-    ...(slowSourceLabel ? { slowSourceLabel } : {}),
-  }
+  return { ...run, ...(hasIndependent ? { verificationBadge: 'verifier_independent' } : {}) }
 }
 
 export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext): Promise<boolean> {
@@ -205,7 +163,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       const allSessions = runs.flatMap(r => deps.harness!.store.listSessions({ runId: r.runId }))
       const allBoardMessages = runs.flatMap(r => deps.harness!.store.readBoardMessages(r.runId, { limit: 500 }))
       const rawTasksByRun = new Map(runs.map(r => [r.runId, deps.harness!.store.listTasks(r.runId)]))
-      const enrichedRuns = runs.map(r => enrichHarnessRun(r, rawTasksByRun.get(r.runId) ?? [], deps.harness!.store.listEvents(r.runId, { limit: 100 })))
+      const enrichedRuns = runs.map(r => enrichHarnessRun(r, rawTasksByRun.get(r.runId) ?? []))
       const sharedTasks = runs.flatMap(r => {
         const list = rawTasksByRun.get(r.runId) ?? []
         const byId = new Map(list.map(tk => [tk.taskId, tk]))
@@ -270,13 +228,12 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     const allSessions = deps.harness.store.listSessions({ runId: run.runId })
     const allBoardMessages = deps.harness.store.readBoardMessages(run.runId, { limit: 500 })
     const rawTasks = deps.harness.store.listTasks(run.runId)
-    const runEvents = deps.harness.store.listEvents(run.runId, { limit: 100 })
     const byId = new Map(rawTasks.map(tk => [tk.taskId, tk]))
     const sharedTasks = rawTasks.map(tk => enrichHarnessTask(tk, id => byId.get(id)))
     const sessions = auth.isOwnerToken ? allSessions : allSessions.filter(s => !isL4Record(s))
     const boardMessages = auth.isOwnerToken ? allBoardMessages : allBoardMessages.filter(m => !isL4Record(m))
     reply(res, getHarnessRun, {
-      run: enrichHarnessRun(run, rawTasks, runEvents),
+      run: enrichHarnessRun(run, rawTasks),
       sessions: sessions.map(s => withWorktree(deps, s)),
       board_messages: boardMessages,
       shared_tasks: sharedTasks,
@@ -351,83 +308,6 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       unsubscribeSse()
       if (!res.writableEnded) res.end()
     })
-    return true
-  }
-
-  if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'board') {
-    const run = deps.harness.store.getRun(path[4])
-    if (!run || run.owner !== owner) {
-      respond(res, 404, { error: 'Harness run not found' })
-      return true
-    }
-    if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
-      respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' })
-      return true
-    }
-    if (req.method === 'GET') {
-      if (!hasSessionToolPermission(auth, ['read_board', 'post_board', 'harness_control', 'harness_read'])) {
-        respond(res, 403, { error: 'Session token lacks read_board permission', code: 'tool_not_allowed' })
-        return true
-      }
-      const limitRaw = Number(url.searchParams.get('limit') ?? 200)
-      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(500, Math.floor(limitRaw))) : 200
-      const allMessages = deps.harness.store.readBoardMessages(run.runId, { limit })
-      const messages = auth.isOwnerToken ? allMessages : allMessages.filter(m => !isL4Record(m))
-      reply(res, listHarnessBoardMessages, { messages })
-      return true
-    }
-    if (req.method === 'POST') {
-      if (!hasSessionToolPermission(auth, ['post_board', 'harness_control'])) {
-        respond(res, 403, { error: 'Session token lacks post_board permission', code: 'tool_not_allowed' })
-        return true
-      }
-      const parsed = harnessBoardPostRequest.safeParse(await readJson(req))
-      if (!parsed.success) throw new ApiError(400, 'Invalid board message payload')
-      const prov = resolveRequestProvenance(req, auth)
-      const d = parsed.data
-      let fromSessionId = prov.sessionId
-        ?? d.from_session_id
-        ?? d.fromSessionId
-        ?? deps.harness.store.listSessions({ runId: run.runId })[0]?.sessionId
-      if (!fromSessionId) {
-        const ownerUiSess = deps.harness.store.createSession({
-          runId: run.runId,
-          parentSessionId: null,
-          depth: 0,
-          kind: 'coordinator',
-          runtimeId: 'internal',
-          model: 'inherit',
-          providerCeiling: 'l4',
-          role: 'owner_ui',
-          workspaceMode: 'inherit',
-          cwd: process.cwd(),
-          sandboxTier: 'seatbelt_rw',
-          bootEpoch: deps.harness.bootEpoch,
-          taintTags: [],
-          maxSensitivity: 'normal',
-          autonomy: 'ask',
-          budgetTokens: run.budgetTokens,
-          state: 'waiting',
-          hasLiveExec: false,
-          nowMs,
-        })
-        fromSessionId = ownerUiSess.sessionId
-      }
-      const trustTag = prov.untrusted
-        ? 'third_party_untrusted'
-        : (d.trust_tag ?? d.trustTag ?? 'owner_verified')
-      const message = deps.harness.postBoard({
-        runId: run.runId,
-        fromSessionId,
-        toSessionId: d.to_session_id ?? d.toSessionId ?? null,
-        topic: d.topic,
-        body: d.body,
-        trustTag,
-      })
-      reply(res, postHarnessBoardMessage, { message })
-      return true
-    }
-    respond(res, 405, { error: 'Method not allowed' })
     return true
   }
 
@@ -544,15 +424,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     }
     const { decision, reason } = parsed.data
     if (decision === 'always_allow_rule') {
-      deps.policyGate?.upsertToolRule({
-        ruleId: `tr_allow_${owner}_${pending.toolName}`,
-        owner,
-        scopeLevel: 'tool',
-        targetPattern: pending.toolName,
-        effect: 'always_allow',
-        priority: 100,
-        nowMs,
-      })
+      deps.policyGate?.allowToolCall({ owner, tool: pending.toolName, args: pending.args, nowMs })
     }
     const approved = decision !== 'deny'
     const session = await deps.harness.resolvePendingApproval(pending.sessionId, {
@@ -588,136 +460,6 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
       run: stopped.run,
       stopped_sessions: stopped.stoppedSessions,
       outbox_frozen: stopped.run.outboxFrozen,
-    })
-    return true
-  }
-
-  if (path.length === 6 && path[3] === 'runs' && path[4] && path[5] === 'tasks') {
-    const run = deps.harness.store.getRun(path[4])
-    if (!run || run.owner !== owner) { respond(res, 404, { error: 'Harness run not found' }); return true }
-    if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
-      respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' }); return true
-    }
-    if (req.method === 'GET') {
-      const tasks = deps.harness.store.listTasks(run.runId)
-      const byId = new Map(tasks.map(tk => [tk.taskId, tk]))
-      reply(res, listHarnessTasks, { tasks: tasks.map(tk => enrichHarnessTask(tk, id => byId.get(id))) })
-      return true
-    }
-    if (req.method === 'POST') {
-      const parsed = createHarnessTask.spec.body.safeParse(await readJson(req))
-      if (!parsed.success) throw new ApiError(400, 'title is required')
-      const body = parsed.data
-      const task = deps.harness.createTask({
-        runId: run.runId,
-        taskId: body.taskId,
-        title: body.title,
-        description: body.description,
-        requiredRole: body.requiredRole,
-        dependsOn: body.dependsOn,
-        requiresVerification: Boolean(body.requiresVerification ?? body.requires_verification),
-      })
-      reply(res, createHarnessTask, { task })
-      return true
-    }
-    respond(res, 405, { error: 'Method not allowed' })
-    return true
-  }
-
-  if (path.length === 5 && path[3] === 'tasks' && path[4]) {
-    if (req.method !== 'PATCH' && req.method !== 'POST') {
-      respond(res, 405, { error: 'Method not allowed' }); return true
-    }
-    const existing = deps.harness.store.getTask(path[4])
-    const run = existing ? deps.harness.store.getRun(existing.runId) : null
-    if (!existing || !run || run.owner !== owner) {
-      respond(res, 404, { error: `Task not found: ${path[4]}` }); return true
-    }
-    if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
-      respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' }); return true
-    }
-    const parsed = updateHarnessTask.spec.body.safeParse(await readJson(req))
-    if (!parsed.success) {
-      const field = parsed.error.issues[0]?.path[0]
-      throw new ApiError(400, field === 'verificationReceipt' || field === 'verification_receipt'
-        ? 'Invalid verificationReceipt payload'
-        : 'expectedVersion must be a positive integer')
-    }
-    const body = parsed.data
-    const result = deps.harness.updateTask({
-      runId: run.runId,
-      taskId: existing.taskId,
-      sessionId: auth.sessionClaims?.sessionId,
-      expectedVersion: body.expectedVersion ?? existing.version,
-      status: body.status as TaskStatus | undefined,
-      resultSummary: body.resultSummary,
-      claimedBySessionId: body.claimedBySessionId,
-      requiresVerification: body.requiresVerification,
-      verificationReceipt: body.verificationReceipt !== undefined ? body.verificationReceipt : body.verification_receipt,
-    })
-    if (!result.updated) {
-      const statusCode = result.errorCode ? 409 : result.reason === 'version_conflict' ? 409 : 400
-      respond(res, statusCode, { error: result.reason ?? 'Task update blocked', errorCode: result.errorCode, task: result.task })
-      return true
-    }
-    reply(res, updateHarnessTask, { task: result.task ? enrichHarnessTask(result.task, id => deps.harness!.store.getTask(id)) : null })
-    return true
-  }
-
-  if (path.length === 6 && path[3] === 'tasks' && path[4] && path[5] === 'verify') {
-    if (req.method !== 'POST') {
-      respond(res, 405, { error: 'Method not allowed' }); return true
-    }
-    const existing = deps.harness.store.getTask(path[4])
-    const run = existing ? deps.harness.store.getRun(existing.runId) : null
-    if (!existing || !run || run.owner !== owner) {
-      respond(res, 404, { error: `Task not found: ${path[4]}` }); return true
-    }
-    if (!auth.isOwnerToken && auth.sessionClaims?.runId !== run.runId) {
-      respond(res, 403, { error: 'Session token runId mismatch', code: 'run_mismatch' }); return true
-    }
-    const parsed = verifyHarnessTask.spec.body.safeParse(await readJson(req))
-    if (!parsed.success) {
-      throw new ApiError(400, 'verifierSessionId, decision (approve|reject), and non-empty evidence are required')
-    }
-    const body = parsed.data
-    const requestedVerifier = body.verifierSessionId ?? body.verifier_session_id ?? ''
-    const boundSessionId = auth.sessionClaims?.sessionId?.trim() || ''
-    if (!auth.isOwnerToken && boundSessionId && requestedVerifier && requestedVerifier !== boundSessionId) {
-      respond(res, 403, { error: 'Session token verifierSessionId mismatch', code: 'session_mismatch' }); return true
-    }
-    const verifierSessionId = (!auth.isOwnerToken && boundSessionId) ? boundSessionId : requestedVerifier
-    const decision = body.decision ?? null
-    const evidence = body.evidence ?? ''
-    if (!verifierSessionId || !decision || !evidence.trim()) {
-      throw new ApiError(400, 'verifierSessionId, decision (approve|reject), and non-empty evidence are required')
-    }
-    const bindingError = verifierBindingError(deps.harness.store, existing, verifierSessionId)
-    if (bindingError) {
-      respond(res, 403, { error: bindingError, code: 'verifier_not_bound' }); return true
-    }
-    const result = deps.harness.verifyTask({
-      runId: run.runId,
-      taskId: existing.taskId,
-      verifierSessionId,
-      verifierRole: body.verifierRole ?? body.verifier_role,
-      decision,
-      evidence,
-      evidenceRefs: body.evidenceRefs ?? body.evidence_refs,
-      groundingScore: body.groundingScore ?? body.grounding_score,
-      rejectionReason: body.rejectionReason ?? body.rejection_reason,
-      expectedVersion: body.expectedVersion,
-    })
-    if (!result.updated) {
-      const statusCode = result.errorCode ? 409 : result.reason === 'version_conflict' ? 409 : 400
-      respond(res, statusCode, { error: result.reason ?? 'Task verification blocked', errorCode: result.errorCode, task: result.task })
-      return true
-    }
-    const enriched = result.task ? enrichHarnessTask(result.task, id => deps.harness!.store.getTask(id)) : null
-    reply(res, verifyHarnessTask, {
-      task: enriched,
-      ...(enriched?.verificationBadge ? { verificationBadge: enriched.verificationBadge } : {}),
-      ...(enriched?.slowSourceLabel ? { slowSourceLabel: enriched.slowSourceLabel } : {}),
     })
     return true
   }

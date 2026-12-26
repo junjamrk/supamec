@@ -139,8 +139,7 @@ it('a source that reports something finished closes nothing when two matters cou
   assert.equal(ledger.getMatter(owner, single)?.status, 'resolved')
 })
 
-// Erasing a source deletes the matter's row and leaves its rows in `timers`. The owner is not alerted, but the timer still goes off.
-it('a matter erased with its source takes its reminder with it', { expectFailure: /the reminder of the erased matter is still there/ }, async (t) => {
+it('a matter erased with its source takes its reminder with it', async (t) => {
   const minute = 60_000
   const { adapter } = readingSource('麻烦今天把合同寄给我', 'dm')
   const engine = await sourceEngine(t, adapter, { alerts: true, answers: () => ({ needs_owner: true }) })

@@ -1,86 +1,15 @@
 import { scenarioTrust } from '../../extensions/scenario-manifest.ts'
 import { z } from 'zod'
-import { obligationSchema } from '../../domain.ts'
 import { defineRoute } from '../contract.ts'
 import { deskResponse, presenceUpdateRequest, windowCaptureRequest } from '../schemas.ts'
-import { privateObligationSchema } from './personal.contract.ts'
 
 const count = z.number().int()
 const timestamp = z.number().int()
-const funnelTier = z.enum(['L0', 'L1', 'L2', 'L3'])
-const openFunnelTier = z.enum(['L1', 'L2', 'L3'])
-const confidenceLevel = z.enum(['high', 'medium', 'low'])
-const urgencyLevel = z.enum(['immediate', 'today', 'soon', 'fyi'])
-const funnelFreshness = z.enum(['FRESH', 'SWR', 'EXPIRED', 'UNVERIFIED'])
 const digestSlot = z.enum(['morning', 'noon', 'evening'])
 const deliveryTarget = z.enum(['mac', 'remote']).describe('Where the next notification would be delivered.')
 
-export const funnelObligationSchema = obligationSchema.and(privateObligationSchema._def.right.partial())
-  .describe('An obligation. The private ledger fields are present when the materialized ledger is configured.')
-
-export const funnelCandidateSchema = z.object({
-  id: z.string(), owner: z.string(), project: z.string(), tier: openFunnelTier,
-  sourceKind: z.enum(['chat_low_conf', 'broadcast', 'ambient_mention', 'unknown_card', 'recognized_card', 'knowledge_conflict', 'sor_conflict']),
-  stream: z.string(), anchor: z.string().nullable(), entityKey: z.string().nullable(), sender: z.string().nullable(), template: z.string().nullable(),
-  title: z.string(), quote: z.string(), reason: z.string(), confidence: confidenceLevel, urgency: urgencyLevel, dueAt: z.string().nullable(),
-  state: z.enum(['open', 'promoted', 'dismissed', 'muted', 'done']), evidence: z.array(z.object({ kind: z.string(), ref: z.string() })),
-  occurredAt: z.string(), updatedAt: timestamp,
-})
-
-export const funnelItemSchema = z.object({
-  stage: z.enum(['S0', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7']), disposition: z.enum(['brief', 'ledger', 'interrupt']), tier: openFunnelTier,
-  kind: z.enum(['obligation', 'candidate']), id: z.string(), title: z.string(), project: z.string(), category: z.string(),
-  confidence: confidenceLevel, urgency: urgencyLevel, stream: z.string().nullable().optional(), state: z.string().optional(),
-  priority: z.enum(['P0', 'P1', 'P2', 'P3']).optional(), pendingSince: z.string().optional(), freshness: funnelFreshness.optional(),
-  checkedAt: z.string().nullable().optional(), dueAt: z.string().nullable().optional(), reason: z.string().optional(),
-  item: funnelObligationSchema.optional(), candidate: funnelCandidateSchema.optional(),
-})
-
-const funnelItems = z.array(funnelItemSchema)
-
-export const gradedFunnelViewSchema = z.object({
-  dispositions: z.object({ interrupt: funnelItems, ledger: funnelItems, brief: funnelItems }),
-  L1: funnelItems, L2: funnelItems, L3: funnelItems,
-  done_today: z.array(funnelObligationSchema), snoozed: z.array(funnelObligationSchema),
-  counts: z.object({
-    interrupt: count, ledger: count, brief: count, suppress: count, L1: count, L2: count, L3: count,
-    done_today: count, snoozed: count, total_open: count, sensitivity_blocked: count,
-  }),
-})
-
 export const connectorGapSchema = z.object({
   connector: z.string(), stream: z.string().optional(), from: z.string(), to: z.string(), reason: z.string(),
-})
-
-export const observeStatsSchema = z.object({
-  total: count, byTier: z.object({ L0: count, L1: count, L2: count, L3: count }), sensitivityBlocked: count, passthrough: count, reviewed: count,
-})
-
-export const unrecognizedTemplateSchema = z.object({ template: z.string(), count, sampleEvents: z.array(z.string()) })
-
-export const deadLetterBatchSchema = z.object({
-  id: count, scope: z.string(), version: z.string(), batchKey: z.string(), events: z.array(z.string()), attempts: count,
-  lastError: z.string(), dead: z.boolean(), createdAt: timestamp, updatedAt: timestamp,
-})
-
-const observeFeedback = z.enum(['promote', 'dismiss', 'mute_stream', 'mute_sender', 'mute_template'])
-
-export const observeEntrySchema = z.object({
-  id: z.string(), owner: z.string(), project: z.string(), stream: z.string(), anchor: z.string(), kind: z.string(), tier: funnelTier,
-  confidence: confidenceLevel, urgency: urgencyLevel, wouldNotify: z.boolean(), sensitivity: z.enum(['normal', 'l4', 'unknown']),
-  sensitivityBlocked: z.boolean(), passthrough: z.boolean(), summary: z.string(), quote: z.string(), reason: z.string(),
-  dueAt: z.string().nullable(), entityKey: z.string().nullable(), model: z.string(), promptVersion: z.string(),
-  feedback: observeFeedback.nullable(), occurredAt: z.string(), recordedAt: timestamp,
-})
-
-export const quickMuteSchema = z.object({
-  id: z.string(), owner: z.string(), kind: z.enum(['stream', 'sender', 'template']), target: z.string(), label: z.string(),
-  active: z.boolean(), createdAt: timestamp, undoneAt: timestamp.nullable(),
-})
-
-export const calibrationStatusSchema = z.object({
-  unlocked: z.boolean(), elapsedDays: z.number(), calibrateDays: z.number(), totalSamples: count, minSamples: count,
-  positiveSamples: count, positiveRate: z.number(), bayesianPositiveRate: z.number(),
 })
 
 const digestLedgerEntry = z.object({
@@ -125,7 +54,7 @@ export const coalescedDigestSummarySchema = z.object({
 
 export const unifiedBriefingDreamRunSchema = z.object({
   dreamId: z.string(), triggerKind: z.string(), status: z.string(), branchName: z.string(), baseSha: z.string(), headSha: z.string().nullable(),
-  pagesUpdated: count, diffSummary: z.string(), diffRef: z.string(), revertRef: z.string(), createdAt: timestamp,
+  pagesUpdated: count, diffSummary: z.string(), createdAt: timestamp,
 })
 
 export const unifiedBriefingLearningProposalSchema = z.object({
@@ -145,8 +74,7 @@ export const unifiedBriefingDataGapsSchema = z.object({
 
 export const unifiedBriefingMorningNoteSchema = z.object({
   dreamId: z.string().nullable(), triggerKind: z.string().nullable(), status: z.string().nullable(), pagesUpdated: count,
-  diffSummary: z.string(), diffRef: z.string().nullable(), revertRef: z.string().nullable(), keepAction: z.string().nullable(),
-  undoAction: z.string().nullable(), pendingProposals: count,
+  diffSummary: z.string(), pendingProposals: count,
 })
 
 export const unifiedBriefingPlanesSchema = z.object({
@@ -216,73 +144,10 @@ export const releaseBoundarySchema = z.enum(['git_commit', 'agent_completed', 'w
 
 const flag = (description: string) => z.enum(['1']).optional().describe(description)
 
-const deskFeedbackAction = z.enum([
-  'accept', 'useful', 'approve', 'promote', 'dismiss', 'mute', 'mute_stream', 'mute_sender', 'mute_template', 'snooze', 'reject',
-])
-
 export const getDesk = defineRoute({
   method: 'GET', path: '/api/desk', summary: 'The owner\'s desk: cards waiting on the owner or others, the brief and the suppressed count.',
   query: z.object({ includePerception: flag('`1` attaches perception statistics even before anything was ingested.') }),
   response: deskResponse,
-})
-
-export const sendDeskFeedback = defineRoute({
-  method: 'POST', path: '/api/desk/feedback', summary: 'Records the owner\'s reaction to a desk card as an attention calibration sample.',
-  body: z.object({
-    action: deskFeedbackAction,
-    scopeKey: z.string().trim().min(1).max(200).optional(),
-    ref: z.string().trim().min(1).max(200).optional(),
-    category: z.string().trim().min(1).max(80).optional(),
-    senderId: z.string().trim().min(1).max(160).optional(),
-    appContext: z.string().trim().min(1).max(120).optional(),
-    note: z.string().trim().max(400).optional(),
-    dwellMs: z.number().nonnegative().optional(),
-    ruleId: z.string().trim().min(1).max(120).optional(),
-  }).strict(),
-  response: z.object({
-    ok: z.literal(true), action: deskFeedbackAction, positive: z.boolean(),
-    sampleId: z.string().nullable().describe('Null when no attention engine is configured.'),
-    calibration: calibrationStatusSchema.nullable(),
-  }),
-})
-
-export const getFunnel = defineRoute({
-  method: 'GET', path: '/api/funnel', summary: 'The graded attention funnel with gaps, observe statistics and unrecognized templates.',
-  response: gradedFunnelViewSchema.extend({
-    asOf: z.string(), lastCheckedAt: z.string().nullable(), pureRead: z.literal(true), gaps: z.array(connectorGapSchema),
-    observeStats: observeStatsSchema, deadLetters: count.describe('Number of dead-letter batches.'),
-    unrecognizedTemplates: z.array(unrecognizedTemplateSchema),
-  }),
-})
-
-export const sendFunnelFeedback = defineRoute({
-  method: 'POST', path: '/api/funnel/{candidateId}/feedback', summary: 'Promotes, dismisses or mutes a funnel candidate.',
-  body: z.object({ action: observeFeedback }).strict(),
-  response: z.object({ candidate: funnelCandidateSchema, mute: quickMuteSchema.optional().describe('The mute rule a mute action created.') }),
-})
-
-export const listMutes = defineRoute({
-  method: 'GET', path: '/api/mutes', summary: 'Quick mute rules, active ones only unless all is set.',
-  query: z.object({ all: flag('`1` includes undone mute rules.') }),
-  response: z.object({ items: z.array(quickMuteSchema) }),
-})
-
-export const undoMute = defineRoute({
-  method: 'POST', path: '/api/mutes/{muteId}/undo', summary: 'Deactivates a quick mute rule.',
-  response: z.object({ mute: quickMuteSchema }),
-})
-
-export const getObservePanel = defineRoute({
-  method: 'GET', path: '/api/observe', summary: 'Recent observe-mode classifications with their statistics and dead letters.',
-  query: z.object({
-    tier: funnelTier.optional(),
-    limit: z.coerce.number().optional().describe('Defaults to 100.'),
-    blocked: flag('`1` lists only entries blocked for sensitivity.'),
-  }),
-  response: z.object({
-    stats: observeStatsSchema, items: z.array(observeEntrySchema), deadLetters: z.array(deadLetterBatchSchema),
-    unrecognizedTemplates: z.array(unrecognizedTemplateSchema),
-  }),
 })
 
 export const getLatestDigest = defineRoute({
@@ -313,23 +178,11 @@ export const disablePack = defineRoute({
   response: scenarioPackChangeSchema,
 })
 
-export const reloadPack = defineRoute({
-  method: 'POST', path: `${packsPath}/{packId}/reload`, summary: 'Reloads a scenario pack. Responds 202 when Core must restart.',
-  response: scenarioPackChangeSchema,
-})
-
 export const captureWindow = defineRoute({
   method: 'POST', path: '/api/presence/window-capture', summary: 'Delivers the result of a window capture Core requested from the client.',
   body: windowCaptureRequest,
   response: z.object({
     ok: z.literal(true), matched: z.boolean().describe('Whether a pending capture request had this id.'), requestId: z.string(),
-  }),
-})
-
-export const getPresence = defineRoute({
-  method: 'GET', path: '/api/presence', summary: 'The owner\'s latest presence, active workspace and delivery target.',
-  response: z.object({
-    snapshot: presenceSnapshotSchema.nullable(), workspace: activeWorkspaceSnapshotSchema.optional(), delivery_target: deliveryTarget,
   }),
 })
 

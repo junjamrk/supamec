@@ -31,6 +31,8 @@ import {
   normalizeDialInitiative,
   normalizeDialLevel,
   requireNonEmptyPolicyStr,
+  sitesOf,
+  toolOnSite,
   UNATTENDED_EXPIRATION_MS,
   UNTRUSTED_TAINT_TAGS,
   type Chosen,
@@ -303,6 +305,17 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     return { ruleId: String(row.rule_id), owner: String(row.owner), scopeLevel: String(row.scope_level) as ToolRuleScopeLevel, targetPattern: String(row.target_pattern), effect: String(row.effect) as ToolRuleEffect, priority: Number(row.priority), createdAt: Number(row.created_at), updatedAt: Number(row.updated_at) }
   }
 
+  /** Saves "always allow" for what the owner was shown: this tool on the sites the call names, or this tool where it names none. */
+  allowToolCall(input: { owner: string; tool: string; args?: Record<string, unknown>; nowMs?: number }): void {
+    const sites = sitesOf(input)
+    for (const targetPattern of sites.length > 0 ? sites.map(site => toolOnSite(input.tool, site)) : [input.tool]) {
+      this.upsertToolRule({
+        ruleId: `tr_allow_${input.owner}_${targetPattern}`, owner: input.owner, scopeLevel: 'tool', targetPattern,
+        effect: 'always_allow', priority: 100, nowMs: input.nowMs,
+      })
+    }
+  }
+
   private ruleMatchesInput(rule: ToolRuleRecord, input: EvaluateToolCallInput): boolean {
     switch (rule.scopeLevel) {
       case 'deny': return matchesPattern(rule.targetPattern, input.tool) || matchesPattern(rule.targetPattern, input.site) || matchesPattern(rule.targetPattern, input.connector) || matchesPattern(rule.targetPattern, input.category)
@@ -336,6 +349,12 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     const topSitePriority = siteMatches.length > 0 ? Math.max(...siteMatches.map(r => r.priority)) : 0
     const topSiteMatches = siteMatches.filter(r => r.priority === topSitePriority)
     const siteTrusted = (topSiteMatches.some(r => r.effect === 'always_allow') && !topSiteMatches.some(r => r.effect === 'require_approval')) || Boolean(effectiveInput.site && input.trustedSites?.some(s => matchesPattern(s, effectiveInput.site)))
+    // The owner allowed this tool on every site the call names. A rule about the site itself still comes first.
+    const sites = siteMatches.length > 0 ? [] : sitesOf(input)
+    const onSites = allRules.filter(r => r.scopeLevel === 'tool' && r.effect === 'always_allow' && sites.some(site => r.targetPattern === toolOnSite(input.tool, site)))
+    if (sites.length > 0 && onSites.length === sites.length) {
+      return { decision: 'always_allow', reason: 'tool_on_site_always_allow', matchedRules: onSites, winningScopeLevel: 'tool', redLines: [], taintNarrowed: false, effectiveLevel, dials }
+    }
     if (argScan.untrustedReason === 'untrusted_site_requires_approval' && !siteTrusted) {
       return { decision: 'require_approval', reason: 'untrusted_site_requires_approval', matchedRules: siteMatches, ...(siteMatches.length > 0 ? { winningScopeLevel: 'site' as const } : {}), redLines: [], taintNarrowed: false, effectiveLevel, dials }
     }

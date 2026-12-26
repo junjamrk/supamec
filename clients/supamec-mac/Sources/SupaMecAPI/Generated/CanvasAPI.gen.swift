@@ -13,16 +13,4 @@ extension CoreAPI {
   public static func dispatchTaskCanvas(_ body: DispatchTaskCanvasBody) -> CoreRequest<DispatchTaskCanvasResponse> {
     CoreRequest(method: .post, path: ["api", "canvas", "dispatch"], body: body)
   }
-
-  /// 返回本人的任务、线索框和任务关系。
-  /// `GET /api/canvas`
-  public static func getTaskCanvas() -> CoreRequest<TaskCanvas> {
-    CoreRequest(method: .get, path: ["api", "canvas"])
-  }
-
-  /// 本人连线、删线或将任务移出线索框。
-  /// `POST /api/canvas/actions`
-  public static func updateTaskCanvas(_ body: UpdateTaskCanvasBody) -> CoreRequest<TaskCanvas> {
-    CoreRequest(method: .post, path: ["api", "canvas", "actions"], body: body)
-  }
 }

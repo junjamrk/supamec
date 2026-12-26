@@ -3,7 +3,7 @@ import { CoreContext } from '../context.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import type { CardSignal, Change, Conversation, Observation, Obligation, Participant, Ref } from '../domain.ts'
+import type { CardSignal, Change, Conversation, Observation, Participant, Ref } from '../domain.ts'
 import { formatRef, plainText } from '../domain.ts'
 import type { Gap } from '../ports.ts'
 import type { CapabilityResult } from '../api/schemas.ts'
@@ -443,15 +443,6 @@ export class Store {
     }))
     return { stream: canonical, focus: anchor, items }
   }
-  conversations() {
-    const rows = this.db.prepare(`SELECT c.data, e.id, e.occurred_at, substr(e.plain_text,1,160) AS summary
-      FROM conversations c JOIN stream_alias self ON self.alias=c.ref AND self.canonical=c.ref
-      LEFT JOIN events e ON e.rowid=(SELECT e.rowid FROM stream_alias a JOIN events e ON e.stream=a.alias
-        WHERE a.canonical=c.ref AND e.kind='message.created' AND ${availableMessageSQL} ORDER BY e.occurred_at DESC,e.id DESC LIMIT 1)
-      ORDER BY e.occurred_at DESC,c.ref`).all()
-    return { items: rows.map(r => ({ ...JSON.parse(String(r.data)), lastMessage: r.id ?
-      { id: r.id, occurredAt: r.occurred_at, summary: r.summary } : null })) }
-  }
   messages(canonical: Ref, limit: number, before?: { time: string, id: string }) {
     const rows = this.db.prepare(`SELECT e.data FROM stream_alias a JOIN events e ON e.stream=a.alias
       WHERE a.canonical=? AND e.kind='message.created' AND ${availableMessageSQL} AND (e.occurred_at,e.id) < (?,?)
@@ -459,10 +450,6 @@ export class Store {
       .all(canonical, before?.time ?? '9999-12-31T23:59:59.999Z', before?.id ?? '\uffff', limit + 1)
     const items: Change[] = rows.slice(0, limit).map(row => ({ ...JSON.parse(String(row.data)), stream: canonical }))
     return { items, next: rows.length > limit ? items.at(-1)?.id : undefined }
-  }
-  messageTime(id: string, canonical: Ref) {
-    return this.db.prepare(`SELECT e.occurred_at FROM events e JOIN stream_alias a ON e.stream=a.alias
-      WHERE e.id=? AND a.canonical=? AND e.kind='message.created'`).get(id, canonical)?.occurred_at as string | undefined
   }
 
   record(obs: Observation, at: string): Recorded {
@@ -549,77 +536,5 @@ export class Store {
       SELECT max(id) id FROM capability_runs WHERE capability=? GROUP BY query) last ON last.id=r.id ORDER BY r.id DESC`).all(name)
     const queries = rows.map(r => JSON.parse(String(r.data)) as CapabilityResult)
     return { name, latest: queries[0] ?? null, queries }
-  }
-  saveObligation(obligation: Obligation, updated: string, at: string) {
-    const owner = (obligation as { owner?: string }).owner?.trim() || 'default'
-    const updatedMs = Date.parse(updated) || Date.parse(at) || Date.now()
-    const dueMs = obligation.dueAt ? Date.parse(obligation.dueAt) : Number.NaN
-    const sqlState = obligation.state
-    const direction = sqlState === 'waiting_other' || (sqlState === 'snoozed' && obligation.resumeState === 'waiting_other') ? 'waiting_on' : 'i_owe'
-    const existing = this.openLoops.getUnifiedByDedupeKey(`v2_ob:${obligation.id}`)
-    if (existing && (existing.updatedAt > updatedMs ||
-        (existing.updatedAt === updatedMs && existing.state !== sqlState &&
-          (existing.metadata.obligation as Obligation | undefined)?.state === sqlState))) return
-    const stream = obligation.streams?.[0] ?? obligation.entityKey
-    this.openLoops.upsertRecord({
-      loopId: `v2_ob:${obligation.id}`,
-      owner,
-      stream,
-      dedupeKey: `v2_ob:${obligation.id}`,
-      state: sqlState,
-      unifiedState: sqlState,
-      kind: 'obligation',
-      ...(obligation.state === 'snoozed' && 'time' in obligation.until ? { snoozeUntil: Date.parse(obligation.until.time) } : {}),
-      direction,
-      title: obligation.conclusion || obligation.entityKey || obligation.id,
-      summary: obligation.conclusion ?? null,
-      dueAt: Number.isFinite(dueMs) ? dueMs : null,
-      slaDueAt: Number.isFinite(dueMs) ? dueMs : null,
-      sourceRef: obligation.entityKey,
-      entityKey: obligation.entityKey,
-      entityKeys: [obligation.entityKey],
-      originSource: 'obligations',
-      originId: obligation.id,
-      nowMs: updatedMs,
-      metadata: {
-        sourceUpdatedAt: updated,
-        recordedAt: at,
-        obligation,
-      },
-    })
-  }
-  ledger(today: string) {
-    const groups: Record<'pending_me' | 'waiting_other' | 'done_today' | 'life', Obligation[]> =
-      { pending_me: [], waiting_other: [], done_today: [], life: [] }
-    const rows = this.openLoops.obligationRecords()
-    for (const loop of rows) {
-      const metaObligation = loop.metadata?.obligation as Obligation | undefined
-      const base = {
-        id: loop.originId ?? loop.loopId,
-        direction: (loop.direction === 'waiting_on' ? 'owed_by_other' : 'owe_other') as 'owe_other' | 'owed_by_other',
-        category: 'general' as const,
-        conclusion: loop.title,
-        systemOfRecord: loop.originSource,
-        entityKey: loop.entityKey ?? loop.sourceRef ?? loop.stream ?? loop.loopId,
-        dueAt: loop.dueAt != null ? new Date(loop.dueAt).toISOString() : undefined,
-        pendingSince: new Date(loop.openedAt).toISOString(),
-        evidence: [],
-        streams: loop.stream ? [loop.stream as Obligation['streams'][number]] : [],
-        priority: 'P2' as const,
-        priorityReason: '',
-        history: [],
-      }
-      const projection = { ...base, ...metaObligation }
-      const item: Obligation = loop.state === 'done'
-        ? { ...projection, state: 'done', resolution: metaObligation?.state === 'done' ? metaObligation.resolution
-          : { kind: 'observation', ref: loop.sourceRef ?? loop.loopId, terminal: true } }
-        : { ...projection, state: loop.state === 'waiting_other' ? 'waiting_other' : 'pending_me' }
-      const sourceUpdatedAt = new Date(loop.closedAt ?? loop.updatedAt).toISOString()
-      if (item.state === 'done' && sourceUpdatedAt < today) continue
-      if (item.category === 'life') groups.life.push(item)
-      else if (item.state === 'done') groups.done_today.push(item)
-      else if (item.state === 'pending_me' || item.state === 'waiting_other') groups[item.state].push(item)
-    }
-    return groups
   }
 }

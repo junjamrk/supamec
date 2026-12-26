@@ -28,7 +28,6 @@ export {
   EVOLUTION_SOURCE_KINDS,
   evolutionRuleStatusSchema,
   evolutionSourceKindSchema,
-  explicitRulePostRequestSchema,
   GLOBAL_MIN_DISTINCT_SCOPES,
   PROBATION_MIN_OCCURRENCES_DEFAULT,
   PROBATION_MIN_OCCURRENCES_SENSITIVE,

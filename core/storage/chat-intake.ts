@@ -91,9 +91,6 @@ export class ChatQueue {
     return this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND root=anchor')
       .all(scope,version).map(row=>JSON.parse(String(row.data)) as SavedChatSignal)
   }
-  hasAnchor(scope:string,anchor:Ref) {
-    return !!this.db.prepare('SELECT 1 FROM chat_signals WHERE scope=? AND anchor=? LIMIT 1').get(scope,anchor)
-  }
   atAnchor(scope:string,version:string,anchor:Ref):SavedChatSignal|undefined {
     const row=this.db.prepare('SELECT data FROM chat_signals WHERE scope=? AND version=? AND anchor=?').get(scope,version,anchor)
     return row && JSON.parse(String(row.data))

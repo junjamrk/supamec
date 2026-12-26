@@ -26,7 +26,7 @@ Only these functions are covered. A change elsewhere in those files has no effec
 |---|---|
 | `core/outbound/gate-flows.ts` | `tryExecuteAutoUndoFlow`, `submitAuto`, `atomicFinalGuard`, `autoPolicyBlock`, `autoRefusal`, `executeAutoSendFlow`, `runApproveAndSubmitFlow`, `recoverOnStartupFlow`, `sessionPermits` |
 | `core/outbound/gate.ts` | `executeAutoSend`, `tryExecuteAutoUndo`, `approveAndSubmit`, `rejectDraft`, `startUndoTimers`, `sweepAutoUndo`, `askOpenSends`, `holdFailed`, `resendUnknown`, `setStop` |
-| `core/outbound/intents.ts` | `claimSubmission`, `markApproved`, `markSubmitted`, `markOutcome`, `downgradeToAsk`, `setStopped`, `editDraftBody`, `markRejectedExplicit`, `discardDraft`, `resubmitUnknown` |
+| `core/outbound/intents.ts` | `claimSubmission`, `markApproved`, `markSubmitted`, `markOutcome`, `downgradeToAsk`, `setStopped`, `editDraftBody`, `markRejectedExplicit`, `discardDraft`, `resubmitUnknown`, `eraseBySourceRefs` |
 | `core/outbound/` others | `undoStatusOf`, `pendingSessionSend`, `awaitsAutoSend`, `expiresUnattended`, `creationSnapshot`, `askOutcome`, `dispatchSubmitted`, `recordOutcome`, `reconcileSubmitted`, router `dispatch`, `reconcile` and `sentRecord`, breaker `canAutoSend`, `recordAutoSend`, `recordHumanIntervention` |
 | `core/sessions/` | `handleInbound`, `sessionAllowed`, `settingsAllow`, `currentReply`, `pendingCards`, `SessionPreferences.apply` |
 | the rest | `expireUnattendedIntents`, `SourceDelivery` `write` and `reconcile`, `reconcile` with a `SentRecord` in `packs/slack/connector.ts`, `packs/telegram/connector.ts`, `packs/office-sources/session.ts` and `packs/local-im/index.ts`, `reviewInChat`, and the order in which bootstrap recovers sends, registers sources and starts timers |

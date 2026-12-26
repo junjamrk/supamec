@@ -368,7 +368,7 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
     assert.equal(gatedPreview.preview?.driftWarning?.newValue, '周五上午 10 点发布')
   })
 
-  it('5. TaskDagScheduler.updateTask rejects upstream generator collusion & deskCardSchema validates verifier_independent / slow_tail_converged badges on GET /api/desk', async (t) => {
+  it('5. TaskDagScheduler.updateTask rejects upstream generator collusion & deskCardSchema validates the verifier_independent badge on GET /api/desk', async (t) => {
     const request = await loopbackClient(t)
     const dir = mkdtempSync(join(tmpdir(), 'm42-desk-badge-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -411,7 +411,7 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
     assert.equal(collude.errorCode, 'verification_failed_ungrounded')
     assert.equal(hasIndependentVerificationReceipt(store.harness, run.runId), false)
 
-    // 5b. deskCardSchema accepts verifier_independent & slow_tail_converged and GET /api/desk propagates them from linked harness runs
+    // 5b. deskCardSchema accepts verifier_independent and GET /api/desk propagates it from linked harness runs
     const ver2 = harness.store.createSession({ runId: run.runId, runtimeId: 'internal', role: 'verifier', sandboxTier: 'seatbelt_ro', bootEpoch: 'b5', cwd: dir })
     const okVerify = harness.verifyTask({
       runId: run.runId,
@@ -423,25 +423,6 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
     })
     assert.equal(okVerify.updated, true)
     assert.equal(hasIndependentVerificationReceipt(store.harness, run.runId), true)
-
-    const { run: slowRun, rootSession: slowRoot } = harness.startRun({
-      owner: OWNER,
-      title: 'Slow Tail Run',
-      rootSession: { runtimeId: 'internal', cwd: dir, sandboxTier: 'seatbelt_ro' },
-    })
-    const slowTask = harness.createTask({ runId: slowRun.runId, title: 'Query calendar' })
-    const slowTarget = { runId: slowRun.runId, taskId: slowTask.taskId }
-    assert.deepEqual(harness.claimTask({ ...slowTarget, sessionId: ver2.sessionId }),
-      { claimed: false, task: null, reason: 'task_not_found' })
-    const assignment = { ...slowTarget, sessionId: slowRoot!.sessionId }
-    const slowClaim = harness.claimTask(assignment)
-    assert.equal(slowClaim.claimed, true)
-    assert.equal(harness.updateTask({
-      ...assignment,
-      expectedVersion: slowClaim.task!.version,
-      status: 'done',
-      resultSummary: 'Partial results [慢源超时已收敛: calendar]',
-    }).updated, true)
 
     const mockLedger = {
       readDesk: () => ({
@@ -461,22 +442,7 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
           items: [{ id: 'it_1', title: 'sub', category: 'code', priority: 'P1', dueAt: null }],
           entityKey: `harness:${run.runId}`,
         }],
-        waiting_other: [{
-          id: 'card_slow',
-          stream: null,
-          title: 'Slow Tail Card',
-          project: 'alpha',
-          category: 'calendar',
-          priority: 'P2',
-          disposition: 'ledger',
-          state: 'waiting_other',
-          dueAt: null,
-          pendingSince: null,
-          freshness: 'SWR',
-          itemCount: 1,
-          items: [{ id: 'it_2', title: 'sub2', category: 'calendar', priority: 'P2', dueAt: null }],
-          entityKey: `harness:${slowRun.runId}`,
-        }],
+        waiting_other: [],
         brief: [],
         suppressed_count: 0,
       }),
@@ -508,12 +474,8 @@ describe('Phase 4 M4.2: TaskDagScheduler Hardening, Feishu previewDiff & Voice/A
     assert.equal(deskRes.status, 200)
     const deskBody = await deskRes.json() as {
       pending_me: Array<Record<string, unknown>>
-      waiting_other: Array<Record<string, unknown>>
     }
     assert.equal(deskBody.pending_me[0]?.verificationBadge, 'verifier_independent')
     assert.doesNotThrow(() => deskCardSchema.parse(deskBody.pending_me[0]))
-    assert.equal(deskBody.waiting_other[0]?.verificationBadge, 'slow_tail_converged')
-    assert.equal(deskBody.waiting_other[0]?.slowSourceLabel, '慢源超时已收敛: calendar')
-    assert.doesNotThrow(() => deskCardSchema.parse(deskBody.waiting_other[0]))
   })
 })

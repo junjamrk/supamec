@@ -105,18 +105,6 @@ extension CoreClient {
     return detail
   }
 
-  func observation(_ ref: String, for decision: CoreDecision) async throws -> HistoricalObservation {
-    guard ref == decision.observationRef, decision.evidenceRefs.contains(ref) else { throw CoreError.missing }
-    let id=try observationNumber(ref)
-    let detail: HistoricalObservation = try await request(["api","decisions",String(decision.id),"observations",id])
-    guard detail.owner == decision.owner else { throw CoreError.identityChanged }
-    guard detail.decisionId == decision.id, detail.ref == ref, detail.project == decision.project, detail.asOf == decision.asOf,
-          detail.obligationId==nil,detail.transitionAt==nil,let until=detail.freshUntil,detail.checkedAt<=decision.asOf,
-          until>=detail.observedAt,validFields(detail)
-    else { throw CoreError.badResponse }
-    return detail
-  }
-
   func knowledge(_ id: String, revision: Int?) async throws -> KnowledgeDetail {
     let query = revision.map { [URLQueryItem(name: "revision", value: String($0))] } ?? []
     let detail: KnowledgeDetail = try await request(["api", "knowledge", id], query: query)

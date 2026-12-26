@@ -580,6 +580,8 @@ export async function retrieveChiefTurnMemory(params: {
         ...(appliesTo ? { appliesTo } : {}), ...(baseCtx.workspaceRoot ? { workspaceRoot: baseCtx.workspaceRoot } : {}),
         ...(fastPath ? { fastPath: true, disableQueryExpansion: true, mode: 'fast' as const } : {}),
         limit: 4,
+        // The fixed context of the same turn lists them.
+        mattersAttached: true,
       })
       const textBlock = (assembled.promptText ?? assembled.text ?? assembled.prompt ?? '').trim()
       if (textBlock) {

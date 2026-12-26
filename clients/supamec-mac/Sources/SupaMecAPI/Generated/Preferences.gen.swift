@@ -140,14 +140,6 @@ public struct PreferenceRebuild: Codable, Hashable, Sendable {
   }
 }
 
-public struct RestorePreferenceResponse: Codable, Hashable, Sendable {
-  public var preference: LearnedPreference
-
-  public init(preference: LearnedPreference) {
-    self.preference = preference
-  }
-}
-
 public struct RetractPreferenceResponse: Codable, Hashable, Sendable {
   public var preference: LearnedPreference
 

@@ -1,7 +1,7 @@
 import type { PreferenceRecord } from '../../knowledge/preferences/view.ts'
 import { reply } from '../contract.ts'
 import { respond, type ApiRouteContext } from '../context.ts'
-import { listPreferences, restorePreference, retractPreference } from './preferences.contract.ts'
+import { listPreferences, retractPreference } from './preferences.contract.ts'
 
 const STALE_MS = 10 * 60_000
 
@@ -29,12 +29,10 @@ export async function handlePreferences(ctx: ApiRouteContext): Promise<boolean> 
     })
     return true
   }
-  const action = path[4]
-  if (path.length === 5 && req.method === 'POST' && (action === 'retract' || action === 'restore')) {
-    const id = decodeURIComponent(path[3]!)
-    const updated = action === 'retract' ? preferences.retract(owner, id, nowMs) : preferences.restore(owner, id)
+  if (path.length === 5 && req.method === 'POST' && path[4] === 'retract') {
+    const updated = preferences.retract(owner, decodeURIComponent(path[3]!), nowMs)
     if (!updated) { respond(res, 404, { error: 'Unknown preference', code: 'unknown_preference' }); return true }
-    reply(res, action === 'retract' ? retractPreference : restorePreference, { preference: view(updated) })
+    reply(res, retractPreference, { preference: view(updated) })
     return true
   }
   respond(res, 405, { error: 'Method not allowed' })

@@ -5,11 +5,9 @@ import { join } from 'node:path'
 import { it } from 'node:test'
 import { VirtualClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
-import { createEngine } from '../main.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundError } from '../outbound/intents.ts'
 import { Store } from '../storage/store.ts'
-import { loopbackClient } from './loopback.ts'
 
 const owner = 'alice'
 const tenant = 'demo'
@@ -17,8 +15,7 @@ const peer = formatRef({ platform: 'feishu', tenant, kind: 'participant', native
 const dm = formatRef({ platform: 'feishu', tenant, kind: 'conversation', nativeId: 'oc_dm_1' })
 const msg = (id: string) => formatRef({ platform: 'feishu', tenant, kind: 'message', nativeId: id })
 
-it('enforces all 4 OutboundGate red lines, contextRev stale invalidation, and exposes /api/funnel over loopback', async t => {
-  const request = await loopbackClient(t)
+it('enforces all 4 OutboundGate red lines, contextRev stale invalidation', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'outbound-rev-test-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const clock = new VirtualClock('2026-12-04T06:00:00.000Z')
@@ -64,53 +61,4 @@ it('enforces all 4 OutboundGate red lines, contextRev stale invalidation, and ex
     err => err instanceof OutboundError && err.status === 409 && err.code === 'stale_approval',
   )
   assert.equal(writes.length, 0)
-
-  // HTTP /api/funnel and /api/drafts wired cleanly in createEngine!
-  const token = 'super-agent-test-token'
-  const engine = createEngine({
-    connectors: {},
-    capabilities: [],
-    clock,
-    dbPath: join(dir, 'http.sqlite'),
-    apiPort: 0,
-    personalAccess: { owner, token, canView: () => true },
-    personalWorker: {
-      owner,
-      policy: {
-        knowledgeEnabled: true,
-        settings: () => ({ version: 'v2', privateEnabled: true }),
-        canRead: () => true,
-        readSource: async () => null,
-      },
-      cardRouter: { tenant, defaultProject: 'P' },
-      outbound: {
-        connector: {
-          async write() { return { state: 'unsupported' } },
-          async reconcile() { return { state: 'unknown' } },
-        },
-      },
-    },
-  })
-  const url = await engine.start()
-  t.after(() => engine.stop())
-
-  const funnelRes = await request(`${url}/api/funnel`, { headers: { 'X-MEC-Token': token } })
-  assert.equal(funnelRes.status, 200)
-  const funnelBody = await funnelRes.json() as { pureRead: boolean, counts: { total_open: number } }
-  assert.equal(funnelBody.pureRead, true)
-  assert.equal(funnelBody.counts.total_open, 0)
-
-  const draftRes = await request(`${url}/api/drafts`, {
-    method: 'POST',
-    headers: { 'X-MEC-Token': token, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      project: 'P', sourceRef: 'ev1', target: dm, targetKind: 'dm',
-      op: { kind: 'send', text: '测试草稿' }, knowledgeRevisions: [],
-      audience: [peer], grantVersion: 'g1', actionKind: 'business_write',
-    }),
-  })
-  assert.equal(draftRes.status, 201)
-  const draftBody = await draftRes.json() as { intent: { state: string }, redLines: Array<{ code: string }> }
-  assert.equal(draftBody.intent.state, 'draft')
-  assert.equal(draftBody.redLines[0]?.code, 'business_write')
 })

@@ -503,7 +503,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       egressBrokerSocketPath,
       ...(initialCaCertPath ? { caCertPath: initialCaCertPath } : {}),
       isolatedDomainExclusions: syncPolicyDefaults.isolatedDomainExclusions,
-      enableStdioMcpMount: true,
       ...(Object.keys(webhookSecrets).length > 0 ? { webhookSecrets } : {}),
     },
     personalAccess: assembled?.personalAccess ?? defaultPersonalAccess,

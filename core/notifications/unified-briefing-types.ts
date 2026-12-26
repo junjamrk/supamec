@@ -40,8 +40,6 @@ export interface UnifiedBriefingDreamRun {
   headSha: string | null
   pagesUpdated: number
   diffSummary: string
-  diffRef: string
-  revertRef: string
   createdAt: number
 }
 
@@ -88,10 +86,6 @@ export interface UnifiedBriefingMorningNote {
   status: string | null
   pagesUpdated: number
   diffSummary: string
-  diffRef: string | null
-  revertRef: string | null
-  keepAction: string | null
-  undoAction: string | null
   pendingProposals: number
 }
 

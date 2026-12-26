@@ -694,7 +694,7 @@ function renderChiefTab() {
           <div class="m-bubble ${own ? 'own' : 'agent'}">
             <div class="m-pre">${esc(s.r.text)}</div>
             ${s.r.reference ? `<div class="mono" style="font-size:10.5px;color:var(--pc-agent);margin-top:3px">${esc(t('ref_short', { ref: s.r.reference }))}</div>` : ''}
-            ${[s.r.verificationBadge, s.r.slowSourceLabel].filter(Boolean).map(label => `<small class="muted">${esc(label)}</small>`).join('')}
+            ${[s.r.verificationBadge].filter(Boolean).map(label => `<small class="muted">${esc(label)}</small>`).join('')}
           </div>
         </div>
       `

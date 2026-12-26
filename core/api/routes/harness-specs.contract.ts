@@ -2,11 +2,11 @@ import { z } from 'zod'
 import { defineRoute } from '../contract.ts'
 import {
   harnessDiffNoteCreateRequest, harnessDiffNoteSendRequest, harnessKillSessionRequest, harnessPatchSpecRequest, harnessSteerRequest,
-  harnessSwitchModelRequest, harnessUpsertSpecRequest,
+  harnessUpsertSpecRequest,
 } from '../schemas.ts'
 import { sandboxTierSchema } from '../../harness/agent-spec.ts'
 import { checkpointSummary, diffNoteSchema } from '../../harness/schema.ts'
-import { agentSpecSchema, harnessSessionSchema, lenient } from './harness.contract.ts'
+import { agentSpecSchema, harnessSessionSchema } from './harness.contract.ts'
 
 export const harnessDiffNoteSchema = diffNoteSchema
 
@@ -69,16 +69,6 @@ export const createHarnessSpec = defineRoute({
   response: agentSpecWriteResultSchema,
 })
 
-export const importHarnessSpec = defineRoute({
-  method: 'POST', path: '/api/harness/specs/import', summary: 'Publishes an agent spec from its Markdown form. Owner token only.', status: 201,
-  body: z.object({
-    markdown: z.string(),
-    specId: lenient(z.string().trim()).describe('Spec id when the Markdown front matter has none.'),
-    spec_id: lenient(z.string().trim()),
-  }),
-  response: z.object({ imported: z.literal(true), spec: agentSpecSchema, syncConfirmation: agentSpecSyncConfirmationSchema }),
-})
-
 export const listHarnessSpecRevisions = defineRoute({
   method: 'GET', path: '/api/harness/specs/{specId}/revisions', summary: 'Revision history of an agent spec. Owner token only.',
   response: z.object({ items: z.array(agentSpecRevisionSchema) }),
@@ -93,48 +83,9 @@ export const rollbackHarnessSpec = defineRoute({
   response: z.object({ spec: agentSpecSchema, revision: z.number().int().optional(), syncConfirmation: agentSpecSyncConfirmationSchema }),
 })
 
-export const exportHarnessSpec = defineRoute({
-  method: 'GET', path: '/api/harness/specs/{specId}/export', summary: 'An agent spec in its Markdown form.',
-  response: z.object({ spec_id: z.string(), markdown: z.string(), spec: agentSpecSchema }),
-})
-
-export const dryRunHarnessSpec = defineRoute({
-  method: 'POST', path: '/api/harness/specs/{specId}/dry-run', summary: 'Which active triggers of an agent spec would fire for an event or a time.',
-  body: z.object({
-    owner: z.string().optional().describe('Must match the caller when given.'),
-    event: z.object({
-      kind: z.string(),
-      eventId: lenient(z.string()),
-      source: lenient(z.string()),
-      stream: lenient(z.string()),
-      category: lenient(z.string()),
-      sender: lenient(z.string()),
-      text: lenient(z.string()),
-      payload: lenient(z.record(z.unknown())),
-    }).passthrough().optional().describe('Matched against event and watch_diff triggers.'),
-    timestampMs: z.number().finite().optional().describe('Evaluates cron triggers at this time; defaults to now when no event is given.'),
-  }),
-  response: z.object({
-    ok: z.literal(true),
-    specId: z.string(),
-    effectiveRevision: z.number().int(),
-    matched: z.boolean(),
-    matchedRoutineIds: z.array(z.string()),
-    sandboxTier: sandboxTierSchema,
-    effectiveTools: z.array(z.string()),
-  }),
-})
-
 export const getHarnessSpec = defineRoute({
   method: 'GET', path: '/api/harness/specs/{specId}', summary: 'An agent spec and its latest revision number.',
   response: z.object({ revision: z.number().int().optional(), spec: agentSpecSchema }),
-})
-
-export const upsertHarnessSpec = defineRoute({
-  method: 'PUT', path: '/api/harness/specs/{specId}',
-  summary: 'Creates the agent spec when it does not exist (name, role and runtime_id required), otherwise patches it like PATCH. Owner token only.',
-  body: harnessPatchSpecRequest,
-  response: agentSpecWriteResultSchema,
 })
 
 export const updateHarnessSpec = defineRoute({
@@ -144,21 +95,10 @@ export const updateHarnessSpec = defineRoute({
   response: agentSpecWriteResultSchema,
 })
 
-export const deleteHarnessSpec = defineRoute({
-  method: 'DELETE', path: '/api/harness/specs/{specId}', summary: 'Soft-deletes an agent spec and removes its triggers. Owner token only.',
-  response: z.object({ deleted: z.literal(true), spec_id: z.string() }),
-})
-
 export const steerHarnessSession = defineRoute({
   method: 'POST', path: '/api/harness/sessions/{sessionId}/steer', summary: 'Steers or interrupts a session with a message. Owner token only.',
   body: harnessSteerRequest,
   response: z.object({ ok: z.literal(true), session: harnessSessionSchema }),
-})
-
-export const switchHarnessSessionModel = defineRoute({
-  method: 'POST', path: '/api/harness/sessions/{sessionId}/model', summary: 'Switches the model of a session.',
-  body: harnessSwitchModelRequest,
-  response: z.object({ session: harnessSessionSchema }),
 })
 
 export const resumeHarnessSession = defineRoute({
@@ -212,12 +152,6 @@ export const getHarnessSessionDiff = defineRoute({
     unifiedDiff: z.string(),
     notes: z.array(harnessDiffNoteSchema),
   }),
-})
-
-export const listHarnessDiffNotes = defineRoute({
-  method: 'GET', path: '/api/harness/sessions/{sessionId}/diff-notes', summary: 'Review notes on a session diff.',
-  query: z.object({ status: z.enum(['pending', 'sent', 'resolved']).optional() }),
-  response: z.object({ notes: z.array(harnessDiffNoteSchema) }),
 })
 
 export const createHarnessDiffNote = defineRoute({

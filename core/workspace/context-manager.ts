@@ -1,8 +1,8 @@
 import { prepareWorkspaceRoot } from './worktree-migration.ts'
-import { existsSync, mkdirSync, readFileSync, statSync, watch, writeFileSync, type FSWatcher } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs'
+import { join, resolve } from 'node:path'
 import type { AgentSpecSyncReport, AgentSpecSyncService } from '../harness/spec-sync.ts'
-import type { SkillLoader, SkillSummary } from '../skills/loader.ts'
+import type { SkillLoader } from '../skills/loader.ts'
 
 export interface WorkspaceChangeEvent {
   readonly previousRoot: string | null
@@ -19,14 +19,6 @@ export interface WorkspaceSnapshot {
   readonly skillsDir: string | null
   readonly updatedAt: number | null
   readonly watchersActive: number
-}
-
-export interface WorkspaceSwitchResult extends WorkspaceSnapshot {
-  readonly ok: true
-  readonly previousRoot: string | null
-  readonly agentSpecReport: AgentSpecSyncReport | null
-  readonly skillsCount: number
-  readonly hooksNotified: number
 }
 
 export interface WorkspaceWorktreeTarget {
@@ -113,61 +105,6 @@ export class WorkspaceContextManager {
 
   getActiveWorkspaceRoot(): string | null {
     return this.activeRoot
-  }
-
-  async setActiveWorkspace(
-    workspaceRoot: string | null,
-    opts: { reason?: string } = {},
-  ): Promise<WorkspaceSwitchResult> {
-    const previousRoot = this.activeRoot
-    let nextRoot: string | null = null
-    if (workspaceRoot !== null && workspaceRoot.trim().length > 0) {
-      const candidate = prepareWorkspaceRoot(workspaceRoot.trim())
-      if (!existsSync(candidate)) {
-        throw new Error(`Workspace path does not exist: ${candidate}`)
-      }
-      const st = statSync(candidate)
-      if (!st.isDirectory()) {
-        throw new Error(`Workspace path is not a directory: ${candidate}`)
-      }
-      nextRoot = candidate
-    }
-
-    this.worktreeManager?.setActiveWorkspaceRoot(nextRoot)
-    this.activeRoot = nextRoot
-    this.updatedAt = this.nowMs()
-    this.persistRoot(nextRoot)
-
-    const agentSpecReport = this.specSync ? this.specSync.setWorkspaceDir(nextRoot) : null
-    const skills: SkillSummary[] = this.skillLoader ? this.skillLoader.setWorkspaceDir(nextRoot) : []
-
-    this.refreshWatchers()
-
-    const event: WorkspaceChangeEvent = {
-      previousRoot,
-      activeWorkspaceRoot: nextRoot,
-      reason: opts.reason?.trim() || 'api_put_active_workspace',
-      changedAt: this.updatedAt,
-    }
-    let hooksNotified = 0
-    const results = await Promise.allSettled(
-      [...this.listeners].map(async (listener) => {
-        await listener(event)
-      }),
-    )
-    for (const r of results) {
-      if (r.status === 'fulfilled') hooksNotified += 1
-      else this.onError?.(r.reason)
-    }
-
-    return {
-      ok: true,
-      previousRoot,
-      ...this.getActiveWorkspace(),
-      agentSpecReport,
-      skillsCount: skills.length,
-      hooksNotified,
-    }
   }
 
   reloadActiveContext(): { agentSpecReport: AgentSpecSyncReport | null; skillsCount: number } {
@@ -279,20 +216,6 @@ export class WorkspaceContextManager {
         : null
     } catch {
       return null
-    }
-  }
-
-  private persistRoot(root: string | null): void {
-    if (!this.stateFilePath) return
-    try {
-      mkdirSync(dirname(this.stateFilePath), { recursive: true, mode: 0o700 })
-      writeFileSync(
-        this.stateFilePath,
-        JSON.stringify({ activeWorkspaceRoot: root, updatedAt: this.updatedAt }, null, 2),
-        'utf8',
-      )
-    } catch (err) {
-      this.onError?.(err)
     }
   }
 

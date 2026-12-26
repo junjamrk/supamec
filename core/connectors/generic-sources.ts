@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync, statSync, watch as watchFs, type FSWatcher } from 'node:fs'
 import type { NormalizedSourceItem, SourceDeclaration } from '../contracts/plan-to-nine.ts'
 import type { SecretVault } from '../security/vault.ts'
+import { sha256Hex } from '../security/webhook.ts'
 import { evaluateCronMatch, nextScheduledMinute } from '../proactivity/scheduler/cron.ts'
 import {
   DeclarativeSourceRegistry,
@@ -265,34 +266,34 @@ export class GenericSourceDrivers {
     let items: NormalizedSourceItem[]
     try { items = rawList.map(raw => normalizeDeclaredItem(registered.declaration, raw, now)) } catch { return { ok: false, reason: 'invalid_item' } }
     const outcomes = this.registry.transaction(() => {
-      if (input.deliveryId) {
-        const envelope = this.inbox.enqueue({
-          owner: input.owner,
+      // The signature covers the body and nothing else, so the body alone tells a new delivery from an old one sent again.
+      const bodyHash = sha256Hex(input.rawBody)
+      const envelope = this.inbox.enqueue({
+        owner: input.owner,
+        sourceId: input.sourceId,
+        externalId: `webhook:${bodyHash}`,
+        revision: 'event',
+        trustDomain: {
+          domainId: registered.trusted ? `source:trusted:${input.sourceId}` : `source:untrusted:${input.sourceId}`,
+          trusted: registered.trusted,
+          localOnly: registered.localOnly,
+          sensitivity: registered.localOnly ? 'l4' : (registered.trusted ? 'normal' : 'unknown'),
           sourceId: input.sourceId,
-          externalId: `webhook:${input.deliveryId}`,
-          revision: input.eventType ?? 'event',
-          trustDomain: {
-            domainId: registered.trusted ? `source:trusted:${input.sourceId}` : `source:untrusted:${input.sourceId}`,
-            trusted: registered.trusted,
-            localOnly: registered.localOnly,
-            sensitivity: registered.localOnly ? 'l4' : (registered.trusted ? 'normal' : 'unknown'),
-            sourceId: input.sourceId,
-          },
-          occurredAtMs: now,
-          receivedAtMs: now,
-          payload: {
-            kind: 'webhook',
-            deliveryId: input.deliveryId,
-            eventType: input.eventType ?? 'webhook',
-            signatureVerified: true,
-            itemId: items[0]?.id,
-            status: items[0]?.status,
-            ref: items[0]?.ref,
-            body: parsed,
-          },
-        })
-        if (envelope.deduplicated) return []
-      }
+        },
+        occurredAtMs: now,
+        receivedAtMs: now,
+        payload: {
+          kind: 'webhook',
+          deliveryId: input.deliveryId ?? bodyHash,
+          eventType: input.eventType ?? 'webhook',
+          signatureVerified: true,
+          itemId: items[0]?.id,
+          status: items[0]?.status,
+          ref: items[0]?.ref,
+          body: parsed,
+        },
+      })
+      if (envelope.deduplicated) return []
       return this.bridge.ingestItems(input.owner, input.sourceId, items, { nowMs: now })
     })
     return { ok: true, outcomes }

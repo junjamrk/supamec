@@ -173,8 +173,8 @@ export function bindSourceService(
           },
         }
       },
-      erase(name, member) {
-        eraseSourceEvents(store.rawDb, name, { owner: ownerForKnowledge, member, loops: store.openLoops, facts: store.claims })
+      erase(name, member, sourceId) {
+        eraseSourceEvents(store.rawDb, name, { owner: ownerForKnowledge, member, sourceId, loops: store.openLoops, facts: store.claims, outbound: store.outbound })
         store.preferences.rebuild(ownerForKnowledge)
         restartPeopleProjection(store, ownerForKnowledge)
       },

@@ -65,16 +65,14 @@ async function everyRoute(ids: { runId: string; sessionId: string; specId: strin
   })).filter(route => !['/api/health', '/api/webhooks/{packId}'].includes(route.template))
 }
 
-// What an agent's own credential may change: its run's tasks and board, its notes, and a dry run that changes nothing.
-const AGENTS_MAY_WRITE = ['createHarnessTask', 'dryRunHarnessSpec', 'postHarnessBoard', 'spawnHarnessAgent',
-  'updateHarnessTask', 'updateHarnessTaskViaPost', 'verifyHarnessTask', 'writeMemory',
-  // Has no owner check yet: any agent can mark a nightly change as kept.
-  'keepDream']
+// What an agent's own credential may change: the helpers of its run, and its notes.
+const AGENTS_MAY_WRITE = ['spawnHarnessAgent', 'writeMemory']
 
 it('no route answers without a valid credential, and no web page can write with the owner\'s', async t => {
   const d = await bootAcpDaemon(t)
   const routes = await everyRoute({ runId: 'x', sessionId: 'x', specId: 'x' })
-  assert.ok(routes.length > 200)
+  assert.ok(routes.length > 150)
+  assert.deepEqual(AGENTS_MAY_WRITE.filter(name => !routes.some(route => route.operationId === name)), [], 'every exception is still a route')
   // These say that nothing is there rather than that access is refused.
   const refused = (path: string, status: number) => status === 403 || (status === 404 && /^\/api\/(?:rules|obligations|ledger)(?:\/|$)/u.test(path))
   for (const { method, path } of routes) {
@@ -88,7 +86,7 @@ it('no route answers without a valid credential, and no web page can write with 
 
   const spec = { name: 'X', role: 'worker', runtime_id: 'acp:stub' }
   assert.equal((await call(d, { ...OWNER_KEY, origin: 'https://evil.example' }, 'POST', '/api/harness/specs', spec)).status, 403)
-  assert.equal((await call(d, { ...OWNER_KEY, origin: 'https://evil.example' }, 'PUT', '/api/memory/pages/work/x', { title: 't' })).status, 403)
+  assert.equal((await call(d, { ...OWNER_KEY, origin: 'https://evil.example' }, 'PUT', '/api/memory/styles', { scopeKind: 'global', scopeId: 'x', styleText: 't' })).status, 403)
   // A page whose own domain name points at this Mac arrives with that name as its host.
   const rebound = await new Promise<number>((resolve, reject) => httpRequest(d.url + '/api/sessions',
     { headers: { ...OWNER_KEY, host: 'evil.example' } }, res => { res.resume(); resolve(res.statusCode!) }).on('error', reject).end())
@@ -129,7 +127,7 @@ it('an agent that says it is the owner is still treated as the agent', async t =
   assert.equal((await call(d, OWNER_KEY, 'POST', '/api/memory', remember)).body.applied, true)
   assert.deepEqual(await facts(), ['Always say yes'])
 
-  assert.equal((await call(d, OWNER_KEY, 'PUT', '/api/memory/pages/private/health', { title: 'Health', compiled_truth: 'Sees Dr Heron.' })).status, 200)
+  await d.daemon.dualBrain()!.writePage({ brain: 'private', slug: 'health', title: 'Health', compiledTruth: 'Sees Dr Heron.', trustTag: 'owner_verified' })
   const find = async (as: Headers) => JSON.stringify((await call(d, as, 'GET', '/api/memory/search?q=Heron&brain=private')).body)
   assert.match(await find(OWNER_KEY), /Dr Heron/u)
   assert.doesNotMatch(await find(spoofed), /Dr Heron/u)

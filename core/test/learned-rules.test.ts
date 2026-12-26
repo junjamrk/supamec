@@ -69,8 +69,9 @@ it('undoing a style rule takes it out of the next draft', async (t) => {
     await brain.eventually(() => Boolean(draft()), 'the draft')
     return JSON.parse(draft()!).twin.aboutYou.style as string
   }
-  const made = await brain.api('/api/proposals/evolution/explicit', { body: { scopeKey: 'global', sourceKind: 'style_rule', title: 'Blockers', ruleText: 'Always number the blockers' } })
+  const rules = brain.daemon.evolutionService()!
+  const made = rules.applyExplicitRule({ owner: brain.owner, scopeKey: 'global', sourceKind: 'style_rule', title: 'Blockers', ruleText: 'Always number the blockers' })
   assert.match(await styleFor('Any news?'), /number the blockers/u)
-  await brain.api(`/api/proposals/evolution/${made.rule.ruleId}/undo`, { body: {} })
+  rules.undoRule(brain.owner, made.ruleId, brain.clock.now().getTime())
   assert.doesNotMatch(await styleFor('And now?'), /number the blockers/u)
 })

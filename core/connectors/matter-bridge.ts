@@ -8,7 +8,6 @@ import type {
 import type { UnifiedMatterLedger } from '../personal/matters.ts'
 import { isTerminalMatterStatus } from '../personal/matters-types.ts'
 import type { TimerService } from '../proactivity/scheduler/timers.ts'
-import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { DeclarativeSourceRegistry, HistoryConsentStatus, PersistedSourceItem } from './declarative-source.ts'
 import { ownerActionFor } from './declarative-source-schema.ts'
 import type { UnifiedInbox } from './unified-inbox.ts'
@@ -31,8 +30,6 @@ export interface SourceItemMatterBridgeOptions {
   readonly inbox?: UnifiedInbox
   readonly timers?: TimerService
   readonly matterLedger: UnifiedMatterLedger
-  /** Existing obligation cards. An item that already has one does not get a second to-do. */
-  readonly loopLedger?: UnifiedLoopLedger
   readonly nowMs?: () => number
 }
 
@@ -93,7 +90,6 @@ export class SourceItemMatterBridge {
   private readonly inbox?: UnifiedInbox
   private readonly timers?: TimerService
   private readonly matterLedger: UnifiedMatterLedger
-  private readonly loopLedger?: UnifiedLoopLedger
   private readonly nowMs: () => number
 
   constructor(options: SourceItemMatterBridgeOptions) {
@@ -101,7 +97,6 @@ export class SourceItemMatterBridge {
     this.inbox = options.inbox
     this.timers = options.timers
     this.matterLedger = options.matterLedger
-    this.loopLedger = options.loopLedger
     this.nowMs = options.nowMs ?? (() => Date.now())
   }
 
@@ -114,12 +109,6 @@ export class SourceItemMatterBridge {
       if (found) return found
     }
     return null
-  }
-
-  private hasObligationCard(owner: string, item: NormalizedSourceItem): boolean {
-    const entityKey = itemEntityKey(item)
-    return Boolean(entityKey && this.loopLedger?.obligationRecords()
-      .some(loop => loop.owner === owner && loop.entityKey === entityKey && !['done', 'ignored'].includes(loop.state)))
   }
 
   ingestItems(
@@ -245,7 +234,7 @@ export class SourceItemMatterBridge {
         const matter = this.matterForItem(owner, source.declaration.origin === 'builtin', item, existingItem)
         const reopened = matter?.resolutionReason === 'source_resolved' && item.status === 'new'
         const active = matter && !isTerminalMatterStatus(matter.status)
-        if (active || reopened || (action === 'opens' && item.status !== 'resolved' && !this.hasObligationCard(owner, item))) {
+        if (active || reopened || (action === 'opens' && item.status !== 'resolved')) {
           const applied = this.matterLedger.applySourceItem({
             owner,
             sourceId,

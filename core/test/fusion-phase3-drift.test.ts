@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -12,14 +11,12 @@ import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { AutoSendBreaker } from '../outbound/breaker.ts'
 import { AhoCorasickMatcher, scanOutboundDrift } from '../outbound/drift-guard.ts'
 import { OutboundGate, type OutboundConnector } from '../outbound/gate.ts'
-import { handleOutboundRoute, type OutboundAccess } from '../outbound/http.ts'
 import { OutboundError, ensurePolicyAndChannelsSchema, policyAndChannelsMigration } from '../outbound/intents.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { AI_AVATAR_MARKER } from '../proactivity/anti-pingpong.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { migrate } from '../storage/migrate.ts'
 import { Store } from '../storage/store.ts'
-import { loopbackClient } from './loopback.ts'
 
 const OWNER = 'owner'
 const PROJECT = 'proj-drift'
@@ -244,7 +241,7 @@ describe('Phase 3 M3.3: Outbound Drift Guard, previewDiff & Style/Attribution In
     void store
   })
 
-  it('2. OutboundGate.createDraft, previewDiff, and HTTP /api/drafts + /api/intents/:key/preview emit driftWarning without mutating draft text', async (t) => {
+  it('2. OutboundGate.createDraft, and previewDiff emit driftWarning without mutating draft text', async (t) => {
     const { store, db } = setupStore(t)
     migrate(db, [policyAndChannelsMigration])
     ensurePolicyAndChannelsSchema(db)
@@ -379,81 +376,6 @@ describe('Phase 3 M3.3: Outbound Drift Guard, previewDiff & Style/Attribution In
       err => err instanceof OutboundError && err.status === 409 && err.code === 'conflict',
     )
     assert.equal(writes.length, 0)
-
-    // HTTP POST /api/drafts and POST /api/intents/:key/preview
-    const apiFetch = await loopbackClient(t)
-    const access: OutboundAccess = { owner: OWNER, token: 'tok-drift-1' }
-    const server = createServer((req, res) => {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1')
-      const path = url.pathname.split('/')
-      void handleOutboundRoute(req, res, path, gate, access).then(handled => {
-        if (!handled) {
-          res.writeHead(404)
-          res.end('Not found')
-        }
-      })
-    })
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-    t.after(() => server.close())
-    const port = (server.address() as { port: number }).port
-    const headers = {
-      host: `127.0.0.1:${port}`,
-      'x-mec-token': access.token,
-      'content-type': 'application/json',
-    }
-
-    const httpDraftRes = await apiFetch(`http://127.0.0.1:${port}/api/drafts`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        project: PROJECT,
-        sourceRef: 'src:http_canary',
-        situationId: 'sit_canary',
-        contextScopeKey: 'sit_canary',
-        target: GROUP_CHAT,
-        targetKind: 'group',
-        sendChannel: 'im_preview_ch',
-        op: { kind: 'send', text: originalDraftText },
-        knowledgeRevisions: ['k@1'],
-        audience: [USER_1],
-        grantVersion: 'g1',
-        ownerHasPostedInTarget: true,
-      }),
-    })
-    assert.equal(httpDraftRes.status, 201)
-    const httpDraftJson = await httpDraftRes.json() as {
-      intent: { idempotencyKey: string; op: { text: string } }
-      driftWarning?: { oldValue: string; newValue: string; topicKey: string }
-    }
-    assert.equal(httpDraftJson.intent.op.text, originalDraftText)
-    assert.equal(httpDraftJson.driftWarning?.oldValue, '周四 14:00 全量发布')
-    assert.equal(httpDraftJson.driftWarning?.newValue, '周五 18:00 灰度发版')
-
-    const httpPreviewRes = await apiFetch(
-      `http://127.0.0.1:${port}/api/intents/${httpDraftJson.intent.idempotencyKey}/preview`,
-      { method: 'POST', headers, body: JSON.stringify({}) },
-    )
-    assert.equal(httpPreviewRes.status, 200)
-    const httpPreviewJson = await httpPreviewRes.json() as {
-      preview: { diff: string; driftWarning?: { newValue: string } } | null
-      driftWarning?: { newValue: string }
-    }
-    assert.equal(httpPreviewJson.preview?.diff, originalDraftText)
-    assert.equal(httpPreviewJson.driftWarning?.newValue, '周五 18:00 灰度发版')
-    assert.equal(httpPreviewJson.preview?.driftWarning?.newValue, '周五 18:00 灰度发版')
-
-    // Previewing updated text clears driftWarning without mutating stored intent
-    const httpCleanPreviewRes = await apiFetch(
-      `http://127.0.0.1:${port}/api/intents/${httpDraftJson.intent.idempotencyKey}/preview`,
-      { method: 'POST', headers, body: JSON.stringify({ text: '各位好，本周已改为周五 18:00 灰度发版。' }) },
-    )
-    assert.equal(httpCleanPreviewRes.status, 200)
-    const httpCleanPreviewJson = await httpCleanPreviewRes.json() as {
-      intent: { op: { text: string } }
-      driftWarning?: unknown
-    }
-    assert.equal(httpCleanPreviewJson.driftWarning, undefined)
-    assert.equal(httpCleanPreviewJson.intent.op.text, originalDraftText)
 
     // 1-hop anti-ping-pong + autoSent: false invariant preserved
     gate.getPolicyGate()!.setDial(OWNER, `contact:${USER_1}`, 'autonomyLevel', 'silent_auto')

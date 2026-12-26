@@ -125,7 +125,7 @@ export class ProposalApplier implements ProposalExecutor {
   }
 
   /**
-   * Single transactional confirm + apply flow for API callers (`/api/proposals/:id/confirm` and `/api/learnings`).
+   * Single transactional confirm + apply flow.
    * Validates ownership & open status, applies side effect, and atomically marks `accepted` in SQLite.
    */
   async confirmAndApply(opts: {

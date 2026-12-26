@@ -11,7 +11,7 @@ export async function chiefMessages(core, room) {
     // The chief also speaks on its own, for example when an app is built, so an answer may have no question.
     let asked = null
     for (const message of messages) {
-      const { id, stream, author, at, text, isSelf, reference, verificationBadge, slowSourceLabel, appPreview } = message
+      const { id, stream, author, at, text, isSelf, reference, verificationBadge, appPreview } = message
       const request = id.replace(/:(?:user|assistant)$/u, '')
       if (id !== request + (isSelf ? ':user' : ':assistant') || author !== (isSelf ? room.owner : room.specId ?? room.id) ||
           (isSelf ? asked !== null : asked !== null && asked !== request)) return null
@@ -19,7 +19,7 @@ export async function chiefMessages(core, room) {
       if (stream !== room.id || typeof text !== 'string' || !Number.isFinite(at)) return null
       if (seen.has(id)) continue
       seen.add(id)
-      result.push({ id, stream, author, at, text, isSelf, reference, verificationBadge, slowSourceLabel, ...(appPreview && { appPreview }) })
+      result.push({ id, stream, author, at, text, isSelf, reference, verificationBadge, ...(appPreview && { appPreview }) })
     }
     return asked === null ? result : null
   } catch { return null }

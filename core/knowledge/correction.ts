@@ -13,10 +13,6 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 export function revisionRef(current: Pick<Claim,'id'|'revision'>): string {
   return `${current.id}@${current.revision}`
 }
-export function parseRevisionRef(value: string) {
-  const at=value.lastIndexOf('@'), suffix=value.slice(at+1), revision=Number(suffix)
-  return at>0 && Number.isSafeInteger(revision) && revision>0 && String(revision)===suffix ? {id:value.slice(0,at),revision} : null
-}
 
 /** Apply only the submitted value. The trusted receipt supplies authorship, source and effective time. */
 export function buildCorrection(current: Claim, input: OwnerEdit, receivedAt: number): Omit<Claim,'recordedAt'> {

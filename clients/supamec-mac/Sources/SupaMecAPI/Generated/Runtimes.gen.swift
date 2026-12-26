@@ -695,13 +695,3 @@ extension ProvisionProgramBody {
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }
-
-public struct SetProgramVisibilityBody: Codable, Hashable, Sendable {
-  public var id: String
-  public var hidden: Bool
-
-  public init(id: String, hidden: Bool) {
-    self.id = id
-    self.hidden = hidden
-  }
-}

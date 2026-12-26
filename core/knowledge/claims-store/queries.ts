@@ -46,11 +46,6 @@ export class ClaimQueries {
         previous?.claim_id ?? null, at, at, input.sourceRef, input.quote)
   }
 
-  sourceSensitivity(owner: string, sourceRef: string) {
-    return this.db.prepare(`SELECT sensitivity FROM kb_claims WHERE owner=? AND source_ref=?
-      AND status IN ('active','contested') ORDER BY t_recorded_at DESC, rowid DESC LIMIT 1`).get(owner, sourceRef)?.sensitivity
-  }
-
   activeFacts(owner: string, brain: BrainKind, trust: 'owner' | 'trusted' | 'any' = 'any', limit = -1) {
     return this.db.prepare(`SELECT claim_id, subject_id, predicate, qualifier, value_json, cardinality, source_ref
       FROM kb_claims WHERE owner=? AND brain=? AND status='active' AND

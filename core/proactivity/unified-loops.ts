@@ -1,12 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
+import type { MatterEvidence } from '../contracts/plan-to-nine.ts'
 import type { PackKVStore } from '../pack-ports.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {
   STALE_SOURCE_REFUSAL_MS,
-  stableCardIdForStream,
   LoopRecords,
-  type EntityLinkRecord,
-  type OpenLoopRecord,
   type UnifiedLoopRecord,
 } from './loop-ledger/records.ts'
 
@@ -16,8 +14,7 @@ import type { DeferredAgencyCardStatus } from './loop-ledger/deferred-cards.ts'
 import { SituationLoops } from './loop-ledger/situations.ts'
 import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
-import { NOT_RESPONSIBILITY_SQL } from '../storage/migrations/064-responsibility-loops.ts'
-import type { ActiveLoopCard,
+import type {
   SourceFreshnessReport, SourceFreshnessStatus, ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
 export * from './loop-ledger/records.ts'
 export * from './loop-ledger/thread-classification.ts'
@@ -172,16 +169,64 @@ export class UnifiedLoopLedger extends LoopRecords {
             EXISTS(SELECT 1 FROM json_each(evidence_json) WHERE json_extract(value, '$.ref') IN (${sph}))
           )
         `).all(owner, ...directLoopIds, ...directLoopIds, ...srcRefSet) as Array<{ matter_id: string }>
-        for (const vm of victimMatters) {
-          const mId = String(vm.matter_id)
-          if (this.hasTable('matter_fts')) {
-            this.db.prepare('DELETE FROM matter_fts WHERE owner = ? AND matter_id = ?').run(owner, mId)
-          }
-          this.db.prepare('DELETE FROM matters WHERE owner = ? AND matter_id = ?').run(owner, mId)
-        }
+        this.eraseMatters(owner, victimMatters.map(row => String(row.matter_id)))
+        this.eraseNotices(owner, directLoopIds)
       }
       return erased
     })
+  }
+
+  /**
+   * Source erasure for items a source reports itself (a mail, a pull request). A matter only that source vouched for
+   * goes. One that another source also vouches for stays, told in the words of what is left.
+   */
+  eraseBySource(owner: string, sourceId: string): number {
+    if (!this.hasTable('matters')) return 0
+    return this.withTx(() => {
+      const rows = this.db.prepare(`SELECT matter_id, source_ids_json, evidence_json FROM matters
+        WHERE owner = ? AND EXISTS(SELECT 1 FROM json_each(evidence_json) WHERE value->>'sourceId' = ?)`).all(owner, sourceId)
+      // A message another account also received is still stored, and still counts.
+      const stored = this.db.prepare('SELECT 1 FROM events WHERE id = ?')
+      const alone: string[] = []
+      for (const row of rows) {
+        const matterId = String(row.matter_id)
+        const evidence = JSON.parse(String(row.evidence_json)) as MatterEvidence[]
+        const left = evidence.filter(item => item.sourceId !== sourceId || stored.get(item.ref))
+        if (left.length === evidence.length) continue
+        const words = left.findLast(item => item.excerpt)?.excerpt
+        if (!words) { alone.push(matterId); continue }
+        // An item overwrites the title and summary of the matter it joins.
+        this.db.prepare('UPDATE matters SET title = ?, summary = ?, evidence_json = ?, source_ids_json = ? WHERE owner = ? AND matter_id = ?')
+          .run(words.slice(0, 80), words, JSON.stringify(left),
+            JSON.stringify((JSON.parse(String(row.source_ids_json)) as string[]).filter(id => id !== sourceId)), owner, matterId)
+        this.db.prepare('UPDATE matter_fts SET title = ?, summary = ? WHERE owner = ? AND matter_id = ?').run(words.slice(0, 80), words, owner, matterId)
+        this.eraseNotices(owner, [matterId])
+      }
+      this.eraseMatters(owner, alone)
+      return rows.length
+    })
+  }
+
+  /** A matter with its timers, and everything that would still ring for it or tell its title. */
+  private eraseMatters(owner: string, matterIds: readonly string[]): void {
+    const ids = JSON.stringify(matterIds)
+    for (const table of ['matter_fts', 'matters', 'timers', 'inbox_entries']) {
+      if (this.hasTable(table)) {
+        this.db.prepare(`DELETE FROM ${table} WHERE owner = ? AND matter_id IN (SELECT value FROM json_each(?))`).run(owner, ids)
+      }
+    }
+    this.eraseNotices(owner, matterIds)
+  }
+
+  /** Queued reminders and the record of shown ones carry titles. */
+  private eraseNotices(owner: string, ids: readonly string[]): void {
+    if (!ids.length) return
+    const wanted = JSON.stringify(ids)
+    const erase = (table: string, where: string) => {
+      if (this.hasTable(table)) this.db.prepare(`DELETE FROM ${table} WHERE owner = ?1 AND ${where}`).run(owner, wanted)
+    }
+    erase('outbox_schedule_queue', `coalesce(payload_json->>'$.alert.id', payload_json->>'$.alert.escalation.itemId') IN (SELECT value FROM json_each(?2))`)
+    erase('attention_ledger', `coalesce(payload_json->>'$.ref', payload_json->>'$.itemId') IN (SELECT value FROM json_each(?2))`)
   }
 
   markCandidateDoneByEntity(owner: string, entityKey: string, at: number): number {
@@ -247,27 +292,6 @@ export class UnifiedLoopLedger extends LoopRecords {
         }
       }
       return Number(res.changes ?? 0)
-    })
-  }
-
-  setCandidateFeedback(owner: string, id: string, nextState: 'promoted' | 'dismissed' | 'muted', nextTier: Exclude<FunnelTier, 'L0'>, at: number): void {
-    const sqlState = nextState === 'promoted' ? 'pending_me' : 'ignored'
-    this.withTx(() => {
-      const row = this.db.prepare('SELECT loop_id, origin_id, entity_key FROM open_loops WHERE owner = ? AND loop_id = ?')
-        .get(owner, id) as { loop_id: string; origin_id?: string | null; entity_key?: string | null } | undefined
-      this.db.prepare(`
-        UPDATE open_loops SET state = ?, unified_state = ?, tier = ?, closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', ?)
-        WHERE owner = ? AND loop_id = ?
-      `).run(sqlState, nextState === 'promoted' ? 'detected' : 'ignored', nextTier, sqlState === 'ignored' ? at : null, at, nextState, owner, id)
-      // Major #13 (M5): Dismissing/muting a legacy candidate also ignores its authoritative unified matter & cancels timers.
-      if (sqlState === 'ignored') {
-        this.cascadeResolveUnifiedMatters(
-          owner,
-          [id, ...(row?.origin_id ? [String(row.origin_id)] : [])],
-          at,
-          { status: 'ignored', reason: 'owner_dismissed' },
-        )
-      }
     })
   }
 
@@ -371,54 +395,6 @@ export class UnifiedLoopLedger extends LoopRecords {
       .all(owner ?? null, owner ?? null).map(r => this.mapUnifiedLoop(r))
   }
 
-  static obligationsForMessage(db: DatabaseSync, event: string, stream: string): string[] {
-    const hasOpenLoops = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='open_loops'").get(),
-    )
-    if (!hasOpenLoops) return []
-    const hasEntityLinks = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_links'").get(),
-    )
-    const entityLinkMatchSql = hasEntityLinks
-      ? 'OR EXISTS(SELECT 1 FROM entity_links WHERE loop_id = open_loops.loop_id AND entity_key = ?)'
-      : ''
-    const params: string[] = hasEntityLinks
-      ? [event, event, event, stream, stream]
-      : [event, event, stream, stream]
-    return db.prepare(`
-      SELECT COALESCE(origin_id, loop_id) AS id
-      FROM open_loops
-      WHERE (origin_source = 'obligations' OR kind = 'obligation')
-        AND (
-          EXISTS(
-            SELECT 1
-            FROM json_each(CASE WHEN json_type(metadata_json, '$.obligation.evidence') = 'array' THEN json_extract(metadata_json, '$.obligation.evidence') ELSE '[]' END)
-            WHERE json_extract(value, '$.ref') = ? AND json_extract(value, '$.kind') = 'event'
-          )
-          OR source_ref = ?
-          ${entityLinkMatchSql}
-        )
-        AND (
-          stream = ?
-          OR EXISTS(
-            SELECT 1
-            FROM json_each(CASE WHEN json_type(metadata_json, '$.obligation.streams') = 'array' THEN json_extract(metadata_json, '$.obligation.streams') ELSE '[]' END)
-            WHERE value = ?
-          )
-        )
-      ORDER BY id
-    `).all(...params).map(row => String(row.id))
-  }
-
-  obligationRecords(): UnifiedLoopRecord[] {
-    return this.db.prepare(`
-      SELECT * FROM open_loops
-      WHERE (origin_source = 'obligations' OR kind = 'obligation')
-        AND state IN ('done', 'pending_me', 'waiting_other')
-      ORDER BY COALESCE(origin_id, loop_id) ASC
-    `).all().map(r => this.mapUnifiedLoop(r))
-  }
-
   applyThreadMessage(input: ThreadMessageInput): ThreadTransitionResult {
     const classification = input.answered === undefined ? 'waiting' : input.answered ? 'answered' : 'not_answered'
     const now = input.msgTs
@@ -450,29 +426,6 @@ export class UnifiedLoopLedger extends LoopRecords {
       result.affectedLoops.push(this.getLoop(loop.loopId)!)
       return result
     })
-  }
-
-  listActiveCards(owner: string, opts: { stream?: string } = {}): ActiveLoopCard[] {
-    const rows = this.db.prepare(`SELECT * FROM open_loops WHERE owner = ? AND state IN ('pending_me', 'waiting_other', 'snoozed') AND (? IS NULL OR stream = ?)
-      AND ${NOT_RESPONSIBILITY_SQL} ORDER BY updated_at DESC, opened_at ASC`)
-      .all(owner, opts.stream ?? null, opts.stream ?? null).map((r) => this.mapLoop(r))
-    const byCardKey = new Map<string, OpenLoopRecord[]>()
-    for (const r of rows) {
-      const k = r.stableCardId ?? (r.stream ? stableCardIdForStream(owner, r.stream) : r.loopId)
-      const list = byCardKey.get(k); if (list) list.push(r); else byCardKey.set(k, [r])
-    }
-    const cards: ActiveLoopCard[] = []
-    for (const [stableCardId, loops] of byCardKey.entries()) {
-      const primary = loops.find((l) => l.supersededById === null && l.state === 'pending_me') ?? loops.find((l) => l.supersededById === null) ?? loops[0]!
-      const linkMap = new Map<string, EntityLinkRecord>()
-      for (const l of loops) for (const edge of this.listEntityLinks(l.loopId)) if (!linkMap.has(edge.entityKey)) linkMap.set(edge.entityKey, edge)
-      cards.push({
-        stableCardId, owner, stream: primary.stream, primaryLoop: primary, foldedLoops: loops.filter((l) => l.loopId !== primary.loopId),
-        evidenceLinks: [...linkMap.values()], state: primary.state, direction: primary.direction, title: primary.title,
-        triggerMsgTs: primary.triggerMsgTs, waitStartedAt: primary.openedAt, updatedAt: Math.max(...loops.map((l) => l.updatedAt)),
-      })
-    }
-    return cards
   }
 
   evaluateSourceFreshness(input: { activeSources?: ReadonlyArray<{ source: string; lastSyncedAtMs: number | null }>; nowMs?: number; thresholdMs?: number } = {}): SourceFreshnessReport {

@@ -8,7 +8,7 @@ import { it, type TestContext } from 'node:test'
 import type { z } from 'zod'
 import { FeishuNdjsonEventStreamSource } from '../../packs/feishu/connectors/feishu-cli/stream-source.ts'
 import { failOnReconnect } from '../../packs/slack/api.ts'
-import { responseSchemas as schema } from '../api/schemas.ts'
+import { statusResponse } from '../api/schemas.ts'
 import { VirtualClock } from '../clock.ts'
 import { ReplayConnector } from '../connectors/replay.ts'
 import { SourceRunner } from '../connectors/source-runner.ts'
@@ -22,7 +22,6 @@ import { at, dir, message, stream } from './fixture.ts'
 import { loopbackClient } from './loopback.ts'
 
 const alpha = stream('alpha')
-const messages = (name: string) => `/api/conversations/${encodeURIComponent(stream(name))}/messages`
 
 /** Core on one database file, started as often as a test needs, read over its API. */
 async function setup(t: TestContext, seconds: number) {
@@ -38,6 +37,8 @@ async function setup(t: TestContext, seconds: number) {
     const engine = createEngine({ connectors: { replay: connector }, capabilities: [], clock, dbPath: join(folder, 'state.sqlite'), apiPort: 0 })
     engines.push(engine)
     const url = await engine.start()
+    const store = new Store(join(folder, 'state.sqlite'))
+    t.after(() => store.close())
     async function get<T>(path: string, shape: z.ZodType<T, z.ZodTypeDef, unknown>) {
       const res = await request(url + path)
       const body = await res.json()
@@ -46,8 +47,9 @@ async function setup(t: TestContext, seconds: number) {
     }
     return {
       stop: () => engine.stop(),
-      messages: async (name: string) => (await get(messages(name), schema.messages)).items,
-      status: async () => (await get('/api/status', schema.status)).connectors[0]!,
+      /** The request lets Core finish what it is storing. */
+      messages: async (name: string) => { await request(url + '/api/health'); return store.messages(stream(name), 50).items },
+      status: async () => (await get('/api/status', statusResponse)).connectors[0]!,
     }
   }
   return { clock, boot }
