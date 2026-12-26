@@ -107,34 +107,18 @@ export async function settleClaimedSessionTasksOnSuccess(params: {
   if (containsTurnLimitNotice(`${summaryText}\n${session.summary ?? ''}`)) return
 
   if (stoppedReason !== 'completed') {
-    const startKinds = ['runtime.started', 'loop.launched', 'loop.resumed'] as const
-    let latestStartSeq = -1
-    for (const k of startKinds) {
-      const ev = core.store.latestSessionEvent(session.runId, sessionId, k)
-      if (ev && ev.seq > latestStartSeq) latestStartSeq = ev.seq
-    }
-    const termKinds = ['runtime.completed', 'runtime.interrupted', 'runtime.aborted', 'runtime.error', 'loop.finished'] as const
-    let latestTermEv: ReturnType<typeof core.store.latestSessionEvent> = null
-    for (const k of termKinds) {
-      const ev = core.store.latestSessionEvent(session.runId, sessionId, k)
-      if (ev && ev.seq > latestStartSeq && (!latestTermEv || ev.seq >= latestTermEv.seq)) {
-        latestTermEv = ev
+    const { end: latestTermEv } = core.store.lastTurn(session)
+    if (!latestTermEv) return
+    if (latestTermEv.kind !== 'runtime.completed' && latestTermEv.kind !== 'loop.finished') return
+    const p = latestTermEv.payload && typeof latestTermEv.payload === 'object'
+      ? (latestTermEv.payload as Record<string, unknown>)
+      : null
+    const terminalReason = String(p?.stopReason ?? p?.stoppedReason ?? '').trim()
+    if (NON_COMPLETION_STOP_REASONS.has(terminalReason)) {
+      if (terminalReason === 'max_tokens' || terminalReason === 'budget_exceeded') {
+        core.store.updateSession(sessionId, { state: 'blocked', blockedReason: terminalReason }, core.nowMs())
       }
-    }
-    if (latestTermEv) {
-      if (latestTermEv.kind === 'runtime.interrupted' || latestTermEv.kind === 'runtime.aborted' || latestTermEv.kind === 'runtime.error') {
-        return
-      }
-      const p = latestTermEv.payload && typeof latestTermEv.payload === 'object'
-        ? (latestTermEv.payload as Record<string, unknown>)
-        : null
-      const terminalReason = String(p?.stopReason ?? p?.stoppedReason ?? '').trim()
-      if (NON_COMPLETION_STOP_REASONS.has(terminalReason)) {
-        if (terminalReason === 'max_tokens' || terminalReason === 'budget_exceeded') {
-          core.store.updateSession(sessionId, { state: 'blocked', blockedReason: terminalReason }, core.nowMs())
-        }
-        return
-      }
+      return
     }
   }
 
@@ -262,6 +246,28 @@ export async function settleClaimedSessionTasksOnSuccess(params: {
       }
     }
   })
+}
+
+/** After a restart: a helper that had answered is not asked again. The host reviews its work now. */
+export async function settleFinishedTurns(core: HarnessCoreState, dagScheduler: TaskDagScheduler): Promise<void> {
+  for (const run of core.store.listRuns({ state: 'waiting', limit: 10_000 })) {
+    const claimed = core.store.listTasks(run.runId, { status: 'claimed' })
+    for (const sessionId of new Set(claimed.map(task => task.claimedBySessionId))) {
+      const session = sessionId ? core.store.getSession(sessionId) : null
+      if (session?.state !== 'waiting' || core.launchQueue.pending(session.sessionId) || core.executions.has(session.sessionId)) continue
+      const { end } = core.store.lastTurn(session)
+      const givenAt = Math.max(...core.store.orchestration.listDispatches({ runId: run.runId, owner: run.owner, sessionId: session.sessionId })
+        .map(dispatch => dispatch.dispatchedAt ?? dispatch.createdAt))
+      if (end?.kind !== 'runtime.completed' || end.createdAt < givenAt) continue
+      try {
+        await settleClaimedSessionTasksOnSuccess({ core, dagScheduler, sessionId: session.sessionId, summaryText: session.summary ?? '' })
+      } catch (error) {
+        if (core.closed) return
+        const reason = `Review after restart failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 400)
+        core.store.updateSession(session.sessionId, { state: 'blocked', blockedReason: reason }, core.nowMs())
+      }
+    }
+  }
 }
 
 export function wakeUnlockedDagTasks(params: {

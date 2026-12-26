@@ -236,7 +236,7 @@ test('batch-undone: a batch is not thrown away because its first task is done ea
   assert.equal(await batch, 'handed out', `The batch was thrown away, with the task that was done: ${JSON.stringify(task('a'))}`)
 })
 
-test('cut-work: work a crash cut off goes on or is shown as stopped', { expectFailure: /nobody works on it/ }, async t => {
+test('cut-work: work a crash cut off goes on or is shown as stopped', async t => {
   const { runId, handOut, working, crash } = await desk(t)
   const id = (await handOut(runId, [{ taskId: 'a', title: 'first job' }])).sessions[0]!.sessionId
   await working(id)
@@ -245,7 +245,7 @@ test('cut-work: work a crash cut off goes on or is shown as stopped', { expectFa
   assert.ok(accountedFor(after, 'a', id), `The task is ${after.task('a')!.status}, its helper ${after.helper(id)!.state}, and nobody works on it`)
 })
 
-test('cut-settling: a task whose turn is over when Core closes is settled later', { expectFailure: /nobody settles it/ }, async t => {
+test('cut-settling: a task whose turn is over when Core closes is settled later', async t => {
   const { runId, agent, closing, handOut, helper, working, restart } = await desk(t)
   const id = (await handOut(runId, [{ taskId: 'a', title: 'first job' }])).sessions[0]!.sessionId
   await working(id)
@@ -257,7 +257,7 @@ test('cut-settling: a task whose turn is over when Core closes is settled later'
   assert.ok(accountedFor(after, 'a', id), `The task is ${after.task('a')!.status}, its helper has answered, and nobody settles it`)
 })
 
-test('failure-hidden: a helper that failed is still shown as failed after a restart', { expectFailure: /failure is no longer shown/ }, async t => {
+test('failure-hidden: a helper that failed is still shown as failed after a restart', async t => {
   const { runId, agent, handOut, helper, working, restart } = await desk(t)
   const id = (await handOut(runId, [{ taskId: 'a', title: 'first job' }])).sessions[0]!.sessionId
   await working(id)

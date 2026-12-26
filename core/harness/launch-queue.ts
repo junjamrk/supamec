@@ -108,10 +108,16 @@ export class LaunchQueue {
       JSON.stringify([...this.sessionToolsDeny.get(item.sessionId) ?? []]), item.reason, item.enqueuedAt)
   }
 
+  /** Recovery writes the work a crash cut off to the database after this queue was read. */
+  reload(): void {
+    if (this.db) this.load(this.db)
+  }
+
   private load(db: DatabaseSync): void {
     ensureBrainMemoryControlsSchema(db)
     for (const row of db.prepare('SELECT * FROM harness_pending_launches ORDER BY enqueued_at, rowid').all()) {
       const sessionId = String(row.session_id)
+      if (this.pending(sessionId)) continue
       const { messages = [], ...launch } = JSON.parse(String(row.launch_json)) as LaunchSessionInput & { messages?: string[] }
       const denied = JSON.parse(String(row.tools_deny_json)) as string[]
       if (denied.length) this.sessionToolsDeny.set(sessionId, new Set(denied))
