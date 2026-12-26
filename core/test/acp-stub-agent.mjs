@@ -14,6 +14,7 @@ let calls = 0
 let requests = 0
 const waiting = new Map()
 let cancelled = false
+let turn = new AbortController()
 let usage
 const request = (method, params) => new Promise(resolve => {
   const id = `stub-${++requests}`
@@ -105,7 +106,8 @@ async function runStep(step, sessionId) {
       log({ asked: step.name, answer: outcome.optionId ?? outcome.outcome })
       if (outcome.optionId !== 'yes') return ''
     }
-    const result = await client.callTool({ name: step.name, arguments: args })
+    // A stopped turn takes its tool call back, as the MCP client of a real agent does.
+    const result = await client.callTool({ name: step.name, arguments: args }, undefined, { signal: turn.signal, timeout: 600_000 })
     log({ call: step.name, result: result.structuredContent ?? result.content, isError: result.isError === true })
     update({ sessionUpdate: 'tool_call_update', toolCallId, status: result.isError ? 'failed' : 'completed', rawOutput: result.structuredContent ?? result.content })
     return ''
@@ -115,7 +117,7 @@ async function runStep(step, sessionId) {
 async function handle(msg) {
   if (!msg.method) { waiting.get(msg.id)?.(msg.result); waiting.delete(msg.id); return undefined }
   log({ method: msg.method })
-  if (msg.method === 'session/cancel') cancelled = true
+  if (msg.method === 'session/cancel') { cancelled = true; turn.abort() }
   if (msg.id === undefined) return undefined
   if (msg.method === 'initialize') {
     return { protocolVersion: 1, agentInfo: { name: process.env.STUB_NAME ?? 'stub', version: '1.0.0' },
@@ -142,6 +144,7 @@ async function handle(msg) {
   let reply = ''
   let said = false
   cancelled = false
+  turn = new AbortController()
   usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 }
   for (const step of script ? JSON.parse(script) : []) {
     const text = await runStep(step, sessionId)

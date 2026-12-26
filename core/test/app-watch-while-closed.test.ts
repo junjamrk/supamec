@@ -24,9 +24,7 @@ test('a stop-loss line is watched while the app is closed, and a fall below it r
   const chief = specs.find((spec: { role: string }) => spec.role === 'chief')
   await core.patch('/api/harness/specs/' + encodeURIComponent(chief.specId), { runtime_id: 'acp:coder', model: '' })
   await installApp(t, core, 'stock-desk', { ...manifest, provenance: 'owner_authored' }, files)
-  const line = { actionId: 'set_stop_loss', args: { symbol: 'AAPL', stopPrice: 100 } }
-  assert.equal((await core.post('/api/apps/v2/stock-desk/actions/invoke', line)).body.outcome, 'executed')
-  await core.post('/api/apps/v2/stock-desk/actions/invoke', line)
+  for (let i = 0; i < 2; i++) assert.equal((await core.post('/api/apps/v2/stock-desk/actions/invoke', { actionId: 'set_stop_loss', args: { symbol: 'AAPL', stopPrice: 100 } })).body.outcome, 'executed')
 
   await core.post('/api/apps/v2/stock-desk/lifecycle', { action: 'disable' })
   const db = new DatabaseSync(join(core.state, 'super-agent.sqlite'))

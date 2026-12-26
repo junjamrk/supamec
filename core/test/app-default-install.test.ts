@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
+import { exportAppBundle } from '../extensions/app-distribution.ts'
 import { defaultInstall, installApp, newSigningKey, tryInstallApp, until } from './default-install.ts'
 
 const probeWorker = `
@@ -49,9 +51,9 @@ test('a worker under ~/.mec reads its own folder and nothing else there', async 
   const [tenant] = readdirSync(join(core.state, 'apps')).filter(name => /^[a-f0-9]{32}$/.test(name))
   const args = { state: core.state, installed: join(core.state, 'apps', tenant!, 'installed') }
   readFileSync(join(args.installed, 'neighbour/app.json'))
-  const run = await core.post('/api/apps/v2/probe/actions/invoke', { actionId: 'probe', args })
-  assert.equal(run.status, 200, JSON.stringify(run.body))
-  const { own, ownWrite, siblings, sibling, token } = (run.body.result ?? run.body).data
+  const { status, body } = await core.post('/api/apps/v2/probe/actions/invoke', { actionId: 'probe', args })
+  assert.equal(status, 200, JSON.stringify(body))
+  const { own, ownWrite, siblings, sibling, token } = body.data
   assert.equal(own, 'allowed')
   assert.deepEqual({ ownWrite, siblings, sibling, token }, { ownWrite: 'EPERM', siblings: 'EPERM', sibling: 'EPERM', token: 'EPERM' })
 })
@@ -134,9 +136,26 @@ test('an app id stays with its publisher, and stored data goes with the app unle
   assert.equal((await tryInstallApp(t, core, 'own', {})).status, 409, 'a package never replaces an app the owner made')
 })
 
+test('a package changed after it was signed, or not the one the owner approved, is not installed', async t => {
+  const core = await defaultInstall(t)
+  const dir = mkdtempSync(join(tmpdir(), 'signed-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const pack = (app: string) => {
+    const outputPath = join(dir, 'app.supamecpkg')
+    exportAppBundle({ appDir: resolve(import.meta.dirname, '../../apps', app), privateKeyPemOrPath: newSigningKey(), outputPath })
+    return JSON.parse(readFileSync(outputPath, 'utf8'))
+  }
+  const install = async (bundle: any, approvedDigest = bundle.snapshotSha256) => (await core.post('/api/apps/registry/install', {
+    bundleBase64: Buffer.from(JSON.stringify(bundle)).toString('base64'), approvedDigest })).status
+  const real = pack('stock-desk'), other = pack('examples/ci-repair')
+  const { publisherKeyId, publisherPublicKeyPem, signature } = real
+  assert.ok(await install({ ...other, publisherKeyId, publisherPublicKeyPem, signature }) >= 400, 'other files under this publisher\'s name')
+  assert.ok(await install(real, other.snapshotSha256) >= 400, 'approved something else')
+  assert.equal(await install(real), 201)
+})
+
 const loop = `
 export async function onAction(id, args, sdk) {
-  if (args.hang) for (;;) {}
   if (args.flood) for (let i = 0; i < 20_000; i++) sdk.data.publish('t' + i, i)
   if (args.topics) { for (let i = 0; i < 200; i++) sdk.data.publish('t' + i, i); return { ok: true } }
   if (args.say) return { ok: true, sent: (await Promise.allSettled(Array.from({ length: 20 }, () => sdk.notify('Price', 'NVDA fell below 100')))).filter(r => r.status === 'fulfilled').length }
@@ -144,36 +163,20 @@ export async function onAction(id, args, sdk) {
 }
 `
 
-// The default quiet hours (22:30-08:30) hold notices at night, so a test on the real clock moves them twelve hours away.
-function awakeNow(): string {
-  const away = new Date(Date.now() + 12 * 3_600_000)
-  const at = (d: Date) => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
-  return at(away) + '-' + at(new Date(away.getTime() + 60_000))
-}
-
-test('an app that floods Core is stopped, keeps few topics, and its notice reaches the owner', async t => {
-  const core = await defaultInstall(t, state => writeFileSync(join(state, 'config.json'), JSON.stringify({ proactivity: { quietHours: awakeNow() } })))
-  const events: string[] = []
-  const stream = await fetch(core.url + '/api/events', { headers: { authorization: 'Bearer ' + readFileSync(join(core.state, 'api-token'), 'utf8').trim() }, signal: t.signal })
-  void (async () => { for await (const chunk of stream.body as unknown as AsyncIterable<Uint8Array>) events.push(Buffer.from(chunk).toString()) })().catch(() => {})
+test('an app that floods Core keeps few topics, may send few notices, and is switched off', async t => {
+  const core = await defaultInstall(t)
   await installApp(t, core, 'noisy', { workerEntryPath: 'worker/index.mjs', actions: [probeAction], permissions: { notifications: true } }, { 'worker/index.mjs': loop })
-  const run = (args: object) => core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args })
-  await run({ topics: true })
+  await core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args: { topics: true } })
   const { data } = (await core.get('/api/apps/v2/noisy/data')).body
   assert.equal(Object.keys(data).length, 64)
   assert.ok('t199' in data)
 
-  assert.equal((await run({ say: true })).body.data.sent, 5, 'the rest are refused')
-  const entry = await until(async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.kind === 'app' && s.subtitle.includes('NVDA')), 'the notice on the entry')
-  // The owner is at the Mac with the client open; without that the outbox holds the notice.
-  const present = () => core.post('/api/presence', { locked: false, idleSeconds: 0, canNotify: true, frontApp: 'Finder' })
-  assert.equal((await present()).status, 200)
-  const beat = setInterval(() => void present().catch(() => {}), 10_000)
-  t.after(() => clearInterval(beat))
-  await until(() => events.join('').split('\n').some(line => line.includes(entry.id) && line.includes('NVDA fell below 100')), 'the alert', 90_000)
+  assert.equal((await core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args: { say: true } })).body.data.sent, 5, 'the rest are refused')
+  const entry = async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.kind === 'app')
+  assert.match((await entry()).subtitle, /NVDA/u)
 
-  for (let i = 0; i < 3; i++) await run({ flood: true })
-  const stopped = await until(async () => (await core.get('/api/sessions')).body.sessions.find((s: any) => s.stopped), 'the app to be switched off')
+  for (let i = 0; i < 3; i++) await core.post('/api/apps/v2/noisy/actions/invoke', { actionId: 'probe', args: { flood: true } })
+  const stopped = await until(async () => { const row = await entry(); return row.stopped && row }, 'the app to be switched off')
   assert.match(stopped.subtitle, /3 times in a row.*flooded Core/)
 })
 

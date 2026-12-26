@@ -24,9 +24,17 @@ it('says why a reply on an automatic level waits for the owner', async t => {
   assert.deepEqual(delivered, [], 'none of them went out')
 })
 
-it('names the first contact at any level', async t => {
-  const { conversation, eventually, reading, session } = await agentConversation(t)
-  const event = conversation.say('peer', '最新版发布清单放哪儿了？')
-  await eventually(() => !!reading(event)?.deep_at, 'a draft')
-  assert.deepEqual((await session()).delivery.reasons, ['first_contact'])
+it('a reply to someone the owner has never written to waits, also at the silent level', async t => {
+  const { conversation, eventually, reading, session, api, delivered } = await agentConversation(t, { labels: { 早: { should_speak: false, needs_owner: false } } })
+  const ask = async (text: string) => {
+    const event = conversation.say('peer', text)
+    await eventually(() => !!(text === '早' ? reading(event)?.judged_at : reading(event)?.deep_at), text)
+    return (await session()).delivery?.reasons
+  }
+  await ask('早')
+  await api('/api/sessions/' + encodeURIComponent((await session()).session.id), { method: 'PATCH', body: { level: 'silent_auto' } })
+  assert.deepEqual(await ask('最新版发布清单放哪儿了？'), ['first_contact'])
+  conversation.say('owner', '我看一下')
+  assert.deepEqual(await ask('那周报模板呢？'), ['unsupported'], 'the owner has written to them now, so this is no longer the reason')
+  assert.deepEqual(delivered, [])
 })
