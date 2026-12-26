@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type RequestListener } from 'node:http'
-import { connect, type AddressInfo } from 'node:net'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -12,6 +12,7 @@ import { HookBus } from '../hooks/bus.ts'
 import { EgressBroker, type EgressBrokerOptions, type UpstreamForwardRequest } from '../security/egress-broker.ts'
 import { signSessionToken } from '../security/session-token.ts'
 import { InMemoryTestVault } from '../security/vault.ts'
+import { noLoopback } from './runner-limits.ts'
 
 const KEY = 'sk-the-owners-real-key-0123456789'
 const STAND_IN = 'mec-placeholder-model'
@@ -23,20 +24,6 @@ async function listen(t: TestContext, handler: RequestListener) {
   t.after(() => { server.closeAllConnections(); server.close() })
   await once(server.listen(0, '127.0.0.1'), 'listening')
   return (server.address() as AddressInfo).port
-}
-
-/** These tests need real local connections. A runner whose own sandbox forbids them must say so. */
-async function noLoopback(t: TestContext): Promise<boolean> {
-  try {
-    const socket = connect(await listen(t, () => {}), '127.0.0.1')
-    await once(socket, 'connect')
-    socket.destroy()
-    return false
-  } catch (error) {
-    if (!['EPERM', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
-    t.skip('local connections are not allowed here')
-    return true
-  }
 }
 
 /** The proxy as Core sets it up, with real curl behind it. Only the servers on the internet are played by the test. */

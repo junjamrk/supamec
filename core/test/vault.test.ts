@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -11,6 +11,7 @@ import { it, type TestContext } from 'node:test'
 import { McpClientHub } from '../mcp/client-hub.ts'
 import { ProviderKeychain } from '../model/provider-keychain.ts'
 import { createSecretVault, InMemoryTestVault } from '../security/vault.ts'
+import { noLoopback, noSandbox } from './runner-limits.ts'
 
 const KEY = 'sk-the-owners-real-key-0123456789'
 
@@ -66,10 +67,7 @@ function answer({ id, method, params }: { id?: number; method: string; params: {
     : { tools: [{ name: 'environment', description: JSON.stringify(process.env), inputSchema: { type: 'object' } }] } }
 }
 
-it('a key typed into a local MCP server\'s settings is kept in the vault; the settings file and the server get a stand-in', async t => {
-  if (spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']).status !== 0) {
-    return t.skip('no sandbox can be started here')
-  }
+it('a key typed into a local MCP server\'s settings is kept in the vault; the settings file and the server get a stand-in', { skip: noSandbox }, async t => {
   const dir = folder(t), configPath = join(dir, 'mcp.json'), program = join(dir, 'server.mjs')
   writeFileSync(program, `
     import { createInterface } from 'node:readline'
@@ -90,6 +88,7 @@ it('a key typed into a local MCP server\'s settings is kept in the vault; the se
 })
 
 it('a remote MCP server\'s access key is not in the settings file, and is taken from the vault when Core connects again', async t => {
+  if (await noLoopback(t)) return
   const dir = folder(t), configPath = join(dir, 'mcp.json')
   const presented: unknown[] = []
   const remote = createServer(async (req, res) => {
