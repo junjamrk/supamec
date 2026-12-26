@@ -22,13 +22,6 @@ export interface DevicePresenceSummaryRow {
   updatedAt: number
 }
 
-export interface AmbientPolicyRow {
-  stream: string
-  groupPolicy: string
-  botPolicy: string
-  updatedAt: number
-}
-
 /**
  * Typed repository encapsulating cross-cutting operational SQLite queries so
  * `core/api/**`, `core/bootstrap/**`, and `core/chief/**` never execute raw SQL.
@@ -182,22 +175,6 @@ export class OpsQueriesRepository {
       input.createdAt,
     )
     return this.getLearningProposal(input.proposalId)
-  }
-
-  listAmbientPolicies(owner: string, stream?: string): AmbientPolicyRow[] {
-    if (!this.hasTable('ambient_policies')) return []
-    const rows = this.db.prepare(`
-      SELECT stream, group_policy, bot_policy, updated_at
-      FROM ambient_policies
-      WHERE owner = ? AND (? IS NULL OR stream = ?)
-      ORDER BY stream ASC
-    `).all(owner, stream ?? null, stream ?? null) as Array<Record<string, unknown>>
-    return rows.map(r => ({
-      stream: String(r.stream),
-      groupPolicy: String(r.group_policy),
-      botPolicy: String(r.bot_policy),
-      updatedAt: Number(r.updated_at),
-    }))
   }
 
   readAgentSpecV4Fields(specId: string): { effort?: AgentEffort; egress?: AgentSpecEgress } {

@@ -54,9 +54,9 @@ it('authenticates old and current owner headers on Core and session headers on s
   t.after(async () => { await api.close(); await mcp.close(); store.close() })
   const url = await api.listen(0)
   for (const key of ['X-AIU-Token', 'X-MEC-Token']) {
-    assert.equal((await request(url + '/api/conversations', { headers: { [key]: token } })).status, 200)
+    assert.equal((await request(url + '/api/status', { headers: { [key]: token } })).status, 200)
   }
-  assert.equal((await request(url + '/api/conversations', { headers: { 'X-AIU-Token': token, 'X-MEC-Token': 'wrong' } })).status, 403)
+  assert.equal((await request(url + '/api/status', { headers: { 'X-AIU-Token': token, 'X-MEC-Token': 'wrong' } })).status, 403)
   for (const key of ['X-AIU-Mcp-Token', 'X-MEC-Mcp-Token']) {
     const req = new Request('http://127.0.0.1/mcp', {
       method: 'POST',

@@ -683,7 +683,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
         assert.equal(expiredHit.matched, false)
         assert.equal(store.echoRegistry.pruneExpired(now + 60_000), 1)
 
-        // Loopback HTTP checks for /api/outbound/settings, /api/outbound/breaker, /api/drafts.
+        // Loopback HTTP checks for /api/outbound/settings, /api/outbound/breaker.
         const access: OutboundAccess = { owner: OWNER, token: 'tok-v2' }
         await withHttpServer(gate, access, async port => {
           const headers = {
@@ -709,32 +709,6 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           assert.equal(settingsSet.status, 200)
           assert.equal(settingsSet.json.allowRiskAutoSend, true)
           assert.ok(typeof settingsSet.json.warning === 'string')
-
-          const draftRes = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/drafts',
-            headers,
-            body: JSON.stringify({
-              project: PROJECT,
-              sourceRef: 'http/r5',
-              target: DM_CHAT_A,
-              targetKind: 'dm',
-              op: { kind: 'send', text: 'By tomorrow EOD we will wire $500' },
-              knowledgeRevisions: ['k@1'],
-              audience: [PEER_A],
-              grantVersion: 'g1',
-              provenance: [{ kind: 'conversation', ref: DM_CHAT_A, sensitivity: 'normal' }],
-              ownerHasSentToTarget: true,
-              contactRef: PEER_A,
-              category: 'checkin',
-            }),
-          })
-          assert.equal(draftRes.status, 201)
-          assert.deepEqual(
-            (draftRes.json.redLines as Array<{ code: string }>).map(r => r.code),
-            ['commitment'],
-          )
-          assert.equal(draftRes.json.autonomy, 'ask')
 
           const breakerGet = await sendLoopbackRequest(port, {
             method: 'GET',
@@ -1289,14 +1263,7 @@ describe('Initiative x SendMode, R1-R6 Red Lines, Stream Breaker & Echo Registry
           assert.equal(lockedRes.intent.state, 'confirmed')
           assert.equal(autoCalls.length, 2)
 
-          // Reset dial via DELETE /api/policy/dials
-          const delDial = await sendLoopbackRequest(port, {
-            method: 'DELETE',
-            path: '/api/policy/dials?scopeKey=owner&field=autonomyLevel',
-            headers: { host: `127.0.0.1:${port}`, 'x-mec-token': access.token },
-          })
-          assert.equal(delDial.status, 200)
-          assert.equal(delDial.json.deleted, true)
+          policyGate.resetDial(OWNER, 'owner', 'autonomyLevel')
           assert.equal(policyGate.resolveDials(OWNER, ['owner']).autonomyLevel.value, 'ask')
           assert.ok(manualCalls.length >= 10)
         })

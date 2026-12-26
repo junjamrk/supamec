@@ -661,8 +661,8 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
       assert.equal((await callApi(apiDeps, 'POST', '/api/memory/forget', { pageSlug: crossForgetSlug })).status, 403)
       assert.equal(listDocuments(dualBrain.workAdapter.getDatabase(), 'other_owner', { kind: 'brain' }).length, 1)
 
-      // `#125.5`: Human-readable `people/<slug>` pages (`PUT` + `GET /api/memory/pages/work/people/su-qing` + `MemoryDirectory.search`)
-      assert.equal((await callApi(apiDeps, 'PUT', '/api/memory/pages/work/people/su-qing', { title: 'Su Qing', compiledTruth: 'Leads Infra Mesh Platform.', trustTag: 'agent_dreamed' })).status, 200)
+      // `#125.5`: Human-readable `people/<slug>` pages (`GET /api/memory/pages/work/people/su-qing` + `MemoryDirectory.search`)
+      await dualBrain.writePage({ brain: 'work', slug: 'people/su-qing', title: 'Su Qing', compiledTruth: 'Leads Infra Mesh Platform.', trustTag: 'agent_dreamed' })
       assert.equal((await callApi(apiDeps, 'GET', '/api/memory/pages/work/people/su-qing')).status, 200)
       assert.ok((await memRouter.directory.search({ query: 'Infra Mesh Platform', caller: 'owner', maxSensitivity: 'l4' })).hits.some(h => h.slug === 'people/su-qing'))
 
@@ -736,7 +736,6 @@ describe('Plan-to-Nine Track G & I · Dynamic Harness Orchestrator, Closed-Loop 
 
       // 5. `#16`: True Pause blocks `/api/memory/forget`, `/api/memory/inspect`, `/api/brain/documents`, direct `ClaimsStore.getClaim` & `PreferenceView.retract`
       assert.equal((await callApi(apiDeps, 'POST', '/api/memory/pause', { paused: true, reason: 'Privacy freeze' })).status, 200)
-      assert.equal((await callApi(apiDeps, 'POST', '/api/memory/claims', { brain: 'work', subjectId: 'owner', predicate: 'fact', value: 'blocked' })).status, 409)
       assert.equal((await callApi(apiDeps, 'POST', '/api/memory/forget', { query: 'anything' })).status, 409)
       assert.deepEqual(((await callApi(apiDeps, 'GET', '/api/memory/inspect')).json.claims), [])
       assert.deepEqual(((await callApi(apiDeps, 'GET', '/api/brain/documents')).json.items), [])

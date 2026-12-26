@@ -34,7 +34,6 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
   public let autonomy: String?
   public let visibleAt: Int64?
   public let verificationBadge: String?
-  public let slowSourceLabel: String?
   public let cancelledOob: Bool?
   public let driftWarning: OutboundDriftWarning?
 
@@ -50,7 +49,7 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
     case reason, replyStatus, unverifiedReplyRef
     case intentKey, intent_key, idempotencyKey, idempotency_key
     case autonomy, visibleAt, visible_at
-    case verificationBadge, verification_badge, slowSourceLabel, slow_source_label
+    case verificationBadge, verification_badge
     case cancelledOob, cancelled_oob, driftWarning, drift_warning
   }
 
@@ -83,8 +82,6 @@ public struct DeskApiCard: Decodable, Identifiable, Equatable, Sendable {
       ?? c.decodeIfPresent(Int64.self, forKey: .visible_at))
     self.verificationBadge = try (c.decodeIfPresent(String.self, forKey: .verificationBadge)
       ?? c.decodeIfPresent(String.self, forKey: .verification_badge))
-    self.slowSourceLabel = try (c.decodeIfPresent(String.self, forKey: .slowSourceLabel)
-      ?? c.decodeIfPresent(String.self, forKey: .slow_source_label))
     self.cancelledOob = try (c.decodeIfPresent(Bool.self, forKey: .cancelledOob)
       ?? c.decodeIfPresent(Bool.self, forKey: .cancelled_oob))
     self.driftWarning = try (c.decodeIfPresent(OutboundDriftWarning.self, forKey: .driftWarning)

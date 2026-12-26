@@ -935,29 +935,6 @@ describe('Challenger Gate 2 Reproducible Regressions', () => {
     const okSpawnBody = await okSpawnRes.json() as { session?: { parentSessionId: string | null; depth: number } }
     assert.equal(okSpawnBody.session?.parentSessionId, parentSess.sessionId)
     assert.equal(okSpawnBody.session?.depth, 1)
-
-    // 2) POST /api/harness/runs/:id/board with session_token attempting trust_tag: 'owner_verified' forces 'third_party_untrusted'
-    const boardRes = await request(`${baseUrl}/api/harness/runs/${run.runId}/board`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-mec-session-token': spawnAndBoardTok,
-      },
-      body: JSON.stringify({
-        topic: 'status',
-        body: 'Untrusted agent claiming owner_verified',
-        trust_tag: 'owner_verified',
-      }),
-    })
-    assert.equal(boardRes.status, 200)
-    const boardBody = await boardRes.json() as { message?: { msgId: string; trustTag: string } }
-    assert.equal(boardBody.message?.trustTag, 'third_party_untrusted')
-
-    const persisted = harness.store
-      .readBoardMessages(run.runId, { limit: 50 })
-      .find(m => m.msgId === boardBody.message?.msgId)
-    assert.ok(persisted)
-    assert.equal(persisted.trustTag, 'third_party_untrusted')
   })
 
   it('R-13 (M5 Continual Learning): Shadow Replay regression gate, and system/style-playbook vs locked SOUL isolation', async (t) => {

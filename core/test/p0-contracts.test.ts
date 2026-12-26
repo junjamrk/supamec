@@ -162,14 +162,10 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
     for (const [method, path, body] of [
       ['POST', '/api/harness/specs', { name: 'X', role: 'w', runtime_id: 'internal' }],
       ['PATCH', '/api/harness/specs/sp_normal', { name: 'Y' }],
-      ['DELETE', '/api/harness/specs/sp_normal', undefined],
       ['POST', `/api/harness/runs/${run.runId}/stop`, {}],
       ['POST', `/api/harness/sessions/${normalSess.sessionId}/kill`, {}],
       ['POST', `/api/harness/sessions/${normalSess.sessionId}/steer`, { message: 'hi' }],
-      ['GET', '/api/observe', undefined],
-      ['GET', '/api/plugins', undefined],
-      ['POST', '/api/proposals/p1', { action: 'confirm' }],
-      ['POST', '/api/learnings', { proposal_id: 'p1', action: 'confirm' }],
+      ['GET', '/api/proposals', undefined],
     ] as const) {
       const res = await request(`${baseUrl}${path}`, {
         method,
@@ -182,17 +178,9 @@ describe('M1 Wave-1 Contracts & P0 Fixes', () => {
       assert.equal(res.status, 403, `Expected 403 for session_token on ${method} ${path}, got ${res.status}`)
     }
 
-    // 2) allowedTools enforcement on /api/harness/{runs,events,board}
-    const deniedBoard = await request(`${baseUrl}/api/harness/runs/${run.runId}/board`, {
-      headers: { 'x-mec-session-token': noHarnessPermTok },
-    })
-    assert.equal(deniedBoard.status, 403)
-    const deniedPostBoard = await request(`${baseUrl}/api/harness/runs/${run.runId}/board`, {
-      method: 'POST',
-      headers: { 'x-mec-session-token': readTok, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ topic: 'status', body: 'hi' }),
-    })
-    assert.equal(deniedPostBoard.status, 403)
+    // 2) allowedTools enforcement on /api/harness/runs
+    const deniedRuns = await request(`${baseUrl}/api/harness/runs`, { headers: { 'x-mec-session-token': noHarnessPermTok } })
+    assert.equal(deniedRuns.status, 403)
 
     // 3) L4 items are filtered/redacted on session_token reads (without breaking normal items)
     const runsRes = await request(`${baseUrl}/api/harness/runs`, {

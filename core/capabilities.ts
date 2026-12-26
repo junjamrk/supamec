@@ -225,9 +225,6 @@ export class Capabilities {
     await Promise.all([...this.adapters.values()].flatMap(cap => cap.descriptor.queries.map(query => this.schedule(cap, query))))
   }
   status() { return [...this.adapters.keys()].filter(name => !this.privateNames.has(name)).map(name => this.store.capabilityStatus(name)) }
-  sharedObservations(key: string) {
-    return this.store.observations(key).filter(obs => !this.privateNames.has(obs.source.capability))
-  }
   private route(key: string): RegisteredRoute | undefined {
     try {
       const ref = parseRef(key)

@@ -275,19 +275,9 @@ public enum DeskSurfaceBadgeFormatter {
     }
     switch trimmed {
     case "verifier_independent": return "[Verifier 已独立核验 ✓]"
-    case "slow_tail_converged": return "[慢源超时已收敛]"
     case "verified": return "[已核验 ✓]"
     case "unverified": return "[待核验]"
     default: return trimmed
     }
-  }
-
-  public static func slowSourceBadge(_ raw: String?) -> String? {
-    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-      return nil
-    }
-    if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") { return trimmed }
-    if trimmed.hasPrefix("慢源超时已收敛") { return "[\(trimmed)]" }
-    return "[慢源超时已收敛: \(trimmed)]"
   }
 }

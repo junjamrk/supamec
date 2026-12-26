@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { isolatedGitEnv, WorktreeManager } from '../sdk/worktrees.ts'
 import { createFeishuPackTools } from '../../packs/feishu/index.ts'
 import { Capabilities } from '../capabilities.ts'
 import { ChiefAgent } from '../chief/agent.ts'
@@ -26,11 +24,9 @@ import { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent } from '../runtime/adapter.ts'
 import { signSessionToken } from '../security/session-token.ts'
-import { SkillLoader } from '../skills/loader.ts'
 import { resolveMecPaths, resolveStateDir } from '../storage/paths.ts'
 import { Store } from '../storage/store.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
-import { WorkspaceContextManager } from '../workspace/context-manager.ts'
 import { loopbackClient } from './loopback.ts'
 
 const OWNER = 'owner'
@@ -554,113 +550,6 @@ describe('M6 — Autonomous Model Orchestration, 4-State DAG & ActiveWorkspace',
     assert.equal(reloadBody.ok, true)
     assert.ok(reloadBody.providers.some(p => p.id === 'acme-v2'))
     assert.equal(routers.coding.resolveForRole('coding')[0]?.model, 'acme-code-2')
-  })
-
-  it('5. WorkspaceContextManager & GET/PUT /api/workspace/active sync agents/*.md, skills/*/SKILL.md, hooks & WorktreeManager', async (t) => {
-    const request = await loopbackClient(t)
-    const tmp = mkdtempSync(join(tmpdir(), 'm6-workspace-'))
-    t.after(() => rmSync(tmp, { recursive: true, force: true }))
-
-    const globalAgents = join(tmp, 'global-agents')
-    const userSkills = join(tmp, 'user-skills')
-    const repoA = join(tmp, 'repo-a')
-    const repoB = join(tmp, 'repo-b')
-    mkdirSync(globalAgents, { recursive: true })
-    mkdirSync(userSkills, { recursive: true })
-    mkdirSync(join(repoA, '.mec', 'agents'), { recursive: true })
-    mkdirSync(join(repoA, '.mec', 'skills', 'repo-a-skill'), { recursive: true })
-    mkdirSync(join(repoB, '.mec', 'agents'), { recursive: true })
-    mkdirSync(join(repoB, '.mec', 'skills', 'repo-b-skill'), { recursive: true })
-
-    // Make repoB a real git repo to exercise WorktreeManager using activeWorkspaceRoot instead of process.cwd()
-    const gitEnv = isolatedGitEnv()
-    execFileSync('git', ['init', '-b', 'main'], { cwd: repoB, env: gitEnv })
-    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoB, env: gitEnv })
-    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoB, env: gitEnv })
-    writeFileSync(join(repoB, 'README.md'), '# Repo B\n', 'utf8')
-    execFileSync('git', ['add', '.'], { cwd: repoB, env: gitEnv })
-    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoB, env: gitEnv })
-
-    writeFileSync(join(repoA, '.mec', 'skills', 'repo-a-skill', 'SKILL.md'), '---\nname: repo-a-skill\ndescription: Skill A\n---\nBody A', 'utf8')
-    writeFileSync(join(repoB, '.mec', 'skills', 'repo-b-skill', 'SKILL.md'), '---\nname: repo-b-skill\ndescription: Skill B\n---\nBody B', 'utf8')
-
-    const store = new Store(join(tmp, 'state.sqlite'))
-    t.after(() => store.close())
-    const clock = new VirtualClock('2026-12-08T10:00:00Z')
-    const caps = new Capabilities([], clock, store, () => {})
-    const harness = new HarnessEngine({ store: store.harness })
-    const specSync = new AgentSpecSyncService({ store: store.harness, agentsDir: globalAgents, defaultOwner: OWNER, debounceMs: 25 })
-    specSync.syncAll()
-    t.after(() => specSync.close())
-    const skillLoader = new SkillLoader({ userSkillsDir: userSkills, debounceMs: 25 })
-    t.after(() => skillLoader.close())
-    const worktreeMgr = new WorktreeManager()
-    const indexHooks: Array<string | null> = []
-    const wsManager = new WorkspaceContextManager({
-      specSync,
-      skillLoader,
-      worktreeManager: worktreeMgr,
-      debounceMs: 25,
-      onWorkspaceChange: (ev) => { indexHooks.push(ev.activeWorkspaceRoot) },
-    })
-    t.after(() => wsManager.close())
-
-    const api = createApi(store, [], caps, clock, undefined, undefined, undefined, {
-      owner: OWNER, authToken: OWNER_TOKEN, harness, specSync, skillLoader, workspaceContextManager: wsManager,
-    })
-    const url = await api.listen(0)
-    t.after(() => api.close())
-
-    // Switch to repoA
-    const putA = await request(`${url}/api/workspace/active`, {
-      method: 'PUT',
-      headers: { authorization: `Bearer ${OWNER_TOKEN}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ workspaceRoot: repoA }),
-    })
-    assert.equal(putA.status, 200)
-    assert.equal(skillLoader.listSkills().some(s => s.name === 'repo-a-skill'), true)
-    assert.deepEqual(indexHooks, [repoA])
-
-    // Live fs.watch addition in repoA/.mec/agents/*.md -> hot-reloads into store.harness
-    writeFileSync(join(repoA, '.mec', 'agents', 'live-coder.md'), [
-      '---',
-      'specId: live-coder',
-      'name: Live Coder',
-      'role: coder',
-      'runtimeId: internal',
-      'model: ""',
-      'sandboxTier: seatbelt_rw',
-      '---',
-      'Live agent spec.',
-    ].join('\n'), 'utf8')
-    writeFileSync(join(repoA, '.mec', 'agents', 'live-reviewer.md'), [
-      '---', 'specId: live-reviewer', 'name: Live Reviewer', 'role: worker', 'runtimeId: internal', 'model: ""',
-      '---', 'Review the changed files.',
-    ].join('\n'), 'utf8')
-    const watchDeadline = Date.now() + 2_000
-    while ((!store.harness.getAgentSpec('live-coder') || !store.harness.getAgentSpec('live-reviewer')) && Date.now() < watchDeadline) {
-      await new Promise((r) => setTimeout(r, 25))
-    }
-    assert.ok(store.harness.getAgentSpec('live-reviewer'), 'fs.watch must retain both specs in the burst')
-    assert.ok(store.harness.getAgentSpec('live-coder'), 'fs.watch must hot-reload new .mec/agents/*.md spec')
-
-    // Switch to repoB -> updates GET /api/workspace/active, SkillLoader, and WorktreeManager activeWorkspaceRoot
-    const putB = await request(`${url}/api/workspace/active`, {
-      method: 'PUT',
-      headers: { authorization: `Bearer ${OWNER_TOKEN}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ workspaceRoot: repoB }),
-    })
-    assert.equal(putB.status, 200)
-    const getActive = await request(`${url}/api/workspace/active`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } })
-    assert.equal(getActive.status, 200)
-    const activeBody = await getActive.json() as { activeWorkspaceRoot: string }
-    assert.equal(activeBody.activeWorkspaceRoot, repoB)
-    assert.equal(skillLoader.listSkills().some(s => s.name === 'repo-b-skill'), true)
-    assert.equal(worktreeMgr.getActiveWorkspaceRoot(), repoB)
-
-    // WorktreeManager prepares worktree rooted at repoB (NOT process.cwd())
-    const wt = worktreeMgr.prepare({ runId: 'm6_run', sessionId: 'm6_sess', worktreesRoot: join(tmp, 'wt') })
-    assert.equal(wt.repoDir, repoB)
   })
 
   it('6. Custom AgentSpec l4 / ssh_remote requires one-time owner_approved_elevation and fails closed for third-party l4 models', async (t) => {

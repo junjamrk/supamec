@@ -443,15 +443,6 @@ export class Store {
     }))
     return { stream: canonical, focus: anchor, items }
   }
-  conversations() {
-    const rows = this.db.prepare(`SELECT c.data, e.id, e.occurred_at, substr(e.plain_text,1,160) AS summary
-      FROM conversations c JOIN stream_alias self ON self.alias=c.ref AND self.canonical=c.ref
-      LEFT JOIN events e ON e.rowid=(SELECT e.rowid FROM stream_alias a JOIN events e ON e.stream=a.alias
-        WHERE a.canonical=c.ref AND e.kind='message.created' AND ${availableMessageSQL} ORDER BY e.occurred_at DESC,e.id DESC LIMIT 1)
-      ORDER BY e.occurred_at DESC,c.ref`).all()
-    return { items: rows.map(r => ({ ...JSON.parse(String(r.data)), lastMessage: r.id ?
-      { id: r.id, occurredAt: r.occurred_at, summary: r.summary } : null })) }
-  }
   messages(canonical: Ref, limit: number, before?: { time: string, id: string }) {
     const rows = this.db.prepare(`SELECT e.data FROM stream_alias a JOIN events e ON e.stream=a.alias
       WHERE a.canonical=? AND e.kind='message.created' AND ${availableMessageSQL} AND (e.occurred_at,e.id) < (?,?)
@@ -459,10 +450,6 @@ export class Store {
       .all(canonical, before?.time ?? '9999-12-31T23:59:59.999Z', before?.id ?? '\uffff', limit + 1)
     const items: Change[] = rows.slice(0, limit).map(row => ({ ...JSON.parse(String(row.data)), stream: canonical }))
     return { items, next: rows.length > limit ? items.at(-1)?.id : undefined }
-  }
-  messageTime(id: string, canonical: Ref) {
-    return this.db.prepare(`SELECT e.occurred_at FROM events e JOIN stream_alias a ON e.stream=a.alias
-      WHERE e.id=? AND a.canonical=? AND e.kind='message.created'`).get(id, canonical)?.occurred_at as string | undefined
   }
 
   record(obs: Observation, at: string): Recorded {

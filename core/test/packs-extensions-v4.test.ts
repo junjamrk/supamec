@@ -330,7 +330,7 @@ describe('SuperAgent v4 Packs, De-Feishuization, GitHub, Voice, and Scenario Loa
     assert.equal(memBlocked.blocked, true)
     assert.equal(memBlocked.reason, 'plugin_blocked_leak')
 
-    // Disable & enable lifecycle helpers for /api/plugins via ScenarioPackRegistry
+    // Disable & enable lifecycle helpers via ScenarioPackRegistry
     const statuses = packRegistry.listDynamicPacks()
     assert.equal(statuses.length, 2)
     assert.notEqual(statuses.find(s => s.id === 'untrusted-mcp')?.trust, statuses.find(s => s.id === 'trusted-guard')?.trust)

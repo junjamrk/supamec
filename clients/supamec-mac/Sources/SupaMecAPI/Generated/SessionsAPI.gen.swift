@@ -38,12 +38,6 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "sessions", sessionId, "surface"])
   }
 
-  /// Deliveries and outcome evidence for the current conversation.
-  /// `GET /api/sessions/{sessionId}/deliveries`
-  public static func listDeliveries(sessionId: String) -> CoreRequest<ListDeliveriesResponse> {
-    CoreRequest(method: .get, path: ["api", "sessions", sessionId, "deliveries"])
-  }
-
   /// Owner sessions, filtered by scenario, attention or content reference.
   /// `GET /api/sessions`
   public static func listSessions(scenario: String? = nil, attention: String? = nil, stream: String? = nil, author: String? = nil, entityKey: String? = nil, runId: String? = nil) -> CoreRequest<ListSessionsResponse> {

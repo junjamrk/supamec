@@ -19,10 +19,4 @@ extension CoreAPI {
   public static func listPacks() -> CoreRequest<ListPacksResponse> {
     CoreRequest(method: .get, path: ["api", "packs"])
   }
-
-  /// Reloads a scenario pack. Responds 202 when Core must restart.
-  /// `POST /api/packs/{packId}/reload`
-  public static func reloadPack(packId: String) -> CoreRequest<ScenarioPackChange> {
-    CoreRequest(method: .post, path: ["api", "packs", packId, "reload"])
-  }
 }

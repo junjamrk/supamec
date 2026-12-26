@@ -172,13 +172,6 @@ export class PreferenceView {
     return this.get(owner, preferenceId)
   }
 
-  /** Undoes a retraction. A removed playbook rule comes back the next time the behaviour recurs. */
-  restore(owner: string, preferenceId: string): PreferenceRecord | null {
-    if (isOwnerMemoryPaused(this.db, owner)) throw new Error('Memory is paused by owner')
-    this.db.prepare('DELETE FROM preference_retractions WHERE owner = ? AND preference_id = ?').run(owner, preferenceId)
-    return this.get(owner, preferenceId)
-  }
-
   /** Ranking adjustment in −1 … 1 for triage candidates, from attention and drafting preferences. */
   candidateRank(owner: string): CandidateRank {
     if (isOwnerMemoryPaused(this.db, owner)) return () => 0

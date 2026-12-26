@@ -206,20 +206,3 @@ export interface EvolutionTriageDistillPort {
   model: ChatModelPort
   dailyQuota?: number
 }
-
-export const explicitRulePostRequestSchema = z.object({
-  scopeKey: z.string().trim().min(1).max(240).optional(),
-  scope_key: z.string().trim().min(1).max(240).optional(),
-  sourceKind: evolutionSourceKindSchema.optional(),
-  source_kind: evolutionSourceKindSchema.optional(),
-  title: z.string().trim().min(1).max(240).optional(),
-  ruleText: z.string().trim().min(1).max(4000).optional(),
-  rule_text: z.string().trim().min(1).max(4000).optional(),
-  lock: z.boolean().optional(),
-  pattern: z.string().trim().min(1).max(500).optional(),
-  action: z.enum(['hard_block', 'redact']).optional(),
-  payload: z.record(z.unknown()).optional(),
-}).strict().refine(
-  v => Boolean(v.ruleText ?? v.rule_text),
-  { message: 'ruleText is required' },
-)

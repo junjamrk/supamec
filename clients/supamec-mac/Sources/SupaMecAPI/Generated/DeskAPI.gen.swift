@@ -7,10 +7,4 @@ extension CoreAPI {
   public static func getDesk(includePerception: String? = nil) -> CoreRequest<DeskResponse> {
     CoreRequest(method: .get, path: ["api", "desk"], query: CoreAPI.query(["includePerception": includePerception]))
   }
-
-  /// Records the owner's reaction to a desk card as an attention calibration sample.
-  /// `POST /api/desk/feedback`
-  public static func sendDeskFeedback(_ body: SendDeskFeedbackBody) -> CoreRequest<SendDeskFeedbackResponse> {
-    CoreRequest(method: .post, path: ["api", "desk", "feedback"], body: body)
-  }
 }

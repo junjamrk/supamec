@@ -1,14 +1,12 @@
 import { z } from 'zod'
-import { obligationObservationDetail, observationDetail } from '../../capability-evidence.ts'
-import { messageRefSchema, obligationStates, outboundStates, refSchema } from '../../domain.ts'
-import { calendarReservationRequest } from '../../outbound/chat-reservation.ts'
-import { outcomeEvidenceSchema } from '../../ports.ts'
+import { obligationObservationDetail } from '../../capability-evidence.ts'
+import { messageRefSchema, obligationStates } from '../../domain.ts'
 import { ruleFields, type Predicate } from '../../rules/predicate.ts'
 import { actionRequest } from '../../storage/snoozes.ts'
 import { defineRoute, sseEvents } from '../contract.ts'
 import {
   messageContextResponse, personalBriefingsResponse, personalCorrectionRequest, personalCorrectionResponse, personalDecisionResponse,
-  personalFeedStatusResponse, personalInboxResponse, personalKnowledgeResponse, personalLedgerResponse, personalReceiptResponse,
+  personalFeedStatusResponse, personalInboxResponse, personalKnowledgeResponse, personalLedgerResponse,
 } from '../schemas.ts'
 
 const itemId = z.string().regex(/^[a-f0-9]{64}$/u)
@@ -45,15 +43,9 @@ export const obligationDetailSchema = privateObligationSchema.and(z.object({
   rooms: z.record(z.string()).optional().describe('Conversation names by stream ref.'),
   ignoredBy: z.object({ rule: z.string(), version: z.number().int(), description: z.string(), reason: z.enum(['confirmed', 'new_item']) }).optional(),
   replyTargets: z.array(replyTarget).optional(),
-  calendarReservationAccount: z.string().optional(),
 }))
 
 export const accountChatRoomSchema = z.object({ id: z.string(), name: z.string(), kind: z.enum(['p2p', 'group', 'topic']) })
-
-export const accountChatMessageSchema = z.object({
-  id: z.string(), room: z.string(), author: z.string(), name: z.string(), own: z.boolean(), role: z.enum(['human', 'bot', 'agent']),
-  kind: z.string(), text: z.string().nullable(), edited: z.boolean(), position: z.number().int().positive().nullable(), displayTime: z.string(),
-})
 
 const accountChatsQuery = z.object({ cursor: z.string().optional(), session: z.string().optional() })
 
@@ -127,13 +119,6 @@ export const actOnObligation = defineRoute({
   response: obligationDetailSchema,
 })
 
-export const reserveObligationCalendar = defineRoute({
-  method: 'POST', path: '/api/obligations/{obligationId}/calendar-reservation',
-  summary: 'Books a dated chat commitment in the configured local calendar.',
-  body: calendarReservationRequest,
-  response: z.object({ state: z.enum(outboundStates), receipt: refSchema.optional(), evidence: outcomeEvidenceSchema.optional(), key: z.string() }),
-})
-
 export const getObligationRuleProposal = defineRoute({
   method: 'GET', path: '/api/obligations/{obligationId}/rule', summary: 'Suggested conditions for an ignore rule based on an open obligation.',
   response: z.object({
@@ -169,26 +154,6 @@ export const listAccountChats = defineRoute({
   }),
 })
 
-export const listAccountChatMessages = defineRoute({
-  method: 'GET', path: '/api/account/chats/{chatId}/messages', summary: 'A page of messages in one account chat, read on demand.',
-  query: accountChatsQuery,
-  response: z.object({
-    enabled: z.boolean(), account: z.string(), session: z.string(), room: z.string(),
-    items: z.array(accountChatMessageSchema), withdrawn: z.array(z.string()), next: z.string().nullable(),
-  }),
-})
-
-export const getConversationContext = defineRoute({
-  method: 'GET', path: '/api/conversations/{stream}/context', summary: 'Messages around an event the owner may see.',
-  query: z.object({
-    event: messageRefSchema,
-    around: messageRefSchema.optional(),
-    radius: z.coerce.number().int().min(0).max(25).optional(),
-    decision: positiveId.optional().describe('Decision whose evidence grants access to the conversation.'),
-  }),
-  response: messageContextResponse,
-})
-
 export const getKnowledge = defineRoute({
   method: 'GET', path: '/api/knowledge/{knowledgeId}', summary: 'A knowledge claim revision and whether the owner may correct it.',
   query: z.object({ revision: positiveId.optional() }),
@@ -207,27 +172,10 @@ export const getDecision = defineRoute({
   response: personalDecisionResponse,
 })
 
-export const getDecisionReply = defineRoute({
-  method: 'GET', path: '/api/decisions/{decisionId}/replies/{replyId}', summary: 'The reply a watch decision checked, in context.',
-  params: z.object({ decisionId: positiveId, replyId: positiveId }),
-  response: messageContextResponse,
-})
-
-export const getDecisionObservation = defineRoute({
-  method: 'GET', path: '/api/decisions/{decisionId}/observations/{observationId}', summary: 'The observation a watch decision used.',
-  params: z.object({ decisionId: positiveId, observationId: positiveId }),
-  response: observationDetail,
-})
-
 export const listNotifications = defineRoute({
   method: 'GET', path: '/api/notifications', summary: 'A page of private inbox receipts the owner may still see.',
   query: z.object({ limit: z.coerce.number().int().min(1).max(200).optional(), after: z.string().optional() }),
   response: personalInboxResponse,
-})
-
-export const getNotification = defineRoute({
-  method: 'GET', path: '/api/notifications/{notificationId}', summary: 'A single private inbox receipt.',
-  response: personalReceiptResponse,
 })
 
 export const streamNotificationEvents = defineRoute({

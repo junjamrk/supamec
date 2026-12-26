@@ -237,14 +237,6 @@ extension GetSessionSurfaceResponse.Action {
   }
 }
 
-public struct ListDeliveriesResponse: Codable, Hashable, Sendable {
-  public var items: [SessionDelivery]
-
-  public init(items: [SessionDelivery]) {
-    self.items = items
-  }
-}
-
 public struct ListSessionsResponse: Codable, Hashable, Sendable {
   public var sessions: [SessionRecord]
 
@@ -1366,10 +1358,9 @@ public struct SessionMessage: Codable, Hashable, Sendable {
   public var parts: [Part]?
   public var reference: String?
   public var verificationBadge: String?
-  public var slowSourceLabel: String?
   public var appPreview: AppPreview?
 
-  public init(id: String, stream: String, author: String, name: String, text: String, isSelf: Bool, at: Int, parts: [Part]? = nil, reference: String? = nil, verificationBadge: String? = nil, slowSourceLabel: String? = nil, appPreview: AppPreview? = nil) {
+  public init(id: String, stream: String, author: String, name: String, text: String, isSelf: Bool, at: Int, parts: [Part]? = nil, reference: String? = nil, verificationBadge: String? = nil, appPreview: AppPreview? = nil) {
     self.id = id
     self.stream = stream
     self.author = author
@@ -1380,7 +1371,6 @@ public struct SessionMessage: Codable, Hashable, Sendable {
     self.parts = parts
     self.reference = reference
     self.verificationBadge = verificationBadge
-    self.slowSourceLabel = slowSourceLabel
     self.appPreview = appPreview
   }
 }

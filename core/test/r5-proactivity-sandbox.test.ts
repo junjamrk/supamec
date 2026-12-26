@@ -19,7 +19,6 @@ import { HookBus } from '../hooks/bus.ts'
 import { createApi } from '../api/router.ts'
 import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
-import { simulatePolicy } from '../policy/simulator.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
@@ -249,7 +248,7 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(p0.channel, 'interrupt')
   })
 
-  it('HTTP routes cover Voice dual-track stream+ingest, ActiveWorkspaceSensor presence+window-capture, open-loops resolve, and Policy Simulator', async (t) => {
+  it('HTTP routes cover Voice dual-track stream+ingest, ActiveWorkspaceSensor presence+window-capture, and policy dials', async (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'r5-http-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const store = new Store(join(dir, 'state.sqlite'))
@@ -329,13 +328,7 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(finBody.result.slug, 'meetings/mtg_r5_1')
     assert.ok(finBody.result.openLoopsCreated.length >= 1)
 
-    // 2. Open loops resolve alias
-    const loopId = finBody.result.openLoopsCreated[0]!.loopId
-    const resolved = await apiReq('POST', `/api/open-loops/${loopId}/resolve`, { reason: 'done_in_test' })
-    assert.equal(resolved.status, 200)
-    assert.equal((resolved.body as { loop: { state: string } }).loop.state, 'done')
-
-    // 3. ActiveWorkspaceSensor + secret redaction + denied browser app + window capture roundtrip
+    // 2. ActiveWorkspaceSensor + secret redaction + denied browser app + window capture roundtrip
     const presDenied = await apiReq('POST', '/api/presence', {
       frontApp: '1Password',
       sanitizedWindowTitle: 'Secret Vault sk-abcdef1234567890',
@@ -383,30 +376,6 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     const timeoutRes = await timeoutSensor.requestWindowCapture(OWNER, { timeoutMs: 60 })
     assert.equal(timeoutRes.ok, false)
     assert.equal(timeoutRes.errorCode, 'timeout')
-
-    // 4. White-box policy simulator (tool & outbound modes) + PATCH /api/policy/dials intact
-    const simTool = await apiReq('POST', '/api/policy/simulate', {
-      mode: 'tool',
-      toolName: 'capture_active_window',
-      args: { reason: 'check' },
-    })
-    assert.equal(simTool.status, 200)
-    assert.equal((simTool.body as { decision: string; egressAllowed: boolean }).decision, 'require_approval')
-
-    policyGate.setDial(OWNER, 'chat:alice', 'autonomyLevel', 'silent_auto', nowMs)
-    const simOutbound = await apiReq('POST', '/api/policy/simulate', {
-      mode: 'outbound',
-      scopeKey: 'chat:alice',
-      stream: 'chat:alice',
-      text: 'Status update',
-      trustTags: ['agent_dreamed'],
-    })
-    assert.equal(simOutbound.status, 200)
-    const outBody = simOutbound.body as { loophole5TrustDowngrade: boolean; effectiveLevel: string; allowedWithoutApproval: boolean; circuitBreakerRemainingQuota: number }
-    assert.equal(outBody.loophole5TrustDowngrade, true)
-    assert.equal(outBody.effectiveLevel, 'ask')
-    assert.equal(outBody.allowedWithoutApproval, false)
-    assert.equal(outBody.circuitBreakerRemainingQuota, 2)
 
     const dialPatch = await apiReq('PATCH', '/api/policy/dials', { scopeKey: 'owner', field: 'initiative', value: 2 })
     assert.equal(dialPatch.status, 200)
@@ -481,34 +450,6 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     assert.equal(parsedCfg.tools.capture_active_window.defaultPolicy, 'require_approval')
     assert.ok(detectToolEnvironment().recommendedPacks.includes('coding'))
     assert.equal(createCaptureActiveWindowTool().defaultPolicy, 'require_approval')
-  })
-
-  it('allows standalone simulatePolicy smoke check', () => {
-    const res = simulatePolicy({
-      policyGate: {
-        resolveDials: () => ({
-          autonomyLevel: { value: 'ask', source: 'factory', revision: 0 },
-          initiative: { value: 1, source: 'factory', revision: 0 },
-          extra: {},
-        }),
-        evaluateToolCall: () => ({
-          decision: 'require_approval',
-          reason: 'default_require_approval',
-          matchedRules: [],
-          redLines: [],
-          taintNarrowed: false,
-          effectiveLevel: 'ask',
-          dials: {
-            autonomyLevel: { value: 'ask', source: 'factory', revision: 0 },
-            initiative: { value: 1, source: 'factory', revision: 0 },
-            extra: {},
-          },
-        }),
-        checkDisclosureRules: () => ({ blocked: false, redacted: false, redactedText: '', hits: [] }),
-      } as never,
-    }, { mode: 'tool', toolName: 'file_read' })
-    assert.equal(res.mode, 'tool')
-    assert.equal(res.decision, 'require_approval')
   })
 
   it('regression: UnifiedLoopLedger assigns waiting_other for waiting_for loops, preserves v2 conclusion titles, dedupes capability projections, and omits closed watches', async (t) => {
@@ -669,46 +610,4 @@ describe('M4 R5 Proactivity, Sensors, Native Seatbelt Egress, Tool Init & Policy
     coord2.dispose()
   })
 
-  it('regression: ActiveWorkspaceSensor allows Antigravity, PtyRuntimeAdapter resolves seatbelt_egress, and simulatePolicy honors require_approval', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'r5-reg-misc-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'state.sqlite'))
-    t.after(() => store.close())
-
-    const sensor = new ActiveWorkspaceSensor()
-    const snap = sensor.ingestPresence(OWNER, {
-      owner: OWNER,
-      frontApp: 'Antigravity',
-      focus: 'coding',
-      inMeeting: false,
-      micActive: false,
-      charging: true,
-      locked: false,
-      idleSeconds: 0,
-      canNotify: true,
-      canNotifyAt: 1000,
-      source: 'manual',
-      sanitizedWindowTitle: 'aiu-spy — unified-loops.ts',
-      updatedAt: 1000,
-    })
-    assert.equal(snap.allowedForWorkspaceContext, true)
-
-    if (process.platform === 'darwin') {
-      const pty = new PtyRuntimeAdapter({ defaultCommand: '/bin/echo' })
-      const probe = await pty.probe({ sandboxTier: 'srt', skipCanary: true })
-      assert.ok(probe.supportedTiers.includes('seatbelt_egress'))
-    }
-
-    const plane = new UnifiedToolPlane()
-    plane.register(createCaptureActiveWindowTool())
-    const sim = simulatePolicy({
-      policyGate: new UnifiedPolicyGate(store.rawDb),
-      db: store.rawDb,
-      toolPlane: plane,
-    }, { mode: 'tool', toolName: 'capture_active_window' })
-    assert.equal(sim.mode, 'tool')
-    if (sim.mode === 'tool') {
-      assert.equal(sim.decision, 'require_approval')
-    }
-  })
 })

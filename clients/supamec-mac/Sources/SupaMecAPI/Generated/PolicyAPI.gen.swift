@@ -32,27 +32,9 @@ extension CoreAPI {
     CoreRequest(method: .put, path: ["api", "policy", "autonomy"], body: body)
   }
 
-  /// Removes a policy dial from a scope.
-  /// `DELETE /api/policy/dials`
-  public static func resetPolicyDial(field: String, scopeKey: String? = nil) -> CoreRequest<ResetPolicyDialResponse> {
-    CoreRequest(method: .delete, path: ["api", "policy", "dials"], query: CoreAPI.query(["field": field, "scopeKey": scopeKey]))
-  }
-
-  /// Sets a policy dial on a scope. Same as PUT.
-  /// `POST /api/policy/dials`
-  public static func savePolicyDial(_ body: PolicyDialSetRequest) -> CoreRequest<SavePolicyDialResponse> {
-    CoreRequest(method: .post, path: ["api", "policy", "dials"], body: body)
-  }
-
   /// Sets a policy dial on a scope.
   /// `PUT /api/policy/dials`
   public static func setPolicyDial(_ body: PolicyDialSetRequest) -> CoreRequest<SetPolicyDialResponse> {
     CoreRequest(method: .put, path: ["api", "policy", "dials"], body: body)
-  }
-
-  /// Dry-runs the tool gate or the outbound red lines for a hypothetical call, with no side effects. Owner token only.
-  /// `POST /api/policy/simulate`
-  public static func simulatePolicyDecision(_ body: PolicySimulateRequest) -> CoreRequest<PolicySimulateResponse> {
-    CoreRequest(method: .post, path: ["api", "policy", "simulate"], body: body)
   }
 }

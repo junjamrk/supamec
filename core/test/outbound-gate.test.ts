@@ -581,25 +581,19 @@ describe('PR E1 outbound gate', () => {
             'x-mec-token': access.token,
             'content-type': 'application/json',
           }
-          const created = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/drafts',
-            headers,
-            body: JSON.stringify({
-              project: PROJECT,
-              sourceRef: 'obligation/stop',
-              target: DM_CHAT,
-              targetKind: 'dm',
-              op: { kind: 'send', text: 'hold this' },
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1],
-              grantVersion: 'g1',
-              ownerHasSentToTarget: true,
-            }),
-          })
-          assert.equal(created.status, 201)
-          assert.equal(created.cacheControl, 'no-store')
-          intentKey = String((created.json.intent as Record<string, unknown>).idempotencyKey)
+          intentKey = gate1.createDraft({
+            owner: OWNER,
+            initiatedBy: 'owner',
+            project: PROJECT,
+            sourceRef: 'obligation/stop',
+            target: DM_CHAT,
+            targetKind: 'dm',
+            op: { kind: 'send', text: 'hold this' },
+            knowledgeRevisions: ['k@1'],
+            audience: [USER_1],
+            grantVersion: 'g1',
+            ownerHasSentToTarget: true,
+          }).idempotencyKey
 
           const stopRes = await sendLoopbackRequest(port, {
             method: 'POST',
@@ -611,19 +605,10 @@ describe('PR E1 outbound gate', () => {
           assert.equal(stopRes.json.stopped, true)
           assert.equal(stopRes.json.on, true)
 
-          const blocked = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: `/api/intents/${intentKey}/approve`,
-            headers,
-            body: JSON.stringify({
-              draftRevision: 1,
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1],
-              grantVersion: 'g1',
-            }),
-          })
-          assert.equal(blocked.status, 423)
-          assert.equal(blocked.json.code, 'stopped')
+          await assert.rejects(
+            gate1.approveAndSubmit(OWNER, intentKey, { draftRevision: 1, knowledgeRevisions: ['k@1'], audience: [USER_1], grantVersion: 'g1' }),
+            err => err instanceof OutboundError && err.status === 423 && err.code === 'stopped',
+          )
           assert.equal(writeCalls.length, 0)
         })
       } finally {
@@ -1031,148 +1016,29 @@ describe('PR E1 outbound gate', () => {
           })
           assert.equal(oversized.status, 413)
 
-          const invalidOp = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/drafts',
-            headers: validHeaders,
-            body: JSON.stringify({
-              project: PROJECT,
-              sourceRef: 'ob/bad-op',
-              target: DM_CHAT,
-              targetKind: 'dm',
-              op: { kind: 'git_push', branch: 'main' },
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1],
-              grantVersion: 'g1',
-            }),
+          // An intent whose delivery is unknown is resolved by the owner.
+          const unknown = gate.createDraft({
+            owner: OWNER,
+            initiatedBy: 'owner',
+            project: PROJECT,
+            sourceRef: 'ob/today-2',
+            target: DM_CHAT,
+            targetKind: 'dm',
+            op: { kind: 'send', text: 'maybe sent' },
+            knowledgeRevisions: ['k@1'],
+            audience: [USER_1],
+            grantVersion: 'g1',
+            provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
+            ownerHasSentToTarget: true,
           })
-          assert.equal(invalidOp.status, 400)
-
-          const nonOwnerDraft = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/drafts',
-            headers: validHeaders,
-            body: JSON.stringify({
-              initiatedBy: 'agent',
-              project: PROJECT,
-              sourceRef: 'ob/agent',
-              target: DM_CHAT,
-              targetKind: 'dm',
-              op: { kind: 'send', text: 'nope' },
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1],
-              grantVersion: 'g1',
-            }),
-          })
-          assert.equal(nonOwnerDraft.status, 403)
-          assert.equal(nonOwnerDraft.json.code, 'p1_manual_only')
-
-          // Create, fetch, and approve a group draft today.
-          const created = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/drafts',
-            headers: validHeaders,
-            body: JSON.stringify({
-              project: PROJECT,
-              sourceRef: 'ob/today-1',
-              target: GROUP_CHAT,
-              targetKind: 'group',
-              op: { kind: 'send', text: 'hello group' },
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1, USER_2, USER_EXT],
-              sourceMembers: [USER_1],
-              ownerTenant: 't1',
-              grantVersion: 'g1',
-              provenance: [{ kind: 'conversation', ref: GROUP_CHAT, sensitivity: 'normal' }],
-              ownerHasPostedInTarget: false,
-            }),
-          })
-          assert.equal(created.status, 201)
-          assert.equal(created.cacheControl, 'no-store')
-          assert.deepEqual(
-            (created.json.redLines as Array<{ code: string }>).map(r => r.code),
-            ['first_contact', 'large_audience'],
-          )
-          assert.equal((created.json.audienceWarnings as unknown[]).length, 2)
-          const key1 = String((created.json.intent as Record<string, unknown>).idempotencyKey)
-
-          const fetched = await sendLoopbackRequest(port, {
-            method: 'GET',
-            path: `/api/intents/${key1}`,
-            headers: { host: `127.0.0.1:${port}`, 'x-mec-token': access.token },
-          })
-          assert.equal(fetched.status, 200)
-          assert.equal(fetched.json.state, 'draft')
-          assert.equal(fetched.json.draftRevision, 1)
-
-          const unacked = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: `/api/intents/${key1}/approve`,
-            headers: validHeaders,
-            body: JSON.stringify({
-              draftRevision: 1,
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1, USER_2, USER_EXT],
-              grantVersion: 'g1',
-            }),
-          })
-          assert.equal(unacked.status, 409)
-
-          const approved = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: `/api/intents/${key1}/approve`,
-            headers: validHeaders,
-            body: JSON.stringify({
-              draftRevision: 1,
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1, USER_2, USER_EXT],
-              grantVersion: 'g1',
-              acknowledgedRedLines: true,
-            }),
-          })
-          assert.equal(approved.status, 200)
-          assert.equal(approved.json.state, 'confirmed')
-          assert.equal(approved.json.receipt, RECEIPT_1)
-
-          // Create and resolve an unknown intent via HTTP.
           shouldReturnUnknown = true
-          const created2 = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: '/api/drafts',
-            headers: validHeaders,
-            body: JSON.stringify({
-              project: PROJECT,
-              sourceRef: 'ob/today-2',
-              target: DM_CHAT,
-              targetKind: 'dm',
-              op: { kind: 'send', text: 'maybe sent' },
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1],
-              grantVersion: 'g1',
-              provenance: [{ kind: 'conversation', ref: DM_CHAT, sensitivity: 'normal' }],
-              ownerHasSentToTarget: true,
-            }),
-          })
-          assert.equal(created2.status, 201)
-          const key2 = String((created2.json.intent as Record<string, unknown>).idempotencyKey)
-
-          const approved2 = await sendLoopbackRequest(port, {
-            method: 'POST',
-            path: `/api/intents/${key2}/approve`,
-            headers: validHeaders,
-            body: JSON.stringify({
-              draftRevision: 1,
-              knowledgeRevisions: ['k@1'],
-              audience: [USER_1],
-              grantVersion: 'g1',
-            }),
-          })
-          assert.equal(approved2.status, 200)
-          assert.equal(approved2.json.state, 'unknown')
+          assert.equal((await gate.approveAndSubmit(OWNER, unknown.idempotencyKey, {
+            draftRevision: 1, knowledgeRevisions: ['k@1'], audience: [USER_1], grantVersion: 'g1',
+          })).state, 'unknown')
 
           const resolved = await sendLoopbackRequest(port, {
             method: 'POST',
-            path: `/api/intents/${key2}/resolve`,
+            path: `/api/intents/${unknown.idempotencyKey}/resolve`,
             headers: validHeaders,
             body: JSON.stringify({ action: 'mark_sent', note: 'confirmed manually' }),
           })
@@ -1196,17 +1062,9 @@ describe('PR E1 outbound gate', () => {
         })
 
         // Cross-owner isolation: OTHER_OWNER cannot read OWNER's intent.
-        const otherAccess: OutboundAccess = { owner: OTHER_OWNER, token: 'tok-bob' }
-        await withHttpServer(gate, otherAccess, async port => {
-          const otherGet = await sendLoopbackRequest(port, {
-            method: 'GET',
-            path: `/api/intents/${yesterdayDraft.idempotencyKey}`,
-            headers: { host: `127.0.0.1:${port}`, 'x-mec-token': otherAccess.token },
-          })
-          assert.equal(otherGet.status, 404)
-        })
+        assert.equal(gate.getIntent(OTHER_OWNER, yesterdayDraft.idempotencyKey), null)
 
-        assert.equal(gate.confirmedToday(OWNER, dayStart, dayEnd), 2)
+        assert.equal(gate.confirmedToday(OWNER, dayStart, dayEnd), 1)
         assert.equal(gate.confirmedToday(OTHER_OWNER, dayStart, dayEnd), 0)
       } finally {
         db.close()

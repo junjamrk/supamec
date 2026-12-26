@@ -566,23 +566,6 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       assert.deepEqual(spoofSearchJson.brainsQueried, [])
       assert.equal(spoofSearchJson.sections.length, 0)
 
-      // 3. Session token + spoofed `x-mec-source: owner_local` on POST /api/memory/claims must be 403
-      const spoofClaimRes = await fetch(`${baseUrl}/api/memory/claims`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-mec-token': sessionTok,
-          'x-mec-source': 'owner_local',
-        },
-        body: JSON.stringify({
-          brain: 'work',
-          subjectId: 'svc-a',
-          predicate: 'owner_of',
-          value: 'attacker',
-        }),
-      })
-      assert.equal(spoofClaimRes.status, 403)
-
       // 4. Owner token + `x-mec-untrusted: 1` + spoofed `x-mec-source: owner_local` must NOT elevate to owner_local
       const untrustedSpoofRes = await fetch(`${baseUrl}/api/memory`, {
         method: 'POST',
@@ -605,7 +588,7 @@ describe('Gate 2 Challenger Empirical v3 Probes', () => {
       assert.equal(store.rawDb.prepare('SELECT count(*) AS n FROM review_learnings').get()?.n, 0)
 
       // 5. Probe core/http.ts non-super-agent route with a forged/invalid token when sessionTokenSecret is configured!
-      const forgedCoreRes = await fetch(`${baseUrl}/api/conversations`, {
+      const forgedCoreRes = await fetch(`${baseUrl}/api/status`, {
         headers: {
           'x-mec-token': 'forged-invalid-token-should-403',
         },

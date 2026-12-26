@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
-  InboxTimerKind,
-  MatterBoundTimer,
   MatterEvidence,
   MatterLedgerPort,
   MatterReadinessView,
@@ -139,20 +137,6 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       updatedAtMs: Number(row.updated_at_ms),
       resolvedAtMs: row.resolved_at_ms == null ? null : Number(row.resolved_at_ms),
       ...(row.resolution_reason ? { resolutionReason: String(row.resolution_reason) as MatterResolutionReason } : {}),
-    }
-  }
-
-  private mapTimer(row: Record<string, unknown>): MatterBoundTimer {
-    return {
-      timerId: String(row.timer_id),
-      owner: String(row.owner),
-      matterId: String(row.matter_id),
-      kind: String(row.kind) as InboxTimerKind,
-      dueAtMs: Number(row.due_at_ms),
-      ...(row.repeat_interval_ms != null ? { repeatIntervalMs: Number(row.repeat_interval_ms) } : {}),
-      ...(row.note != null ? { note: String(row.note) } : {}),
-      status: String(row.status) as MatterBoundTimer['status'],
-      createdAtMs: Number(row.created_at_ms),
     }
   }
 
@@ -518,14 +502,6 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
         cancelledTimerIds: [],
       }
     })
-  }
-
-  listBoundTimers(owner: string, matterId: string): readonly MatterBoundTimer[] {
-    const canonical = this.resolveCanonicalMatterId(owner, matterId)
-    const rows = this.db.prepare(
-      'SELECT * FROM matter_timers WHERE owner = ? AND matter_id = ? ORDER BY due_at_ms ASC, timer_id ASC',
-    ).all(owner, canonical) as Array<Record<string, unknown>>
-    return rows.map(r => this.mapTimer(r))
   }
 
   resolveMatter(input: {

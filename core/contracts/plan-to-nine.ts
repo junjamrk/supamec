@@ -253,12 +253,6 @@ export type MatterStatus = 'pending_owner' | 'waiting_other' | 'in_progress' | '
 export type MatterResolutionReason = 'completed' | 'answered' | 'source_resolved' | 'owner_dismissed' | 'merged' | 'superseded' | 'rule_ignored'
 export type MatterRelationKind = 'wait' | 'order' | 'conflict'
 
-export interface MatterBoundTimer {
-  readonly timerId: string; readonly owner: string; readonly matterId: string; readonly kind: InboxTimerKind
-  readonly dueAtMs: number; readonly repeatIntervalMs?: number; readonly note?: string
-  readonly status: 'scheduled' | 'fired' | 'cancelled_with_matter'; readonly createdAtMs: number
-}
-
 export interface MatterEvidence {
   readonly sourceId: string; readonly sessionId?: string; readonly ref: Ref | string
   readonly inboxId?: string; readonly excerpt?: string; readonly observedAtMs: number
@@ -307,7 +301,6 @@ export interface MatterLedgerPort {
   getMatter(owner: string, matterId: string): MatterRecord | null
   listMatters(owner: string, filter?: { readonly statuses?: readonly MatterStatus[]; readonly sessionId?: string; readonly clueFrameId?: string; readonly includeResolvedSinceMs?: number }): readonly MatterRecord[]
   applySourceItem(input: MatterSourceTransitionInput): { readonly matter: MatterRecord; readonly effect: 'opened' | 'updated' | 'resolved' | 'noop'; readonly cancelledTimerIds: readonly string[] }
-  listBoundTimers(owner: string, matterId: string): readonly MatterBoundTimer[]
   /** Atomically closes a matter and cancels every bound timer, reminder, follow-up, and pending draft (C1, E7). */
   resolveMatter(input: { readonly owner: string; readonly matterId: string; readonly status?: 'resolved' | 'cancelled' | 'ignored'; readonly reason: MatterResolutionReason; readonly evidence?: MatterEvidence; readonly nowMs: number }): { readonly matter: MatterRecord; readonly cancelledTimerIds: readonly string[] }
   evaluateReadiness(owner: string, matterId: string): MatterReadinessView

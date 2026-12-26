@@ -3,9 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { Capabilities } from '../capabilities.ts'
 import { VirtualClock } from '../clock.ts'
-import { createApi } from '../api/router.ts'
 import { HookBus } from '../hooks/bus.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { distillSkillCandidatesAsync } from '../knowledge/curator/skill-distiller.ts'
@@ -19,7 +17,6 @@ import { OutboundGate } from '../outbound/gate.ts'
 import { OutboundStore } from '../outbound/intents.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { Store } from '../storage/store.ts'
-import { loopbackClient } from './loopback.ts'
 import { insertLegacySkillDraft, previewSkillDraft } from './skill-draft-fixture.ts'
 
 const OWNER = 'owner'
@@ -459,93 +456,6 @@ describe('Phase 5 M5.1: Async Self-Evolution, Scope Isolation & 14d Tombstone Ci
     const allowed1 = await evo.observeImplicit({ owner: OWNER, scopeKey: 'room_kind:external', sourceKind: 'style_rule', ruleText: badText, nowMs: after14d })
     assert.equal(allowed1.outcome, 'accumulating')
 
-  })
-
-  it('6. HTTP Surface 5 endpoints: GET /api/learnings & /api/proposals, POST /api/proposals/evolution/{explicit,:id/lock,:id/blacklist,:id/undo}, and /api/desk/feedback quick dismissal', async (t) => {
-    const { clock, store, router, evo } = makeEvolutionFixture(t)
-    await router.init(OWNER)
-    const policyGate = new UnifiedPolicyGate(store.rawDb, { nowMs: () => clock.now().getTime() })
-    const apiFetch = await loopbackClient(t)
-    const api = createApi(
-      store,
-      [],
-      new Capabilities([], clock, store, () => {}),
-      clock,
-      undefined,
-      undefined,
-      undefined,
-      { owner: OWNER, authToken: 'tok-owner', sessionTokenSecret: 'sess-secret', policyGate, memoryRouter: router },
-    )
-    const baseUrl = await api.listen(0)
-    t.after(() => api.close())
-    const headers = { 'content-type': 'application/json', authorization: 'Bearer tok-owner' }
-
-    // Create explicit owner rule via HTTP
-    const expRes = await apiFetch(`${baseUrl}/api/proposals/evolution/explicit`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        scopeKey: 'repo:aiu-spy',
-        sourceKind: 'style_rule',
-        title: '代码评审附带边界断言',
-        ruleText: 'Always include boundary assertions in code review',
-      }),
-    })
-    assert.equal(expRes.status, 201)
-    const expBody = await expRes.json() as { ok: boolean; rule: { id: string; ruleId: string; status: string; scopeKey: string } }
-    assert.equal(expBody.ok, true)
-    assert.equal(expBody.rule.status, 'active')
-    const ruleId = expBody.rule.id
-
-    // GET /api/proposals & GET /api/learnings both include evolutionRules
-    const propRes = await apiFetch(`${baseUrl}/api/proposals`, { headers })
-    assert.equal(propRes.status, 200)
-    const propJson = await propRes.json() as { items: unknown[]; evolutionRules: Array<{ id: string; status: string; distinctScopes: string[] }> }
-    assert.ok(propJson.evolutionRules.some(r => r.id === ruleId && r.status === 'active'))
-
-    const retiredFilter = await apiFetch(`${baseUrl}/api/learnings?status=all`, { headers })
-    assert.equal(retiredFilter.status, 400)
-    const learnRes = await apiFetch(`${baseUrl}/api/learnings`, { headers })
-    assert.equal(learnRes.status, 200)
-    const learnJson = await learnRes.json() as { evolutionRules: Array<{ id: string; ruleText: string; positiveRate: number }> }
-    assert.ok(learnJson.evolutionRules.some(r => r.id === ruleId && r.positiveRate === 1))
-
-    // Lock -> Blacklist -> Undo lifecycle via HTTP
-    const lockRes = await apiFetch(`${baseUrl}/api/proposals/evolution/${ruleId}/lock`, { method: 'POST', headers, body: '{}' })
-    assert.equal(lockRes.status, 200)
-    assert.equal(((await lockRes.json()) as { rule: { status: string } }).rule.status, 'owner_locked')
-
-    const blRes = await apiFetch(`${baseUrl}/api/proposals/evolution/${ruleId}/blacklist`, { method: 'POST', headers, body: '{}' })
-    assert.equal(blRes.status, 200)
-    const blJson = await blRes.json() as { rule: { status: string; tombstonedUntil: string | null } }
-    assert.equal(blJson.rule.status, 'tombstoned')
-    assert.equal(typeof blJson.rule.tombstonedUntil, 'string')
-
-    const undoRes = await apiFetch(`${baseUrl}/api/proposals/evolution/${ruleId}/undo`, { method: 'POST', headers, body: '{}' })
-    assert.equal(undoRes.status, 200)
-    const undoJson = await undoRes.json() as { rule: { status: string; tombstonedUntil: string | null } }
-    assert.equal(undoJson.rule.status, 'owner_locked')
-    assert.equal(undoJson.rule.tombstonedUntil, null)
-
-    // Unauthenticated / missing owner token rejected with 403
-    const unauthRes = await apiFetch(`${baseUrl}/api/proposals/evolution/${ruleId}/lock`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
-    assert.equal(unauthRes.status, 403)
-
-    // Desk quick dismissal (< 2500ms) forwards to EvolutionService asynchronously
-    const df1 = await apiFetch(`${baseUrl}/api/desk/feedback`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ action: 'dismiss', scopeKey: 'room_kind:noisy', ref: 'card_1', category: 'noisy_digest', dwellMs: 850 }),
-    })
-    assert.equal(df1.status, 200)
-    const df2 = await apiFetch(`${baseUrl}/api/desk/feedback`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ action: 'dismiss', scopeKey: 'room_kind:noisy', ref: 'card_2', category: 'noisy_digest', dwellMs: 920 }),
-    })
-    assert.equal(df2.status, 200)
-    await evo.flush()
-    assert.ok(evo.listRules(OWNER, { scopeKey: 'room_kind:noisy' }).some(r => r.status === 'probation'))
   })
 
   it('7. style_rule 1-click undo cleans style-playbook.md, lockRule persists side effects, and live MemoryRouter + OutboundGate loop tracks appliedRuleIds & recordAdoption', async (t) => {

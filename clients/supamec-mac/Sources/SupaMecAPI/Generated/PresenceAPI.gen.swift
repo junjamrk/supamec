@@ -8,12 +8,6 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "presence", "window-capture"], body: body)
   }
 
-  /// The owner's latest presence, active workspace and delivery target.
-  /// `GET /api/presence`
-  public static func getPresence() -> CoreRequest<GetPresenceResponse> {
-    CoreRequest(method: .get, path: ["api", "presence"])
-  }
-
   /// Reports the owner's presence from the client.
   /// `POST /api/presence`
   public static func updatePresence(_ body: PresenceUpdateRequest) -> CoreRequest<UpdatePresenceResponse> {

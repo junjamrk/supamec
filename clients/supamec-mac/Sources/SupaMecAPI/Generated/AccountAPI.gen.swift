@@ -8,12 +8,6 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "account", "feed"])
   }
 
-  /// A page of messages in one account chat, read on demand.
-  /// `GET /api/account/chats/{chatId}/messages`
-  public static func listAccountChatMessages(chatId: String, cursor: String? = nil, session: String? = nil) -> CoreRequest<ListAccountChatMessagesResponse> {
-    CoreRequest(method: .get, path: ["api", "account", "chats", chatId, "messages"], query: CoreAPI.query(["cursor": cursor, "session": session]))
-  }
-
   /// A page of the owner's account chats, read on demand.
   /// `GET /api/account/chats`
   public static func listAccountChats(cursor: String? = nil, session: String? = nil) -> CoreRequest<ListAccountChatsResponse> {

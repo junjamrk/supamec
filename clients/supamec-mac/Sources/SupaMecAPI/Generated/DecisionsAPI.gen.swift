@@ -7,16 +7,4 @@ extension CoreAPI {
   public static func getDecision(decisionId: Int) -> CoreRequest<PersonalDecisionResponse> {
     CoreRequest(method: .get, path: ["api", "decisions", String(decisionId)])
   }
-
-  /// The observation a watch decision used.
-  /// `GET /api/decisions/{decisionId}/observations/{observationId}`
-  public static func getDecisionObservation(decisionId: Int, observationId: Int) -> CoreRequest<GetDecisionObservationResponse> {
-    CoreRequest(method: .get, path: ["api", "decisions", String(decisionId), "observations", String(observationId)])
-  }
-
-  /// The reply a watch decision checked, in context.
-  /// `GET /api/decisions/{decisionId}/replies/{replyId}`
-  public static func getDecisionReply(decisionId: Int, replyId: Int) -> CoreRequest<MessageContextResponse> {
-    CoreRequest(method: .get, path: ["api", "decisions", String(decisionId), "replies", String(replyId)])
-  }
 }

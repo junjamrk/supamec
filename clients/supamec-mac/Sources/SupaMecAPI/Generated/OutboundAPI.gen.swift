@@ -2,12 +2,6 @@
 import Foundation
 
 extension CoreAPI {
-  /// Saves one rule in the owner's words. Read whenever a message is judged or reviewed.
-  /// `POST /api/outbound/rules`
-  public static func addOwnerRule(_ body: AddOwnerRuleBody) -> CoreRequest<OwnerRule> {
-    CoreRequest(method: .post, path: ["api", "outbound", "rules"], body: body)
-  }
-
   /// Auto-send circuit breaker state, for one stream or the owner.
   /// `GET /api/outbound/breaker`
   public static func getOutboundBreaker(stream: String? = nil) -> CoreRequest<GetOutboundBreakerResponse> {
@@ -26,22 +20,10 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "outbound", "settings"])
   }
 
-  /// The rules the owner has stated, as readable text.
-  /// `GET /api/outbound/rules`
-  public static func listOwnerRules() -> CoreRequest<ListOwnerRulesResponse> {
-    CoreRequest(method: .get, path: ["api", "outbound", "rules"])
-  }
-
   /// Records that the owner has seen an outbound intent.
   /// `POST /api/outbound/{intentKey}/visible`
   public static func markIntentVisible(intentKey: String) -> CoreRequest<MarkIntentVisibleResponse> {
     CoreRequest(method: .post, path: ["api", "outbound", intentKey, "visible"])
-  }
-
-  /// Removes a rule. Drafts that cited it are no longer sent automatically.
-  /// `DELETE /api/outbound/rules/:ruleId`
-  public static func removeOwnerRule() -> CoreRequest<RemoveOwnerRuleResponse> {
-    CoreRequest(method: .delete, path: ["api", "outbound", "rules", ":ruleId"])
   }
 
   /// Toggles Observe vs Live writes mode, risk auto-send, and circuit-breaker thresholds.

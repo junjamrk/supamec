@@ -19,10 +19,4 @@ extension CoreAPI {
   public static func getComputer() -> CoreRequest<ConfigureComputerResponse> {
     CoreRequest(method: .get, path: ["api", "computer"])
   }
-
-  /// Observe an allowed app or prepare one operation for approval.
-  /// `POST /api/computer/requests`
-  public static func proposeComputer(_ body: ProposeComputerBody) -> CoreRequest<ProposeComputerResponse> {
-    CoreRequest(method: .post, path: ["api", "computer", "requests"], body: body)
-  }
 }

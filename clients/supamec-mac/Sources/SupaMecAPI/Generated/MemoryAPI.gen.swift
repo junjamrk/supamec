@@ -8,12 +8,6 @@ extension CoreAPI {
     CoreRequest(method: .delete, path: ["api", "memory", "pages", brain, slug])
   }
 
-  /// The git diff a dream run committed.
-  /// `GET /api/memory/dream/{dreamId}/diff`
-  public static func getDreamDiff(dreamId: String) -> CoreRequest<MemoryDreamDiffResponse> {
-    CoreRequest(method: .get, path: ["api", "memory", "dream", dreamId, "diff"])
-  }
-
   /// A KB page.
   /// `GET /api/memory/pages/{brain}/{slug}`
   public static func getMemoryPage(brain: String, slug: String) -> CoreRequest<GetMemoryPageResponse> {
@@ -26,40 +20,10 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "memory", "status"])
   }
 
-  /// Records that the owner keeps a dream run.
-  /// `POST /api/memory/dream/{dreamId}/keep`
-  public static func keepDream(dreamId: String) -> CoreRequest<KeepDreamResponse> {
-    CoreRequest(method: .post, path: ["api", "memory", "dream", dreamId, "keep"])
-  }
-
   /// Memory entries. Non-owner callers never see L4 or private-brain entries.
   /// `GET /api/memory`
   public static func listMemory(section: String? = nil, project: String? = nil, all: String? = nil) -> CoreRequest<ListMemoryResponse> {
     CoreRequest(method: .get, path: ["api", "memory"], query: CoreAPI.query(["section": section, "project": project, "all": all]))
-  }
-
-  /// Up to 100 active claims the caller may read.
-  /// `GET /api/memory/claims`
-  public static func listMemoryClaims(brain: String? = nil) -> CoreRequest<ListMemoryClaimsResponse> {
-    CoreRequest(method: .get, path: ["api", "memory", "claims"], query: CoreAPI.query(["brain": brain]))
-  }
-
-  /// Creates or updates a KB page and commits it.
-  /// `PUT /api/memory/pages/{brain}/{slug}`
-  public static func putMemoryPage(brain: String, slug: String, _ body: MemoryPagePutRequest) -> CoreRequest<PutMemoryPageResponse> {
-    CoreRequest(method: .put, path: ["api", "memory", "pages", brain, slug], body: body)
-  }
-
-  /// Reconciles a claim into the KB, or retracts one with `action: "retract"`.
-  /// `POST /api/memory/claims`
-  public static func reconcileMemoryClaim(_ body: MemoryClaimPostRequest) -> CoreRequest<ReconcileMemoryClaimResponse> {
-    CoreRequest(method: .post, path: ["api", "memory", "claims"], body: body)
-  }
-
-  /// Reverts the commit of a dream run.
-  /// `POST /api/memory/dream/{dreamId}/revert`
-  public static func revertDream(dreamId: String, _ body: MemoryDreamRevertRequest) -> CoreRequest<RevertDreamResponse> {
-    CoreRequest(method: .post, path: ["api", "memory", "dream", dreamId, "revert"], body: body)
   }
 
   /// Runs a dream consolidation now.

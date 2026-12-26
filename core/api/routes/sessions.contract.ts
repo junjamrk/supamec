@@ -41,11 +41,6 @@ export const dispatchSession = defineRoute({
 
 export { sessionDeliverySchema }
 
-export const listDeliveries = defineRoute({
-  method: 'GET', path: '/api/sessions/{sessionId}/deliveries', params,
-  summary: 'Deliveries and outcome evidence for the current conversation.',
-  response: z.object({ items: z.array(sessionDeliverySchema) }),
-})
 export const prepareDelivery = defineRoute({
   method: 'POST', path: '/api/sessions/{sessionId}/deliveries', params,
   summary: 'Prepare an owner reply with a verified destination and a reviewable draft.',

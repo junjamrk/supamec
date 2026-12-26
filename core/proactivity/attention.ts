@@ -1,7 +1,6 @@
 import type { PeopleDirectory } from '../pack-ports.ts'
 import type { WorkflowStateKind } from '../perception/types.ts'
 import type { UrgentLoop } from '../perception/urgent-loops.ts'
-import { immutableSet } from '../sdk/collections.ts'
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { upsertPresenceCurrent } from '../storage/retention.ts'
@@ -706,13 +705,3 @@ export class AttentionEngine {
 }
 
 function ownerOrFallback(owner: string): string { return owner.trim() || 'owner' }
-
-const POSITIVE_DESK_FEEDBACK_ACTIONS = immutableSet(['accept', 'useful', 'approve', 'promote'])
-const NEGATIVE_DESK_FEEDBACK_ACTIONS = immutableSet(['dismiss', 'mute', 'mute_stream', 'mute_sender', 'mute_template', 'snooze', 'reject'])
-
-export function classifyDeskFeedbackPositive(action: string): boolean | null {
-  const norm = action.trim().toLowerCase()
-  if (POSITIVE_DESK_FEEDBACK_ACTIONS.has(norm)) return true
-  if (NEGATIVE_DESK_FEEDBACK_ACTIONS.has(norm)) return false
-  return null
-}

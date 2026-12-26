@@ -44,12 +44,6 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "models", "reading", "limits"])
   }
 
-  /// Review paired decisions and current responsibility for each question.
-  /// `GET /api/models/reading/quality`
-  public static func getReadingQuality() -> CoreRequest<GetReadingQualityResponse> {
-    CoreRequest(method: .get, path: ["api", "models", "reading", "quality"])
-  }
-
   /// Reading results and usage by source, with owner-initiated usage shown separately.
   /// `GET /api/models/reading/receipts`
   public static func getReadingReceipts(days: String? = nil, stage: String? = nil, model: String? = nil) -> CoreRequest<GetReadingReceiptsResponse> {
@@ -78,12 +72,6 @@ extension CoreAPI {
   /// `GET /api/models/usage`
   public static func listModelUsage(days: String? = nil, model: String? = nil, stage: String? = nil, before: String? = nil, limit: String? = nil) -> CoreRequest<ListModelUsageResponse> {
     CoreRequest(method: .get, path: ["api", "models", "usage"], query: CoreAPI.query(["days": days, "model": model, "stage": stage, "before": before, "limit": limit]))
-  }
-
-  /// Run one paid batch of the bilingual benchmark. Resume at the returned offset.
-  /// `POST /api/models/reading/measure`
-  public static func measureReader(_ body: MeasureReaderBody) -> CoreRequest<MeasureReaderResponse> {
-    CoreRequest(method: .post, path: ["api", "models", "reading", "measure"], body: body)
   }
 
   /// Pin the reading level of an owner conversation. Null resumes automatic allocation.

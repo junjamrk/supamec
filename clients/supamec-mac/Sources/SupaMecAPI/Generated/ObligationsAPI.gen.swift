@@ -31,10 +31,4 @@ extension CoreAPI {
   public static func getObligationRuleProposal(obligationId: String) -> CoreRequest<GetObligationRuleProposalResponse> {
     CoreRequest(method: .get, path: ["api", "obligations", obligationId, "rule"])
   }
-
-  /// Books a dated chat commitment in the configured local calendar.
-  /// `POST /api/obligations/{obligationId}/calendar-reservation`
-  public static func reserveObligationCalendar(obligationId: String, _ body: ReserveObligationCalendarBody) -> CoreRequest<ReserveObligationCalendarResponse> {
-    CoreRequest(method: .post, path: ["api", "obligations", obligationId, "calendar-reservation"], body: body)
-  }
 }

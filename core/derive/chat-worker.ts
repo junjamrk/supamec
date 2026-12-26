@@ -484,16 +484,6 @@ export class ChatWorker {
   }
   /** 这几个会话里有没有已经接上的。没接上时看不见一件事，不等于它没有了。 */
   connectedTo(scopes:readonly string[]) {return scopes.some(scope=>this.versions.has(scope))}
-  async calendarReservation(owner:string,id:string) {
-    for (const lane of this.lanes.filter(l => l.scope.owner===owner && this.store.chats.hasItem(l.key,id))) {
-      const access = await this.access(lane)
-      if (!access) continue
-      const checked = await this.checkedItem(lane,access,id,true)
-      if (checked?.current()) return { ...this.views.present(lane,access,checked.item),
-        calendarSourceRef:calendarSourceRef(checked.item.data,lane.key,access.version) }
-    }
-    return undefined
-  }
   async targets(owner:string,id:string) {
     for(const l of this.lanes.filter(l=>l.scope.owner===owner && this.store.chats.hasItem(l.key,id))) {
       try {
@@ -601,26 +591,6 @@ export class ChatWorker {
         (await this.access(l))?.version===access.version)return l.scope
     }
     return null
-  }
-  async related(owner:string,event:Ref,stream:Ref) {
-    const ids=new Set<string>()
-    const roots=this.store.links.origins(event)
-    for(const lane of this.lanes.filter(l=>l.scope.owner===owner && [event,...roots].some(r=>this.store.chats.hasAnchor(l.key,r)))) {
-      try {
-        const grant=await this.access(lane)
-        if(!grant)continue
-        const direct=this.store.chats.atAnchor(lane.key,grant.version,event)
-        const candidates=unique([...(direct?[direct.signal.item]:[]),...roots.flatMap(r=>{
-          const s=this.store.chats.atAnchor(lane.key,grant.version,r)
-          return s && s.root===r?[s.signal.item]:[]
-        })])
-        for(const id of candidates){
-          const item=(await this.views.projected(lane,grant,id)).get(id)
-          if(item?.data.streams.includes(stream) && item.data.evidence.some(e=>e.ref===event))ids.add(id)
-        }
-      } catch { /* An unavailable room cannot authorize an association. */ }
-    }
-    return [...ids]
   }
   original(owner:string,id:string,event:Ref) {return this.views.original(owner,id,event)}
   readingLane(owner:string,scope:string,version:string) {

@@ -776,10 +776,6 @@ test('M0-INT: ChiefAgent unified validation preserves KB citations via createEng
       assert.equal(statusRes.status, 200)
       const statusBody = await statusRes.json() as { capabilities: unknown[] }
       assert.deepEqual(statusBody.capabilities, [])
-      const entRes = await request(`${url}/api/entities/${encodeURIComponent(privateCapKey)}`, {
-        headers: { 'X-Mec-Token': token },
-      })
-      assert.equal(entRes.status, 404)
 
       // 2. ChiefAgent unified validation preserves KB citations & >40 char KB answer (no wrapValidatedChief degradation!)
       const askRes = await request(`${url}/api/chief/ask`, {

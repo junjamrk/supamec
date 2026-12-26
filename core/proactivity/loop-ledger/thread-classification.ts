@@ -1,10 +1,5 @@
-import type { EntityLinkRecord, OpenLoopDirection, OpenLoopRecord, OpenLoopState } from './records.ts'
+import type { OpenLoopRecord } from './records.ts'
 
-export interface ActiveLoopCard {
-  stableCardId: string; owner: string; stream: string | null; primaryLoop: OpenLoopRecord; foldedLoops: OpenLoopRecord[]
-  evidenceLinks: EntityLinkRecord[]; state: OpenLoopState; direction: OpenLoopDirection; title: string
-  triggerMsgTs: number | null; waitStartedAt: number; updatedAt: number
-}
 export interface ThreadMessageInput {
   owner: string
   stream: string

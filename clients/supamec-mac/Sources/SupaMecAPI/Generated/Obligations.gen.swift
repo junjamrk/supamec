@@ -338,6 +338,131 @@ extension GetObligationRuleProposalResponse {
   }
 }
 
+public struct MessageContextResponse: Codable, Hashable, Sendable {
+  public var event: String
+  public var stream: String
+  public var owner: String
+  public var title: String
+  public var focus: String
+  public var checkedAt: Int
+  public var items: [Item]
+  public var before: String?
+  public var after: String?
+  public var gaps: [Gap]
+  public var related: Related
+
+  public init(event: String, stream: String, owner: String, title: String, focus: String, checkedAt: Int, items: [Item], before: String? = nil, after: String? = nil, gaps: [Gap], related: Related) {
+    self.event = event
+    self.stream = stream
+    self.owner = owner
+    self.title = title
+    self.focus = focus
+    self.checkedAt = checkedAt
+    self.items = items
+    self.before = before
+    self.after = after
+    self.gaps = gaps
+    self.related = related
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case event
+    case stream
+    case owner
+    case title
+    case focus
+    case checkedAt
+    case items
+    case before
+    case after
+    case gaps
+    case related
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(self.event, forKey: .event)
+    try container.encode(self.stream, forKey: .stream)
+    try container.encode(self.owner, forKey: .owner)
+    try container.encode(self.title, forKey: .title)
+    try container.encode(self.focus, forKey: .focus)
+    try container.encode(self.checkedAt, forKey: .checkedAt)
+    try container.encode(self.items, forKey: .items)
+    try container.encode(self.before, forKey: .before)
+    try container.encode(self.after, forKey: .after)
+    try container.encode(self.gaps, forKey: .gaps)
+    try container.encode(self.related, forKey: .related)
+  }
+}
+
+extension MessageContextResponse {
+  public struct Item: Codable, Hashable, Sendable {
+    public var id: String
+    public var stream: String
+    public var author: String
+    public var name: String
+    public var own: Bool
+    public var role: Role
+    public var at: Int
+    public var text: String
+
+    public init(id: String, stream: String, author: String, name: String, own: Bool, role: Role, at: Int, text: String) {
+      self.id = id
+      self.stream = stream
+      self.author = author
+      self.name = name
+      self.own = own
+      self.role = role
+      self.at = at
+      self.text = text
+    }
+  }
+}
+
+extension MessageContextResponse.Item {
+  public enum Role: CoreStringEnum {
+    case human
+    case bot
+    case agent
+    case undocumented(String)
+
+    public static let wireValues: [(Role, String)] = [
+      (.human, "human"),
+      (.bot, "bot"),
+      (.agent, "agent"),
+    ]
+    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
+  }
+}
+
+extension MessageContextResponse {
+  public struct Gap: Codable, Hashable, Sendable {
+    public var from: String
+    public var to: String
+
+    public init(from: String, to: String) {
+      self.from = from
+      self.to = to
+    }
+  }
+}
+
+extension MessageContextResponse {
+  public struct Related: Codable, Hashable, Sendable {
+    public var decisions: [Int]
+    public var watches: [String]
+    public var knowledge: [String]
+    public var obligations: [String]
+
+    public init(decisions: [Int], watches: [String], knowledge: [String], obligations: [String]) {
+      self.decisions = decisions
+      self.watches = watches
+      self.knowledge = knowledge
+      self.obligations = obligations
+    }
+  }
+}
+
 public indirect enum ObligationDetail: Codable, Hashable, Sendable {
   case option1(Option1)
   case option2(Option2)
@@ -397,9 +522,8 @@ extension ObligationDetail {
     public var rooms: [String: String]?
     public var ignoredBy: IgnoredBy?
     public var replyTargets: [ReplyTarget]?
-    public var calendarReservationAccount: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], state: State, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -436,7 +560,6 @@ extension ObligationDetail {
       self.rooms = rooms
       self.ignoredBy = ignoredBy
       self.replyTargets = replyTargets
-      self.calendarReservationAccount = calendarReservationAccount
     }
   }
 }
@@ -751,9 +874,8 @@ extension ObligationDetail {
     public var rooms: [String: String]?
     public var ignoredBy: IgnoredBy?
     public var replyTargets: [ReplyTarget]?
-    public var calendarReservationAccount: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resolution: Resolution, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -791,7 +913,6 @@ extension ObligationDetail {
       self.rooms = rooms
       self.ignoredBy = ignoredBy
       self.replyTargets = replyTargets
-      self.calendarReservationAccount = calendarReservationAccount
     }
   }
 }
@@ -1172,9 +1293,8 @@ extension ObligationDetail {
     public var rooms: [String: String]?
     public var ignoredBy: IgnoredBy?
     public var replyTargets: [ReplyTarget]?
-    public var calendarReservationAccount: String?
 
-    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resumeState: ResumeState, until: Until, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil, calendarReservationAccount: String? = nil) {
+    public init(id: String, direction: Direction, category: String, conclusion: String, conclusionEn: String? = nil, systemOfRecord: String, entityKey: String, dueAt: String? = nil, slaSec: Double? = nil, pendingSince: String, evidence: [EvidenceItem], streams: [String], priority: Priority, priorityReason: String, history: [ObligationHistory], resumeState: ResumeState, until: Until, progress: Progress? = nil, counterparty: Counterparty? = nil, sourceNames: [String: String]? = nil, waitingFor: String? = nil, deadlineBasis: DeadlineBasis? = nil, confidence: Confidence? = nil, urgency: Urgency? = nil, tier: Tier? = nil, freshness: FreshnessValue? = nil, checkedAt: String? = nil, owner: String, project: String, sourceTitle: SourceTitle, actionVersion: String? = nil, actionAsOf: String? = nil, undoUntil: String? = nil, entityType: String? = nil, rooms: [String: String]? = nil, ignoredBy: IgnoredBy? = nil, replyTargets: [ReplyTarget]? = nil) {
       self.id = id
       self.direction = direction
       self.category = category
@@ -1213,7 +1333,6 @@ extension ObligationDetail {
       self.rooms = rooms
       self.ignoredBy = ignoredBy
       self.replyTargets = replyTargets
-      self.calendarReservationAccount = calendarReservationAccount
     }
   }
 }
@@ -1522,59 +1641,5 @@ extension ObligationDetail.Option3 {
       self.excerpt = excerpt
       self.qualifier = qualifier
     }
-  }
-}
-
-public struct ReserveObligationCalendarBody: Codable, Hashable, Sendable {
-  public var baseVersion: String
-  public var title: String
-  public var startIso: String
-  public var durationMinutes: Int
-  public var confirm: Bool
-
-  public init(baseVersion: String, title: String, startIso: String, durationMinutes: Int, confirm: Bool) {
-    self.baseVersion = baseVersion
-    self.title = title
-    self.startIso = startIso
-    self.durationMinutes = durationMinutes
-    self.confirm = confirm
-  }
-}
-
-public struct ReserveObligationCalendarResponse: Codable, Hashable, Sendable {
-  public var state: State
-  public var receipt: String?
-  public var evidence: OutcomeEvidence?
-  public var key: String
-
-  public init(state: State, receipt: String? = nil, evidence: OutcomeEvidence? = nil, key: String) {
-    self.state = state
-    self.receipt = receipt
-    self.evidence = evidence
-    self.key = key
-  }
-}
-
-extension ReserveObligationCalendarResponse {
-  public enum State: CoreStringEnum {
-    case draft
-    case approved
-    case submitted
-    case confirmed
-    case unknown
-    case denied
-    case unsupported
-    case undocumented(String)
-
-    public static let wireValues: [(State, String)] = [
-      (.draft, "draft"),
-      (.approved, "approved"),
-      (.submitted, "submitted"),
-      (.confirmed, "confirmed"),
-      (.unknown, "unknown"),
-      (.denied, "denied"),
-      (.unsupported, "unsupported"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
 }

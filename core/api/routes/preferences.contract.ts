@@ -38,10 +38,3 @@ export const retractPreference = defineRoute({
   params: z.object({ preferenceId: z.string().min(1) }),
   response: z.object({ preference: learnedPreferenceSchema }),
 })
-
-export const restorePreference = defineRoute({
-  method: 'POST', path: '/api/preferences/{preferenceId}/restore',
-  summary: 'Undoes a retraction.',
-  params: z.object({ preferenceId: z.string().min(1) }),
-  response: z.object({ preference: learnedPreferenceSchema }),
-})

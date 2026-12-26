@@ -1,5 +1,5 @@
-import { pair, expand } from '../../../core/reading/benchmark.ts'
-export { examples } from '../../../core/reading/benchmark.ts'
+import { pair, expand } from './benchmark.ts'
+export { examples } from './benchmark.ts'
 // Independent fictional conversations. Only the final message is judged.
 // Each bilingual pair is labelled by hand. The simulated set at the end is
 // for exact error injection only. Do not use it to claim real model quality.

@@ -1,4 +1,4 @@
-import type { Judgment } from './rubric.ts'
+import type { Judgment } from '../../reading/rubric.ts'
 
 // Independent fictional bilingual conversations. Only evidence and IDs leave the evaluation boundary.
 const context = {

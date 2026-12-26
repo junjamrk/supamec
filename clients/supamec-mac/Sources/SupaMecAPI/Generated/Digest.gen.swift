@@ -98,6 +98,22 @@ extension CoalescedDigestSummary {
   }
 }
 
+public struct ConnectorGap: Codable, Hashable, Sendable {
+  public var connector: String
+  public var stream: String?
+  public var from: String
+  public var to: String
+  public var reason: String
+
+  public init(connector: String, stream: String? = nil, from: String, to: String, reason: String) {
+    self.connector = connector
+    self.stream = stream
+    self.from = from
+    self.to = to
+    self.reason = reason
+  }
+}
+
 public struct GetLatestDigestResponse: Codable, Hashable, Sendable {
   public var owner: String
   public var slot: Slot
@@ -525,10 +541,10 @@ extension UnifiedBriefing {
 
 public struct UnifiedBriefingDataGaps: Codable, Hashable, Sendable {
   public var openGaps: [ConnectorGap]
-  public var deadLetterBatches: [DeadLetterBatchValue]
+  public var deadLetterBatches: [DeadLetterBatch]
   public var sensitivityBlocked: Int
 
-  public init(openGaps: [ConnectorGap], deadLetterBatches: [DeadLetterBatchValue], sensitivityBlocked: Int) {
+  public init(openGaps: [ConnectorGap], deadLetterBatches: [DeadLetterBatch], sensitivityBlocked: Int) {
     self.openGaps = openGaps
     self.deadLetterBatches = deadLetterBatches
     self.sensitivityBlocked = sensitivityBlocked
@@ -536,7 +552,7 @@ public struct UnifiedBriefingDataGaps: Codable, Hashable, Sendable {
 }
 
 extension UnifiedBriefingDataGaps {
-  public struct DeadLetterBatchValue: Codable, Hashable, Sendable {
+  public struct DeadLetterBatch: Codable, Hashable, Sendable {
     public var id: Int
     public var scope: String
     public var attempts: Int
@@ -562,11 +578,9 @@ public struct UnifiedBriefingDreamRun: Codable, Hashable, Sendable {
   public var headSha: String?
   public var pagesUpdated: Int
   public var diffSummary: String
-  public var diffRef: String
-  public var revertRef: String
   public var createdAt: Int
 
-  public init(dreamId: String, triggerKind: String, status: String, branchName: String, baseSha: String, headSha: String? = nil, pagesUpdated: Int, diffSummary: String, diffRef: String, revertRef: String, createdAt: Int) {
+  public init(dreamId: String, triggerKind: String, status: String, branchName: String, baseSha: String, headSha: String? = nil, pagesUpdated: Int, diffSummary: String, createdAt: Int) {
     self.dreamId = dreamId
     self.triggerKind = triggerKind
     self.status = status
@@ -575,8 +589,6 @@ public struct UnifiedBriefingDreamRun: Codable, Hashable, Sendable {
     self.headSha = headSha
     self.pagesUpdated = pagesUpdated
     self.diffSummary = diffSummary
-    self.diffRef = diffRef
-    self.revertRef = revertRef
     self.createdAt = createdAt
   }
 
@@ -589,8 +601,6 @@ public struct UnifiedBriefingDreamRun: Codable, Hashable, Sendable {
     case headSha
     case pagesUpdated
     case diffSummary
-    case diffRef
-    case revertRef
     case createdAt
   }
 
@@ -604,8 +614,6 @@ public struct UnifiedBriefingDreamRun: Codable, Hashable, Sendable {
     try container.encode(self.headSha, forKey: .headSha)
     try container.encode(self.pagesUpdated, forKey: .pagesUpdated)
     try container.encode(self.diffSummary, forKey: .diffSummary)
-    try container.encode(self.diffRef, forKey: .diffRef)
-    try container.encode(self.revertRef, forKey: .revertRef)
     try container.encode(self.createdAt, forKey: .createdAt)
   }
 }
@@ -752,22 +760,14 @@ public struct UnifiedBriefingMorningNote: Codable, Hashable, Sendable {
   public var status: String?
   public var pagesUpdated: Int
   public var diffSummary: String
-  public var diffRef: String?
-  public var revertRef: String?
-  public var keepAction: String?
-  public var undoAction: String?
   public var pendingProposals: Int
 
-  public init(dreamId: String? = nil, triggerKind: String? = nil, status: String? = nil, pagesUpdated: Int, diffSummary: String, diffRef: String? = nil, revertRef: String? = nil, keepAction: String? = nil, undoAction: String? = nil, pendingProposals: Int) {
+  public init(dreamId: String? = nil, triggerKind: String? = nil, status: String? = nil, pagesUpdated: Int, diffSummary: String, pendingProposals: Int) {
     self.dreamId = dreamId
     self.triggerKind = triggerKind
     self.status = status
     self.pagesUpdated = pagesUpdated
     self.diffSummary = diffSummary
-    self.diffRef = diffRef
-    self.revertRef = revertRef
-    self.keepAction = keepAction
-    self.undoAction = undoAction
     self.pendingProposals = pendingProposals
   }
 
@@ -777,10 +777,6 @@ public struct UnifiedBriefingMorningNote: Codable, Hashable, Sendable {
     case status
     case pagesUpdated
     case diffSummary
-    case diffRef
-    case revertRef
-    case keepAction
-    case undoAction
     case pendingProposals
   }
 
@@ -791,10 +787,6 @@ public struct UnifiedBriefingMorningNote: Codable, Hashable, Sendable {
     try container.encode(self.status, forKey: .status)
     try container.encode(self.pagesUpdated, forKey: .pagesUpdated)
     try container.encode(self.diffSummary, forKey: .diffSummary)
-    try container.encode(self.diffRef, forKey: .diffRef)
-    try container.encode(self.revertRef, forKey: .revertRef)
-    try container.encode(self.keepAction, forKey: .keepAction)
-    try container.encode(self.undoAction, forKey: .undoAction)
     try container.encode(self.pendingProposals, forKey: .pendingProposals)
   }
 }

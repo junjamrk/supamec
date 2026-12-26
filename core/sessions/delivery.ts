@@ -236,11 +236,6 @@ export async function deliveryDraft(
   }
 }
 
-export function deliveryHistory(gate: OutboundGate, entry: Conversation, sources: SourceService | undefined) {
-  return gate.listIntents(entry.record.owner, { project: project(entry.record), limit: 50, order: 'desc' })
-    .filter(row => belongs(entry, row) && currentDelivery(sources, entry.seed, row)).map(row => deliveryView(row, gate))
-}
-
 export async function prepareDelivery(gate: OutboundGate, draft: CreateDraftInput, entry: Conversation) {
   const previous = gate.listIntents(draft.owner, { sourceRef: draft.sourceRef, limit: 1 })[0]
   if (previous) {

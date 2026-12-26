@@ -384,8 +384,6 @@ describe('GET /api/desk, provenance anti-spoofing, and answered_unverified image
     assert.equal(memAfterChief.items.length, 0)
 
     assert.equal(untrustedCases.length + toolCalls.length, 6)
-    const legacy = await request(`${url}/api/learnings?status=pending`, { headers: { 'X-MEC-Token': token } })
-    assert.equal(legacy.status, 400)
     const db = new DatabaseSync(join(dir, 'prov.sqlite'), { readOnly: true })
     try {
       assert.equal(db.prepare('SELECT count(*) AS n FROM review_learnings').get()?.n, 0)
