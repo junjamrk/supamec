@@ -1,8 +1,8 @@
 #!/bin/bash
-# Default-install acceptance for the plan in docs/design-2026-12/13-plan-to-nine.md.
+# Check the default installation in an isolated home.
 #
 # Run from the repository root after `npm ci`:
-#   bash scripts/plan-to-nine/accept-default.sh
+#   bash scripts/acceptance/accept-default.sh
 #
 # Unit tests use temporary state directories, which hid several bugs that only show on a real
 # install, where state lives in ~/.mec. This script starts Core in a fresh temporary HOME with no

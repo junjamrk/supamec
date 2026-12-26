@@ -1,4 +1,4 @@
-import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
+import { normalizeMecHeaders } from '../input-aliases.ts'
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { ChatWorker } from '../derive/chat-worker.ts'

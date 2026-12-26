@@ -1,4 +1,4 @@
-import { readMecEnv } from '../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../input-aliases.ts'
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'

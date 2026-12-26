@@ -1,4 +1,10 @@
-import type { CustomProviderConfig, ModelPricing } from './types.ts'
+import type { CustomProviderConfig } from './provider-settings.ts'
+
+export interface ModelPricing {
+  inputPerMillionUsd?: number
+  outputPerMillionUsd?: number
+  cachedInputPerMillionUsd?: number
+}
 
 type TokenPrice = { kind: 'unknown' } | { kind: 'free' } | { kind: 'paid'; usdPerMillion: number }
 type Counts = { input: number; output: number; cached: number }

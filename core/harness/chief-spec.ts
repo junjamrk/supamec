@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { ProvidersStoreSnapshot } from '../model/router/types.ts'
+import type { ProvidersStoreSnapshot } from '../model/provider-settings.ts'
 import { DEFAULT_AGENT } from './agent-binding.ts'
 import { normalizeWorkspacePermission } from '../runtime/types.ts'
 import { immutableSet } from '../sdk/collections.ts'

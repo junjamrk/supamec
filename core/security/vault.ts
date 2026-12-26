@@ -1,4 +1,4 @@
-import { readMecEnv } from '../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../input-aliases.ts'
 import { execFileSync } from 'node:child_process'
 import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync } from 'node:crypto'
 import {

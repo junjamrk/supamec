@@ -21,7 +21,7 @@ import {
   workspaceModeV4Schema,
 } from '../../harness/schema.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel } from '../tools.ts'
-import { createAntigravityDelegationTools } from './antigravity-delegation-tools.ts'
+import { createDelegationTools } from './delegation-tools.ts'
 import { collectInline, waitInline } from './inline-result.ts'
 
 export const READONLY_WORKER_TOOLS_DENY: readonly string[] = [
@@ -521,7 +521,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
   }
 
   return [
-    ...createAntigravityDelegationTools(),
+    ...createDelegationTools(),
     listAgentSpecs as McpShapeTool,
     defineAgent as McpShapeTool,
     deleteAgentSpec as McpShapeTool,

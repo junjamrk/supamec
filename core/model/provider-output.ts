@@ -1,4 +1,4 @@
-import { ModelFailure } from '../structured.ts'
+import { ModelFailure } from './structured.ts'
 
 // A structured answer and a tool argument can contain a second JSON string.
 // Check each interpretation without editing the value delivered to the decoder.

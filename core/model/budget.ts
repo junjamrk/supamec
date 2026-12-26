@@ -1,5 +1,17 @@
-import type { UsageLedger } from '../usage.ts'
-import { ModelBudgetError, type BudgetLimits } from './types.ts'
+import type { UsageLedger } from './usage.ts'
+
+export class ModelBudgetError extends Error {
+  readonly code = 'MODEL_BUDGET_EXCEEDED' as const
+  constructor(message: string) {
+    super(message)
+    this.name = 'ModelBudgetError'
+  }
+}
+
+export interface BudgetLimits {
+  maxDailyCalls?: number
+  maxDailyTokens?: number
+}
 
 /** Called in the same transaction that reserves an owner request, before it leaves Core. */
 export function checkOwnerBudget(ledger: UsageLedger, limits: BudgetLimits, day: string): void {

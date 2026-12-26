@@ -1,4 +1,4 @@
-import { canonicalMecEnv } from '../../bootstrap/legacy-compat.ts'
+import { canonicalMecEnv } from '../../input-aliases.ts'
 import { RuntimeSandboxError } from '../../runtime/sandbox-error.ts'
 import { sanitizeChildEnv } from '../../runtime/sandbox/env.ts'
 

@@ -2,7 +2,7 @@
 // Three tickets are each discussed in their own room; a weekly report names all three; a later
 // message returns to the first ticket. Expected: 4 clues. The report must not merge the three
 // matters, and the two messages about the same ticket must still join.
-// Usage: node scripts/plan-to-nine/probe-linker.mjs "$PWD"
+// Usage: node scripts/acceptance/probe-linker.mjs "$PWD"
 
 async function probe(root) {
   const { linkMessages } = await import(root + '/core/tools/eval/clue-eval.ts')

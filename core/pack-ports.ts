@@ -317,6 +317,14 @@ function grantedPackSkills(pack: ScenarioPack, manifest: ScenarioManifest, grant
   })
 }
 
+export interface ModelPresetConfig {
+  defaultModel?: string
+  triageModel?: string
+  catalog?: readonly string[]
+  strongModels?: readonly string[]
+  fastModels?: readonly string[]
+}
+
 export class ScenarioPackRegistry {
   catalog?: PackCatalog
 
@@ -587,7 +595,7 @@ export class ScenarioPackRegistry {
     return out
   }
 
-  modelRoutingPresets(): import('./model/router/types.ts').ModelPresetConfig {
+  modelRoutingPresets(): ModelPresetConfig {
     const raw = this.mergedPolicyDefaults().modelPresets
     const text = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined
     const names = (value: unknown) => Array.isArray(value)

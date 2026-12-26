@@ -40,7 +40,7 @@ set -e
 npm ci
 npm run typecheck
 npm run core:test -- 'core/test/**/*.test.ts' clients/supamec-web/web-contracts.test.mjs
-bash scripts/plan-to-nine/accept-default.sh
+bash scripts/acceptance/accept-default.sh
 eval "$(sh formal/tools.sh)"
 for model in formal/*/check.mjs; do node "$model"; done
 npm run app:test

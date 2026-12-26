@@ -1,4 +1,4 @@
-import { normalizeMecHeaders } from '../bootstrap/legacy-compat.ts'
+import { normalizeMecHeaders } from '../input-aliases.ts'
 import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import http, { type IncomingHttpHeaders, type IncomingMessage, type Server, type ServerResponse } from 'node:http'

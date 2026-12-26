@@ -14,7 +14,7 @@ cd supamec
 npm ci
 npm run typecheck
 npm run core:test
-bash scripts/plan-to-nine/accept-default.sh
+bash scripts/acceptance/accept-default.sh
 ```
 
 验证的分工见 [AGENTS.md](AGENTS.md)：少量必要的测试，顺序复杂的部分用 `formal/` 下的 TLA+ 模型，真机上的效果按 [docs/VERIFICATION.md](docs/VERIFICATION.md) 的动线核对。

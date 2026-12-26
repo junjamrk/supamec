@@ -37,6 +37,6 @@ IM 是可选输入。宿主把[声明式应用](APP-MARKET.md)编译为现有的
 
 ## 升级已有安装
 
-Core 输出规范的 `MEC_*` 环境变量和 `X-MEC-*` 请求头。上一版输入有一个版本的兼容期。历史 Ref 在解码时解析平台别名，数据库保留原有标识。旧工作树目录的迁移会修复 Git 注册关系。桌面应用使用 `com.supamec.mac`，首次启动迁移已有偏好并提示确认系统权限。[Core 兼容层](../core/bootstrap/legacy-compat.ts) · [工作树迁移](../core/workspace/worktree-migration.ts) · [桌面迁移](../clients/supamec-mac/Sources/SupaMecClient/DesktopMigration.swift)
+Core 输出规范的 `MEC_*` 环境变量和 `X-MEC-*` 请求头。上一版输入有一个版本的兼容期。历史 Ref 在解码时解析平台别名，数据库保留原有标识。旧工作树目录的迁移会修复 Git 注册关系。桌面应用使用 `com.supamec.mac`，首次启动迁移已有偏好并提示确认系统权限。[Core 兼容层](../core/input-aliases.ts) · [工作树迁移](../core/workspace/worktree-migration.ts) · [桌面迁移](../clients/supamec-mac/Sources/SupaMecClient/DesktopMigration.swift)
 
 Core 在执行待应用的主库迁移前创建带原版本标识的 SQLite 备份。迁移验收分别使用回放夹具和真实库的只读快照，在临时副本上检查表行数、外键、数据库完整性和二次运行结果。[迁移入口](../core/storage/migrate.ts) · [副本验证脚本](../scripts/verify-migrations.ts)

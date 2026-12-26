@@ -16,7 +16,7 @@ export {
   readWorkspaceSourceFile,
   type WorkspaceSourceReaderOptions,
 } from '../adapters/workspace-source.ts'
-export { canonicalMecEnv, readMecEnv } from '../bootstrap/legacy-compat.ts'
+export { canonicalMecEnv, readMecEnv } from '../input-aliases.ts'
 export type { McpShapeTool } from '../chief/tools.ts'
 export { truncateToTokenBudget } from '../model/tokens.ts'
 export { SystemClock } from '../clock.ts'

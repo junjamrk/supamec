@@ -1,5 +1,5 @@
 import { immutableSet } from '../../sdk/collections.ts'
-import { canonicalHeaderName } from '../../bootstrap/legacy-compat.ts'
+import { canonicalHeaderName } from '../../input-aliases.ts'
 import type { IncomingHttpHeaders } from 'node:http'
 import { isIP } from 'node:net'
 import { extractSessionTokenFromHeaders, SESSION_TOKEN_PREFIX } from '../session-token.ts'

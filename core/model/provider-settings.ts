@@ -1,14 +1,8 @@
-import { validateProxyUrl, validateRegistryUrl } from '../../runtime/programs/install.ts'
-import { decisionApi, keyAgent, sourceSelection } from '../connection-types.ts'
+import { validateProxyUrl, validateRegistryUrl } from '../runtime/programs/install.ts'
+import { decisionApi, keyAgent, sourceSelection } from './connection-types.ts'
 import { z } from 'zod'
-
-export interface ModelPresetConfig {
-  defaultModel?: string
-  triageModel?: string
-  catalog?: readonly string[]
-  strongModels?: readonly string[]
-  fastModels?: readonly string[]
-}
+import { constants, lstatSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 export const LOGICAL_MODEL_ROLES = ['chief', 'triage', 'coding', 'fast', 'deep', 'judge'] as const
 export type LogicalRole = (typeof LOGICAL_MODEL_ROLES)[number]
@@ -79,21 +73,16 @@ export const providersStoreSchema = z.object({
 export type ProvidersStoreSnapshot = z.infer<typeof providersStoreSchema>
 export type CustomProviderConfig = z.infer<typeof customProviderConfigSchema>
 
-export class ModelBudgetError extends Error {
-  readonly code = 'MODEL_BUDGET_EXCEEDED' as const
-  constructor(message: string) {
-    super(message)
-    this.name = 'ModelBudgetError'
+export function loadProvidersStore(stateDir: string): ProvidersStoreSnapshot | null {
+  const path = join(stateDir, 'providers.json')
+  try {
+    const file = lstatSync(path)
+    if (!file.isFile() || file.nlink !== 1) return null
+    const parsed = providersStoreSchema.safeParse(JSON.parse(readFileSync(path, {
+      encoding: 'utf8', flag: constants.O_RDONLY | constants.O_NOFOLLOW,
+    })))
+    return parsed.success ? parsed.data : null
+  } catch {
+    return null
   }
-}
-
-export interface ModelPricing {
-  inputPerMillionUsd?: number
-  outputPerMillionUsd?: number
-  cachedInputPerMillionUsd?: number
-}
-
-export interface BudgetLimits {
-  maxDailyCalls?: number
-  maxDailyTokens?: number
 }

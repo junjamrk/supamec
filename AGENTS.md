@@ -30,7 +30,7 @@ Three layers, each for what it is good at.
    Before and after changing a file a skill's coverage record names, follow that skill. A new part whose risk is ordering, retries or crash recovery gets a model made the same way, not a pile of example tests. When the code breaks a model's rule, the finding is reported and fixed in the code; the rule is not weakened.
 3. **The real machine: the owner's.** Screens, real accounts and real agents are verified by the owner from a document of flows, each as "do this, see this" (`docs/VERIFICATION.md`). A change the owner can see adds its flows there, quoting labels exactly. Agents do not launch the app, drive its windows or connect real accounts.
 
-Green tests are not acceptance. `bash scripts/plan-to-nine/accept-default.sh` starts Core on the default layout in a temporary home and drives the features; run it before calling a change to start-up, paths, apps or sources done.
+Green tests are not acceptance. `bash scripts/acceptance/accept-default.sh` starts Core on the default layout in a temporary home and drives the features; run it before calling a change to start-up, paths, apps or sources done.
 
 ## Commands that are not obvious
 

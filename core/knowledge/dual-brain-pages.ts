@@ -1,6 +1,6 @@
 import { readBrainFile } from './memfs-guards.ts'
 import { isScopedPage } from './scope.ts'
-import { isProductEnvKey } from '../bootstrap/legacy-compat.ts'
+import { isProductEnvKey } from '../input-aliases.ts'
 import { createHash } from 'node:crypto'
 import { execFile, execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'

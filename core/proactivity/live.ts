@@ -1,4 +1,4 @@
-import { readMecEnv } from '../bootstrap/legacy-compat.ts'
+import { readMecEnv } from '../input-aliases.ts'
 import { execFile } from 'node:child_process'
 import {
   normalizePresenceSnapshot,

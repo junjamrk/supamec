@@ -28,9 +28,10 @@ import { installable, installFailure, validateProxyUrl, validateRegistryUrl, typ
 import { keyProgram, agentModels, ensureKeyProgram } from '../runtime/programs/key.ts'
 import { piUsesClaudeSubscription } from '../runtime/programs/pi.ts'
 import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
-import { providerPricing, resolveModelPricing } from './router/pricing.ts'
-import { checkProviderOutput } from './router/provider-output.ts'
-import { ModelBudgetError, providersStoreSchema, type CustomProviderConfig, type ProvidersStoreSnapshot } from './router/types.ts'
+import { providerPricing, resolveModelPricing } from './pricing.ts'
+import { checkProviderOutput } from './provider-output.ts'
+import { ModelBudgetError } from './budget.ts'
+import { providersStoreSchema, type CustomProviderConfig, type ProvidersStoreSnapshot } from './provider-settings.ts'
 
 interface Options {
   stateDir: string

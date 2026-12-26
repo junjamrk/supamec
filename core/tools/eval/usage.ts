@@ -1,5 +1,5 @@
 import { createMainConfigSchema, readCoreMainConfig } from '../../bootstrap/main-config.ts'
-import type { LogicalRole } from '../../model/router/types.ts'
+import type { LogicalRole } from '../../model/provider-settings.ts'
 import { ProviderConnections } from '../../model/provider-connections.ts'
 import { readingAgentPort } from '../../reading/agent-structured.ts'
 import { ReadingModels } from '../../reading/models.ts'

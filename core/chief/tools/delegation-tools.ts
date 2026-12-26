@@ -140,7 +140,7 @@ const chiefRunWorkflowInputSchema = z
   })
   .strict()
 
-export function createAntigravityDelegationTools(): readonly McpShapeTool[] {
+export function createDelegationTools(): readonly McpShapeTool[] {
   const invokeSubagent: McpShapeTool<z.infer<typeof invokeSubagentInputSchema>> = {
     name: 'invoke_subagent',
     description:
