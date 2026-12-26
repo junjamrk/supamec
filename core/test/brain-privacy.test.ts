@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import type { Ref } from '../domain.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
+import type { UpsertMatterInput } from '../personal/matters-types.ts'
 import { buildAutoScopedFacts } from '../reading/twin.ts'
 import { Store } from '../storage/store.ts'
 import { bootAcpDaemon, OWNER, script, type StubStep } from './acp-daemon-fixture.ts'
@@ -38,6 +39,40 @@ it('an agent chief never sees the owner\'s private notes, by any tool or in its 
   assert.match(JSON.stringify(log), /Okapi/u)
   assert.match(JSON.stringify(log), /Marmot/u)
   assert.doesNotMatch(JSON.stringify(log), /Zanzibar|Quetzal|Xylophone/u)
+})
+
+const OPEN = 'ref:chat.test/t/conversation/open', SECRET = 'ref:chat.test/t/conversation/secret'
+/** What a chief and an assistant in the cloud are given about these open matters, beside one they may see. */
+async function givenMatters(t: TestContext, matters: Omit<UpsertMatterInput, 'owner'>[], prepare: (core: Core) => unknown = () => {}) {
+  const core = await bootAcpDaemon(t, { config: { knowledge: { defaultSensitivity: 'normal', streamSensitivity: { [SECRET]: 'l4' } } } as never })
+  const ledger = new UnifiedMatterLedger(core.daemon.memoryRouter()!.db)
+  for (const matter of [{ title: 'Marmot launch', sessionIds: [OPEN] }, ...matters]) ledger.upsertMatter({ owner: OWNER, ...matter })
+  await prepare(core)
+  await core.ask(`What is open? ${script({ op: 'call', name: 'list_matters' }, { op: 'reply', text: 'Done.' })}`)
+  const chief = JSON.stringify(core.log().filter(entry => entry.prompt || entry.call))
+  const { promptText } = await core.daemon.memoryRouter()!.assemblePromptContext({ owner: OWNER, query: 'What is open?', caller: 'external', maxSensitivity: 'normal' })
+  assert.match(chief, /Marmot/u)
+  assert.match(JSON.stringify(core.log().filter(entry => entry.call)), /Marmot/u)
+  return { chief, assistant: promptText }
+}
+const SURGERY = 'Book the Okonkwo surgery'
+
+it('an agent in the cloud is not given a to-do from the owner\'s own life', async (t) => {
+  const { chief, assistant } = await givenMatters(t, [{ title: SURGERY, category: 'life', entityRefs: ['calendar:1'] }])
+  assert.doesNotMatch(chief + assistant, /Okonkwo/u)
+})
+
+it('an agent in the cloud is not given a to-do that quotes a private conversation', async (t) => {
+  const { chief, assistant } = await givenMatters(t, [{ title: SURGERY, sessionIds: [OPEN], evidence: [{ sourceId: 'chat.test', ref: 'ref:chat.test/t/message/1', observedAtMs: 1 }] }],
+    core => core.daemon.memoryRouter()!.db.prepare(`INSERT INTO events VALUES ('ref:chat.test/t/message/1', ?, 'message.created', '{}', 'Hi', '2026-12-24', '2026-12-24')`).run(SECRET))
+  assert.doesNotMatch(chief + assistant, /Okonkwo/u)
+})
+
+it('an agent in the cloud is not given a to-do from a source kept on this Mac', async (t) => {
+  const { chief, assistant } = await givenMatters(t, [{ title: SURGERY, sourceIds: ['invoices'], entityRefs: ['ref:mail.test/t/entity/1'] }],
+    core => core.daemon.memoryRouter()!.db.prepare(`INSERT INTO declared_sources(owner, source_id, origin, transport, local_only, declaration_json, created_at_ms, updated_at_ms)
+      VALUES (?, 'mail.test', 'builtin', 'builtin_connector', 1, '{"platform":"mail.test"}', 0, 0)`).run(OWNER))
+  assert.doesNotMatch(chief + assistant, /Okonkwo/u)
 })
 
 /** Everything the nightly run showed the agent that reads for it, which is a program in the cloud. */
@@ -106,6 +141,11 @@ it('the nightly run never shows an agent in the cloud a to-do from a source kept
       owner: brain.owner, title: 'Pay the Okonkwo invoice', sourceIds: ['invoices'], entityRefs: [brain.conversation.room.replace('/conversation/', '/entity/')],
     })
   })
+  assert.doesNotMatch(shown, /Okonkwo/u)
+})
+
+it('the nightly run never shows an agent in the cloud a to-do from the owner\'s own life', async (t) => {
+  const shown = await shownAtNight(t, brain => new UnifiedMatterLedger(brain.store.rawDb).upsertMatter({ owner: brain.owner, title: 'Book the Okonkwo surgery', category: 'life' }))
   assert.doesNotMatch(shown, /Okonkwo/u)
 })
 

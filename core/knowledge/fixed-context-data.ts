@@ -7,6 +7,7 @@ import type {
   MatterRelationKind,
   MatterStatus,
 } from '../contracts/plan-to-nine.ts'
+import { isLocalOnlyStream } from '../connectors/local-only.ts'
 import type { Ref } from '../domain.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import type { Store } from '../storage/store.ts'
@@ -188,10 +189,20 @@ export function matterStreams(store: Store, owner: string, matter: MatterRecord)
     ...(Array.isArray(mRec.sourceRefs) ? mRec.sourceRefs.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
     ...(Array.isArray(mRec.evidence) ? mRec.evidence.flatMap(ev => [ev?.sessionId, ev?.ref]).filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
   ]
-  return resolveSessionBackedStreams(store, owner, rawStreams)
+  // A message the matter quotes may come from another conversation than the matter's own, and counts as that one.
+  const quoted = store.rawDb.prepare('SELECT DISTINCT stream FROM events WHERE id IN (SELECT value FROM json_each(?))')
+    .all(JSON.stringify(rawStreams)).map(row => String(row.stream))
+  return [...resolveSessionBackedStreams(store, owner, rawStreams), ...quoted]
+}
+
+/** The owner's own life, and what comes from a source kept on this Mac, are for the owner and an agent on this Mac. */
+export function staysOnThisMac(store: Store, owner: string, matter: Pick<MatterRecord, 'category' | 'sessionIds' | 'sourceIds' | 'entityRefs' | 'counterpartRefs'>): boolean {
+  return matter.category === 'life' || [...matter.sessionIds, ...matter.sourceIds, ...matter.entityRefs, ...matter.counterpartRefs]
+    .some(key => isLocalOnlyStream(store.rawDb, owner, key))
 }
 
 function isMatterAccessible(store: Store, owner: string, matter: MatterRecord, access: FixedContextAccessFilter | undefined): boolean {
+  if (access && (access.caller === 'external' || (access.maxSensitivity ?? 'l4') !== 'l4') && staysOnThisMac(store, owner, matter)) return false
   return isSubjectAccessible({
     streams: matterStreams(store, owner, matter),
     entities: [...matter.entityRefs ?? [], ...matter.counterpartRefs ?? []].filter((x): x is string => typeof x === 'string' && x.length > 0),

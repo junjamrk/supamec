@@ -2,7 +2,8 @@ import { z } from 'zod'
 import type { ChiefToolContext, McpShapeTool } from '../../chief/tools.ts'
 import type { Ref } from '../../domain.ts'
 import { isSensitivityPermitted } from '../../harness/schema.ts'
-import { resolveSessionBackedStreams } from '../../knowledge/fixed-context-data.ts'
+import { matterStreams, resolveSessionBackedStreams, staysOnThisMac } from '../../knowledge/fixed-context-data.ts'
+import { UnifiedMatterLedger } from '../../personal/matters.ts'
 import { TaskLines } from '../../storage/task-lines.ts'
 import type { SensitivityLevel } from '../../tools/registry.ts'
 
@@ -99,6 +100,7 @@ function loadMatterVisibility(ctx: ChiefToolContext): {
         'SELECT * FROM matters WHERE owner=? ORDER BY updated_at_ms DESC',
       ).all(ctx.owner) as Array<Record<string, unknown>>)
     : []
+  const ledger = new UnifiedMatterLedger(ctx.store.rawDb)
   const visibleIds = new Set<string>()
   const hiddenIds = new Set<string>()
   const activeIds = new Set<string>()
@@ -111,15 +113,16 @@ function loadMatterVisibility(ctx: ChiefToolContext): {
     if (!['resolved', 'cancelled', 'ignored'].includes(status)) activeIds.add(id)
     if (status === 'resolved' || status === 'cancelled') finishedIds.add(id)
     const clueFrameId = typeof r.clue_frame_id === 'string' ? r.clue_frame_id : null
-    const category = String(r.category ?? 'work')
     const streams = [
       ...(typeof r.primary_session_id === 'string' ? [r.primary_session_id] : []),
       ...parseStringArrayJson(r.session_ids_json),
     ]
-    const blockedByPrivate = category === 'life' && maxSens !== 'l4'
     const blockedBySit = Boolean(clueFrameId && hiddenSituationIds.has(clueFrameId))
     const blockedByStream = streams.some(s => !isStreamVisible(ctx, s, excluded, maxSens))
-    if (blockedByPrivate || blockedBySit || blockedByStream) {
+    const matter = ledger.mapMatter(r)
+    const blockedByOrigin = maxSens !== 'l4' && (staysOnThisMac(ctx.store, ctx.owner, matter)
+      || matterStreams(ctx.store, ctx.owner, matter).some(s => ctx.streamSensitivity?.(s as Ref) === 'l4'))
+    if (blockedBySit || blockedByStream || blockedByOrigin) {
       hiddenIds.add(id)
     } else {
       visibleIds.add(id)

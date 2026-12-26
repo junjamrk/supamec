@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { Store } from '../../storage/store.ts'
 import { segmentForCjkFts } from '../cjk-fts.ts'
 import { ClaimsStore, type LearningSignalRecord } from '../claims-store.ts'
-import { matterStreams, openMatters } from '../fixed-context-data.ts'
+import { matterStreams, openMatters, staysOnThisMac } from '../fixed-context-data.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind, SensitivityLevel } from '../trust.ts'
 import type { NightlyScope } from '../nightly-scope.ts'
@@ -455,7 +455,7 @@ export function collectReflectorInputs(opts: {
       for (const matter of openMatters(opts.store, opts.owner, Date.now())) {
         const streams = matterStreams(opts.store, opts.owner, matter)
         if (![...streams, ...matter.sessionIds, ...matter.sourceIds, ...matter.entityRefs, ...matter.counterpartRefs].every(opts.scope.reference)) continue
-        if (!isPrivate && (detectL4OrSecretLeak(matter.title).leaked || streams.some(stream => opts.streamSensitivity?.(stream) === 'l4'))) continue
+        if (!isPrivate && (staysOnThisMac(opts.store, opts.owner, matter) || detectL4OrSecretLeak(matter.title).leaked || streams.some(stream => opts.streamSensitivity?.(stream) === 'l4'))) continue
         obligations.push({
           id: matter.matterId,
           state: matter.status,
