@@ -310,7 +310,7 @@ test('parked: a message is read after one failed call to the source, without a r
   assert.ok(core.reading(row.id)!.judged_at, 'Nobody tried again for an hour')
 })
 
-test('wait-counts: an arrival that waited for its source survives one error', { expectFailure: /given up at its first error/ }, async t => {
+test('wait-counts: an arrival that waited for its source survives one error', async t => {
   const store = new Store(':memory:')
   t.after(() => store.close())
   let now = Date.parse('2026-12-24T09:00:00.000Z'), waits = 5, failures = 1

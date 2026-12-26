@@ -100,6 +100,7 @@ function rowToEntry(row: Record<string, unknown>): InboxEntry {
     receivedAtMs: Number(row.received_at_ms),
     status: String(row.status) as InboxEntryStatus,
     attemptCount: Number(row.attempt_count ?? 0),
+    failureCount: Number(row.failure_count),
     payload,
     ...(row.last_error != null ? { lastError: String(row.last_error) } : {}),
   }
@@ -203,6 +204,10 @@ export class UnifiedInbox implements InboxPort {
 
   postpone(inboxId: string, untilMs: number): void {
     this.db.prepare("UPDATE inbox_entries SET eligible_at_ms = ? WHERE inbox_id = ? AND status = 'queued'").run(untilMs, inboxId)
+  }
+
+  countFailures(inboxIds: readonly string[]): void {
+    this.db.prepare('UPDATE inbox_entries SET failure_count = failure_count + 1 WHERE inbox_id IN (SELECT value FROM json_each(?))').run(JSON.stringify(inboxIds))
   }
 
   leaseNextDomainBatch(options: {

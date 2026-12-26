@@ -55,7 +55,7 @@ function makeFakeInboxPort() {
       const entry: InboxEntry = {
         inboxId: `inb_${items.length}`, owner: input.owner, sourceId: input.sourceId, externalId: input.externalId,
         revision: rev, kind: input.payload.kind, trustDomain: input.trustDomain, batchWindowKey: input.batchWindowKey ?? input.sourceId,
-        occurredAtMs: input.occurredAtMs, receivedAtMs: input.receivedAtMs ?? input.occurredAtMs, status: 'queued', attemptCount: 0, payload: input.payload,
+        occurredAtMs: input.occurredAtMs, receivedAtMs: input.receivedAtMs ?? input.occurredAtMs, status: 'queued', attemptCount: 0, failureCount: 0, payload: input.payload,
       }
       return { entry, deduplicated }
     },

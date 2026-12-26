@@ -1,4 +1,5 @@
 import { sessionListedMigration } from './102-session-listed.ts'
+import { inboxFailureCountMigration } from './103-inbox-failure-count.ts'
 import { appHostStorageMigration, ensureAppHostStorageSchema } from './101-app-host-storage.ts'
 import { brainMemoryControlsMigration, ensureBrainMemoryControlsSchema } from './100-brain-memory-controls.ts'
 import { ensureUnifiedMattersReviewerSchema, unifiedMattersReviewerMigration } from './099-unified-matters-reviewer.ts'
@@ -249,6 +250,7 @@ export {
   ensureAppHostStorageSchema,
   appHostStorageMigration,
   sessionListedMigration,
+  inboxFailureCountMigration,
   brainMemoryControlsMigration,
   unifiedInboxTimersSourcesMigration,
   unifiedMattersReviewerMigration,
@@ -382,5 +384,6 @@ export const MIGRATIONS: readonly Migration[] = [
   brainMemoryControlsMigration,
   appHostStorageMigration,
   sessionListedMigration,
+  inboxFailureCountMigration,
 ] as const
 

@@ -226,6 +226,9 @@ export function ensureUnifiedInboxTimersSourcesSchema(db: DatabaseSync): void {
   if (!hasColumn(db, 'inbox_entries', 'eligible_at_ms')) {
     db.exec('ALTER TABLE inbox_entries ADD COLUMN eligible_at_ms INTEGER NOT NULL DEFAULT 0')
   }
+  if (!hasColumn(db, 'inbox_entries', 'failure_count')) {
+    db.exec('ALTER TABLE inbox_entries ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0')
+  }
   if (!hasColumn(db, 'inbox_cursors', 'cursor_generation')) {
     db.exec('ALTER TABLE inbox_cursors ADD COLUMN cursor_generation INTEGER NOT NULL DEFAULT 0')
   }
