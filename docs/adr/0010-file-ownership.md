@@ -1,9 +1,9 @@
 # 0010 文件按职责组织，硬上限为 1500 行
 
-已采纳。Phase 2 记录决策，架构测试执行 1500 行上限，生成的 Swift 文件不计入。
+已采纳。Phase 2 记录决策，`npm run typecheck` 执行 1500 行上限，生成的 Swift 文件不计入。
 
 按长度拆出的多个 `helpers` 文件可能共同实现一个状态转换。修改一条规则时，读者需要在多个纯转发入口之间找到实际写入点。
 
 每个文件负责一个可命名的概念，1500 行为硬上限。评审依据同一项决定由谁负责，决定是否合并或拆分文件。移除纯转发模块并更新调用方。包边界可使用 `index.ts` 公开接口。出站红线和信息披露等独立规则使用各自的领域名称。
 
-HTTP 路由由 `core/api/router.ts` 统一分发，MCP 处理器挂在同一路由器下。迁移后用现有请求验证鉴权、响应和 MCP 会话，再以架构测试校验文件行数。[架构不变量](../../core/test/arch-invariants.test.ts) · [MCP 测试](../../core/test/mcp-server.test.ts)
+HTTP 路由由 `core/api/router.ts` 统一分发，MCP 处理器挂在同一路由器下。迁移后用现有请求验证鉴权、响应和 MCP 会话，再以边界检查校验文件行数。[边界检查](../../scripts/check-boundaries.ts) · [本机接口权限测试](../../core/test/api-access.test.ts)
