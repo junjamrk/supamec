@@ -61,7 +61,7 @@ extension DeskStore {
       let history = rows.map {
         DeskChiefMessage(id: $0.id, own: $0.isSelf, at: Date(timeIntervalSince1970: Double($0.at) / 1000),
                          text: $0.text, ref: $0.reference, verificationBadge: $0.verificationBadge,
-                         slowSourceLabel: $0.slowSourceLabel, appPreview: $0.appPreview)
+                         appPreview: $0.appPreview)
       }
       if input.local.contains(where: { ids.contains($0.id) }) {
         input.local.removeAll { ids.contains($0.id) }
@@ -144,7 +144,7 @@ extension DeskStore {
         if let index = input.local.firstIndex(where: { $0.id == answerID }) {
           input.local[index] = DeskChiefMessage(
             id: answerID, own: false, at: Date(), text: result.answer, ref: result.citations.first,
-            verificationBadge: result.verificationBadge?.rawValue, slowSourceLabel: result.slowSourceLabel
+            verificationBadge: result.verificationBadge
           )
         }
         var notes: [String] = []

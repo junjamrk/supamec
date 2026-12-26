@@ -4,12 +4,14 @@ import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { ensurePolicyAndChannelsSchema } from '../../outbound/intents.ts'
 import { ClaimsStore } from '../claims-store.ts'
+import { isContentOrSlugTombstoned } from '../claims-store/mutations.ts'
 import {
   normalizePageSlug,
   parseDualZonePage,
   renderDualZonePage,
 } from '../dual-brain.ts'
 import { detectL4OrSecretLeak, validateMemfsWrite } from '../memfs.ts'
+import { texts } from '../nightly-scope.ts'
 import type { BrainKind, SensitivityLevel } from '../trust.ts'
 import {
   EXPEL_INITIAL_SCORE,
@@ -270,6 +272,12 @@ export function applyAceDeltas(opts: {
 
     if (op.op === 'ADD_BULLET' && op.sensitivity === 'l4' && opts.brain === 'work') {
       outcomes.push({ op: op.op, slug, status: 'blocked', reason: 'work_brain_l4_leak_blocked' })
+      blockedCount += 1
+      continue
+    }
+
+    if (opts.db && isContentOrSlugTombstoned(opts.db, opts.owner, opts.brain, { slug, text: texts(op).join('\n'), nowIso })) {
+      outcomes.push({ op: op.op, slug, status: 'blocked', reason: 'forgotten_by_owner' })
       blockedCount += 1
       continue
     }

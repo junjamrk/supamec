@@ -12,6 +12,7 @@ import type {
   TypedDecisionSpec,
 } from '../contracts/plan-to-nine.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
+import { withStoreSavepoint } from '../storage/savepoint.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { readSentWrite } from './app-action-ledger.ts'
 import { AppActionGate, type InvokeDirectoryAppActionResult } from './app-action-gate.ts'
@@ -680,7 +681,7 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     return updated
   }
 
-  /** What the app stored goes with it unless the owner chose to keep it. The history of its actions stays. */
+  /** What the app stored and what its sources delivered go with it unless the owner chose to keep them. The history of its actions stays. */
   async uninstallApp(appId: string, keepData = false): Promise<boolean> {
     const existing = this.storage.getInstall(this.owner, appId)
     if (!existing) return false
@@ -689,8 +690,11 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
     await this.processHost.stopIdleAppProcess(appId)
     this.chiefBridge.unregisterAppTools(appId)
     this.processHost.forgetApp(appId)
-    if (!keepData) forgetApp(this.storage, this.owner, appId)
-    this.storage.deleteInstall(this.owner, appId)
+    withStoreSavepoint(this.storage.rawDb, () => {
+      if (!keepData) forgetApp(this.storage, this.owner, appId)
+      this.storage.deleteInstall(this.owner, appId)
+    })
+    if (!keepData) this.chiefBridge.forgetEmissions(appId)
     rmSync(join(this.pendingRootDir, appId), { recursive: true, force: true })
     if (existing.directoryPath.startsWith(this.installedRootDir + '/')) {
       rmSync(existing.directoryPath, { recursive: true, force: true })

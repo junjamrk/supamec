@@ -19,4 +19,10 @@ extension CoreAPI {
   public static func listSources() -> CoreRequest<ListSourcesResponse> {
     CoreRequest(method: .get, path: ["api", "sources"])
   }
+
+  /// Erase what a declared source delivered, then delete the source, its settings and its saved secrets.
+  /// `DELETE /api/sources/{sourceId}`
+  public static func removeSource(sourceId: String) -> CoreRequest<RemoveSourceResponse> {
+    CoreRequest(method: .delete, path: ["api", "sources", sourceId])
+  }
 }

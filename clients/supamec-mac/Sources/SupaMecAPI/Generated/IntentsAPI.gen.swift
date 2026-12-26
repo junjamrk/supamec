@@ -2,36 +2,6 @@
 import Foundation
 
 extension CoreAPI {
-  /// Approves a draft revision and submits it.
-  /// `POST /api/intents/{intentKey}/approve`
-  public static func approveIntent(intentKey: String, _ body: ApproveIntentBody) -> CoreRequest<ApproveIntentResponse> {
-    CoreRequest(method: .post, path: ["api", "intents", intentKey, "approve"], body: body)
-  }
-
-  /// Cancels an outbound intent before it is sent. The body is optional.
-  /// `POST /api/intents/{intentKey}/cancel`
-  public static func cancelIntent(intentKey: String, _ body: IntentRejectionRequest) -> CoreRequest<IntentRejection> {
-    CoreRequest(method: .post, path: ["api", "intents", intentKey, "cancel"], body: body)
-  }
-
-  /// An outbound intent with its red lines and breaker state.
-  /// `GET /api/intents/{intentKey}`
-  public static func getIntent(intentKey: String) -> CoreRequest<GetIntentResponse> {
-    CoreRequest(method: .get, path: ["api", "intents", intentKey])
-  }
-
-  /// Previews what the channel writer would send. The body is optional.
-  /// `POST /api/intents/{intentKey}/preview`
-  public static func previewIntent(intentKey: String, _ body: PreviewIntentBody) -> CoreRequest<PreviewIntentResponse> {
-    CoreRequest(method: .post, path: ["api", "intents", intentKey, "preview"], body: body)
-  }
-
-  /// Rejects an outbound draft. The body is optional.
-  /// `POST /api/intents/{intentKey}/reject`
-  public static func rejectIntent(intentKey: String, _ body: IntentRejectionRequest) -> CoreRequest<IntentRejection> {
-    CoreRequest(method: .post, path: ["api", "intents", intentKey, "reject"], body: body)
-  }
-
   /// Resolves an intent whose delivery is unknown. Resend asks the channel first and answers mark_sent if the message arrived.
   /// `POST /api/intents/{intentKey}/resolve`
   public static func resolveIntent(intentKey: String, _ body: ResolveIntentBody) -> CoreRequest<ResolveIntentResponse> {

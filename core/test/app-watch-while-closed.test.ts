@@ -36,7 +36,8 @@ test('a stop-loss line is watched while the app is closed, and a fall below it r
   await core.post('/api/apps/v2/stock-desk/lifecycle', { action: 'enable' })
 
   await until(() => stored('alerts')[0].triggered, 'the line to be crossed without opening the app')
-  assert.ok(stored('stop_loss_watch').checkedAt >= before)
+  // The app notes the time of its check after it has marked the line.
+  await until(() => stored('stop_loss_watch').checkedAt >= before, 'the check to be noted')
   await until(() => db.prepare("SELECT 1 FROM decision_logs WHERE source_id='app:stock-desk' AND kind='wake' AND note='reason=app_alert'").get(), 'the chief to be woken')
   await until(() => db.prepare("SELECT 1 FROM app_notices WHERE app_id='stock-desk' AND body LIKE '%跌破止损线%'").get(), 'the owner to be told')
 })

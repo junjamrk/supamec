@@ -13,18 +13,18 @@ const isRead = (method: string) => method === 'GET' || method === 'HEAD'
 
 const RULES = immutableMap<string, Rule>([
   // Day-to-day product surfaces.
-  ['health', 'read'], ['status', 'read'], ['account', 'read'], ['briefings', 'read'], ['conversations', 'read'],
-  ['decisions', 'read'], ['entities', 'read'], ['events', 'read'], ['ledger', 'read'], ['notifications', 'read'],
-  ['observe', 'read'], ['digest', 'read'], ['sessions', 'read'],
-  ['desk', 'all'], ['clues', 'all'], ['funnel', 'all'], ['mutes', 'all'], ['open-loops', 'all'], ['obligations', 'all'],
-  ['intents', 'all'], ['drafts', 'all'], ['preferences', 'all'], ['proposals', 'all'], ['learnings', 'all'],
-  ['learning', 'all'], ['knowledge', 'all'], ['kb', 'all'], ['memory', 'all'], ['chief', 'all'], ['routines', 'all'],
+  ['health', 'read'], ['status', 'read'], ['account', 'read'], ['briefings', 'read'],
+  ['decisions', 'read'], ['events', 'read'], ['ledger', 'read'], ['notifications', 'read'],
+  ['digest', 'read'], ['sessions', 'read'],
+  ['desk', 'all'], ['clues', 'all'], ['obligations', 'all'],
+  ['intents', 'all'], ['preferences', 'all'], ['proposals', 'all'],
+  ['learning', 'all'], ['knowledge', 'all'], ['memory', 'all'], ['chief', 'all'], ['routines', 'all'],
   ['rules', 'all'], ['stop', 'all'],
   // Coding runs: approve, steer, stop and review from anywhere; agent definitions stay local.
   ['harness', (method, path) => isRead(method) || path[3] !== 'specs'],
   // Visible but not changeable remotely.
-  ['sources', 'read'], ['models', 'read'], ['packs', 'read'], ['plugins', 'read'], ['apps', 'read'], ['policy', 'read'],
-  ['ambient', 'read'], ['presence', 'read'], ['workspace', 'read'], ['runtimes', 'read'],
+  ['sources', 'read'], ['models', 'read'], ['packs', 'read'], ['apps', 'read'], ['policy', 'read'],
+  ['presence', 'read'], ['runtimes', 'read'],
   ['outbound', (method, path) => isRead(method) || (method === 'POST' && path[4] === 'visible' && path.length === 5)],
 ])
 

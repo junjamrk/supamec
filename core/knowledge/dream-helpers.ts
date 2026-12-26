@@ -32,6 +32,7 @@ import {
   runGit,
 } from './dual-brain.ts'
 import { assertContainedPath, atomicWriteFileSync, detectL4OrSecretLeak } from './memfs.ts'
+import { nightlyScope, type NightlyScope } from './nightly-scope.ts'
 import { referencesScopedPage } from './claims-store/scope.ts'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
@@ -237,7 +238,7 @@ export function isDreamConsolidationAllowed(
 
 export function collectDreamInputs(opts: Parameters<typeof collectReflectorInputs>[0]) {
   const bundle = collectReflectorInputs(opts)
-  const shared = (entry: unknown) => !referencesScopedPage(JSON.stringify(entry))
+  const shared = (entry: unknown) => !referencesScopedPage(JSON.stringify(entry)) && !opts.scope.forgotten(entry)
   return {
     ...bundle,
     recentEvents: bundle.recentEvents.filter(shared),
@@ -253,7 +254,8 @@ export async function dreamEvidence(options: {
   store: Store
   dualBrain: DualBrainKB
   owner: string
-  scope?: Parameters<typeof collectReflectorInputs>[0]['scope']
+  scope?: NightlyScope
+  nowMs?: number
   streamSensitivity?: (stream: Ref) => SensitivityLevel
 }, brain: BrainKind) {
   const isPrivate = brain === 'private'
@@ -263,7 +265,7 @@ export async function dreamEvidence(options: {
     claims,
     owner: options.owner,
     brain,
-    scope: options.scope,
+    scope: options.scope ?? nightlyScope(options.store, options.owner, brain, options.streamSensitivity, options.nowMs),
     streamSensitivity: stream => {
       const ref = refSchema.safeParse(stream)
       return ref.success ? options.streamSensitivity?.(ref.data) ?? 'unknown' : 'unknown'
@@ -295,6 +297,7 @@ export function createLlmDreamConsolidator(options: {
   dualBrain: DualBrainKB
   owner: string
   streamSensitivity?: (stream: Ref) => SensitivityLevel
+  nowMs?: number
   maxPages?: number
   timeoutMs?: number
   skipWhenEmpty?: boolean
@@ -325,7 +328,7 @@ export function createLlmDreamConsolidator(options: {
       timeoutMs,
     })
 
-    if (options.allowed && !options.allowed()) return
+    if (options.allowed?.() === false || options.store.knowledgeJournal.isMemoryPaused(options.owner).paused) return
     if (reflected.deltas.length > 0) {
       ctx.applyDeltas(reflected.deltas)
     }

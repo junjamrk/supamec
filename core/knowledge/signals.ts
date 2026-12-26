@@ -1,24 +1,6 @@
 import { z } from 'zod'
 import type { BrainKind, SensitivityLevel } from './trust.ts'
 
-export const LEARNING_SIGNAL_KINDS = [
-  'draft_approved_unmodified',
-  'draft_edited',
-  'draft_rejected_explicit',
-  'draft_expired_unattended',
-  'funnel_feedback',
-  'claim_corrected',
-  'dream_reverted',
-  'harness_trajectory',
-  'verdict_violation',
-  'disclosure_corrected',
-  'code_review_feedback',
-  'tool_policy_rejected',
-  'verbal_correction',
-] as const
-
-export const learningSignalKindSchema = z.enum(LEARNING_SIGNAL_KINDS)
-
 const signalCommonSchema = z.object({
   signalId: z.string().optional(),
   owner: z.string().min(1),

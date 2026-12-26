@@ -60,7 +60,7 @@ export const messageSchema = z.object({
   text: z.string(), isSelf: z.boolean(), at: z.number().int(),
   /** The kinds of the message's parts that are not text, in order. Absent when there are none. */
   parts: z.array(messagePartKind).optional(),
-  reference: z.string().optional(), verificationBadge: z.string().optional(), slowSourceLabel: z.string().optional(),
+  reference: z.string().optional(), verificationBadge: z.string().optional(),
   appPreview: appPreviewSchema.optional(),
 })
 export type SessionMessage = z.infer<typeof messageSchema>
@@ -91,11 +91,17 @@ const sessionCard = z.object({
   evidence: z.array(z.object({ id: z.string(), at: z.number().int(), direction: z.enum(['inbound', 'outbound']) })),
 })
 
+/** `id` settles it (`resolveIntent`). `accepted` means the source took the message but could not be read back. */
+export const unconfirmedSendSchema = z.object({ id: z.string(), text: z.string(), accepted: z.boolean() })
+export type UnconfirmedSend = z.infer<typeof unconfirmedSendSchema>
+
 export const sessionDetailSchema = z.object({
   person: sessionCard.optional(),
   delivery: sessionDeliverySchema.optional(),
   replyRevision: z.string().optional(),
-  results: z.array(automationResult),
+  results: z.array(automationResult.extend({
+    unconfirmedSend: unconfirmedSendSchema.optional().describe('The message a notice about an unconfirmed send is about.'),
+  })),
   reading: z.array(readingNotice).optional().describe('What reading could not do for the newest messages, and why.'),
   session: sessionRecordSchema, messages: z.array(messageSchema), related: z.array(sessionIdSchema),
   cwd: z.string().optional(),

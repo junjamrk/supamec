@@ -4,7 +4,7 @@ import { it } from 'node:test'
 import { formatRef } from '../domain.ts'
 import { Store } from '../storage/store.ts'
 import { TaskLines } from '../storage/task-lines.ts'
-import { bootAcpDaemon, OWNER, script } from './acp-daemon-fixture.ts'
+import { bootAcpDaemon, OWNER, script, type StubStep } from './acp-daemon-fixture.ts'
 
 type Daemon = Awaited<ReturnType<typeof bootAcpDaemon>>
 
@@ -247,4 +247,47 @@ it('keeps a source the chief was asked to connect until the owner is back, with 
   const { registered } = (await d.api('GET', '/api/sources/declarations')).body
   const tickets = registered.find((row: { id: string }) => row.id === 'tickets')
   assert.deepEqual([tickets?.proposed, tickets?.enabled], [true, false], 'it waits in Settings and is not connected')
+})
+
+const use = (name: string, args: unknown, extra: Partial<Extract<StubStep, { op: 'call' }>> = {}): StubStep =>
+  ({ op: 'call', name: 'use_tool', args: { name, arguments: args }, ...extra })
+const called = (d: Awaited<ReturnType<typeof bootAcpDaemon>>) => d.log().filter(e => e.call)
+const textOf = (entry: { result?: unknown } | undefined) => (entry?.result as { text: string }[])[0]!.text
+
+it('a looked-up tool runs in the same turn and is shown and recorded under its own name', async t => {
+  const d = await bootAcpDaemon(t)
+  for (const as of [undefined, 'claude', 'codex'] as const) {
+    const answer = await d.ask(script(use('owner_rules', { action: 'list' }, as ? { as } : {})))
+    assert.deepEqual(called(d).at(-1)?.result, { rules: [] })
+    assert.deepEqual(answer.body.toolCalls.map((c: { name: string; args: unknown; ok: boolean }) => [c.name, c.args, c.ok]),
+      [['owner_rules', { action: 'list' }, true]], as)
+  }
+  // Wrong arguments come back with the definition, so the next call can be right.
+  await d.ask(script(use('owner_rules', { action: 'dance' })))
+  assert.match(d.log().filter(e => e.failed).at(-1)!.failed!, /Invalid arguments for tool owner_rules.*Definition: \{"name":"owner_rules"/su)
+})
+
+it('a looked-up tool meets the same checks as a carried one', async t => {
+  const d = await bootAcpDaemon(t)
+  // A read-only chief gets no tool that changes files, by any name.
+  await d.ask(script(use('file_edit', { path: 'a', oldText: 'a', newText: 'b' })))
+  assert.match(d.log().filter(e => e.failed).at(-1)!.failed!, /Unknown tool: file_edit/u)
+
+  const gate = d.daemon.harness()!.policyGate!
+  gate.upsertToolRule({ owner: OWNER, scopeLevel: 'tool', targetPattern: 'delete_agent_spec', effect: 'deny' })
+  await d.ask(script(use('delete_agent_spec', { specId: 'x' })))
+  assert.match(textOf(called(d).at(-1)), /policy_denied/u)
+
+  gate.upsertToolRule({ owner: OWNER, scopeLevel: 'tool', targetPattern: 'define_agent', effect: 'require_approval' })
+  const asked = d.ask(script(use('define_agent', { name: 'Clerk', role: 'assistant', runtimeId: 'internal' })))
+  let pending: { approvalId: string; toolName: string; args: Record<string, unknown> } | undefined
+  for (let i = 0; i < 100 && !pending; i++) {
+    pending = (await d.api('GET', '/api/harness/approvals')).body.approvals[0]
+    if (!pending) await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  assert.equal(pending?.toolName, 'define_agent')
+  assert.equal(pending?.args.name, 'Clerk', 'the owner sees the real arguments')
+  await d.api('POST', `/api/harness/approvals/${pending!.approvalId}/resolve`, { decision: 'deny' })
+  await asked
+  assert.match(textOf(called(d).at(-1)), /owner_/u)
 })

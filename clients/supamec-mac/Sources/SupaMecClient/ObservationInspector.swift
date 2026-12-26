@@ -37,12 +37,10 @@ struct HistoricalObservation: Decodable {
   let fields: [ObservationField]
 }
 enum ObservationSubject {
-  case decision(CoreDecision)
   case obligation(LedgerItem, LedgerItem.Entry)
 
   var key: String {
     switch self {
-    case .decision(let decision): return "decision/" + String(decision.id) + "/" + decision.owner
     case .obligation(let item,_): return "obligation/" + item.id
     }
   }
@@ -113,7 +111,6 @@ struct ObservationInspector: View {
         do {
           let result: HistoricalObservation
           switch subject {
-          case .decision(let decision): result = try await api.observation(ref, for:decision)
           case .obligation(let item,let entry): result = try await api.observation(ref, for:item, entry:entry)
           }
           guard !Task.isCancelled else { return }

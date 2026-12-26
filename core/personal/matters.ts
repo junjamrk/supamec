@@ -1,8 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
-  InboxTimerKind,
-  MatterBoundTimer,
   MatterEvidence,
   MatterLedgerPort,
   MatterReadinessView,
@@ -142,20 +140,6 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     }
   }
 
-  private mapTimer(row: Record<string, unknown>): MatterBoundTimer {
-    return {
-      timerId: String(row.timer_id),
-      owner: String(row.owner),
-      matterId: String(row.matter_id),
-      kind: String(row.kind) as InboxTimerKind,
-      dueAtMs: Number(row.due_at_ms),
-      ...(row.repeat_interval_ms != null ? { repeatIntervalMs: Number(row.repeat_interval_ms) } : {}),
-      ...(row.note != null ? { note: String(row.note) } : {}),
-      status: String(row.status) as MatterBoundTimer['status'],
-      createdAtMs: Number(row.created_at_ms),
-    }
-  }
-
   resolveCanonicalMatterId(owner: string, idOrLegacy: string): string {
     const exact = this.db.prepare(
       'SELECT matter_id FROM matters WHERE owner = ? AND matter_id = ? LIMIT 1',
@@ -226,6 +210,7 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
       readonly statuses?: readonly MatterStatus[]
       readonly sessionId?: string
       readonly clueFrameId?: string
+      readonly entityRef?: string
       readonly includeResolvedSinceMs?: number
     } = {},
   ): readonly MatterRecord[] {
@@ -250,6 +235,10 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
     if (filter.clueFrameId) {
       clauses.push('clue_frame_id = ?')
       params.push(filter.clueFrameId)
+    }
+    if (filter.entityRef) {
+      clauses.push('EXISTS(SELECT 1 FROM json_each(entity_refs_json) WHERE value = ?)')
+      params.push(filter.entityRef)
     }
 
     const rows = this.db.prepare(
@@ -518,14 +507,6 @@ export class UnifiedMatterLedger implements MatterLedgerPort {
         cancelledTimerIds: [],
       }
     })
-  }
-
-  listBoundTimers(owner: string, matterId: string): readonly MatterBoundTimer[] {
-    const canonical = this.resolveCanonicalMatterId(owner, matterId)
-    const rows = this.db.prepare(
-      'SELECT * FROM matter_timers WHERE owner = ? AND matter_id = ? ORDER BY due_at_ms ASC, timer_id ASC',
-    ).all(owner, canonical) as Array<Record<string, unknown>>
-    return rows.map(r => this.mapTimer(r))
   }
 
   resolveMatter(input: {

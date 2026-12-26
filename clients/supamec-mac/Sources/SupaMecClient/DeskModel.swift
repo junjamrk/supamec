@@ -77,7 +77,6 @@ public struct DeskChiefMessage: Identifiable, Equatable {
   public var ref: String?
   public let isOfflineError: Bool
   public var verificationBadge: String?
-  public var slowSourceLabel: String?
   public var appPreview: SessionMessage.AppPreview?
   /// The memory this message says was kept, while the owner can still undo it here.
   var remembered: (id: String, fact: String)?
@@ -85,7 +84,7 @@ public struct DeskChiefMessage: Identifiable, Equatable {
   public static func == (a: Self, b: Self) -> Bool {
     a.id == b.id && a.own == b.own && a.at == b.at && a.text == b.text && a.ref == b.ref
       && a.isOfflineError == b.isOfflineError && a.verificationBadge == b.verificationBadge
-      && a.slowSourceLabel == b.slowSourceLabel && a.appPreview == b.appPreview && a.remembered?.id == b.remembered?.id
+      && a.appPreview == b.appPreview && a.remembered?.id == b.remembered?.id
   }
 
   public init(
@@ -96,7 +95,6 @@ public struct DeskChiefMessage: Identifiable, Equatable {
     ref: String?,
     isOfflineError: Bool = false,
     verificationBadge: String? = nil,
-    slowSourceLabel: String? = nil,
     appPreview: SessionMessage.AppPreview? = nil
   ) {
     self.id = id
@@ -106,7 +104,6 @@ public struct DeskChiefMessage: Identifiable, Equatable {
     self.ref = ref
     self.isOfflineError = isOfflineError
     self.verificationBadge = verificationBadge
-    self.slowSourceLabel = slowSourceLabel
     self.appPreview = appPreview
   }
 }

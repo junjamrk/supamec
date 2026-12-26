@@ -55,7 +55,7 @@ export interface ChiefAnswerValidation {
   violations: VerdictViolation[]
 }
 
-export type ChiefVerificationBadge = 'verifier_independent' | 'slow_tail_converged'
+export type ChiefVerificationBadge = 'verifier_independent'
 
 export interface ChiefAskResult {
   answer: string
@@ -76,7 +76,6 @@ export interface ChiefAskResult {
   replayedTools?: string[]
   interruptedTools?: string[]
   verificationBadge?: ChiefVerificationBadge
-  slowSourceLabel?: string
   hostFacts?: ChiefHostFacts
 }
 

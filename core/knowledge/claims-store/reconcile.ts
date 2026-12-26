@@ -127,6 +127,7 @@ function findMatchingForgetTombstone(
       !tok.startsWith('claim:')
       && !tok.startsWith('slug:')
       && !tok.startsWith('doc:')
+      && !tok.startsWith('source:')
       && tok.length >= 2
       && hay.includes(tok)
     ) {

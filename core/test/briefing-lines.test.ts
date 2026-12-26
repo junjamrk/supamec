@@ -22,3 +22,24 @@ it('a briefing keeps one clue together, says where each item stands and leaves o
   const lines = results.find((row: { kind: string }) => row.kind === 'briefing').lines.map((line: { text: string }) => line.text)
   assert.deepEqual(lines, ['【请把蓝桥合同签一下。】等你 · 请把蓝桥合同签一下。', '【请把蓝桥合同签一下。】等你 · 合同签完请付首付款。', '等你 · 周报模板用哪个？'])
 })
+
+it('the next briefing says only what is new', async t => {
+  const { conversation, eventually, reading, api, owner, daemon, clock } = await agentConversation(t)
+  const ask = async (text: string) => {
+    const event = conversation.say('peer', text)
+    await eventually(() => !!reading(event)?.judged_at, text)
+  }
+  const routine = daemon.routineScheduler()!.listRoutines(owner).find(row => row.match?.builtin === 'briefing')!
+  const briefing = async () => {
+    await clock.advanceBy(60_000)
+    await api(`/api/routines/${routine.routineId}/run`, { body: {} })
+    const { sessions } = await api('/api/sessions')
+    const { results } = await api('/api/sessions/' + encodeURIComponent(sessions.find((row: { kind: string }) => row.kind === 'superagent').id))
+    return results.filter((row: { kind: string }) => row.kind === 'briefing').map((row: { lines: { text: string }[] }) => row.lines.map(line => line.text))
+  }
+  await ask('周报模板用哪个？')
+  assert.deepEqual(await briefing(), [['等你 · 周报模板用哪个？']])
+  await ask('展厅报价看一下？')
+  const said = await briefing()
+  assert.deepEqual(said.flat().sort(), ['等你 · 周报模板用哪个？', '等你 · 展厅报价看一下？'].sort())
+})

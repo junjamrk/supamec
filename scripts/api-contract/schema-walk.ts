@@ -23,7 +23,8 @@ export function nonNull(schema: JsonSchema): { schema: JsonSchema, nullable: boo
   return { schema, nullable: false }
 }
 
-function references(node: unknown, found: string[]): string[] {
+/** Names of the components a node refers to, appended to `found`. */
+export function references(node: unknown, found: string[]): string[] {
   if (Array.isArray(node)) node.forEach(item => references(item, found))
   else if (node && typeof node === 'object') {
     const name = refName(node as JsonSchema)

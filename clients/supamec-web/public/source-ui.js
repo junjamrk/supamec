@@ -13,6 +13,12 @@ const prerequisites = { 'dingtalk.dws': 'source_needs_admin' }
 const phases = ['available', 'setup', 'connecting', 'connected', 'failed', 'disconnecting']
 const reasons = ['authorization', 'transport', 'account', 'archive', 'retirement']
 const triageRefusals = ['model_not_first_party']
+// Switching off a source that is only declared keeps what it delivered. Removing it does not.
+const endings = {
+  disconnect: { title: 'settings_disconnect', note: 'source_erase', confirm: 'source_confirm_erase', busy: 'source_disconnecting', failed: 'source_disconnect_failed' },
+  disable: { title: 'package_disable', note: 'source_disable_note', confirm: 'package_disable', busy: 'auto_saving', failed: 'source_submit_failed' },
+  remove: { title: 'settings_remove', note: 'source_remove_note', confirm: 'source_confirm_remove', busy: 'source_removing', failed: 'source_remove_failed' },
+}
 
 function sourceRow(raw) {
   const {
@@ -174,15 +180,16 @@ export function sourceSections(ctx, request, action, openModal) {
       data-sx-source-${op}="${esc(id)}" ${action(() => sourceDialog(ctx, source, op, openModal))}>${t(label)}</button>`
     const busy = ctx.state.pendingSource
     if (busy?.id === id || phase === 'connecting' || phase === 'disconnecting') {
-      const stopping = busy?.id === id ? busy.op === 'disconnect' : phase === 'disconnecting'
-      return `<span role="status" class="text-xs muted">${t(stopping ? 'source_disconnecting' : 'source_connecting')}</span>`
+      const ending = endings[busy?.id === id ? busy.op : phase === 'disconnecting' ? 'disconnect' : undefined]
+      return `<span role="status" class="text-xs muted">${t(ending?.busy ?? 'source_connecting')}</span>`
     }
-    if (phase === 'connected') return manage ? command('disconnect', 'settings_disconnect') :
+    const remove = source.registryOnly && source.origin !== 'builtin' && !source.proposed ? command('remove', 'settings_remove') : ''
+    if (phase === 'connected') return manage ? command(...(source.registryOnly ? ['disable', 'package_disable'] : ['disconnect', 'settings_disconnect'])) + remove :
       `<button class="badge badge-green" data-sx-settings-open="sources" title="${t('settings_manage_sources')}">${t('settings_installed')}</button>`
     if (source.missingDependency) return phase === 'available' ? '' : command('disconnect', 'settings_disconnect')
     if (phase === 'failed') return badge('badge-warn', t('source_failed')) +
       (reason === 'retirement' ? '' : command('install', 'tree_retry')) + command('disconnect', 'settings_disconnect')
-    return command('install', phase === 'setup' ? 'source_setup' : 'settings_install')
+    return remove + command('install', phase === 'setup' ? 'source_setup' : 'settings_install')
   }
 
   function row(source, manage) {
@@ -347,12 +354,12 @@ function sourceDialog(ctx, source, op, openModal) {
   const local = () => ui.data.connection?.mode === 'local' && ui.route === 'settings'
   if (!local() || state.pendingSource) return
   const { id, name, account } = source
-  const disconnect = op === 'disconnect'
+  const ending = endings[op]
   // Asked once. History the owner already agreed to is not asked about again when a source reconnects.
-  const budget = !disconnect && !['approved', 'completed'].includes(source.historyConsentStatus) && source.initialHistoryBudget
+  const budget = !ending && !['approved', 'completed'].includes(source.historyConsentStatus) && source.initialHistoryBudget
   // The agent suggested this one, so the owner sees what it will run or connect to whatever the agent called it.
-  const acknowledge = !disconnect && (source.level !== 'low' || source.proposed)
-  const modal = openModal(`${t(disconnect ? 'settings_disconnect' : 'settings_install')} · ${esc(name)}`, '')
+  const acknowledge = !ending && (source.level !== 'low' || source.proposed)
+  const modal = openModal(`${t(ending?.title ?? 'settings_install')} · ${esc(name)}`, '')
   modal.dataset.sxSourceDialog = id
   const form = modal.querySelector('form')
   let step
@@ -458,15 +465,15 @@ function sourceDialog(ctx, source, op, openModal) {
   }
 
   function show(body, label) {
-    const estimate = !disconnect && (source.history || source.realtime) ? `<div class="stack-sm">
+    const estimate = !ending && (source.history || source.realtime) ? `<div class="stack-sm">
       <span class="text-sm" data-source-estimate>${esc(sourceEstimate(source))}</span>
       <span class="text-xs muted">${t('intake_estimate_hint')}</span>
     </div>` : ''
     form.innerHTML = `${estimate}${body}
       <div role="alert" class="text-xs"></div>
       <div class="modal-foot">
-        <span role="status" class="text-xs muted">${t(disconnect ? 'source_disconnecting' : 'source_connecting')}</span>
-        <button type="submit" class="${disconnect ? 'btn-danger' : 'btn-ink'}" data-sx-source-submit="${op}">${t(label)}</button>
+        <span role="status" class="text-xs muted">${t(ending?.busy ?? 'source_connecting')}</span>
+        <button type="submit" class="${ending ? 'btn-danger' : 'btn-ink'}" data-sx-source-submit="${op}">${t(label)}</button>
       </div>`
     const ack = form.querySelector('[data-sx-source-ack]')
     if (ack) {
@@ -486,12 +493,12 @@ function sourceDialog(ctx, source, op, openModal) {
     if (ack && !ack.checked) return
     const list = ctx.sourceRequest()
     const current = list.value?.find(row => row.id === id)
-    if (disconnect && list.loading) {
+    if (ending && list.loading) {
       error().textContent = t('source_sources_loading')
       return
     }
     if (list.error || !current || current.level !== source.level || current.account?.id !== account?.id ||
-        (disconnect ? current.phase !== source.phase : !['available', 'failed', 'setup'].includes(current.phase))) {
+        (ending ? current.phase !== source.phase : !['available', 'failed', 'setup'].includes(current.phase))) {
       error().textContent = t('source_source_changed')
       return
     }
@@ -517,14 +524,21 @@ function sourceDialog(ctx, source, op, openModal) {
     try {
       const encId = encodeURIComponent(id)
       if (source.registryOnly) {
-        if (source.proposed && !disconnect) {
+        if (op === 'remove') {
+          await ctx.apiWrite('DELETE', `/core/sources/${encId}`)
+          ctx.reloadSources()
+          if (modal.open) close()
+          await ctx.refresh()
+          return
+        }
+        if (source.proposed && !ending) {
           await ctx.apiPost(`/core/sources/${encId}/approve`, {
             fields: Object.fromEntries(Object.entries(body).filter(([, value]) => value !== '')),
             history: readHistory ? 'approved' : 'declined',
           })
-        } else if (!disconnect) await answerHistory()
+        } else if (!ending) await answerHistory()
         await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
-          enabled: !disconnect,
+          enabled: !ending,
           ...(typeof savedTrusted === 'boolean' ? { trusted: savedTrusted } : {}),
           ...(typeof savedLocalOnly === 'boolean' ? { localOnly: savedLocalOnly } : {}),
         })
@@ -535,7 +549,7 @@ function sourceDialog(ctx, source, op, openModal) {
       }
       const response = await ctx.apiPost(`/core/sources/${encId}/${op}`, body)
       const isConnected = response?.result?.state === 'connected' || response?.source?.phase === 'connected'
-      if (!disconnect && (isConnected || source.declaredPolicy)) {
+      if (!ending && (isConnected || source.declaredPolicy)) {
         if (isConnected) await answerHistory()?.catch(() => null)
         if (typeof savedTrusted === 'boolean' || typeof savedLocalOnly === 'boolean') {
           await ctx.apiWrite('PATCH', `/core/sources/${encId}/policy`, {
@@ -554,7 +568,7 @@ function sourceDialog(ctx, source, op, openModal) {
         const directory = ctx.sourceRequest()
         directory.value = directory.value?.map(row => row.id === id ? next : row)
       }
-      if (modal.open && local() && !disconnect && result?.state === 'input_required') {
+      if (modal.open && local() && !ending && result?.state === 'input_required') {
         const fields = setupFields(esc, next, result)
         show(fields, 'source_continue')
         if (step === result.step && result.fields.length) error().textContent = t('source_invalid')
@@ -565,8 +579,8 @@ function sourceDialog(ctx, source, op, openModal) {
       await ctx.refresh()
     } catch (failure) {
       if (modal.open) {
-        const reason = disconnect ? 'disconnect_failed' : rejection[failure?.status] ?? 'submit_failed'
-        error().textContent = failure?.status === 422 && source.proposed ? failure.message : t('source_' + reason)
+        const reason = ending?.failed ?? 'source_' + (rejection[failure?.status] ?? 'submit_failed')
+        error().textContent = failure?.status === 422 && source.proposed ? failure.message : t(reason)
         if (ack) ack.disabled = false
         inputs.forEach(input => { input.disabled = false })
         form.querySelector('input')?.focus()
@@ -583,8 +597,8 @@ function sourceDialog(ctx, source, op, openModal) {
     event.preventDefault()
     if (event.submitter?.dataset.sxSourceSubmit === op) void submit()
   })
-  if (disconnect) {
-    show(`<strong>${esc(account?.label || name)}</strong><div class="sx-action-warnings">${t('source_erase')}</div>`, 'source_confirm_erase')
+  if (ending) {
+    show(`<strong>${esc(account?.label || name)}</strong><div class="sx-action-warnings">${t(ending.note)}</div>`, ending.confirm)
   } else if (acknowledge || budget || source.configFields?.length) {
     const declFields = source.configFields?.length ? setupFields(esc, source, { step: 'configure', fields: source.configFields, oauthUrl: source.oauthUrl }) : ''
     const budgetHtml = budget ? `<div class="panel-card" style="padding:10px">

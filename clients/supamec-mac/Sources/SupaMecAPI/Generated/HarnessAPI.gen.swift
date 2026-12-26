@@ -14,36 +14,6 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "harness", "runs"], body: body)
   }
 
-  /// Creates or replaces an agent spec and syncs its triggers. Owner token only.
-  /// `POST /api/harness/specs`
-  public static func createHarnessSpec(_ body: HarnessUpsertSpecRequest) -> CoreRequest<AgentSpecWriteResult> {
-    CoreRequest(method: .post, path: ["api", "harness", "specs"], body: body)
-  }
-
-  /// Adds a shared task to the run.
-  /// `POST /api/harness/runs/{runId}/tasks`
-  public static func createHarnessTask(runId: String, _ body: CreateHarnessTaskBody) -> CoreRequest<CreateHarnessTaskResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "runs", runId, "tasks"], body: body)
-  }
-
-  /// Soft-deletes an agent spec and removes its triggers. Owner token only.
-  /// `DELETE /api/harness/specs/{specId}`
-  public static func deleteHarnessSpec(specId: String) -> CoreRequest<DeleteHarnessSpecResponse> {
-    CoreRequest(method: .delete, path: ["api", "harness", "specs", specId])
-  }
-
-  /// Which active triggers of an agent spec would fire for an event or a time.
-  /// `POST /api/harness/specs/{specId}/dry-run`
-  public static func dryRunHarnessSpec(specId: String, _ body: DryRunHarnessSpecBody) -> CoreRequest<DryRunHarnessSpecResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "specs", specId, "dry-run"], body: body)
-  }
-
-  /// An agent spec in its Markdown form.
-  /// `GET /api/harness/specs/{specId}/export`
-  public static func exportHarnessSpec(specId: String) -> CoreRequest<ExportHarnessSpecResponse> {
-    CoreRequest(method: .get, path: ["api", "harness", "specs", specId, "export"])
-  }
-
   /// A run with its sessions, board messages and tasks.
   /// `GET /api/harness/runs/{runId}`
   public static func getHarnessRun(runId: String) -> CoreRequest<GetHarnessRunResponse> {
@@ -68,12 +38,6 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "harness", "specs", specId])
   }
 
-  /// Publishes an agent spec from its Markdown form. Owner token only.
-  /// `POST /api/harness/specs/import`
-  public static func importHarnessSpec(_ body: ImportHarnessSpecBody) -> CoreRequest<ImportHarnessSpecResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "specs", "import"], body: body)
-  }
-
   /// Kills a session, optionally with its children. Owner token only.
   /// `POST /api/harness/sessions/{sessionId}/kill`
   public static func killHarnessSession(sessionId: String, _ body: HarnessKillSessionRequest) -> CoreRequest<KillHarnessSessionResponse> {
@@ -84,18 +48,6 @@ extension CoreAPI {
   /// `GET /api/harness/approvals`
   public static func listHarnessApprovals(runId: String? = nil, runId_: String? = nil) -> CoreRequest<ListHarnessApprovalsResponse> {
     CoreRequest(method: .get, path: ["api", "harness", "approvals"], query: CoreAPI.query(["runId": runId, "run_id": runId_]))
-  }
-
-  /// Board messages of a run.
-  /// `GET /api/harness/runs/{runId}/board`
-  public static func listHarnessBoardMessages(runId: String, limit: Int? = nil) -> CoreRequest<ListHarnessBoardMessagesResponse> {
-    CoreRequest(method: .get, path: ["api", "harness", "runs", runId, "board"], query: CoreAPI.query(["limit": limit]))
-  }
-
-  /// Review notes on a session diff.
-  /// `GET /api/harness/sessions/{sessionId}/diff-notes`
-  public static func listHarnessDiffNotes(sessionId: String, status: String? = nil) -> CoreRequest<ListHarnessDiffNotesResponse> {
-    CoreRequest(method: .get, path: ["api", "harness", "sessions", sessionId, "diff-notes"], query: CoreAPI.query(["status": status]))
   }
 
   /// Runs visible to the caller with their sessions, board messages, tasks and agent specs.
@@ -114,18 +66,6 @@ extension CoreAPI {
   /// `GET /api/harness/specs`
   public static func listHarnessSpecs() -> CoreRequest<ListHarnessSpecsResponse> {
     CoreRequest(method: .get, path: ["api", "harness", "specs"])
-  }
-
-  /// Shared tasks of a run.
-  /// `GET /api/harness/runs/{runId}/tasks`
-  public static func listHarnessTasks(runId: String) -> CoreRequest<ListHarnessTasksResponse> {
-    CoreRequest(method: .get, path: ["api", "harness", "runs", runId, "tasks"])
-  }
-
-  /// Posts a message to the run board.
-  /// `POST /api/harness/runs/{runId}/board`
-  public static func postHarnessBoardMessage(runId: String, _ body: HarnessBoardPostRequest) -> CoreRequest<PostHarnessBoardMessageResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "runs", runId, "board"], body: body)
   }
 
   /// Approves or denies a pending tool approval. Owner token only.
@@ -152,12 +92,6 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "harness", "specs", specId, "rollback"], body: body)
   }
 
-  /// Sends pending review notes to the session as a steer prompt. Owner token only.
-  /// `POST /api/harness/sessions/{sessionId}/diff-notes/send`
-  public static func sendHarnessDiffNotes(sessionId: String, _ body: HarnessDiffNoteSendRequest) -> CoreRequest<SendHarnessDiffNotesResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "sessions", sessionId, "diff-notes", "send"], body: body)
-  }
-
   /// Spawns an agent session in the run from a spec or a runtime.
   /// `POST /api/harness/runs/{runId}/agents`
   public static func spawnHarnessAgent(runId: String, _ body: HarnessAddAgentRequest) -> CoreRequest<SpawnHarnessAgentResponse> {
@@ -170,57 +104,9 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "harness", "sessions", sessionId, "steer"], body: body)
   }
 
-  /// Stops every session of a run and freezes its outbox. Owner token only.
-  /// `POST /api/harness/runs/{runId}/stop`
-  public static func stopHarnessRun(runId: String, _ body: HarnessStopRunRequest) -> CoreRequest<StopHarnessRunResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "runs", runId, "stop"], body: body)
-  }
-
-  /// Recorded then live events of a run, resuming after `Last-Event-ID` or `afterSeq`. `format=json` returns the recorded events as JSON instead.
-  /// `GET /api/harness/runs/{runId}/events`
-  public static func streamHarnessRunEvents(runId: String, afterSeq: Int? = nil, format: String? = nil, once: String? = nil) -> CoreRequest<StreamHarnessRunEventsResponse> {
-    CoreRequest(method: .get, path: ["api", "harness", "runs", runId, "events"], query: CoreAPI.query(["afterSeq": afterSeq, "format": format, "once": once]))
-  }
-
-  /// Recorded then live events of a run, resuming after `Last-Event-ID` or `afterSeq`. `format=json` returns the recorded events as JSON instead.
-  /// `GET /api/harness/runs/{runId}/events`
-  public static func streamHarnessRunEventsStream(runId: String, afterSeq: Int? = nil, format: String? = nil, once: String? = nil) -> CoreStreamRequest<StreamHarnessRunEventsEvent> {
-    CoreStreamRequest(method: .get, path: ["api", "harness", "runs", runId, "events"], query: CoreAPI.query(["afterSeq": afterSeq, "format": format, "once": once]))
-  }
-
-  /// Switches the model of a session.
-  /// `POST /api/harness/sessions/{sessionId}/model`
-  public static func switchHarnessSessionModel(sessionId: String, _ body: HarnessSwitchModelRequest) -> CoreRequest<SwitchHarnessSessionModelResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "sessions", sessionId, "model"], body: body)
-  }
-
   /// Patches an agent spec. Send `If-Match: <revision>` to fail with 409 when it changed. Owner token only.
   /// `PATCH /api/harness/specs/{specId}`
   public static func updateHarnessSpec(specId: String, _ body: HarnessPatchSpecRequest) -> CoreRequest<AgentSpecWriteResult> {
     CoreRequest(method: .patch, path: ["api", "harness", "specs", specId], body: body)
-  }
-
-  /// Updates a shared task with optimistic concurrency on its version.
-  /// `PATCH /api/harness/tasks/{taskId}`
-  public static func updateHarnessTask(taskId: String, _ body: UpdateHarnessTaskBody) -> CoreRequest<UpdateHarnessTaskResponse> {
-    CoreRequest(method: .patch, path: ["api", "harness", "tasks", taskId], body: body)
-  }
-
-  /// Same as the PATCH form, for clients that cannot send PATCH.
-  /// `POST /api/harness/tasks/{taskId}`
-  public static func updateHarnessTaskViaPost(taskId: String, _ body: UpdateHarnessTaskBody) -> CoreRequest<UpdateHarnessTaskResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "tasks", taskId], body: body)
-  }
-
-  /// Creates the agent spec when it does not exist (name, role and runtime_id required), otherwise patches it like PATCH. Owner token only.
-  /// `PUT /api/harness/specs/{specId}`
-  public static func upsertHarnessSpec(specId: String, _ body: HarnessPatchSpecRequest) -> CoreRequest<AgentSpecWriteResult> {
-    CoreRequest(method: .put, path: ["api", "harness", "specs", specId], body: body)
-  }
-
-  /// Records a verifier decision on a task. verifierSessionId (or the session token's session), decision and evidence are required.
-  /// `POST /api/harness/tasks/{taskId}/verify`
-  public static func verifyHarnessTask(taskId: String, _ body: VerifyHarnessTaskBody) -> CoreRequest<VerifyHarnessTaskResponse> {
-    CoreRequest(method: .post, path: ["api", "harness", "tasks", taskId, "verify"], body: body)
   }
 }

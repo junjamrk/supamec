@@ -8,12 +8,6 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "preferences"], query: CoreAPI.query(["kind": kind, "retracted": retracted, "limit": limit]))
   }
 
-  /// Undoes a retraction.
-  /// `POST /api/preferences/{preferenceId}/restore`
-  public static func restorePreference(preferenceId: String) -> CoreRequest<RestorePreferenceResponse> {
-    CoreRequest(method: .post, path: ["api", "preferences", preferenceId, "restore"])
-  }
-
   /// Marks a learned preference as wrong. It stays hidden across rebuilds and leaves the drafting style playbook.
   /// `POST /api/preferences/{preferenceId}/retract`
   public static func retractPreference(preferenceId: String) -> CoreRequest<RetractPreferenceResponse> {

@@ -53,12 +53,16 @@ describe('"connect X" said to the chief', () => {
       itemSchema: { idField: 'id', statusField: 'status', refField: 'ref', titleField: 'title' }, risk: { note: 'Shop orders' },
     })
     const body = { id: 's1', status: 'new', ref: 'shop:1', title: 'Order paid' }
-    const signature = (secret: string) => ({ 'x-webhook-signature': 'sha256=' + createHmac('sha256', secret).update(JSON.stringify(body)).digest('hex') })
+    const signature = (secret: string, of: object = body) => ({ 'x-webhook-signature': 'sha256=' + createHmac('sha256', secret).update(JSON.stringify(of)).digest('hex') })
     assert.equal((await engine.call('POST', '/api/webhooks/shop', body, signature('s3cret'))).status, 404)
     assert.equal((await engine.call('POST', '/api/sources/shop/approve', { fields: { webhookSecret: 's3cret' }, history: 'declined' })).status, 200)
     assert.equal((await engine.call('POST', '/api/webhooks/shop', body, signature('wrong'))).status, 401)
     assert.equal((await engine.call('POST', '/api/webhooks/shop', body, signature('s3cret'))).status, 200)
-    assert.equal(engine.db.prepare("SELECT COUNT(*) AS n FROM source_items WHERE source_id = 'shop'").get()?.n, 1)
+    const done = { ...body, status: 'resolved' }
+    assert.equal((await engine.call('POST', '/api/webhooks/shop', done, signature('s3cret', done))).status, 200)
+    assert.equal((await engine.call('POST', '/api/webhooks/shop', body, { ...signature('s3cret'), 'x-webhook-id': 'another-id' })).status, 200)
+    assert.deepEqual(engine.db.prepare("SELECT status FROM source_items WHERE source_id = 'shop'").all().map(row => row.status), ['resolved'],
+      'an old delivery sent again under another id changes nothing')
     assert.ok(!JSON.stringify(engine.db.prepare('SELECT * FROM declared_sources').all()).includes('s3cret'))
   })
 })

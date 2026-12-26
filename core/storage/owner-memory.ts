@@ -1,4 +1,5 @@
 import { ClaimsStore } from '../knowledge/claims-store.ts'
+import { normalizeSensitivity, type SensitivityLevel } from '../knowledge/trust.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { stableId } from './record-keys.ts'
 import { withStoreSavepoint } from './savepoint.ts'
@@ -50,6 +51,9 @@ export interface OwnerMemoryRecord {
   status: 'active' | 'reverted'
   sourceRef: string
   updatedAt: number
+  /** The brain that keeps it. Rows from before the brains existed do not say. */
+  brain?: 'private' | 'work'
+  sensitivity?: SensitivityLevel
 }
 
 function mapClaimAsMemory(r: Record<string, unknown>, explicitId?: string): OwnerMemoryRecord {
@@ -78,6 +82,8 @@ function mapClaimAsMemory(r: Record<string, unknown>, explicitId?: string): Owne
     status: String(r.status) === 'retracted' || String(r.status) === 'superseded' ? 'reverted' : 'active',
     sourceRef: String(r.source_ref ?? ''),
     updatedAt: Date.parse(String(r.t_recorded_at ?? '')) || 0,
+    brain: r.brain === 'work' ? 'work' : 'private',
+    sensitivity: normalizeSensitivity(r.sensitivity),
   }
 }
 

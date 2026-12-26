@@ -2,37 +2,29 @@ import { z } from 'zod'
 import { handleReading } from './reading.ts'
 import { handleConnections } from './connections.ts'
 import { UsageLedger, usageQuery } from '../../model/usage.ts'
-import { join } from 'node:path'
 import { hasIndependentVerificationReceipt } from '../../chief/intent-router.ts'
 import { mainSessionPrefix } from '../../chief/main-conversation.ts'
 import { ChiefSpecError } from '../../chief/dispatch.ts'
 import type { ChiefAskResult, ChiefStreamChunk } from '../../chief/stage-types.ts'
-import { WorktreeManager } from '../../workspace/worktree-manager.ts'
 import type { VoiceMeetingTranscript, VoiceStreamChunkInput } from '../../pack-ports.ts'
 import {
-  harnessSteerRequest, mcpServerUpsertRequest, openLoopActionRequest, pluginActionRequest,
-  policyElevationGrantRequest, policySimulateRequest,
-  workspaceActiveUpdateRequest,
+  mcpServerUpsertRequest,
+  policyElevationGrantRequest,
 } from '../schemas.ts'
 import { LOGICAL_MODEL_ROLES, ModelRouter } from '../../model/router.ts'
-import { simulatePolicy } from '../../policy/simulator.ts'
-import { AmbientEngagement } from '../../proactivity/ambient-engagement.ts'
-import { UnifiedLoopLedger, type OpenLoopState } from '../../proactivity/unified-loops.ts'
-import { UNIFIED_LOOP_STATES, type UnifiedLoopState } from '../../proactivity/unified-loops.ts'
 import { RuntimeSandboxError } from '../../runtime/sandbox-error.ts'
 import { resolveStateDir } from '../../storage/paths.ts'
-import { WorkspaceContextManager } from '../../workspace/context-manager.ts'
 import { openEventStream, reply } from '../contract.ts'
 import {
   ApiError, headerValue, readJson, readJsonOptional,
   resolveRequestProvenance, respond, type ApiRouteContext, type SuperAgentApiDeps,
 } from '../context.ts'
 import {
-  abortChiefSession, actOnOpenLoop, ambientBotPolicySchema, ambientGroupPolicySchema, askChief, changePlugins,
-  deleteMcpServer, disablePlugin, enablePlugin, getActiveWorkspace, grantPolicyElevation,
-  ingestVoiceTranscript, interruptChiefSession, listAmbientPolicies, listMcpServers, listModelUsage, listModelProviders, listOpenLoops, listPlugins,
-  reloadModelProviders, reloadPlugin, setActiveWorkspace, simulatePolicyDecision, steerChiefSession,
-  streamVoiceChunk, transitionOpenLoop, updateAmbientPolicy, upsertMcpServer,
+  askChief,
+  deleteMcpServer, grantPolicyElevation,
+  ingestVoiceTranscript, listMcpServers, listModelUsage, listModelProviders,
+  reloadModelProviders,
+  streamVoiceChunk, upsertMcpServer,
 } from './chief-and-ops.contract.ts'
 import { handleRoutines } from './routines.ts'
 import type { Ref } from '../../domain.ts'
@@ -73,228 +65,24 @@ function resolveApiModelRouters(deps: SuperAgentApiDeps): ModelRouter[] {
   return [...collected]
 }
 
-function resolveWorkspaceManager(deps: SuperAgentApiDeps): WorkspaceContextManager {
-  if (deps.workspaceContextManager) return deps.workspaceContextManager
-  let mgr = deps.store.context.services.workspaceManager
-  if (!mgr) {
-    mgr = new WorkspaceContextManager({
-      initialWorkspaceRoot: deps.workspaceRoot ?? null,
-      stateFilePath: deps.paths ? join(deps.paths.stateFilesDir, 'active-workspace.json') : undefined,
-      specSync: deps.specSync, skillLoader: deps.skillLoader,
-      worktreeManager: new WorktreeManager({ activeWorkspaceRoot: deps.workspaceRoot ?? null }),
-    })
-    deps.store.context.services.workspaceManager = mgr
-  } else {
-    mgr.bindRuntime({ specSync: deps.specSync, skillLoader: deps.skillLoader })
-  }
-  return mgr
-}
-
-const SLOW_TAIL_LABEL_RE = /\[慢源超时已收敛:\s*([^\]]+)\]/u
-
-function extractChiefSlowSourceLabel(answer: {
-  answer?: string
-  slowSourceLabel?: string
-  toolCalls?: ReadonlyArray<{ summary?: string }>
-}, deps: SuperAgentApiDeps, runId?: string): string | undefined {
-  if (typeof answer.slowSourceLabel === 'string' && answer.slowSourceLabel.trim()) {
-    return answer.slowSourceLabel.trim()
-  }
-  const ansMatch = typeof answer.answer === 'string' ? SLOW_TAIL_LABEL_RE.exec(answer.answer) : null
-  if (ansMatch) return `慢源超时已收敛: ${ansMatch[1]!.trim()}`
-  for (const tc of answer.toolCalls ?? []) {
-    const m = typeof tc.summary === 'string' ? SLOW_TAIL_LABEL_RE.exec(tc.summary) : null
-    if (m) return `慢源超时已收敛: ${m[1]!.trim()}`
-  }
-  if (runId) {
-    const hStore = deps.harness?.store ?? deps.store.harness
-    for (const t of hStore.listTasks(runId)) {
-      const m = typeof t.resultSummary === 'string' ? SLOW_TAIL_LABEL_RE.exec(t.resultSummary) : null
-      if (m) return `慢源超时已收敛: ${m[1]!.trim()}`
-    }
-    for (const ev of hStore.listEvents(runId, { limit: 100 })) {
-      const p = ev.payload && typeof ev.payload === 'object' ? (ev.payload as Record<string, unknown>) : null
-      if (typeof p?.slowSourceLabel === 'string' && p.slowSourceLabel.trim()) return p.slowSourceLabel.trim()
-    }
-  }
-  return undefined
-}
-
 function enrichChiefAskResult(answer: ChiefAskResult, deps: SuperAgentApiDeps): ChiefAskResult {
-  const existingBadge: 'verifier_independent' | 'slow_tail_converged' | undefined =
-    answer.verificationBadge === 'verifier_independent' || answer.verificationBadge === 'slow_tail_converged'
-      ? answer.verificationBadge
-      : undefined
   const runId = typeof answer.runId === 'string' ? answer.runId : undefined
-  const slowSourceLabel = extractChiefSlowSourceLabel(answer, deps, runId)
   const validation = answer.validation as { outcome?: string; violations?: ReadonlyArray<{ code?: string }> } | undefined
   const missingVerif = validation?.outcome === 'degraded'
     && Boolean(validation.violations?.some(v => v.code === 'missing_independent_verification'))
-  let verificationBadge: 'verifier_independent' | 'slow_tail_converged' | undefined = existingBadge
+  let { verificationBadge } = answer
   if (!verificationBadge && runId && !missingVerif) {
     const hStore = deps.harness?.store ?? deps.store.harness
     if (hasIndependentVerificationReceipt(hStore, runId)) verificationBadge = 'verifier_independent'
   }
-  if (!verificationBadge && slowSourceLabel) verificationBadge = 'slow_tail_converged'
   return {
     ...answer,
     ...(verificationBadge ? { verificationBadge } : {}),
-    ...(slowSourceLabel ? { slowSourceLabel } : {}),
   }
 }
 
 export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteContext): Promise<boolean> {
   const { req, res, path, url, deps, auth, owner, now, nowMs } = ctx
-
-  if (resource === 'plugins') {
-    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-    const registry = deps.packRegistry
-    const dynamicLoaded = () => registry?.listDynamicPacks() ?? []
-    const builtinPackItems = () => (registry?.scenarioSummaries() ?? []).map(m => ({
-      id: m.id, name: m.name, version: m.version, kind: m.kind,
-      enabled: true, loaded: true, trust: m.trust, permissions: [...m.permissions], sourceDir: '',
-      origin: 'builtin' as const,
-    }))
-    const allListed = () => {
-      const dyn = dynamicLoaded()
-      if (dyn.length > 0) return dyn
-      return builtinPackItems()
-    }
-    if (path.length === 3 && req.method === 'GET') {
-      reply(res, listPlugins, {
-        items: allListed(),
-        builtinPacks: builtinPackItems(),
-        dynamicPlugins: dynamicLoaded(),
-      })
-      return true
-    }
-    const loader = registry?.getDynamicLoader()
-    if (!registry || !loader) { respond(res, 503, { error: 'Dynamic pack loader is not configured on this host' }); return true }
-    if (path.length === 3 && req.method === 'POST') {
-      const raw = await readJsonOptional(req)
-      const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {}
-      const action = typeof obj.action === 'string' ? obj.action.trim() : undefined
-      const parsed = pluginActionRequest.safeParse({
-        ...(obj.id !== undefined ? { id: obj.id } : {}),
-        ...(obj.enabled !== undefined ? { enabled: obj.enabled } : {}),
-      })
-      if (!parsed.success) throw new ApiError(400, 'Invalid plugin action payload')
-      if ((action === 'reload' && !parsed.data.id) || !parsed.data.id) {
-        const reloaded = await registry.loadDynamicPacks()
-        reply(res, changePlugins, { ok: true, reloaded, items: registry.listDynamicPacks() }); return true
-      }
-      const id = parsed.data.id
-      let plugin = null
-      if (action === 'disable' || parsed.data.enabled === false) {
-        plugin = await registry.disableDynamicPack(id)
-      } else if (action === 'enable' || parsed.data.enabled === true) {
-        plugin = await registry.enableDynamicPack(id)
-      } else if (action === 'reload') {
-        const current = registry.listDynamicPacks().find(p => p.id === id)
-        if (current?.sourceDir) {
-          await registry.loadDynamicPack(current.sourceDir)
-          plugin = registry.listDynamicPacks().find(p => p.id === id) ?? null
-        }
-      } else {
-        throw new ApiError(400, 'Expected action (enable|disable|reload) or enabled boolean')
-      }
-      if (!plugin) { respond(res, 404, { error: `Plugin not found: ${id}` }); return true }
-      reply(res, changePlugins, { ok: true, plugin, items: registry.listDynamicPacks() }); return true
-    }
-    if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
-      const [pluginId, action] = [path[3], path[4]]
-      if (action === 'enable' || action === 'disable') {
-        const plugin = action === 'enable' ? await registry.enableDynamicPack(pluginId) : await registry.disableDynamicPack(pluginId)
-        if (!plugin) { respond(res, 404, { error: `Plugin not found: ${pluginId}` }); return true }
-        reply(res, action === 'enable' ? enablePlugin : disablePlugin, { ok: true, plugin, items: registry.listDynamicPacks() }); return true
-      }
-      if (action === 'reload') {
-        const current = registry.listDynamicPacks().find(p => p.id === pluginId)
-        if (!current?.sourceDir) { respond(res, 404, { error: `Plugin not found: ${pluginId}` }); return true }
-        await registry.loadDynamicPack(current.sourceDir)
-        reply(res, reloadPlugin, { ok: true, plugin: registry.listDynamicPacks().find(p => p.id === pluginId) ?? null, items: registry.listDynamicPacks() }); return true
-      }
-    }
-    respond(res, 404, { error: 'Not found' }); return true
-  }
-
-  if (resource === 'ambient') {
-    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-    if (path.length !== 4 || path[3] !== 'policies') { respond(res, 404, { error: 'Not found' }); return true }
-    const judge = deps.ambientEngagement ?? new AmbientEngagement(deps.store.rawDb, { nowMs: () => nowMs, loops: deps.store.openLoops })
-    if (req.method === 'GET') {
-      const stream = url.searchParams.get('stream')?.trim() || undefined
-      const items = deps.store.ops.listAmbientPolicies(owner, stream)
-      reply(res, listAmbientPolicies, { ...(stream ? { stream, policy: judge.getStreamPolicy(owner, stream) } : {}), items })
-      return true
-    }
-    if (req.method === 'PATCH' || req.method === 'PUT' || req.method === 'POST') {
-      const raw = await readJson(req)
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new ApiError(400, 'Invalid ambient policy payload')
-      const obj = raw as Record<string, unknown>
-      const stream = typeof obj.stream === 'string' ? obj.stream.trim() : ''
-      if (!stream) throw new ApiError(400, 'Missing stream')
-      const groupRaw = obj.groupPolicy ?? obj.group_policy
-      const botRaw = obj.botPolicy ?? obj.bot_policy
-      const parsedGroup = groupRaw !== undefined ? ambientGroupPolicySchema.safeParse(groupRaw) : null
-      if (parsedGroup && !parsedGroup.success) throw new ApiError(400, 'Invalid groupPolicy')
-      const parsedBot = botRaw !== undefined ? ambientBotPolicySchema.safeParse(botRaw) : null
-      if (parsedBot && !parsedBot.success) throw new ApiError(400, 'Invalid botPolicy')
-      const saved = judge.setGroupPolicy(owner, stream, {
-        ...(parsedGroup?.success ? { groupPolicy: parsedGroup.data } : {}),
-        ...(parsedBot?.success ? { botPolicy: parsedBot.data } : {}),
-        nowMs,
-      })
-      reply(res, updateAmbientPolicy, { stream, policy: judge.getStreamPolicy(owner, stream), saved })
-      return true
-    }
-    respond(res, 405, { error: 'Method not allowed' }); return true
-  }
-
-  if (resource === 'open-loops') {
-    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-    const loopsEngine = deps.openLoops ?? deps.store.openLoops
-    if (path.length === 3 && req.method === 'GET') {
-      const stream = url.searchParams.get('stream')?.trim() || undefined
-      const rawStates = url.searchParams.get('state')?.split(',').map(s => s.trim()).filter(Boolean)
-      const unifiedStates = rawStates?.filter((s): s is UnifiedLoopState => (UNIFIED_LOOP_STATES as readonly string[]).includes(s))
-      const legacyStates = rawStates?.filter((s): s is OpenLoopState => ['pending_me', 'waiting_other', 'snoozed', 'done', 'ignored'].includes(s))
-      const items = loopsEngine.listLoops(owner, { ...(stream ? { stream } : {}), ...(legacyStates && legacyStates.length > 0 ? { states: legacyStates } : {}) })
-      const unifiedItems = loopsEngine.listUnifiedLoops(owner, { ...(stream ? { stream } : {}), ...(unifiedStates && unifiedStates.length > 0 ? { states: unifiedStates } : {}) })
-      const cards = loopsEngine.listActiveCards(owner, stream ? { stream } : {})
-      reply(res, listOpenLoops, { items, unifiedItems, cards })
-      return true
-    }
-    if (path.length === 5 && path[3] && path[4] && req.method === 'POST') {
-      const loopId = path[3]
-      const loop = loopsEngine.getLoop(loopId)
-      if (!loop || loop.owner !== owner) { respond(res, 404, { error: `Open loop not found: ${loopId}` }); return true }
-      const subAction = path[4]
-      const body = await readJsonOptional(req)
-      const bodyObj = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {}
-      let action: 'done' | 'snooze' | 'ignore' | 'reopen'
-      if (subAction === 'action') {
-        const rawAction = bodyObj.action === 'resolve' ? 'done' : bodyObj.action
-        const parsed = openLoopActionRequest.safeParse({ ...bodyObj, action: rawAction })
-        if (!parsed.success) throw new ApiError(400, 'Invalid open-loop action payload')
-        action = parsed.data.action
-      } else if (subAction === 'resolve' || subAction === 'done') {
-        action = 'done'
-      } else if (subAction === 'snooze' || subAction === 'ignore' || subAction === 'reopen') {
-        action = subAction
-      } else {
-        respond(res, 404, { error: 'Not found' }); return true
-      }
-      const nextState: OpenLoopState = action === 'done' ? 'done' : action === 'snooze' ? 'snoozed' : action === 'ignore' ? 'ignored' : (loop.direction === 'i_owe' ? 'pending_me' : 'waiting_other')
-      const snoozeUntil = typeof bodyObj.until === 'string' ? Date.parse(bodyObj.until) || undefined : undefined
-      const resolution = typeof bodyObj.reason === 'string' ? bodyObj.reason : undefined
-      const tr = loopsEngine.transitionState(owner, loopId, nextState, { snoozeUntil, resolution, nowMs })
-      reply(res, subAction === 'action' ? actOnOpenLoop : transitionOpenLoop, { loop: tr.loop ?? loopsEngine.getLoop(loopId) })
-      return true
-    }
-    respond(res, 404, { error: 'Not found' })
-    return true
-  }
 
   if (resource === 'voice') {
     if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
@@ -544,7 +332,6 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
                 ...chunk,
                 result: enriched,
                 ...(enriched.verificationBadge ? { verificationBadge: enriched.verificationBadge } : {}),
-                ...(enriched.slowSourceLabel ? { slowSourceLabel: enriched.slowSourceLabel } : {}),
               }
               send({ type: chunk.type, data: payload })
             } else {
@@ -568,48 +355,6 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       reply(res, askChief, enrichChiefAskResult(answer, deps))
       return true
     }
-    if (path.length === 6 && path[3] === 'sessions' && path[4] && (path[5] === 'steer' || path[5] === 'interrupt' || path[5] === 'abort')) {
-      if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      if (!auth.isOwnerToken) {
-        respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' })
-        return true
-      }
-      if (!deps.chief) {
-        respond(res, 503, { error: 'Chief model is not configured on this host' })
-        return true
-      }
-      const sessionId = path[4]
-      const action = path[5]
-      if (action === 'steer') {
-        const parsed = harnessSteerRequest.safeParse(await readJson(req))
-        if (!parsed.success) throw new ApiError(400, 'Invalid steer payload')
-        try {
-          await deps.chief.steerSession(sessionId, parsed.data.message, parsed.data.action)
-        } catch (err) {
-          if (deps.harness) {
-            await deps.harness.steerSession(sessionId, parsed.data.message, parsed.data.action)
-          } else {
-            throw err
-          }
-        }
-        reply(res, steerChiefSession, { ok: true, session_id: sessionId, action: parsed.data.action ?? 'steer' })
-        return true
-      }
-      const body = await readJsonOptional(req)
-      const reason = body && typeof body === 'object' && typeof (body as { reason?: unknown }).reason === 'string'
-        ? String((body as { reason: string }).reason).trim()
-        : (action === 'abort' ? 'Aborted by owner' : 'Interrupted by owner')
-      if (action === 'interrupt') {
-        await deps.chief.interruptSession(sessionId, reason)
-        await deps.harness?.interruptSession(sessionId, reason).catch(() => {})
-        reply(res, interruptChiefSession, { ok: true, session_id: sessionId, action: 'interrupt' })
-        return true
-      }
-      await deps.chief.abortSession(sessionId, reason)
-      await deps.harness?.interruptSession(sessionId, reason).catch(() => {})
-      reply(res, abortChiefSession, { ok: true, session_id: sessionId, action: 'abort' })
-      return true
-    }
     respond(res, 404, { error: 'Not found' })
     return true
   }
@@ -620,23 +365,6 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
   }
 
   if (resource === 'policy') {
-    if (path.length === 4 && path[3] === 'simulate') {
-      if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-      if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-      if (!deps.policyGate) { respond(res, 503, { error: 'UnifiedPolicyGate is not configured on this host' }); return true }
-      const parsed = policySimulateRequest.safeParse(await readJson(req))
-      if (!parsed.success) throw new ApiError(400, 'Invalid policy simulate payload')
-      const sim = simulatePolicy({
-        policyGate: deps.policyGate,
-        db: deps.store.rawDb,
-        toolPlane: deps.toolRegistry,
-        harnessStore: deps.harness?.store,
-        defaultOwner: owner,
-        nowMs: () => nowMs,
-      }, parsed.data)
-      reply(res, simulatePolicyDecision, sim)
-      return true
-    }
     if (path.length === 4 && path[3] === 'elevations') {
       if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
@@ -683,29 +411,6 @@ export async function handleChiefAndOpsRoutes(resource: string, ctx: ApiRouteCon
       if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required to reload model providers', code: 'owner_token_required' }); return true }
       for (const r of routers) if (r !== primary) r.reloadProviders()
       reply(res, reloadModelProviders, { ok: true, reloadedAt: nowMs, ...primary.reloadProviders() })
-      return true
-    }
-    return false
-  }
-
-  if (resource === 'workspace') {
-    const manager = resolveWorkspaceManager(deps)
-    if (path.length === 4 && path[3] === 'active') {
-      if (req.method === 'GET') { reply(res, getActiveWorkspace, manager.getActiveWorkspace()); return true }
-      if (req.method === 'PUT') {
-        if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required to update active workspace', code: 'owner_token_required' }); return true }
-        const parsed = workspaceActiveUpdateRequest.safeParse(await readJson(req))
-        if (!parsed.success) throw new ApiError(400, 'Invalid workspace payload')
-        const rawRoot = parsed.data.workspaceRoot !== undefined ? parsed.data.workspaceRoot : parsed.data.workspace_root !== undefined ? parsed.data.workspace_root : parsed.data.path
-        if (rawRoot === undefined) throw new ApiError(400, 'workspaceRoot is required')
-        try {
-          reply(res, setActiveWorkspace, await manager.setActiveWorkspace(rawRoot, { reason: parsed.data.reason }))
-        } catch (err) {
-          throw new ApiError(400, err instanceof Error ? err.message : 'Invalid workspace directory')
-        }
-        return true
-      }
-      respond(res, 405, { error: 'Method not allowed' })
       return true
     }
     return false

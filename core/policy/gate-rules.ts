@@ -94,6 +94,16 @@ export function matchesPattern(pattern: string, target: string | undefined): boo
   return new RegExp(`^${escaped}$`, 'u').test(target)
 }
 
+/** The rule for one tool on one site. No tool name contains a space, so it can never be read as a rule for a tool. */
+export const toolOnSite = (tool: string, site: string): string => `${tool} on ${site}`
+
+/** Every site a call names. An address that cannot be read counts as a site of its own, which no rule allows. */
+export function sitesOf(input: Pick<EvaluateToolCallInput, 'targetUrl' | 'args'>): string[] {
+  const urls = [input.targetUrl, ...URL_ARG_KEYS.map(key => input.args?.[key])]
+    .filter((url): url is string => typeof url === 'string' && url.trim() !== '')
+  return [...new Set(urls.map(url => URL.parse(url.trim())?.hostname.toLowerCase() ?? ''))]
+}
+
 export function isSafeDisclosurePattern(pattern: string): boolean {
   if (!pattern || pattern.length > 500) return false
   return !/\([^)]*[+*][^)]*\)[+*{]/u.test(pattern)

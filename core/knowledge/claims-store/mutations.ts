@@ -12,6 +12,16 @@ import {
   listSlotClaimsDb,
 } from './reconcile.ts'
 
+/** What a forget records for a message that a forgotten claim cites. Upkeep does not read that message again. */
+export const forgottenSourceToken = (eventId: string) => `source:${eventId}`
+
+export function citedMessages(db: DatabaseSync, claimIds: readonly string[]): string[] {
+  return db.prepare(`SELECT id FROM events WHERE id IN (
+    SELECT source_ref FROM kb_claims WHERE claim_id IN (SELECT value FROM json_each(:ids))
+    UNION SELECT source_ref FROM kb_claim_sources WHERE claim_id IN (SELECT value FROM json_each(:ids)))`)
+    .all({ ids: JSON.stringify(claimIds) }).map(row => String(row.id))
+}
+
 export function isContentOrSlugTombstoned(
   db: DatabaseSync,
   owner: string,
@@ -46,6 +56,7 @@ export function isContentOrSlugTombstoned(
         if (slugKey && slugKey === tok.slice('slug:'.length)) return true
         continue
       }
+      if (tok.startsWith('source:')) continue
       if (tok.startsWith('doc:')) {
         if (docKey && docKey === tok.slice('doc:'.length)) return true
         continue

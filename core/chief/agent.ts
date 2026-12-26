@@ -99,14 +99,6 @@ export class ChiefAgent {
     await active.harness.interruptSession(sessionId, reason)
   }
 
-  async abortSession(sessionId: string, reason = 'Cancelled on disconnect'): Promise<void> {
-    const active = this.activeSessions.get(sessionId)
-    if (!active) return
-    active.aborted = true
-    active.loop?.abort()
-    await active.harness.interruptSession(sessionId, reason).catch(() => {})
-  }
-
   async continueFromWakeup(
     sessionId: string,
     wakeups: readonly WakeupQueueItem[],

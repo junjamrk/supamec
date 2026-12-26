@@ -17,9 +17,10 @@ import { readingSource } from './reading-source-fixture.ts'
 
 export interface ReaderCall { purpose: string, instruction: string, evidence: string, output: Extraction<unknown>['output'] }
 
-/** A direct conversation with "Peer" whose messages the test sends one by one. */
+/** A direct conversation with "Peer", and a group they share, whose messages the test sends one by one. */
 function directConversation(clock: VirtualClock) {
   const source = readingSource('', 'dm')
+  const group = source.room.replace(/oc_chat_1$/u, 'oc_group_1') as Change['stream']
   const sent: Change[] = []
   const live = new AsyncEventQueue<Change>()
   const connector = source.adapter.connect(undefined as never) as unknown as Record<string, unknown>
@@ -27,16 +28,21 @@ function directConversation(clock: VirtualClock) {
     deliveryMode: 'push', 
     watch: (_cursor: unknown, signal?: AbortSignal) => { signal?.addEventListener('abort', () => live.close()); return live },
     historyHead: async () => sent.length,
-    backfill: async () => ({ items: [...sent], gaps: [] }),
+    backfill: async (stream?: string) => ({ items: sent.filter(row => !stream || row.stream === stream), gaps: [] }),
+    streams: async () => ({ items: [...new Set([source.room, ...sent.map(row => row.stream)])], gaps: [] }),
+    conversation: async (ref: string) => ({ ref, kind: ref === group ? 'group' : 'dm', title: ref === group ? 'Test group' : 'Test conversation', members: [source.me, source.peer] }),
   })
   source.adapter.connect = () => connector as never
-  const say = (from: 'peer' | 'owner', text: string) => {
+  /** `room: 'group'` sends to the group they share. Anything else given replaces that part of the message. */
+  const say = (from: 'peer' | 'owner', text: string, { room = 'dm', ...extra }: Partial<Change> & { room?: 'dm' | 'group' } = {}) => {
+    const stream = room === 'group' ? group : source.room
     const n = sent.length + 1
     const id = source.msgRef.replace(/om_1$/u, `om_${n}`) as Change['id']
     const change: Change = {
-      id, kind: 'message.created', stream: source.room, author: from === 'peer' ? source.peer : source.me, authorKind: 'human',
-      isSelf: from === 'owner', occurredAt: clock.now().toISOString(), cursor: JSON.stringify([source.room, n, id]),
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] },
+      id, kind: 'message.created', stream, author: from === 'peer' ? source.peer : source.me, authorKind: 'human',
+      isSelf: from === 'owner', occurredAt: clock.now().toISOString(), cursor: JSON.stringify([stream, n, id]),
+      // In a group, a message that asks the owner names them.
+      content: { blocks: [{ type: 'text', spans: [...(room === 'group' ? [{ type: 'mention' as const, ref: source.me, label: '@Owner' }] : []), { type: 'text', text }] }] }, ...extra,
     }
     sent.push(change)
     live.push(change)
@@ -62,8 +68,7 @@ function judge(request: DecisionRequest): Answers {
  * Core booted from `createSuperAgentDaemon` with default settings and an agent Chief (no model key).
  * Only the reader's answers are scripted; that is where the owner's own agent would run.
  */
-export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => unknown) {
-  const stateDir = mkdtempSync(join(tmpdir(), 'supamec-brain-'))
+export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => unknown, stateDir = mkdtempSync(join(tmpdir(), 'supamec-brain-'))) {
   const calls: ReaderCall[] = []
   const clock = new VirtualClock('2026-12-24T09:00:00.000Z')
   const conversation = directConversation(clock)
@@ -94,7 +99,7 @@ export async function bootBrain(t: TestContext, answer: (call: ReaderCall) => un
       if (ctx.stillAllowed?.() === false) return { status: 'unavailable', reason: 'permission' }
       const call = { purpose: task.purpose, instruction: task.instruction, evidence: JSON.stringify(task.evidence), output: task.output }
       calls.push(call)
-      const answers = task.output.parse(answer(call))
+      const answers = task.output.parse(await answer(call))
       return { status: 'answered', judge: 'scripted', answers, call: 'call', usage: { model: 'scripted', input: 1, output: 1, cached: 0 } }
     },
   } as unknown as ReadingModels

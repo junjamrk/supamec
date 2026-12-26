@@ -46,7 +46,7 @@ it('a set-up that fails leaves none of the keys the owner typed behind', async t
     getSecret: (key: string) => kept.get(key) ?? null, hasSecret: (key: string) => kept.has(key), deleteSecret: (key: string) => kept.delete(key),
     setSecret: (key: string, value: string) => { if (full && kept.size) throw new Error('keychain refused'); kept.set(key, value) },
   })
-  const runtime = new InboxSourceRuntime({ db: store.rawDb, owner, vault, loopLedger: store.openLoops, nowMs: () => now })
+  const runtime = new InboxSourceRuntime({ db: store.rawDb, owner, vault, nowMs: () => now })
   const { registry, inbox, bridge } = runtime
   t.after(async () => { await runtime.stop(); store.close() })
 

@@ -10,7 +10,7 @@ import type { CardFallbackHandler, Recognizer } from './derive/recognizers/types
 import type { ActionIntent, Category, ExtensibleSendChannel, Ref } from './domain.ts'
 import type { AgentSpecSeed } from './harness/agent-spec.ts'
 import type { AnyHookRegistration, HookBus } from './hooks/bus.ts'
-import type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioSummary, ScenarioLoaderStatus } from './extensions/scenario-loader-ports.ts'
+import type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioLoaderStatus } from './extensions/scenario-loader-ports.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { OutboundStore } from './outbound/intents.ts'
 import type { Capability, Clock, UserSessionConnector, WriteResult } from './ports.ts'
@@ -20,7 +20,7 @@ import type { WorkspaceContextManager } from './workspace/context-manager.ts'
 
 export * from './people-ports.ts'
 export type * from './pack-voice-ports.ts'
-export type { ScenarioLoaderOptions, ScenarioLoaderPort, ScenarioSummary,
+export type { ScenarioLoaderOptions, ScenarioLoaderPort,
   ScenarioLoaderStatus, PluginHostGrants } from './extensions/scenario-loader-ports.ts'
 export type { SourcePerception } from './perception/source-events.ts'
 export type { UserSessionConnector } from './ports.ts'
@@ -553,26 +553,11 @@ export class ScenarioPackRegistry {
     return await loader.loadPack(pluginDir)
   }
 
-  async enableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
-    if (!this.dynamicLoader) return null
-    const status = await this.dynamicLoader.enablePack(packId)
-    if (status?.loaded) this.runtime?.rememberDynamicChoice?.(packId, true)
-    return status
-  }
-
   async disableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
     if (!this.dynamicLoader) return null
     const status = await this.dynamicLoader.disablePack(packId)
     if (status) this.runtime?.rememberDynamicChoice?.(packId, false)
     return status
-  }
-
-  listDynamicPacks(): ScenarioLoaderStatus[] {
-    return this.dynamicLoader?.listPacks() ?? []
-  }
-
-  getDynamicLoader<T extends ScenarioLoaderPort = ScenarioLoaderPort>(): T | undefined {
-    return this.dynamicLoader as T | undefined
   }
 
   async closeDynamicPacks(): Promise<void> {
@@ -600,18 +585,6 @@ export class ScenarioPackRegistry {
         requiresRedlineCheck: ch.requiresRedlineCheck,
       })
     }
-  }
-
-  scenarioSummaries(): ScenarioSummary[] {
-    return this.list().map(pack => ({
-      id: `pack.${pack.id}`,
-      name: pack.displayName,
-      version: pack.version,
-      kind: 'pack' as const,
-      description: pack.description,
-      trust: pack.manifest?.trust ?? 'trusted-worker',
-      permissions: pack.manifest?.trust === 'trusted-worker' ? pack.manifest.worker.permissions : [],
-    }))
   }
 
   allAgentPresets(): AgentSpecSeed[] {
@@ -660,7 +633,6 @@ export class ScenarioPackRegistry {
       modelPresets,
     }
   }
-
 
 }
 

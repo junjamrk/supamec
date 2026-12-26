@@ -95,7 +95,7 @@ One step of the model is one stretch of code without an `await`, or one commit w
 | `CountAndCall` | `breaker.ts` `recordAutoSend`, `recordHumanIntervention`; `gate-helpers.ts` `dispatchSubmitted`, same tick |
 | `SourceAnswers`, `RecordOutcome` | `core/connectors/source-delivery.ts` `write`; `gate-helpers.ts` `recordOutcome`; `intents.ts` `markOutcome` |
 | `HandBack` | `gate-flows.ts` `autoRefusal`; `intents.ts` `downgradeToAsk` |
-| `OwnerCancels`, `OwnerEdits` | `gate.ts` `rejectDraft`; `intents.ts` `markRejectedExplicit`, `editDraftBody` |
+| `OwnerCancels`, `OwnerEdits` | `gate.ts` `rejectDraft`; `intents.ts` `markRejectedExplicit`, `editDraftBody`. Disconnecting a source ends its unclaimed drafts the same way, by removing them in one transaction: `intents.ts` `eraseBySourceRefs` |
 | `OwnerSetsLevel` | `core/sessions/state.ts` `SessionPreferences.apply` (level and mute both move `autonomy_at`) |
 | `OwnerStops`, `OwnerResumes`, `OwnerObserves` | `intents.ts` `setStopped`; `gate.ts` `setRuntimeMode` |
 | `OwnerApproves` | `gate-flows.ts` `runApproveAndSubmitFlow`; `gate.ts` `approveAndSubmit` |

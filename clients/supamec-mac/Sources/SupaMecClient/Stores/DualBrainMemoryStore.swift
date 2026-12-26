@@ -6,7 +6,7 @@ import SwiftUI
 
 /// Domain Store 4: Dual-brain memory (private/shared), Dream cycles, Morning Notes,
 /// learning proposals, owner/assistant profile, live pages, and skills.
-/// Pure HTTP over Core (`/api/memory`, `/api/kb/dream`, `/api/proposals`, `/api/memory/pages`).
+/// Pure HTTP over Core (`/api/memory`, `/api/proposals`, `/api/memory/pages`).
 /// Zero `~/.mec/` direct disk reads or writes.
 @MainActor
 public final class DualBrainMemoryStore: ObservableObject {

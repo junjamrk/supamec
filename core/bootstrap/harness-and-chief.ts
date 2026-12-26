@@ -218,7 +218,6 @@ export function wireHarnessAndChief(params: {
     ...(options.security?.sessionTokenSecret ? { sessionTokenSecret: options.security.sessionTokenSecret } : {}),
     get coreMcpServerUrl() { return options.security?.coreMcpServerUrl ?? refs.coreMcpServerUrl },
     agentReadCeiling: runtimeId => agentReadCeiling(store.context.services.connections, runtimeId),
-    ...(options.security?.enableStdioMcpMount !== undefined ? { enableStdioMcpMount: options.security.enableStdioMcpMount } : {}),
     mcpDbPath: options.dbPath,
     mcpBrainsDir: dualBrain.baseDir,
     defaultLoopTools: (session, run) =>

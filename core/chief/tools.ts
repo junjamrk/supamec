@@ -143,6 +143,7 @@ export interface MemoryRouterPort {
     mode?: 'fast' | 'deep'
     fastPath?: boolean
     disableQueryExpansion?: boolean
+    mattersAttached?: boolean
   }): Promise<{
     text?: string
     prompt?: string

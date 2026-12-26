@@ -1,3 +1,5 @@
+import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
+import { eraseSourceEvents } from '../storage/source-erasure.ts'
 import type { AppHostStorage } from './app-storage.ts'
 
 /**
@@ -67,8 +69,10 @@ export function claimAppId(
   `).run(owner, appId, publisherKeyId)
 }
 
-/** Erases what the app stored, and with it the claim its publisher had on the id. */
+/** Erases what the app stored and what its sources delivered, and with it the claim its publisher had on the id. */
 export function forgetApp(storage: AppHostStorage, owner: string, appId: string): void {
+  const db = storage.rawDb
   storage.clearAppKv(owner, appId)
-  storage.rawDb.prepare('DELETE FROM app_publisher_pins WHERE owner = ? AND app_id = ?').run(owner, appId)
+  eraseSourceEvents(db, null, { owner, sourceId: `app:${appId}`, appId, loops: new UnifiedLoopLedger(db) })
+  db.prepare('DELETE FROM app_publisher_pins WHERE owner = ? AND app_id = ?').run(owner, appId)
 }

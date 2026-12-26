@@ -166,7 +166,6 @@ export interface EngineOptions {
     caCertPath?: string
     isolatedDomainExclusions?: readonly string[]
     coreMcpServerUrl?: string
-    enableStdioMcpMount?: boolean
     webhookSecrets?: Readonly<Record<string, string>>
   }
   skills?: {

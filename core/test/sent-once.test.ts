@@ -29,9 +29,8 @@ function client(url: string) {
   }
   const room = async () => '/api/sessions/' + encodeURIComponent((await until(async () =>
     (await api('/api/sessions')).sessions.find((session: { kind: string }) => session.kind === 'person'), 'the conversation')).id)
-  const deliveries = async (): Promise<{ id: string; version: number; state: string }[]> => (await api(await room() + '/deliveries')).items
   return {
-    api, deliveries,
+    api,
     connect: async () => {
       await api('/api/sources/feishu.larkagentx/install', { account: 'default' })
       await api('/api/sources/feishu.larkagentx/history-consent', { decision: 'approved' })
@@ -95,9 +94,10 @@ it('a message on its way when Core is killed is not sent again by the next Core'
   await first.kill()
 
   const { owner } = await start()
-  const [found] = await until(async () => { const items = await owner.deliveries(); return items[0]?.state !== 'submitted' && items }, 'the outcome')
-  assert.ok(['unknown', 'confirmed'].includes(found!.state), found!.state)
+  // The owner presses send again and gets what became of the first try, once the source is back.
+  const outcome = () => owner.send(draft).catch(() => undefined)
+  assert.match(await until(async () => { const state = await outcome(); return state !== 'submitted' && state }, 'the outcome'), /^(unknown|confirmed)$/u)
   await owner.api(`/api/intents/${draft.id}/resolve`, { action: 'resend' }).catch(error => assert.match(String(error), /409/u))
-  assert.equal(await until(async () => (await owner.deliveries())[0]!.state === 'confirmed', 'the source to confirm the first copy'), true)
+  await until(async () => await outcome() === 'confirmed', 'the source to confirm the first copy')
   assert.deepEqual(posted(), ['The blue one.'])
 })

@@ -6,7 +6,7 @@ import { ConnectionError } from '../../model/connection-types.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
 import {
-  getReadingDepth, getReadingHistory, getReadingLimits, getReadingQuality, getReadingReceipts, measureReader, pinReadingDepth, updateReadingLimits,
+  getReadingDepth, getReadingHistory, getReadingLimits, getReadingReceipts, pinReadingDepth, updateReadingLimits,
 } from './reading.contract.ts'
 
 export async function handleReading({ req, res, deps, auth, path, owner, url }:ApiRouteContext):Promise<boolean> {
@@ -45,12 +45,6 @@ export async function handleReading({ req, res, deps, auth, path, owner, url }:A
       if(!patch.success)throw new ApiError(400,'Invalid reading limits')
       if(limits.update(patch.data) && !limits.configuration().settings.paused)services.resumeReading('limits')
       reply(res,updateReadingLimits,status())
-    }else if(req.method==='GET' && path[4]==='quality'){
-      reply(res,getReadingQuality,quality.report())
-    }else if(req.method==='POST' && path[4]==='measure'){
-      const body=measureReader.spec.body.safeParse(await readJson(req))
-      if(!body.success)throw new ApiError(400,'Invalid measurement request')
-      reply(res,measureReader,await quality.measure(body.data))
     }else throw new ApiError(405,'Method not allowed')
   }catch(error){
     if(error instanceof ApiError)throw error

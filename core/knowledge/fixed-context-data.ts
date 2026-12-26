@@ -3,12 +3,14 @@ import type {
   FixedTurnContextEnvelope,
   MatterLedgerPort,
   MatterReadinessView,
+  MatterRecord,
   MatterRelationKind,
   MatterStatus,
 } from '../contracts/plan-to-nine.ts'
+import { isLocalOnlyStream } from '../connectors/local-only.ts'
 import type { Ref } from '../domain.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
 import type { Store } from '../storage/store.ts'
-import { TaskLines } from '../storage/task-lines.ts'
 import { readCounterpartyMarkdown, readShareableAboutYouMarkdown } from './about-you.ts'
 import type { DualBrainKB } from './dual-brain.ts'
 import type { MemoryRouter } from './memory/router.ts'
@@ -147,25 +149,6 @@ function isSubjectAccessible(params: {
   return true
 }
 
-function mapLegacyStateToMatterStatus(rawState: string | undefined): MatterStatus {
-  switch (rawState) {
-    case 'waiting_other':
-    case 'owed_by_other':
-      return 'waiting_other'
-    case 'done':
-    case 'resolved':
-      return 'resolved'
-    case 'snoozed':
-      return 'snoozed'
-    case 'ignored':
-      return 'ignored'
-    case 'in_progress':
-      return 'in_progress'
-    default:
-      return 'pending_owner'
-  }
-}
-
 export function resolveSessionBackedStreams(store: Store, owner: string, rawValues: readonly string[]): string[] {
   const out: string[] = []
   let hasReadingTable: boolean | undefined
@@ -186,6 +169,53 @@ export function resolveSessionBackedStreams(store: Store, owner: string, rawValu
     out.push(val)
   }
   return out
+}
+
+/** The conversations a matter came from, as far as its records name them. */
+export function matterStreams(store: Store, owner: string, matter: MatterRecord): string[] {
+  const mRec = matter as unknown as {
+    stream?: string | null
+    streams?: readonly string[]
+    primarySessionId?: string | null
+    sessionIds?: readonly string[]
+    sourceRefs?: readonly string[]
+    evidence?: readonly { sessionId?: string; ref?: string }[]
+  }
+  const rawStreams = [
+    ...(typeof mRec.stream === 'string' && mRec.stream ? [mRec.stream] : []),
+    ...(Array.isArray(mRec.streams) ? mRec.streams.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
+    ...(typeof mRec.primarySessionId === 'string' && mRec.primarySessionId ? [mRec.primarySessionId] : []),
+    ...(Array.isArray(mRec.sessionIds) ? mRec.sessionIds.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
+    ...(Array.isArray(mRec.sourceRefs) ? mRec.sourceRefs.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
+    ...(Array.isArray(mRec.evidence) ? mRec.evidence.flatMap(ev => [ev?.sessionId, ev?.ref]).filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
+  ]
+  // A message the matter quotes may come from another conversation than the matter's own, and counts as that one.
+  const quoted = store.rawDb.prepare('SELECT DISTINCT stream FROM events WHERE id IN (SELECT value FROM json_each(?))')
+    .all(JSON.stringify(rawStreams)).map(row => String(row.stream))
+  return [...resolveSessionBackedStreams(store, owner, rawStreams), ...quoted]
+}
+
+/** The owner's own life, and what comes from a source kept on this Mac, are for the owner and an agent on this Mac. */
+export function staysOnThisMac(store: Store, owner: string, matter: Pick<MatterRecord, 'category' | 'sessionIds' | 'sourceIds' | 'entityRefs' | 'counterpartRefs'>): boolean {
+  return matter.category === 'life' || [...matter.sessionIds, ...matter.sourceIds, ...matter.entityRefs, ...matter.counterpartRefs]
+    .some(key => isLocalOnlyStream(store.rawDb, owner, key))
+}
+
+function isMatterAccessible(store: Store, owner: string, matter: MatterRecord, access: FixedContextAccessFilter | undefined): boolean {
+  if (access && (access.caller === 'external' || (access.maxSensitivity ?? 'l4') !== 'l4') && staysOnThisMac(store, owner, matter)) return false
+  return isSubjectAccessible({
+    streams: matterStreams(store, owner, matter),
+    entities: [...matter.entityRefs ?? [], ...matter.counterpartRefs ?? []].filter((x): x is string => typeof x === 'string' && x.length > 0),
+    explicitSensitivity: (matter as { sensitivity?: SensitivityLevel }).sensitivity,
+    access,
+  })
+}
+
+/** What waits on the owner or on someone else, newest first, without what `access` may not see. */
+export function openMatters(store: Store, owner: string, nowMs: number, access?: FixedContextAccessFilter): readonly MatterRecord[] {
+  return new UnifiedMatterLedger(store.rawDb, { nowMs: () => nowMs })
+    .listMatters(owner, { statuses: ['pending_owner', 'in_progress', 'waiting_other'] })
+    .filter(matter => isMatterAccessible(store, owner, matter, access))
 }
 
 function sanitizeMatterReadiness(
@@ -244,132 +274,35 @@ export function inspectClueFramesAndReadiness(
     matterLedger?: MatterLedgerPort
     inboxSourceRuntime?: { matterLedger?: MatterLedgerPort }
   }
-  const matterLedger = svcs.matterLedger ?? svcs.inboxSourceRuntime?.matterLedger
-  if (matterLedger) {
-    const allMatters = matterLedger.listMatters(owner)
-    const allById = new Map(allMatters.map(m => [m.matterId, { title: m.title }]))
-    const matters = allMatters.filter((m) => {
-      const mRec = m as unknown as {
-        stream?: string | null
-        streams?: readonly string[]
-        primarySessionId?: string | null
-        sessionIds?: readonly string[]
-        sourceRefs?: readonly string[]
-        counterpartRefs?: readonly string[]
-        entityRefs?: readonly string[]
-        evidence?: readonly { sessionId?: string; ref?: string }[]
-        sensitivity?: SensitivityLevel
-      }
-      const rawStreams = [
-        ...(typeof mRec.stream === 'string' && mRec.stream ? [mRec.stream] : []),
-        ...(Array.isArray(mRec.streams) ? mRec.streams.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
-        ...(typeof mRec.primarySessionId === 'string' && mRec.primarySessionId ? [mRec.primarySessionId] : []),
-        ...(Array.isArray(mRec.sessionIds) ? mRec.sessionIds.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
-        ...(Array.isArray(mRec.sourceRefs) ? mRec.sourceRefs.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
-        ...(Array.isArray(mRec.evidence) ? mRec.evidence.flatMap(ev => [ev?.sessionId, ev?.ref]).filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
-      ]
-      const streams = resolveSessionBackedStreams(store, owner, rawStreams)
-      const entities = [
-        ...(Array.isArray(mRec.entityRefs) ? mRec.entityRefs.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
-        ...(Array.isArray(mRec.counterpartRefs) ? mRec.counterpartRefs.filter((x): x is string => typeof x === 'string' && x.length > 0) : []),
-      ]
-      return isSubjectAccessible({
-        streams,
-        entities,
-        explicitSensitivity: mRec.sensitivity,
-        access,
-      })
-    })
-    const allowedIds = new Set(matters.map(m => m.matterId))
-    const relations = matterLedger
-      .listRelations(owner)
-      .filter(r => allowedIds.has(r.fromMatterId) && allowedIds.has(r.toMatterId))
-    const evalWithVisibility = matterLedger.evaluateReadiness.bind(matterLedger) as (
-      o: string,
-      mid: string,
-      opts?: { readonly isMatterVisible?: (cand: { readonly matterId: string }) => boolean },
-    ) => MatterReadinessView
-    const cards: ClueFrameCardSummary[] = matters.map(m => ({
-      matterId: m.matterId,
-      title: m.title,
-      status: m.status,
-      clueFrameId: m.clueFrameId,
-      readiness: sanitizeMatterReadiness(
-        evalWithVisibility(owner, m.matterId, { isMatterVisible: cand => allowedIds.has(cand.matterId) }),
-        allById,
-        allowedIds,
-      ),
-    }))
-    const lines: ClueLineView[] = relations.map(r => ({
-      fromId: r.fromMatterId,
-      toId: r.toMatterId,
-      kind: r.kind,
-    }))
-    return {
-      cards,
-      lines,
-      clueFrames: summarizeFrames(cards),
-    }
-  }
-
-  const taskLines = new TaskLines(store.rawDb, owner)
-  const rawLines = taskLines.list()
-  const allLines: ClueLineView[] = rawLines.map(l => ({
-    fromId: l.from,
-    toId: l.to,
-    kind: l.kind,
+  const matterLedger = svcs.matterLedger ?? svcs.inboxSourceRuntime?.matterLedger ?? new UnifiedMatterLedger(store.rawDb, { nowMs: () => now.getTime() })
+  const allMatters = matterLedger.listMatters(owner)
+  const allById = new Map(allMatters.map(m => [m.matterId, { title: m.title }]))
+  const matters = allMatters.filter(m => isMatterAccessible(store, owner, m, access))
+  const allowedIds = new Set(matters.map(m => m.matterId))
+  const relations = matterLedger
+    .listRelations(owner)
+    .filter(r => allowedIds.has(r.fromMatterId) && allowedIds.has(r.toMatterId))
+  const evalWithVisibility = matterLedger.evaluateReadiness.bind(matterLedger) as (
+    o: string,
+    mid: string,
+    opts?: { readonly isMatterVisible?: (cand: { readonly matterId: string }) => boolean },
+  ) => MatterReadinessView
+  const cards: ClueFrameCardSummary[] = matters.map(m => ({
+    matterId: m.matterId,
+    title: m.title,
+    status: m.status,
+    clueFrameId: m.clueFrameId,
+    readiness: sanitizeMatterReadiness(
+      evalWithVisibility(owner, m.matterId, { isMatterVisible: cand => allowedIds.has(cand.matterId) }),
+      allById,
+      allowedIds,
+    ),
   }))
-
-  const midnight = new Date(now)
-  midnight.setHours(0, 0, 0, 0)
-  const ledger = store.ledger(midnight.toISOString())
-  const openItems = [...ledger.pending_me, ...ledger.waiting_other].filter(item =>
-    isSubjectAccessible({
-      streams: item.streams ?? [],
-      entities: item.entityKey ? [item.entityKey] : [],
-      access,
-    }),
-  )
-  const doneSet = new Set(ledger.done_today.map(d => d.id))
-
-  const cards: ClueFrameCardSummary[] = openItems.slice(0, 40).map((item) => {
-    const waitingOn = allLines
-      .filter(l => l.kind === 'wait' && l.toId === item.id && !doneSet.has(l.fromId))
-      .map(l => l.fromId)
-    const predOrder = allLines
-      .filter(l => l.kind === 'order' && l.toId === item.id && !doneSet.has(l.fromId))
-      .map(l => l.fromId)
-    const conflicts = allLines
-      .filter(l => l.kind === 'conflict' && (l.fromId === item.id || l.toId === item.id))
-      .map(l => (l.fromId === item.id ? l.toId : l.fromId))
-    const canStart = waitingOn.length === 0 && conflicts.length === 0
-    const pausedBecause = conflicts.length > 0
-      ? `conflict_with:${conflicts.join(',')}`
-      : waitingOn.length > 0
-        ? `waiting_on:${waitingOn.join(',')}`
-        : undefined
-    const clueFrameId = item.entityKey ? `clue:${item.entityKey}` : null
-    return {
-      matterId: item.id,
-      title: item.conclusion,
-      status: mapLegacyStateToMatterStatus(item.state),
-      clueFrameId,
-      readiness: {
-        matterId: item.id,
-        canStart,
-        waitingOnMatterIds: waitingOn,
-        predecessorOrderMatterIds: predOrder,
-        conflictMatterIds: conflicts,
-        ...(pausedBecause ? { pausedBecause } : {}),
-      },
-    }
-  })
-
-  const allowedCardIds = new Set(cards.map(c => c.matterId))
-  const lines = access
-    ? allLines.filter(l => allowedCardIds.has(l.fromId) && allowedCardIds.has(l.toId))
-    : allLines
-
+  const lines: ClueLineView[] = relations.map(r => ({
+    fromId: r.fromMatterId,
+    toId: r.toMatterId,
+    kind: r.kind,
+  }))
   return {
     cards,
     lines,

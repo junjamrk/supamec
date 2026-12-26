@@ -4,7 +4,6 @@ import type { Store } from '../storage/store.ts'
 import type { ContextGrant } from '../storage/message-context.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import type { SavedDecision } from '../watch/repository.ts'
-import { parseRevisionRef } from '../knowledge/correction.ts'
 import { privateReadId } from '../capability-evidence.ts'
 
 export interface MessageAccess {
@@ -81,17 +80,6 @@ export class MessageContextAPI {
       return proof
     } catch { return null }
   }
-  async reply(id:number,seq:number,now:()=>number) {
-    const view=await this.decisionView(id)
-    if(!view)return null
-    const proof=await this.replyEvidence(view.decision,'reply-check/'+seq)
-    if(!proof || !await this.decisionView(id))return null
-    const {event,grant}=proof
-    const window=this.store.archive.window(event.stream,event.id,grant,this.mayRead,0)
-    if(!window)return null
-    return {...window,event:event.id,focus:event.id,before:null,after:null,gaps:[],owner:this.access.owner,checkedAt:now(),
-      related:{decisions:[id],watches:[view.decision.watchId],knowledge:[],obligations:[]}}
-  }
   async anchors(decision: SavedDecision) {
     const anchors: {stream:Ref,event:Ref,evidenceRef?:string}[]=[]
     for (const ref of decision.evidenceRefs) {
@@ -110,58 +98,5 @@ export class MessageContextAPI {
       if (!confirm || (await confirm(access.grant,[event])).has(event.id)) anchors.push({stream:event.stream,event:event.id})
     }
     return anchors
-  }
-  async context(stream: Ref, ref: Ref, fromDecision: number | undefined, radius: number, now: () => number, around = ref) {
-    const canonical=this.store.canonical(stream), event=this.store.archive.event(ref)
-    if (!event || event.stream!==canonical) return null
-    const related=this.store.archive.related(ref,this.access.owner)
-    if (fromDecision!==undefined && !related.includes(fromDecision)) return null
-    let permission
-    for (const id of fromDecision===undefined ? related : [fromDecision]) {
-      const decision=(await this.decisionView(id))?.decision
-      if (decision) permission=await this.permission(event,decision)
-      if (permission) break
-    }
-    if (!permission && fromDecision===undefined) permission=await this.permission(event)
-    if (!permission) return null
-    const at=now()
-    // The original citation remains the authority boundary when moving through a long transcript.
-    const cited=this.store.archive.forAccount(ref,permission.grant)
-    if (!cited || cited.stream!==canonical || !this.mayRead(cited)) return null
-    const window=this.store.archive.window(event.stream,around,permission.grant,this.mayRead,radius)
-    if (!window) return null
-    const confirm=this.access.messages?.confirm
-    if (confirm) {
-      const ids=new Set([ref,around,...window.items.map(item=>item.id),window.before,window.after].filter((id):id is Ref=>!!id))
-      const candidates=[...ids].flatMap(id=>{
-        const row=this.store.archive.forAccount(id,permission.grant)
-        return row && row.stream===canonical && this.mayRead(row) ? [row] : []
-      })
-      const allowed=await confirm(permission.grant,candidates)
-      if (!allowed.has(ref) || !allowed.has(around)) return null
-      window.items=window.items.filter(item=>allowed.has(item.id))
-      if (window.before && !allowed.has(window.before)) window.before=null
-      if (window.after && !allowed.has(window.after)) window.after=null
-    }
-    const decisions: SavedDecision[]=[]
-    for (const id of related) {
-      const view=await this.decisionView(id)
-      if (view) decisions.push(view.decision)
-    }
-    if (fromDecision!==undefined && !decisions.some(d=>d.id===fromDecision)) return null
-    const knowledge=this.access.knowledge
-    const knowledgeRefs=[...new Set(decisions.flatMap(d=>d.knowledgeRefs))].filter(value=>{
-      const key=parseRevisionRef(value)
-      if (!key || !knowledge) return false
-      const repo=this.store.personal.knowledge
-      const version=repo.revision(this.access.owner,key.id,at,key.revision), head=repo.revision(this.access.owner,key.id,at)
-      return [version,head].every(c=>!!c && c.readers.includes(this.access.owner) && knowledge.canRead(c))
-    })
-    const mayView=this.access.messages?.mayViewObligation
-    const obligations=mayView?this.store.archive.obligations(ref,canonical,mayView):[]
-    const chatIds=await this.chats?.related(this.access.owner,ref,canonical) ?? []
-    return {...window,event:ref,focus:around,owner:this.access.owner,checkedAt:at,related:{decisions:decisions.map(d=>d.id),
-      watches:[...new Set(decisions.map(d=>d.watchId))],knowledge:knowledgeRefs,
-      obligations:[...new Set([...obligations,...chatIds])]}}
   }
 }

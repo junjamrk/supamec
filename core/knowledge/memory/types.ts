@@ -1,5 +1,4 @@
 import type { BrainFocus } from '../scope.ts'
-import type { Obligation } from '../../domain.ts'
 import type { ChatModelPort } from '../../ports.ts'
 import type { Store } from '../../storage/store.ts'
 import type { KbAnchorV2Record, VerifyAnchorResult } from '../anchors.ts'
@@ -152,6 +151,8 @@ export interface AssemblePromptContextInput {
   workspaceRoot?: string
   nowIso?: string
   sourceLastSyncedAt?: Record<string, string | number>
+  /** The caller attaches the open matters itself, so they are left out here. */
+  mattersAttached?: boolean
 }
 
 export interface SlotBudgetBreakdown {
@@ -165,13 +166,8 @@ export interface AssembledPromptContext {
   promptText: string
   dateFrame: string
   brainsQueried: BrainKind[]
-  obligations: {
-    pendingMe: Obligation[]
-    waitingOther: Obligation[]
-  }
   warnings: string[]
   conflicts: MemoryConflictGroup[]
   budget: SlotBudgetBreakdown
   retrieval: RetrieveMemoryResult
 }
-

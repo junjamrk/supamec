@@ -143,7 +143,7 @@ export function unregisterMultiOwnerBuilderTools(toolPlane: UnifiedToolPlane, ow
 
 export class AppChiefBridge {
   private readonly deps: AppChiefBridgeDeps
-  private readonly inboxLog: AppChiefInboxRecord[] = []
+  private inboxLog: AppChiefInboxRecord[] = []
   private readonly registeredAppTools = new Map<string, string[]>()
 
   constructor(deps: AppChiefBridgeDeps) {
@@ -245,6 +245,10 @@ export class AppChiefBridge {
   listRecentEmissions(appId?: string, limit = 50): readonly AppChiefInboxRecord[] {
     const filtered = appId ? this.inboxLog.filter((e) => e.appId === appId) : this.inboxLog
     return filtered.slice(0, Math.max(1, limit))
+  }
+
+  forgetEmissions(appId: string): void {
+    this.inboxLog = this.inboxLog.filter(e => e.appId !== appId)
   }
 
   /** Dynamically registers/updates a single installed app's actions on UnifiedToolPlane with strict owner isolation. */

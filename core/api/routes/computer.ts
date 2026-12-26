@@ -1,7 +1,7 @@
 import { OutboundError } from '../../outbound/intents.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
 import { reply } from '../contract.ts'
-import { configureComputer, decideComputer, getComputer, proposeComputer } from './computer.contract.ts'
+import { configureComputer, decideComputer, getComputer } from './computer.contract.ts'
 
 export async function handleComputer({ auth, owner, path, req, res, deps }: ApiRouteContext) {
   const service = deps.computer
@@ -14,10 +14,6 @@ export async function handleComputer({ auth, owner, path, req, res, deps }: ApiR
       const input = configureComputer.spec.body.safeParse(await readJson(req))
       if (!input.success) throw new ApiError(400, 'Invalid access setting')
       reply(res, configureComputer, service.configure(input.data))
-    } else if (path.length === 4 && path[3] === 'requests' && req.method === 'POST') {
-      const input = proposeComputer.spec.body.safeParse(await readJson(req))
-      if (!input.success) throw new ApiError(400, 'Invalid computer request')
-      reply(res, proposeComputer, await service.request('owner', input.data))
     } else if (path.length === 4 && path[3] === 'decisions' && req.method === 'POST') {
       const input = decideComputer.spec.body.safeParse(await readJson(req))
       if (!input.success) throw new ApiError(400, 'Invalid computer decision')

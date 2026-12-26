@@ -6,7 +6,6 @@ import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import { OutboxScheduler } from '../proactivity/scheduler/outbox-scheduler.ts'
 import { TimerPlanner } from '../proactivity/scheduler/timer-plan.ts'
 import { TimerService } from '../proactivity/scheduler/timers.ts'
-import type { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { DeclarativeSourceRegistry } from './declarative-source.ts'
 import { GenericSourceDrivers } from './generic-sources.ts'
@@ -40,7 +39,6 @@ export interface InboxSourceRuntimeOptions extends InboxHandlers {
   readonly db: DatabaseSync
   readonly owner: string
   readonly vault?: SecretVault
-  readonly loopLedger?: UnifiedLoopLedger
   readonly outboxPolicy?: Partial<OutboxSchedulePolicy>
   readonly nowMs?: () => number
   readonly clock?: Clock
@@ -100,7 +98,6 @@ export class InboxSourceRuntime {
       inbox: this.inbox,
       timers: this.timers,
       matterLedger: this.matterLedger,
-      loopLedger: options.loopLedger,
       nowMs: this.nowMs,
     })
     this._mcpService = new McpSourceService({

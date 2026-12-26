@@ -723,10 +723,7 @@ struct PersonalAgentChatView: View {
         HStack(spacing: 6) {
           Text(verbatim: msg.own ? (memory.profile.name.isEmpty ? sessionText("me_short") : memory.profile.name) : memory.profile.assistantName).font(Theme.font(12.5, .semibold))
           if let badgeLabel = DeskSurfaceBadgeFormatter.verificationLabel(msg.verificationBadge) {
-            Badge(text: badgeLabel, foreground: msg.verificationBadge == "unverified" || msg.verificationBadge == "slow_tail_converged" ? Color(rgb: 0x9a5b13) : Theme.green, background: msg.verificationBadge == "unverified" || msg.verificationBadge == "slow_tail_converged" ? Color(rgb: 0xfef5e1) : Color(rgb: 0xe6f7f4))
-          }
-          if let slowLabel = DeskSurfaceBadgeFormatter.slowSourceBadge(msg.slowSourceLabel) {
-            Badge(text: slowLabel, foreground: Color(rgb: 0x9a5b13), background: Color(rgb: 0xfef5e1))
+            Badge(text: badgeLabel, foreground: msg.verificationBadge == "unverified" ? Color(rgb: 0x9a5b13) : Theme.green, background: msg.verificationBadge == "unverified" ? Color(rgb: 0xfef5e1) : Color(rgb: 0xe6f7f4))
           }
           if msg.isOfflineError {
             Badge(text: sessionText("macOffline"), foreground: Color(rgb: 0xc0352b), background: Color(rgb: 0xfdeeed))

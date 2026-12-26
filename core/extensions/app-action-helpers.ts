@@ -101,6 +101,11 @@ export function appActionTarget(install: InstalledDirectoryAppRecord, actionId: 
   })
 }
 
+/** The words and numbers an app asks to send, one value per line. */
+export function outwardText(args: Readonly<Record<string, unknown>>): string {
+  return Object.values(args).map(value => typeof value === 'string' ? value : JSON.stringify(value)).join('\n')
+}
+
 /** Tells this process from an earlier one that had the same number. */
 const THIS_PROCESS = randomUUID()
 

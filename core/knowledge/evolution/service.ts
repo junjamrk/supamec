@@ -52,7 +52,6 @@ import type {
   ExplicitRuleInput,
   ImplicitObservationInput,
   PostTurnEvolutionContext,
-  QuickDismissalSignal,
 } from './types.ts'
 
 export interface EvolutionReplay {
@@ -310,11 +309,6 @@ export class EvolutionService {
     this.scheduleDrain()
   }
 
-  enqueueQuickDismissal(signal: QuickDismissalSignal): void {
-    this.pendingQueue.push({ kind: 'quick_dismissal', payload: signal })
-    this.scheduleDrain()
-  }
-
   enqueueObservation(obs: ImplicitObservationInput): void {
     this.pendingQueue.push({ kind: 'observation', payload: obs })
     this.scheduleDrain()
@@ -395,11 +389,6 @@ export class EvolutionService {
       rule: res.rule ? toEvolutionRuleApiView(res.rule) : null,
       transitionedTo: res.transitionedTo,
     }
-  }
-
-  lockRule(owner: string, ruleId: string, nowMs = this.nowMs()): EvolutionRuleApiView | null {
-    const r = this.store.lockRule(owner, ruleId, nowMs)
-    return r ? toEvolutionRuleApiView(r) : null
   }
 
   blacklistRule(owner: string, ruleId: string, nowMs = this.nowMs(), reason?: string): EvolutionRuleApiView | null {

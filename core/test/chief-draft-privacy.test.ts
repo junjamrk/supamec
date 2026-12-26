@@ -26,9 +26,8 @@ it('what the chief\'s agent read in one chat does not go to someone who is not i
   const warnings = async (...steps: StubStep[]) => {
     const answer = await d.ask(script(...steps))
     assert.equal(answer.body.stoppedReason, 'completed', JSON.stringify(answer.body))
-    const { idempotencyKey } = d.log().filter(e => e.call === 'create_draft').at(-1)!.result as { idempotencyKey: string }
-    const { intent } = (await d.api('GET', '/api/intents/' + idempotencyKey)).body
-    return (intent.redLines as { code: string; refs: string[] }[]).filter(hit => hit.code === 'sensitive_disclosure').flatMap(hit => hit.refs)
+    const { redLines } = d.log().filter(e => e.call === 'create_draft').at(-1)!.result as { redLines: { code: string; refs: string[] }[] }
+    return redLines.filter(hit => hit.code === 'sensitive_disclosure').flatMap(hit => hit.refs)
   }
   assert.deepEqual(await warnings(read('boss'), draft('boss', 'Yes, all day.')), [], 'an answer in the chat it is about')
   assert.deepEqual(await warnings(read('doctor'), draft('boss', 'No, I am at the Heron clinic.')), [ref('conversation', 'doctor')])

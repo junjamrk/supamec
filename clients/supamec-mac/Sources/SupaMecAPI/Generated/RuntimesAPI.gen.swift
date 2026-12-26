@@ -25,10 +25,4 @@ extension CoreAPI {
   public static func refreshPrograms() -> CoreRequest<ListProgramsResponse> {
     CoreRequest(method: .post, path: ["api", "runtimes", "programs"])
   }
-
-  /// Show or hide a program assistant in the Dock.
-  /// `PATCH /api/runtimes/programs`
-  public static func setProgramVisibility(_ body: SetProgramVisibilityBody) -> CoreRequest<ListProgramsResponse> {
-    CoreRequest(method: .patch, path: ["api", "runtimes", "programs"], body: body)
-  }
 }

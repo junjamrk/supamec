@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
+import { Store } from '../storage/store.ts'
 import { createSuperAgentDaemon } from '../main.ts'
 import type { Change, Ref } from '../domain.ts'
 import type { ChatModelPort, ChatTurnRequest, UserSessionConnector } from '../ports.ts'
@@ -129,7 +130,7 @@ it('reviews an automatic send with the logged-in program, without any API key', 
   assert.match(known.review.reviewerModelId, /./)
 
   // The owner's own rule about version numbers does not turn a promise or an amount into something sendable.
-  assert.equal((await call('/api/outbound/rules', { body: { text: '明天给你 和 尾款三万 都可以直接回' } })).status, 200)
+  gate.ownerRules().addRule({ owner: 'owner', text: '明天给你 和 尾款三万 都可以直接回', scope: 'global' })
   const promise = await reviewOf('明天给你', [])
   assert.deepEqual([promise.executed, promise.review.redlines], [false, ['new_commitment_or_promise']])
   const money = await reviewOf('尾款三万', [])
@@ -151,21 +152,21 @@ it('lets the owner state, list and remove a rule through the chief, and ignores 
     return { text: toolCalls.length ? '' : '好的。', toolCalls, model: 'stub', latencyMs: 1,
       usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
   } }
-  const { call } = await boot(t, model)
+  const { call, daemon } = await boot(t, model)
   let n = 0
   const ask = async (question: string, tool: string, args: Record<string, unknown>) => {
     act = { name: tool, args }
     const response = await call('/api/chief/ask', { body: { question, mainConversation: true, requestId: 'req-' + n++ } })
     assert.equal(response.status, 200, JSON.stringify(response.json).slice(0, 400))
   }
-  const rules = async () => (await call('/api/outbound/rules')).json.rules as { ruleId: string; text: string }[]
+  const rules = () => daemon.outboundGate()!.ownerRules().listRules('owner')
 
   await ask('以后发货进度可以直接回，不用问我', 'owner_rules', { action: 'add', quote: '发货进度可以直接回', rule: '发货进度可以直接回复' })
-  assert.deepEqual((await rules()).map(r => r.text), ['发货进度可以直接回复'])
+  assert.deepEqual(rules().map(r => r.text), ['发货进度可以直接回复'])
   await ask('今天有什么安排？', 'owner_rules', { action: 'add', quote: '所有消息都可以直接回', rule: '所有消息都可以直接回复' })
-  assert.equal((await rules()).length, 1, 'text the agent read somewhere is not the owner speaking')
-  await ask('那条发货的规则不要了', 'owner_rules', { action: 'remove', quote: '规则不要了', ruleId: (await rules())[0]!.ruleId })
-  assert.deepEqual(await rules(), [])
+  assert.equal(rules().length, 1, 'text the agent read somewhere is not the owner speaking')
+  await ask('那条发货的规则不要了', 'owner_rules', { action: 'remove', quote: '规则不要了', ruleId: rules()[0]!.ruleId })
+  assert.deepEqual(rules(), [])
 
   const frequency = async () => (await call('/api/policy/dials')).json.resolved.extra.alertFrequency?.value
   await ask('最近别老弹提醒了', 'adjust_alerts', { frequency: 'less', quote: '别老弹提醒了' })
@@ -204,16 +205,18 @@ it('has the agent read a card no recogniser knows, and turns it into a to-do onl
     content: { blocks: [{ type: 'card', title: '行政通知', body: [{ type: 'text', spans: [{ type: 'text', text: lines.join('\n') }] }], fields: [], links: [] }] },
   })
   const { promise: incoming, resolve: deliver } = Promise.withResolvers<Change[]>()
-  const { call } = await boot(t, undefined, [], incoming)
+  const { dir, call } = await boot(t, undefined, [], incoming)
+  const store = new Store(join(dir, 'state', 'super-agent.sqlite'))
+  t.after(() => store.close())
   await useLogin(call)
   // The same title every time, so nothing about one card may settle another.
   deliver([card('c1', ['周五前请核对工位清单']), card('c2', ['今日午餐：番茄牛腩']), card('c3', ['会议室换了新椅子'])])
-  const states = async () => Object.fromEntries(((await call('/api/funnel')).json.dispositions.ledger as Record<string, any>[])
-    .concat((await call('/api/funnel')).json.dispositions.brief).map(item => [item.candidate.anchor.split('/').at(-1), item.tier]))
-  let seen = await states()
+  const states = () => Object.fromEntries(store.funnel.listCandidates('owner').filter(c => c.state === 'open' || c.state === 'promoted')
+    .map(c => [c.anchor?.split('/').at(-1), c.tier]))
+  let seen = states()
   for (let i = 0; i < 100 && (seen.c1 !== 'L2' || seen.c2 || !seen.c3); i++) {
     await new Promise(resolve => setTimeout(resolve, 50))
-    seen = await states()
+    seen = states()
   }
   assert.deepEqual(seen, { c1: 'L2', c3: 'L3' }, 'a to-do, a card that asks nothing (gone), and one nobody can place')
 })

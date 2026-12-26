@@ -388,18 +388,6 @@ export class EvolutionStore {
     return { rule: updated, transitionedTo: shouldTrip ? 'tombstoned' : null }
   }
 
-  lockRule(owner: string, ruleId: string, nowMs = this.nowMs()): EvolutionRuleRecord | null {
-    const existing = this.getRule(owner, ruleId)
-    if (!existing) return null
-    if (existing.sourceKind === 'skill_candidate' || existing.payload.replayGeneration && existing.status === 'tombstoned') return existing
-    const now = Math.trunc(nowMs)
-    this.db.prepare("UPDATE evolution_rules SET status = 'owner_locked', tombstoned_until = NULL, consecutive_failures = 0, updated_at = ? WHERE owner = ? AND rule_id = ?").run(now, owner, ruleId)
-    this.logEvent({ ruleId, owner, eventKind: 'locked', scopeKey: existing.scopeKey, fromStatus: existing.status, toStatus: 'owner_locked', nowMs: now })
-    const updated = this.getRule(owner, ruleId)!
-    this.hooks.onLocked?.(updated, existing.status, now)
-    return updated
-  }
-
   blacklistRule(owner: string, ruleId: string, nowMs = this.nowMs(), reason = 'owner_blacklisted'): EvolutionRuleRecord | null {
     const existing = this.getRule(owner, ruleId)
     if (!existing) return null
