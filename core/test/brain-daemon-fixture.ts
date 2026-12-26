@@ -30,13 +30,13 @@ function directConversation(clock: VirtualClock) {
     backfill: async () => ({ items: [...sent], gaps: [] }),
   })
   source.adapter.connect = () => connector as never
-  const say = (from: 'peer' | 'owner', text: string) => {
+  const say = (from: 'peer' | 'owner', text: string, extra: Partial<Change> = {}) => {
     const n = sent.length + 1
     const id = source.msgRef.replace(/om_1$/u, `om_${n}`) as Change['id']
     const change: Change = {
       id, kind: 'message.created', stream: source.room, author: from === 'peer' ? source.peer : source.me, authorKind: 'human',
       isSelf: from === 'owner', occurredAt: clock.now().toISOString(), cursor: JSON.stringify([source.room, n, id]),
-      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] },
+      content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] }, ...extra,
     }
     sent.push(change)
     live.push(change)
