@@ -3,7 +3,7 @@ import { defineAgentToolSchema } from '../agent-spec.ts'
 import { HarnessPolicyError, type HarnessEngine } from '../engine.ts'
 import { createLcmTools, lcmDescribeSchema, lcmExpandSchema, lcmGrepSchema } from '../lcm.ts'
 import { delegationActor, sessionReplyView } from '../delegation-guard.ts'
-import { isExternalCliRuntime, sensitivityFromTaintTags, type HarnessSession } from '../schema.ts'
+import { isSensitivityPermitted, sensitivityFromTaintTags, type HarnessSession } from '../schema.ts'
 import {
   handoffToAgentSchema,
   harnessControlSchema,
@@ -252,7 +252,7 @@ export function createControlAndLifecycleTools(engine: HarnessEngine): HarnessTo
         const resumePrompt = input.prompt ?? input.message
         if (
           resumePrompt
-          || (caller && sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity) === 'l4' && isExternalCliRuntime(target.runtimeId))
+          || (caller && !isSensitivityPermitted(sensitivityFromTaintTags(caller.taintTags, caller.maxSensitivity), target.providerCeiling))
         ) {
           enforceSteerTaintPolicy(engine, caller, target)
         }

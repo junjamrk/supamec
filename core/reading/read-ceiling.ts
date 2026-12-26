@@ -10,11 +10,11 @@ export function readCeiling(local: boolean): ProviderCeiling {
   return local ? 'l4' : 'unknown'
 }
 
-/** What a connected agent may read: as much as a reader elsewhere, once the owner enabled that agent. */
+/** What a connected agent may read: as much as a reader at the same address, once the owner enabled that agent. */
 export function agentReadCeiling(
-  connections: Pick<ProviderConnections, 'ownerEnabled'> | undefined, runtimeId: string,
+  connections: Pick<ProviderConnections, 'ownerEnabled' | 'onThisMac'> | undefined, runtimeId: string,
 ): ProviderCeiling {
-  return runtimeId.startsWith('acp:') && connections?.ownerEnabled(runtimeId) ? readCeiling(false) : 'normal'
+  return runtimeId.startsWith('acp:') && connections?.ownerEnabled(runtimeId) ? readCeiling(connections.onThisMac(runtimeId)) : 'normal'
 }
 
 /** What an agent session may read now. Turning the agent off counts at once, also in a turn that is running. */

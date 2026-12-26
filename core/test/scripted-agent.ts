@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { AsyncEventQueue, type RuntimeAdapter, type RuntimeEvent, type RuntimeStartInput } from '../runtime/adapter.ts'
+import { AsyncEventQueue, RuntimeRegistry, type RuntimeAdapter, type RuntimeEvent, type RuntimeStartInput } from '../runtime/adapter.ts'
 
 /** A coding agent the test finishes by hand. */
 export class ScriptedAgent {
@@ -53,6 +53,19 @@ export class ScriptedAgent {
   private base(sessionId: string, runId: string) {
     return { sessionId, runId, runtimeId: this.id, ts: new Date().toISOString() }
   }
+}
+
+export function answeringAgent(reply: () => { text: string; tokens?: number }, registry = new RuntimeRegistry()) {
+  const agent = new ScriptedAgent()
+  const { start } = agent.adapter
+  agent.adapter.start = async input => {
+    const handle = await start(input)
+    const { text, tokens } = reply()
+    agent.finish(input.sessionId, text, undefined, tokens)
+    return handle
+  }
+  registry.register(agent.adapter)
+  return { runtimeRegistry: registry, agentFor: () => ({ runtimeId: agent.id, model: '' }) }
 }
 
 /** A repository on a feature branch, so a diff against `main` alone would show changes nobody made in this run. */

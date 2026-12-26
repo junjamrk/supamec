@@ -1,12 +1,10 @@
-import { resolveChiefDispatch } from '../chief/dispatch.ts'
 import { hostTimeZone } from '../clock.ts'
 import type { Ref } from '../domain.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
-import { isFirstPartyDreamModel, type DreamEngine, type DreamEvalRunner } from '../knowledge/dream.ts'
+import type { DreamEngine, DreamEvalRunner } from '../knowledge/dream.ts'
 import { captureBriefing, type UnifiedBriefingService } from '../notifications/briefings.ts'
-import type { ChatModelPort } from '../ports.ts'
 import type { AttentionEngine } from '../proactivity/attention.ts'
 import { lastResultAt, pendingBriefingResults, type BriefingLine } from '../proactivity/automation-results.ts'
 import type { ScheduledAutomation } from '../proactivity/routines.ts'
@@ -85,38 +83,16 @@ export function suggestions(store: Store, directory: SessionDirectory, owner: st
     }))
 }
 
-/**
- * The models tonight's consolidation may use under the Chief's own memory permissions. An agent Chief has
- * no model port of its own. Leaving `workModelPort` out hands the work to the designated reader, which runs
- * on the owner's agents; passing `undefined` would mean "no model" and record an empty night.
- */
-export function nightlyModels({ options, config, store }: Pick<BuiltinDependencies, 'options' | 'config' | 'store'>, owner: string) {
+export function nightlyModels({ config, store }: Pick<BuiltinDependencies, 'options' | 'config' | 'store'>, owner: string) {
   if (config?.owner !== owner) throw Error('Automation owner unavailable')
   const spec = store.harness.getAgentSpec(chiefSpecId(owner))
   if (!spec?.enabled || spec.owner !== owner) throw Error('Chief unavailable')
-  const selected = config.chief && (spec.model.trim() || spec.runtimeId.startsWith('acp:')) && (spec.memoryScope === 'owner' || spec.memoryScope === 'work')
-    ? resolveChiefDispatch({
-      store: store.harness, owner, configuredOwner: config.owner, session: null,
-      port: config.chief.model, router: options.modelRouters?.chief ?? options.modelRouter,
-    }) : undefined
-  const workModelPort: (ChatModelPort & { firstParty: boolean }) | undefined = selected?.kind === 'model' ? {
-    model: selected.model, firstParty: selected.firstParty === true,
-    turn(request) {
-      const live = store.harness.getAgentSpec(spec.specId)
-      if (!live || specDefinition(live) !== specDefinition(spec)) throw Error('Chief permissions changed')
-      return selected.port.turn({ ...request, model: selected.model, effort: spec.effort, tools: [] })
-    },
-  } : undefined
-  const privateModelPort = options.knowledge?.privateFirstParty !== false && workModelPort?.firstParty
-    && spec.memoryScope === 'owner' && spec.maxSensitivity === 'l4'
-    && isFirstPartyDreamModel(workModelPort, store.context.packRegistry.allFirstPartyModelPrefixes())
-    ? workModelPort : undefined
   const readsMemory = spec.memoryScope === 'owner' || spec.memoryScope === 'work'
   const stillAllowed = () => {
     const current = store.harness.getAgentSpec(spec.specId)
     return readsMemory && !!current && specDefinition(current) === specDefinition(spec)
   }
-  return selected?.kind === 'acp' ? { stillAllowed } : { workModelPort, privateModelPort, stillAllowed }
+  return { stillAllowed }
 }
 
 /**
@@ -189,7 +165,6 @@ async function consolidateWith(
   if (last === null || nowMs - last >= 7 * 86_400_000) {
     const weekly = { ...shared, triggerKind: 'manual', layer: 'L3_weekly' } as const
     await dreamEngine.runDream({ ...weekly, brain: 'work' })
-    if (models.privateModelPort) await dreamEngine.runDream({ ...weekly, brain: 'private' })
   }
   if (startedByOwner) return report()
   const changed = results.some(result => !result.skipped && (result.run?.pagesUpdated !== 0 || Boolean(result.promotedClaimIds?.length)))

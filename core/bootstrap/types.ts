@@ -24,8 +24,7 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { ProjectDocuments } from '../knowledge/project-document.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../ports.ts'
-import type { LogicalRole, ModelRouter } from '../model/router.ts'
+import type { BudgetLimits } from '../model/router/types.ts'
 import type { BriefingSchedule } from '../notifications/briefing-time.ts'
 import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate, OutboundConnector } from '../outbound/gate.ts'
@@ -85,7 +84,6 @@ export interface PersonalWorkerOptions {
   }
   /** Built-in Phase-1 Chief interactive Q&A & drafting loop (6 MCP-isomorphic pure TS tools). */
   chief?: {
-    model: ChatModelPort
     defaultProject?: string
     timeZone?: string
     streamSensitivity?: (stream: Ref) => SensitivityLevel
@@ -189,9 +187,8 @@ export interface EngineOptions {
   mcpToken?: string
   workspaceContextManager?: WorkspaceContextManager
   providerAccess?: import('../model/provider-access.ts').ProviderAccess
-  modelRouter?: ModelRouter
+  modelBudget?: BudgetLimits
   initialChiefModel?: string
-  modelRouters?: Partial<Record<LogicalRole, ModelRouter>>
 }
 
 export interface MutableBootRefs {

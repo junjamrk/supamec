@@ -25,9 +25,9 @@ struct NativeAssistantPrograms: Equatable {
 
   var choices: [String] {
     let registered = probe.runtimes.keys.filter {
-      !["acp", "pty", "microvm", "internal"].contains($0) && available($0)
+      $0.hasPrefix("acp:") && available($0)
     }
-    return registered.sorted() + ["internal"]
+    return registered.sorted() + ["default"]
   }
 
   /// web data/runtime-model.js: a program the probe lists is usable unless it says otherwise; an unlisted ACP program is offline.
@@ -48,8 +48,17 @@ struct NativeAssistantPrograms: Equatable {
     return sessionText("setup_program_acp", ["name": name])
   }
 
+  static func providerID(_ id: String) -> String? {
+    for prefix in ["acp:provider:", "provider:"] where id.hasPrefix(prefix) {
+      return String(id.dropFirst(prefix.count))
+    }
+    return nil
+  }
+
+  static func followsMec(_ id: String) -> Bool { id == "default" || id == "internal" }
+
   static func label(_ id: String) -> String {
-    id == "internal" ? sessionText("setup_program_internal") : id
+    followsMec(id) ? sessionText("setup_program_default") : id
   }
 }
 

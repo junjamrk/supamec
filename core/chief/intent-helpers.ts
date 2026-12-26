@@ -190,6 +190,7 @@ export function emitChiefPostTurnSignals(params: {
   baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>
   runId: string
   sessionId: string
+  runtimeId: string
   aborted: boolean
   approvalBlockedReason?: string
   stoppedReason: string
@@ -258,7 +259,7 @@ export function emitChiefPostTurnSignals(params: {
       runId,
       sessionId,
       role: 'chief',
-      runtimeId: 'internal',
+      runtimeId: params.runtimeId,
       goal: question.slice(0, 240),
       patternSlug,
       toolsUsed,

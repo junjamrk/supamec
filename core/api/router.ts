@@ -159,7 +159,6 @@ export function createApi(store: Store, sources: SourceRunner[], caps: Capabilit
       origin: 'agent_inferred',
       maxSensitivity,
       streamSensitivity: superDeps.streamSensitivity,
-      taintTags: claims.maxSensitivity === 'l4' ? ['l4'] : [],
       ...(scopedTools ? { tools: scopedTools } : {}),
       token: sessionBearerToken,
       sessionTokenSecret: superDeps.sessionTokenSecret,

@@ -1,14 +1,13 @@
 import { createHash } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { chiefSpecId, PROGRAM_ASSISTANT_READONLY_TOOLS } from '../harness/chief-spec.ts'
+import { PROGRAM_ASSISTANT_READONLY_TOOLS } from '../harness/chief-spec.ts'
 import type { AgentSpec } from '../harness/schema.ts'
 import { specDefinition } from '../harness/store/spec-revisions.ts'
 import type { Store } from '../storage/store.ts'
 import { AcpRuntimeAdapter } from './acp-adapter.ts'
 import type { AcpAgentConfig } from './acp-adapter/types.ts'
 import { KeyInjectedAgentAdapter } from './key-agent-adapter.ts'
-import { preferredKeyAgentForWire } from './programs/key.ts'
 import { defaultWarmAcpPool } from './warm-acp-pool.ts'
 import {
   RuntimeSandboxError,
@@ -204,7 +203,7 @@ export class ProgramAssistants {
    * route cleanly through ACP dispatch with JIT Keychain injection (A5).
    */
   syncKeyProviders(): void {
-    const { runtime, store, owner, now } = this.options
+    const { runtime, store } = this.options
     const connections = store.context.services.connections
     const programs = store.context.services.programs
     if (!connections || !programs) return
@@ -224,21 +223,6 @@ export class ProgramAssistants {
             getInstallOptions: () => programs.getInstallOptions(),
             getUsage: () => store.context.services.usage,
           }))
-        }
-      }
-      // Major #9 & Blocker #5 (#90): Upgrade Chief from legacy `provider:<id>` to `acp:provider:<id>`
-      // once ACP binary is ready, EXCEPT when `maxSensitivity === 'l4'` (dispatch.ts treats `acp:*` as
-      // non-firstParty, so local L4 Chief stays on `provider:<local>` until dispatch.ts supports local ACP).
-      const chiefSpec = store.harness.getAgentSpec(chiefSpecId(owner))
-      if (chiefSpec && chiefSpec.owner === owner && chiefSpec.maxSensitivity !== 'l4' && chiefSpec.runtimeId.startsWith('provider:')) {
-        const pid = chiefSpec.runtimeId.slice('provider:'.length)
-        const target = providers.find(p => p.id === pid)
-        if (target && programs.keyAgentExecutable(preferredKeyAgentForWire(target.wireApi), target.agent)) {
-          store.harness.upsertAgentSpec({
-            ...chiefSpec,
-            runtimeId: `acp:provider:${pid}`,
-            nowMs: now(),
-          })
         }
       }
     } catch (err) {

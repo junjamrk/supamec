@@ -16,7 +16,7 @@ async function withCore(t: TestContext, stateDir: string, flag: string, body: (c
       ...(cli.observeOnly !== undefined ? { observeOnly: cli.observeOnly } : {}),
       ...(cli.observeByDefault !== undefined ? { observeByDefault: cli.observeByDefault } : {}),
     } as never,
-    token, hasModelCredentials: () => false,
+    token,
   })
   const url = await daemon.start()
   try {

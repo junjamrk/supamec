@@ -1,3 +1,5 @@
+import { checkOwnerBudget } from './router/budget.ts'
+import type { BudgetLimits } from './router/types.ts'
 import { ConnectionError } from './connection-types.ts'
 import { ReadingLimits } from '../reading/limits.ts'
 import type { ReadingPolicy } from '../reading/policy.ts'
@@ -79,10 +81,12 @@ export class UsageLedger {
   readonly now: () => number
   readonly timeZone?: string
   readonly limits: ReadingLimits
+  private readonly budget?: BudgetLimits
 
-  constructor(input: { db: DatabaseSync; owner: string; now: () => number; timeZone?: string; reading?: Partial<ReadingPolicy> }) {
+  constructor(input: { db: DatabaseSync; owner: string; now: () => number; timeZone?: string; reading?: Partial<ReadingPolicy>; budget?: BudgetLimits }) {
     this.db = input.db
     this.owner = input.owner
+    this.budget = input.budget
     this.now = input.now
     this.timeZone = input.timeZone
     this.limits = new ReadingLimits(this, input.reading)
@@ -100,6 +104,7 @@ export class UsageLedger {
     const at = this.now()
     const c = attempt.context
     const admission = withStoreSavepoint(this.db, () => {
+      if (c.origin === 'owner' && this.budget) checkOwnerBudget(this, this.budget, this.day(at))
       const gate = this.limits.admit(attempt)
       if ('blocked' in gate) return gate
       this.db.prepare(`INSERT INTO model_usage (id,owner,at,day,origin,stage,lane,role,purpose,

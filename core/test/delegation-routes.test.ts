@@ -1,3 +1,4 @@
+import { answeringAgent } from './scripted-agent.ts'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -88,17 +89,10 @@ function base(t: TestContext, wakeupCoalesceMs = 0) {
   const policyGate = new UnifiedPolicyGate(store.rawDb)
   const plane = new UnifiedToolPlane()
   const harness = new HarnessEngine({
-    store: store.harness, policyGate, runtimeRegistry: registry, toolRegistry: plane,
+    store: store.harness, policyGate, toolRegistry: plane,
     runCanaryProbeOnSpawn: false, wakeupCoalesceMs, sessionTokenSecret: secret,
-    modelPort: {
-      model: 'internal/routes-test',
-      async turn() {
-        return {
-          model: 'internal/routes-test', text: SECRET_TEXT, toolCalls: [], latencyMs: 1,
-          usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 },
-        }
-      },
-    },
+    ...answeringAgent(() => ({ text: SECRET_TEXT }), registry),
+    agentReadCeiling: id => id === 'acp:worker' ? 'l4' : 'normal',
   })
   t.after(async () => {
     for (const q of queues.values()) q.close()

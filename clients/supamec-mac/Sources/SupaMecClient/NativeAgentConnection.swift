@@ -57,9 +57,6 @@ final class NativeAgentConnection: ObservableObject {
     return .connected(name: name)
   }
 
-  /// Unknown counts as yes, like every other readiness check before the first answer.
-  var hasKey: Bool { state.map { !$0.providers.isEmpty || thinking?.kind == .provider } ?? true }
-
   var readingOn: Bool { state?.source(.reading) != nil }
   /// The second and last question of the first run. A saved key already covers reading.
   var asksAboutReading: Bool {

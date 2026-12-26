@@ -77,7 +77,6 @@ function resolveOrStartChiefRun(
     title: opts.titleFallback,
     goal: opts.goalFallback.slice(0, 400),
     rootSession: {
-      runtimeId: 'internal',
       role: 'chief_coordinator',
       maxSensitivity: turnTaint.maxSensitivity,
       taintTags: [...turnTaint.taintTags],

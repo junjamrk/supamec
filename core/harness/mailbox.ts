@@ -194,10 +194,7 @@ export class MailboxRouter {
     if (!run || run.state === 'stopped' || run.outboxFrozen) return 0
 
     const canExecuteTarget =
-      (extractCanonicalRuntimeId(target.runtimeId) === 'internal' &&
-        !isExternalCliRuntime(target.runtimeId) &&
-        Boolean(this.core.modelPort)) ||
-      Boolean(this.core.resolveRuntimeAdapter(target.runtimeId))
+      Boolean(this.core.sessionAdapter(target))
 
     const lines = coalesced.map((c) => {
       const src = c.sourceSessionId ? `from=${c.sourceSessionId}` : 'source=system'

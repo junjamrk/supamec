@@ -56,7 +56,7 @@ export async function readConnections(ctx, tab) {
 }
 
 export function connectionSections(ctx, resource, action, open) {
-  const { esc, item, group, badge, icon } = ctx
+  const { esc, item, group, badge } = ctx
   const button = (text, fn, attrs = '') => `<button class="btn-pill" ${attrs} ${action(fn)}>${text}</button>`
   const rescan = () => button(t('connect_rescan'), ctx.reloadConnections, 'data-connect-scan')
   const data = resource?.value
@@ -315,7 +315,7 @@ export function connectionSections(ctx, resource, action, open) {
       })
     })
     const rows = providers.map(provider => {
-      const edit = () => wizard(ctx, data, open, refresh, { provider })
+      const edit = () => editConnection(ctx, provider, open, refresh)
       const test = async () => {
         try {
           await ctx.apiPost(path + '/test', { id: provider.id, revision: provider.revision, model: provider.defaultModel })
@@ -337,13 +337,13 @@ export function connectionSections(ctx, resource, action, open) {
           button(t('connect_paid'), test, 'data-provider-test') + button(t('connect_remove'), remove, 'data-provider-remove'),
       })
     })
-    const locals = services.map(server => item({
+    const locals = services.map((server, index) => item({
       title: esc(server.name), desc: esc(server.baseUrl),
-      actions: button(t('settings_add_provider'), () => wizard(ctx, data, open, refresh, { server })),
+      actions: `<button class="btn-pill" data-quick-local="${index}">${t('settings_add_provider')}</button>`,
     }))
-    return quickConnectCardHtml() + usageMeterHtml() + readingSection(ctx, data.usage, action, open) + group(t('connect_roles')) + roles.join('') +
+    return quickConnectCardHtml() + group(t('connect_roles')) + roles.join('') +
       group(t('settings_providers')) + (rows.join('') || note(t('settings_empty_providers'))) +
-      `<button class="sx-add" data-provider-add ${action(() => wizard(ctx, data, open, refresh))}>${icon('plus', 14)} ${t('settings_add_provider')}</button>` +
+      usageMeterHtml() + readingSection(ctx, data.usage, action, open) +
       group(t('connect_servers')) + (locals.join('') || note(t('connect_servers_empty'))) + `<div class="row-wrap">${rescan()}</div>`
   }
 
@@ -377,7 +377,22 @@ export function connectionSections(ctx, resource, action, open) {
       const isCustom = presetSel.value === 'custom' || !preset || preset.endpoints?.some(e => e.baseUrl.includes('{'))
       customWrap.hidden = !isCustom
       form.elements.baseUrl.required = isCustom
+      form.elements.secret.required = !isCustom
+      form.elements.secret.placeholder = t(isCustom ? 'connect_key' : 'onboard_api_key_ph')
+      form.elements.secret.value = ''
+      form.elements.model.value = ''
     }
+    root.querySelectorAll('[data-quick-local]').forEach(button => {
+      button.onclick = () => {
+        const service = data.services[Number(button.dataset.quickLocal)]
+        if (!service) return
+        presetSel.value = 'custom'
+        syncPreset()
+        form.elements.baseUrl.value = service.baseUrl
+        form.elements.wireApi.value = service.wireApi
+        form.elements.model.focus()
+      }
+    })
     presetSel.onchange = syncPreset
     syncPreset()
 
@@ -387,13 +402,17 @@ export function connectionSections(ctx, resource, action, open) {
       const submitBtn = form.querySelector('button[type="submit"]')
       const secret = form.elements.secret.value.trim()
       form.elements.secret.value = ''
-      if (!secret || submitBtn.disabled) return
+      if (submitBtn.disabled || (!secret && form.elements.secret.required)) return
       const preset = (data.presets ?? []).find(p => p.id === presetSel.value)
       const isCustom = !customWrap.hidden
       const ep = isCustom
         ? { baseUrl: form.elements.baseUrl.value.trim(), wireApi: form.elements.wireApi.value }
         : (preset?.endpoints?.[0] ?? { baseUrl: '', wireApi: 'chat' })
-      const snapName = preset?.name ?? (new URL(ep.baseUrl).hostname || 'Custom')
+      if (!URL.canParse(ep.baseUrl)) {
+        statusEl.textContent = t('connect_invalid_url')
+        return
+      }
+      const snapName = preset?.name ?? data.services.find(row => row.baseUrl === ep.baseUrl)?.name ?? new URL(ep.baseUrl).hostname
       const snapBaseUrl = ep.baseUrl
       const snapWireApi = ep.wireApi
       const model = form.elements.model.value.trim()
@@ -403,29 +422,18 @@ export function connectionSections(ctx, resource, action, open) {
         statusEl.textContent = t('onboard_connecting')
         try {
           await saveNetworkSettingsIfEdited()
-          const piProg = (data.programs ?? []).find(p => p.id === 'pi')
-          if (piProg && ['not_installed', 'too_old', 'adapter_missing'].includes(piProg.state)) {
-            await installProgramWithProgress('pi', 'Pi', submitBtn)
-          }
           const connected = await ctx.apiPost(path + '/connect', {
             name: snapName,
             baseUrl: snapBaseUrl,
             wireApi: snapWireApi,
-            secret,
+            ...(secret ? { secret } : {}),
             ...(model ? { model } : {}),
           })
-          const connectedProviderId = connected?.provider?.id ?? connected?.id ?? connected?.selected?.id ?? null
-          let freshState = await ctx.apiGet(path)
-          const chosenTarget = connected?.selected ?? (connectedProviderId
-            ? { kind: 'provider', id: connectedProviderId, model: model || connected?.provider?.defaultModel || '' }
-            : freshState?.thinking)
-          if (chosenTarget && !freshState?.reading) {
-            await useSource(ctx, 'reading', chosenTarget, true).catch(() => null)
-            freshState = await ctx.apiGet(path)
-          }
-          const expectedId = connectedProviderId ?? chosenTarget?.id ?? null
-          const thinkingBoundToNew = Boolean(freshState?.thinking && (!expectedId || freshState.thinking.id === expectedId))
-          const readingBoundToNew = Boolean(freshState?.reading && (!expectedId || freshState.reading.id === expectedId))
+          const freshState = await ctx.apiGet(path)
+          // Core preserves a previous “no” to reading. Do not assign it again here.
+          const bound = choice => choice?.kind === 'provider' && choice.id === connected.provider.id
+          const thinkingBoundToNew = bound(freshState.thinking)
+          const readingBoundToNew = bound(freshState.reading)
           statusEl.textContent = t(thinkingBoundToNew && readingBoundToNew ? 'onboard_connected_both' : 'onboard_connected_thinking_only')
           await refresh()
         } catch (err) {
@@ -448,7 +456,7 @@ function bindSubmit(modal, submit) {
     const error = form.querySelector('[role="alert"]')
     error.textContent = ''
     form.ariaBusy = 'true'
-    const inputs = [...form.querySelectorAll('button,input,select')].filter(el => !el.disabled)
+    const inputs = [...form.querySelectorAll('button,input,select,textarea')].filter(el => !el.disabled)
     try {
       const pending = submit(event.submitter?.value, form.elements)
       inputs.forEach(el => { el.disabled = true })
@@ -466,7 +474,7 @@ function bindSubmit(modal, submit) {
 const errorText = '<span class="text-xs" role="alert"></span>'
 const field = (title, html) => `<label class="stack-sm">${title}${html}</label>`
 const check = (name, title, value) => `<label class="row"><input name="${name}" type="checkbox"${checked(value)}> ${title}</label>`
-const btn = (key, value, primary = false) => `<button class="${primary ? 'btn-ink' : 'btn-pill'}" value="${value}"${value === 'back' ? ' formnovalidate' : ''}>${t(key)}</button>`
+const btn = (key, value, primary = false) => `<button class="${primary ? 'btn-ink' : 'btn-pill'}" value="${value}"${value === 'discover' ? ' formnovalidate' : ''}>${t(key)}</button>`
 const option = (value, label, selected) => `<option value="${value}"${pick(value, selected)}>${label}</option>`
 
 function assign(ctx, data, purpose, open, refresh) {
@@ -504,148 +512,55 @@ function assign(ctx, data, purpose, open, refresh) {
   update()
 }
 
-function wizard(ctx, data, open, refresh, { provider, server } = {}) {
+function editConnection(ctx, provider, open, refresh) {
   const { esc } = ctx
-  const modal = open(t(provider ? 'settings_manage' : 'settings_add_provider'), '')
-  const form = modal.querySelector('form')
-  let stage = 1
-  let preset = ''
-  let name = provider?.name ?? server?.name ?? ''
-  let baseUrl = provider?.baseUrl ?? server?.baseUrl ?? ''
-  let wire = provider?.wireApi ?? server?.wireApi ?? ''
-  let native = provider?.decision ?? ''
-  let secret
-  let clearSecret = false
-  let discovered = provider?.models ?? []
-  let model = provider?.defaultModel ?? ''
-  let fallback = provider?.quotaFallback ?? ''
-  const others = data.providers.filter(p => p.id !== provider?.id)
-  let saved
-  const details = () => provider && { id: provider.id, revision: provider.revision }
-  modal.addEventListener('close', () => { secret = undefined }, { once: true })
-
-  function render() {
-    modal.querySelector('.modal-title').textContent = t('connect_step' + stage)
-    form.dataset.connectionStep = stage
-    let html
-    if (stage === 1) {
-      html = field(t('connect_preset'), `<select class="inline-input" name="preset">${option('', t('connect_custom'), preset)}${data.presets.map(p => option(p.id, esc(p.name), preset)).join('')}</select>`) +
-        '<div class="stack-sm" data-endpoints></div>' +
-        field(t('connect_endpoint'), `<input class="inline-input" type="url" name="url" value="${esc(baseUrl)}" placeholder="https://…" required maxlength="2048">`) +
-        (provider ? note(t('connect_url_changed')) : '')
-    } else if (stage === 2) {
-      const keep = provider?.keyStored && baseUrl === provider.baseUrl
-      const protoLabels = [t('connect_proto_chat'), t('connect_proto_responses'), t('connect_proto_anthropic')]
-      html = note(esc(baseUrl)) +
-        field(t('connect_named'), `<input class="inline-input" name="title" value="${esc(name)}" required maxlength="80">`) +
-        field(t('connect_protocol'), `<select class="inline-input" name="wire">${['chat', 'responses', 'anthropic'].map((id, i) => option(id, protoLabels[i], wire)).join('')}</select>`) +
-        field(t('connect_decision'), `<select class="inline-input" name="native">${option('',t('connect_auto'),native)}${option('chat',t('connect_chat'),native)}${option('openai',t('connect_native'),native)}${option('systemone','System One',native)}</select>`) +
-        field(t('connect_key'), '<input class="inline-input" type="password" name="secret" autocomplete="new-password" maxlength="4096" spellcheck="false">') +
-        note(t('connect_secret_note')) + (keep ? note(t('connect_secret_keep')) + check('clear', t('settings_remove_key'), clearSecret) : '') +
-        note(t('connect_no_fee'))
-    } else {
-      const use = purpose => provider
-        ? baseUrl === provider.baseUrl && data[purpose]?.id === provider.id
-        : !data[purpose]
-      html = note(esc(name + ' · ' + baseUrl)) +
-        field(t('setup_model'), `<input class="inline-input" name="model" required maxlength="240" value="${esc(model)}" list="connection-models" autocomplete="off">
-          <datalist id="connection-models">${discovered.map(id => `<option value="${esc(id)}"></option>`).join('')}</datalist>`) +
-        (!discovered.length ? note(t('connect_no_models')) : '') +
-        check('thinking', t('connect_use_thinking'), use('thinking')) +
-        check('reading', t('connect_use_reading'), use('reading')) +
-        `<div data-reading-note>${note(t('connect_trust'))}</div>` +
-        (others.length ? field(t('connect_quota_fallback'), `<select class="inline-input" name="fallback">${option('', t('connect_quota_none'), fallback)}${others.map(p => option(p.id, esc(p.name), fallback)).join('')}</select>`) : '')
-    }
-    form.innerHTML = html + errorText + `<div class="modal-foot">${stage > 1 ? btn('connect_back', 'back') : ''}
-      ${stage === 2 ? btn('connect_manual', 'manual') : ''}
-      ${stage === 3 ? btn('settings_save', 'save', true) : btn(stage === 1 ? 'connect_next' : 'connect_models', 'next', true)}</div>`
-    const fields = form.elements
-    if (stage === 1) {
-      const update = change => {
-        preset = fields.preset.value
-        const selected = data.presets.find(p => p.id === preset)
-        const endpoints = selected?.endpoints ?? []
-        const slot = form.querySelector('[data-endpoints]')
-        slot.innerHTML = endpoints.length < 2 ? '' : field(t('connect_protocol'),
-          `<select class="inline-input" name="endpoint">${endpoints.map((e, i) => option(i, esc(e.wireApi + ' · ' + e.baseUrl), !change && e.wireApi === wire && e.baseUrl === baseUrl ? i : -1)).join('')}</select>`)
-        function choose() {
-          const entry = endpoints[fields.endpoint?.value ?? 0]
-          fields.url.value = entry?.baseUrl ?? ''
-          name = selected?.name ?? ''
-          wire = entry?.wireApi ?? ''
-          native = ''
-        }
-        if (fields.endpoint) fields.endpoint.onchange = choose
-        if (change) choose()
-      }
-      fields.preset.onchange = () => update(true)
-      fields.url.oninput = () => { if (!preset) wire = '' }
-      update(false)
-    }
-    if (stage === 3) {
-      const toggle = () => { form.querySelector('[data-reading-note]').hidden = !fields.reading.checked }
-      fields.reading.onchange = toggle
-      toggle()
-    }
-  }
-
-  bindSubmit(modal, async (command, fields) => {
-    if (command === 'back') {
-      secret = undefined
-      if (stage === 3) { model = fields.model.value.trim(); fallback = fields.fallback?.value ?? fallback }
-      if (stage === 2) { name = fields.title.value.trim(); fields.secret.value = '' }
-      stage--
-    } else if (stage === 1) {
-      const url = fields.url.value.trim()
-      const result = await ctx.apiPost(path + '/inspect', { baseUrl: url, inferOnly: true })
-      if (baseUrl !== result.baseUrl) { model = ''; discovered = []; native = '' }
-      baseUrl = result.baseUrl
-      name ||= new URL(baseUrl).hostname
-      wire ||= result.wireApi
-      native ||= result.decision ?? ''
-      stage = 2
-    } else if (stage === 2) {
-      name = fields.title.value.trim()
-      wire = fields.wire.value
-      native = fields.native.value
-      clearSecret = !!fields.clear?.checked
-      secret = clearSecret ? undefined : fields.secret.value.trim() || undefined
-      fields.secret.value = ''
-      if (command !== 'manual') {
-        const result = await ctx.apiPost(path + '/inspect', {
-          baseUrl, wireApi: wire, secret, ...(!clearSecret && details()),
-        })
-        discovered = result.models
-        native ||= result.decision ?? ''
-        if (!model || !discovered.includes(model)) model = discovered[0] ?? ''
-      }
-      stage = 3
-    } else {
-      model = fields.model.value.trim()
-      fallback = fields.fallback?.value ?? fallback
-      const body = {
-        name, baseUrl, wireApi: wire, secret, decision: native === 'chat' ? undefined : native || undefined,
-        defaultModel: model, models: [...new Set([model, ...discovered, ...(baseUrl === provider?.baseUrl ? provider.models : [])])],
-        costPerMillionInputTokens: provider?.costPerMillionInputTokens, costPerMillionOutputTokens: provider?.costPerMillionOutputTokens,
-        quotaFallback: fallback || undefined,
-      }
-      if (!saved) saved = provider
-        ? await ctx.apiWrite('PUT', path + '/' + encodeURIComponent(provider.id), { ...body, revision: provider.revision, clearSecret })
-        : await ctx.apiPost(path, body)
-      secret = undefined
-      const target = { kind: 'provider', id: saved.id, model }
-      for (const purpose of ['thinking', 'reading']) {
-        const existing = data[purpose]
-        const unchanged = existing?.id === saved.id && provider?.baseUrl === baseUrl
-        if (fields[purpose].checked) {
-          if (!unchanged || (existing.model === provider.defaultModel && existing.model !== model)) await useSource(ctx, purpose, target)
-        } else if (unchanged) await useSource(ctx, purpose, null)
-      }
-      modal.close()
-      await refresh()
+  const first = provider.defaultModel ? [provider.defaultModel] : []
+  const ids = [...new Set([...first, ...provider.models])]
+  const protocols = ['chat', 'responses', 'anthropic'].map(wire => option(wire, t('agent_wire_' + wire), provider.wireApi))
+  const modal = open(esc(provider.name),
+    field(t('connect_named'), `<input class="inline-input" name="title" value="${esc(provider.name)}" required maxlength="80">`) +
+    field(t('connect_endpoint'), `<input class="inline-input" type="url" name="url" value="${esc(provider.baseUrl)}" required maxlength="2048">`) +
+    `<span data-changed hidden>${t('connect_url_changed')}</span>` +
+    field(t('connect_protocol'), `<select name="wire" class="inline-input">${protocols.join('')}</select>`) +
+    field(t('connect_key'), '<input class="inline-input" type="password" name="secret" autocomplete="new-password" maxlength="4096" spellcheck="false">') +
+    (provider.keyStored ? `<div data-keep>${note(t('connect_secret_keep'))}${provider.local ? check('clear', t('settings_remove_key'), false) : ''}</div>` : '') +
+    field(t('connect_model_list'), `<textarea class="composer-textarea" rows="4" name="models" required spellcheck="false">${esc(ids.join('\n'))}</textarea>`) +
+    errorText + `<div class="modal-foot">${btn('connect_models', 'discover')}${btn('settings_save', 'save', true)}</div>`)
+  const form = bindSubmit(modal, async (mode, fields) => {
+    const baseUrl = fields.url.value.trim()
+    const same = baseUrl === provider.baseUrl
+    const clearSecret = same && !!fields.clear?.checked
+    const endpoint = { baseUrl, wireApi: fields.wire.value, secret: clearSecret ? undefined : fields.secret.value.trim() || undefined }
+    if (mode === 'discover') {
+      const result = await ctx.apiPost(path + '/inspect', {
+        ...endpoint, ...(same && !clearSecret ? { id: provider.id, revision: provider.revision } : {}),
+      })
+      if (result.models.length) fields.models.value = result.models.join('\n')
       return
     }
-    render()
+    const models = [...new Set(fields.models.value.split(/[\s,]+/u).filter(Boolean))]
+    await ctx.apiWrite('PUT', path + '/' + encodeURIComponent(provider.id), {
+      ...endpoint, name: fields.title.value.trim(), clearSecret, revision: provider.revision,
+      models, defaultModel: models[0], decision: same ? provider.decision : undefined,
+      costPerMillionInputTokens: provider.costPerMillionInputTokens,
+      costPerMillionOutputTokens: provider.costPerMillionOutputTokens,
+    })
+    fields.secret.value = ''
+    modal.close()
+    await refresh()
   })
-  render()
+  const fields = form.elements
+  fields.url.oninput = () => {
+    const same = fields.url.value.trim() === provider.baseUrl
+    form.querySelector('[data-changed]').hidden = same
+    const keep = form.querySelector('[data-keep]')
+    if (keep) keep.hidden = !same
+    if (fields.clear) fields.clear.checked = false
+    fields.secret.value = ''
+    fields.secret.disabled = false
+  }
+  if (fields.clear) fields.clear.onchange = () => {
+    fields.secret.value = ''
+    fields.secret.disabled = fields.clear.checked
+  }
 }

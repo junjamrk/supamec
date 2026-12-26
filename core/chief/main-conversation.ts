@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { chiefSpecId } from '../harness/chief-spec.ts'
+import { namesNoAgent } from '../harness/agent-binding.ts'
 import { isSensitivityPermitted } from '../harness/schema.ts'
 import type { HarnessSession } from '../harness/schema.ts'
 import type { HarnessStore, WakeupQueueItem } from '../harness/store.ts'
@@ -46,7 +47,7 @@ export function mainThread(
       } else if (last?.status !== 'failed') throw new ChiefSpecError(409, 'Chief is still working on a previous request')
     }
     // Startup recovery stops a new internal thread when the Core died before its first prompt was written.
-    if (prior && session?.state === 'stopped' && session.runtimeId === 'internal'
+    if (prior && session?.state === 'stopped' && namesNoAgent(session.runtimeId)
       && run?.owner === owner && run.state === 'stopped' && !run.outboxFrozen
       && store.latestSessionEvent(run.runId, id, 'recovery.stopped')
       && !store.loadTranscript(id).some(row => row.createdAt >= prior.createdAt)) {

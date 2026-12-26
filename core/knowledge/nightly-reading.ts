@@ -47,7 +47,6 @@ export async function prepareNightly(host: Host, brain: BrainKind, input: RunDre
   const models = reader()
   const target = nightlyReading && models?.describe()
   const fallbackAgentPort = input.modelPort
-    ?? ((store.context.services as { modelRouter?: NightlyPort }).modelRouter)
   const attempt = maintenanceKey([key, target?.judge, target?.available, fallbackAgentPort?.model ?? null])
   if (report.blocked(attempt)) return skip()
   let blocked = false

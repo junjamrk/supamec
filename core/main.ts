@@ -35,7 +35,6 @@ import {
   createMainConfigSchema,
   parseCoreCliArgs,
   readOrCreateToken,
-  wrapGracefulChiefModel,
   type AssembledPersonalHost,
   type BootCoreOptions,
   type CoreCliOverrides,
@@ -47,11 +46,10 @@ import { buildPersonalWorkerConfig, createWorkspaceBranchWatcher } from './boots
 import { SystemClock } from './clock.ts'
 import { createEngine as createEngineRuntime } from './bootstrap/runtime.ts'
 import type { EngineOptions } from './bootstrap/types.ts'
-import { hasConfiguredProviderToken } from './model/credentials.ts'
 import { ProviderAccess } from './model/provider-access.ts'
 import { ProviderKeychain, vaultKeychain } from './model/provider-keychain.ts'
 import { initialChiefModel } from './harness/chief-spec.ts'
-import { createModelRouter, loadProvidersStore, LOGICAL_MODEL_ROLES, type LogicalRole, type ModelRouter } from './model/router.ts'
+import { loadProvidersStore } from './model/router/discovery.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
 import type { PersonalAccess } from './api/routes/personal.ts'
 import type { UserSessionConnector } from './ports.ts'
@@ -239,8 +237,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     if (!syncPackReg.get(pack.id)) syncPackReg.register(pack)
   }
   const syncPolicyDefaults = syncPackReg.mergedPolicyDefaults()
-  const modelPresets = syncPolicyDefaults.modelPresets as Record<string, unknown>
-  const presetTriageModel = typeof modelPresets.triageModel === 'string' ? modelPresets.triageModel : undefined
 
   const webhookSecrets: Record<string, string> = {}
   for (const [packId, wh] of Object.entries(cfg.webhooks)) {
@@ -281,41 +277,8 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     // Non-fatal if cert dir cannot be created before start()
   }
   const clock = options.clock ?? assembled?.clock ?? new SystemClock()
-  const roleModel = (role: LogicalRole): string | undefined => {
-    if (role === 'triage') return cfg.gateway.triageModel ?? presetTriageModel
-    if (role === 'chief') return cfg.gateway.chiefModel
-    return undefined
-  }
   const providerAccess = new ProviderAccess(stateDir, new ProviderKeychain(stateDir, options.temporaryKeychain))
-  const roleRouters = Object.fromEntries(
-    LOGICAL_MODEL_ROLES.map((role) => [
-      role,
-      createModelRouter({
-        role,
-        stateDir,
-        model: roleModel(role),
-        getUsage: () => context.services.usage,
-        getPrograms: () => context.services.programs,
-        modelPresets: () => context.packRegistry.modelRoutingPresets(),
-        maxDailyCalls: cfg.gateway.maxDailyCalls,
-        maxDailyTokens: cfg.gateway.maxDailyTokens,
-        ...(stateDir ? { compatCaptureDir: join(stateDir, 'model-compat', 'cases') } : {}),
-        secretFor: providerAccess.get,
-        hasSecret: providerAccess.has,
-      }),
-    ]),
-  ) as Record<LogicalRole, ModelRouter>
-  const hasToken = options.hasModelCredentials
-    ?? (() => !roleRouters.chief.needsCredentials() || hasConfiguredProviderToken({ stateDir, hasSecret: providerAccess.has }))
-
   const triageModel = options.triageModel ?? readingAgentPort(() => context.services.readingModels)
-  const chiefModel = options.chiefModel ?? {
-    ...wrapGracefulChiefModel(roleRouters.chief, hasToken, cfg.gateway.firstParty),
-    isFirstPartyForModel(model: string) {
-      const route = roleRouters.chief.resolveRouteChain(model, 'normal')[0]
-      return cfg.gateway.firstParty !== false && route?.firstParty === true
-    },
-  }
 
   const syncCapabilities = [
     ...(assembled?.personalWorker.capabilities ?? []),
@@ -419,15 +382,12 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     outboundConnector,
     grantVersion,
     triageModel,
-    chiefModel,
     sensitivityPolicy,
     syncCapabilities,
     readSource,
     clock,
   })
 
-  const injectedChiefModel = options.chiefModel ?? (resolvedPersonalWorker.chief?.model !== chiefModel
-    ? resolvedPersonalWorker.chief?.model : undefined)
   const helper = process.platform === 'darwin' ? process.env.MEC_COMPUTER_HELPER : undefined
   const engine = createEngine({
     context,
@@ -497,16 +457,11 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
       ...(Object.keys(webhookSecrets).length > 0 ? { webhookSecrets } : {}),
     },
     personalAccess: assembled?.personalAccess ?? defaultPersonalAccess,
-    personalWorker: {
-      ...resolvedPersonalWorker,
-      ...(resolvedPersonalWorker.chief && options.chiefModel
-        ? { chief: { ...resolvedPersonalWorker.chief, model: options.chiefModel } } : {}),
-    },
-    initialChiefModel: injectedChiefModel?.model ?? cfg.gateway.chiefModel ?? initialChiefModel(loadProvidersStore(stateDir)),
+    personalWorker: resolvedPersonalWorker,
+    initialChiefModel: cfg.gateway.chiefModel ?? initialChiefModel(loadProvidersStore(stateDir)),
     workspaceContextManager,
     providerAccess,
-    modelRouter: roleRouters.chief,
-    modelRouters: roleRouters,
+    modelBudget: { maxDailyCalls: cfg.gateway.maxDailyCalls, maxDailyTokens: cfg.gateway.maxDailyTokens },
   })
 
   const branchWatcher = createWorkspaceBranchWatcher({
@@ -530,13 +485,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     vault,
     egressBroker,
     triageModel: triageModel.model,
-    chiefModel: chiefModel.model,
-    roleRouters,
-    reloadModelProviders: () => {
-      for (const r of Object.values(roleRouters)) r.reloadProviders()
-      return roleRouters.chief.getProviderStatuses()
-    },
-    hasModelCredentials: hasToken(),
     get writeEnabled() {
       if (!writeCapable) return false
       const gate = engine.outboundGate()
@@ -682,8 +630,6 @@ async function runCli() {
     brainsDir: daemon.brainsDir,
     tokenPath: daemon.tokenPath,
     triageModel: daemon.triageModel,
-    chiefModel: daemon.chiefModel,
-    hasModelCredentials: daemon.hasModelCredentials,
     observeOnly: daemon.config.observeOnly,
     writeEnabled: daemon.writeEnabled,
     packsEnabled: daemon.packsEnabled,

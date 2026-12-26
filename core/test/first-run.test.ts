@@ -59,7 +59,7 @@ function machine(t: TestContext, install: (id: string, scope: InstallScope | und
   })
   Object.assign(store.context.services, { programs, programAssistants: assistants })
   const access = { account: () => 'a'.repeat(64), has: () => true, get: () => undefined, change() {} } as unknown as ProviderAccess
-  const connections = new ProviderConnections({ store, owner, stateDir: state, access, now: () => 1, reload() {} })
+  const connections = new ProviderConnections({ store, owner, stateDir: state, access, now: () => 1 })
   store.context.services.connections = connections
   const see = (id: string) => assistants.view().find(row => row.id === id)!
   return { programs, connections, see }
@@ -255,7 +255,7 @@ it('a key saved before the update gets its agent at start, and reading then catc
     const access = { account: () => 'a'.repeat(64), has: () => true, get: () => 'FAKE-KEY', require: () => 'FAKE-KEY', change() {} } as unknown as ProviderAccess
     let resumed = 0
     store.context.services.onReadingResume.add(async () => { resumed += 1 })
-    const connections = new ProviderConnections({ store, owner, stateDir: dir, access, now: () => 1, reload() {} })
+    const connections = new ProviderConnections({ store, owner, stateDir: dir, access, now: () => 1 })
     await connections.ensurePrograms()
     await connections.ensurePrograms()
     return { asked, resumed }

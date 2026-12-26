@@ -7,7 +7,7 @@ import { validateProxyUrl, validateRegistryUrl } from '../../runtime/programs/in
 import { reply } from '../contract.ts'
 import { ApiError, readJson, resolveRequestProvenance, respond, type ApiRouteContext } from '../context.ts'
 import {
-  addConnection, connectWithKey, assignConnection, connectionCatalog, inspectConnection, listConnections,
+  connectWithKey, assignConnection, connectionCatalog, inspectConnection, listConnections,
   removeConnection, replaceConnection, scanLocalServices, testConnection,
 } from './connections.contract.ts'
 
@@ -85,8 +85,6 @@ export async function handleConnections({ req, res, deps, auth, path, url, owner
     } else if (req.method === 'POST' && id === 'test') {
       await manager.test(validate(testConnection.spec.body, await readJson(req)))
       reply(res, testConnection, { ok: true })
-    } else if (req.method === 'POST' && !id) {
-      reply(res, addConnection, manager.save(validate(addConnection.spec.body, await readJson(req))))
     } else if (req.method === 'PUT' && id === 'uses') {
       const body = validate(assignConnection.spec.body, await readJson(req))
       await manager.prepareProgram(body)

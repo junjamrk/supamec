@@ -64,16 +64,7 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
       ...(opts.alerts && { onProactiveDecision: () => {} }),
       outbound: { connector: { async write() { return { state: 'unsupported' as const } }, async reconcile() { return { state: 'unknown' as const } } } as never, observeOnly: true },
       chatIntake: { model },
-      chief: {
-        defaultProject: 'P',
-        model: {
-          model: 'mock-chief',
-          async turn() {
-            return { text: 'ok', toolCalls: [], model: 'mock-chief', latencyMs: 1,
-              usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
-          },
-        },
-      },
+      chief: { defaultProject: 'P' },
     },
   })
   const url = await engine.start()

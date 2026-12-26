@@ -12,7 +12,7 @@ async function acpInstructions(turn: LoopExecutionStageInput['turn']): Promise<s
   // ACP may have no MCP mount. Supply only the selected playbooks, without granting a skill tool.
   const blocks = [turn.instructions]
   let remaining = turn.maxToolChars
-  for (const name of new Set(turn.dispatch.spec?.skills)) {
+  for (const name of new Set(turn.dispatch.spec.skills)) {
     if (remaining <= 0) break
     const skill = await loader.readSkill(name)
     const body = (typeof skill === 'string' ? skill : skill?.content)?.slice(0, remaining)

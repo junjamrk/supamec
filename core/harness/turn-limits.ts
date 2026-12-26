@@ -17,14 +17,13 @@ export function chiefTurnLimits(budget: AgentSpecBudget | null | undefined, requ
   maxTurns?: number
   maxTotalTokens?: number
   timeoutMs?: number
-}, runtime: 'model' | 'acp' = 'model') {
-  const fallbackMs = runtime === 'acp' ? DEFAULT_ACP_TURN_TIMEOUT_MS : DEFAULT_MODEL_TURN_TIMEOUT_MS
+}) {
   const resolve = (setting: number | undefined, override: number | undefined, fallback: number, requestCap: number) =>
     Math.max(1, Math.floor(override === undefined ? setting ?? fallback : Math.min(setting ?? requestCap, override)))
   return {
     maxTurns: resolve(budget?.maxTurns, request?.maxTurns, 24, 64),
     maxTotalTokens: resolve(budget?.maxTokens || undefined, request?.maxTotalTokens, 256_000, 1_000_000),
-    timeoutMs: resolve(budget?.timeoutMs, request?.timeoutMs, fallbackMs, MAX_REQUEST_TURN_TIMEOUT_MS),
+    timeoutMs: resolve(budget?.timeoutMs, request?.timeoutMs, DEFAULT_ACP_TURN_TIMEOUT_MS, MAX_REQUEST_TURN_TIMEOUT_MS),
   }
 }
 

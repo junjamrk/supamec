@@ -5,7 +5,6 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import { ToolListChangedNotificationSchema, type Tool as McpRemoteTool } from '@modelcontextprotocol/sdk/types.js'
 import type { McpShapeTool } from '../chief/tools.ts'
-import type { HarnessLoopTool } from '../harness/agent-loop.ts'
 import { isSensitivityPermitted, type AgentSpec, type ToolReplayPolicy } from '../harness/schema.ts'
 import { RuntimeSandboxError } from '../runtime/sandbox-error.ts'
 import type { SandboxBinaryResolver } from '../runtime/sandbox.ts'
@@ -33,15 +32,11 @@ import {
   parseAgentMcpServerEntry,
   parseMcpToolResult,
 } from './client-hub/security-and-schema.ts'
-import {
-  mapMcpToChiefTools,
-  mapMcpToLoopTools,
-} from './client-hub/tool-adapters.ts'
+import { mapMcpToChiefTools } from './client-hub/tool-adapters.ts'
 import type {
   AgentMcpServerFilter,
   McpClientHubOptions,
   McpServerStatusEntry,
-  McpToolLoopOptions,
   McpToolRegistry,
   McpTransportFactory,
   RegisteredMcpTool,
@@ -70,7 +65,6 @@ export type {
   McpClientHubOptions,
   McpServerStatusEntry,
   McpToolExecuteContext,
-  McpToolLoopOptions,
   McpToolRegistry,
   McpTransportFactory,
   RegisteredMcpTool,
@@ -89,7 +83,6 @@ export class McpClientHub implements McpToolRegistry {
   private readonly oauthTokenProvider?: McpClientHubOptions['oauthTokenProvider']
   private readonly dnsResolver?: (hostname: string) => Promise<string[]>
   private readonly allowLoopbackHttp: boolean
-  private readonly defaultCodemodeThreshold?: number
   private readonly reconnectDefaults: {
     enabled: boolean
     maxAttempts: number
@@ -115,7 +108,6 @@ export class McpClientHub implements McpToolRegistry {
     this.oauthTokenProvider = options.oauthTokenProvider
     this.dnsResolver = options.dnsResolver
     this.allowLoopbackHttp = options.allowLoopbackHttp ?? false
-    this.defaultCodemodeThreshold = options.codemodeThreshold
     this.reconnectDefaults = {
       enabled: options.reconnect?.enabled ?? false,
       maxAttempts: options.reconnect?.maxAttempts ?? 4,
@@ -594,9 +586,5 @@ export class McpClientHub implements McpToolRegistry {
 
   toChiefTools(filter?: readonly RegisteredMcpTool[]): McpShapeTool[] {
     return mapMcpToChiefTools(filter ?? this.list())
-  }
-
-  toLoopTools(filter?: readonly RegisteredMcpTool[], opts?: McpToolLoopOptions): HarnessLoopTool[] {
-    return mapMcpToLoopTools(filter ?? this.list(), this.defaultCodemodeThreshold, opts)
   }
 }

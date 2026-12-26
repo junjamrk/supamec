@@ -41,7 +41,7 @@ struct NativeSetupDraft: Equatable {
 
   var name = ""
   var program = ""
-  /// One string, as Core stores it and the web edits it: `provider:model`, or a model the program knows.
+  /// The model identifier understood by the selected agent.
   var model = ""
   var descriptionText = ""
   var workspacePermission = "read_only"
