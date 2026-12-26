@@ -49,7 +49,7 @@ const checks = {
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Failures: 1, Changes: 1 },
 
-  'broken-position': { ...calm, DuringScan: true, Drops: 1, Break: ['position'], fails: 'NothingSkipped' },
+  'broken-position': { ...calm, DuringScan: true, Crashes: 1, Break: ['position'], fails: 'NothingSkipped' },
   'broken-once': { ...one, Crashes: 1, Break: ['once'], fails: 'ReadOnce' },
   'broken-current-judge': { ...one, Changes: 1, Break: ['current'], fails: 'JudgedOnCurrent' },
   'broken-handover': { ...one, Changes: 1, Break: ['handover'], fails: 'HandedOnCurrent' },

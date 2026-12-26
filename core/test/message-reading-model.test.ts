@@ -107,13 +107,15 @@ async function desk(t: TestContext, delivery: 'push' | 'poll' = 'push') {
   }
   const signIn = (store: Store) => { store.context.services.readingModels = core.reader; store.context.services.resumeReading() }
 
+  let running = { daemon: core.daemon, stateDir: core.stateDir }
   /** Core dies here. Another one starts on the files as they are at this moment. */
   async function crash() {
     const stateDir = mkdtempSync(join(tmpdir(), 'reading-crash-'))
-    cpSync(core.stateDir, stateDir, { recursive: true, filter: path => !path.endsWith('.sock') })
-    await core.daemon.stop()
+    cpSync(running.stateDir, stateDir, { recursive: true, filter: path => !path.endsWith('.sock') })
+    await running.daemon.stop()
     const daemon = createSuperAgentDaemon({ config: { stateDir, apiPort: 0, observeOnly: false }, sourceAdapters: [conversation.adapter], clock })
     t.after(async () => { await daemon.stop(); rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    running = { daemon, stateDir }
     await daemon.start()
     const store = (daemon.dreamEngine() as unknown as { store: Store }).store
     signIn(store)
@@ -127,7 +129,7 @@ async function desk(t: TestContext, delivery: 'push' | 'poll' = 'push') {
   return { ...core, ...view(core.store), source, connector, writes, passes, connect, crash }
 }
 
-test('a crash after a reply was handed over does not write a second one', async t => {
+test('a reply the owner discarded is not written again when Core dies before the reader has closed the message', async t => {
   const core = await desk(t)
   await core.connect()
   const { services } = core.store.context, draft = services.readingDraft!, hold = gate()
@@ -135,29 +137,31 @@ test('a crash after a reply was handed over does not write a second one', async 
   services.readingDraft = async input => { const key = await draft(input); handed = true; await hold.opened; return key }
   const row = await core.writes('Where is the checklist?')
   await core.eventually(() => handed, 'the reply')
-  assert.deepEqual([core.replies(row.id).length, core.reading(row.id)!.deep_at], [1, null])
+  const [reply] = core.replies(row.id)
+  assert.ok(reply)
+  core.store.outbound.discardDraft(core.owner, reply.idempotencyKey, core.clock.now().getTime(), 'owner_discarded')
+  assert.equal(core.reading(row.id)!.deep_at, null)
   setTimeout(hold.open, 50)
   const after = await core.crash()
   await after.eventually(() => after.reading(row.id)?.deep_at, 'the message to be read again')
   assert.equal(after.replies(row.id).length, 1)
 })
 
-test('a message missed while the source was away is read, also when the scan that looks for it is cut off', async t => {
+test('a message missed while Core was off is read, also when Core dies again during the scan that looks for it', async t => {
   const core = await desk(t)
   await core.connect()
-  core.source.drop()
   const missed = await core.writes('Where is the checklist?', { offline: true })
-  await core.clock.advanceBy(120_000)
   const scan = gate()
   core.source.scan = scan.opened.then(() => { throw Error('connection reset') })
-  await core.eventually(() => core.source.scanning, 'the scan')
+  const second = await core.crash()
+  await core.passes(120)
+  assert.ok(core.source.scanning)
   const pushed = await core.writes('And the template?')
-  await core.eventually(() => core.stored(pushed.id), 'the pushed message')
-  scan.open()
-  await core.eventually(() => !core.source.scanning, 'the scan to fail')
-  assert.equal(core.stored(missed.id), false)
-  core.source.scan = Promise.resolve()
-  await core.eventually(() => core.reading(missed.id)?.judged_at, 'the missed message')
+  await second.eventually(() => second.stored(pushed.id), 'the pushed message')
+  assert.equal(second.stored(missed.id), false)
+  setTimeout(() => { core.source.scan = Promise.resolve(); scan.open() }, 50)
+  const third = await core.crash()
+  await third.eventually(() => third.reading(missed.id)?.judged_at, 'the missed message')
 })
 
 test('first-scan: a message that arrives during the first scan after a start is read as live', { expectFailure: /read as history/ }, async t => {

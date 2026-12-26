@@ -24,6 +24,7 @@ VARIABLES
   \*     at        "unsent", "hidden" (written, the source does not show it yet), "out" (shown, not in Core), "in" (stored)
   \*     fresh     written while the source was connected, and that connection has lasted since
   \*     old       its time is before the start of the last finished poll
+  \*     gap       a recorded gap covers its time, so repairKnownGap asks for it
   \*     passed    the saved position is past it although it is not stored, so nothing asks for it again
   \*     edit      "none", "out" (changed at the source), "in" (the new text is stored and is what is read now)
   \*   in the database:
@@ -38,6 +39,7 @@ VARIABLES
   \*   in memory:
   \*     tries     outdatedAnswers
   m,
+  blind,       \* lostSince: the push source dropped in this run of Core, and the time since then will be recorded as a gap
   conn,        \* the runner: "off", "scan" (connected, going through history), "on"
   managed,     \* SourceService counts the source as mounted. Without it scopeFor names no conversation
   worker,      \* the inbox worker: "idle", or "waiting" for an arrival that calls the network
@@ -47,15 +49,15 @@ VARIABLES
   left,        \* how often each outside event may still happen
   offence      \* only for the rules
 
-vars == <<m, conn, managed, worker, refused, job, left, offence>>
+vars == <<m, blind, conn, managed, worker, refused, job, left, offence>>
 
-New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none",
+New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none",
         lane |-> "none", judged |-> FALSE, reads |-> 0, deep |-> FALSE, wait |-> "none", replies |-> 0, tries |-> 0]
 Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, gone |-> FALSE]
 
 Init ==
   /\ m = [i \in Msgs |-> New]
-  /\ conn = "off" /\ managed = FALSE /\ worker = "idle" /\ refused = FALSE /\ job = Free
+  /\ blind = FALSE /\ conn = "off" /\ managed = FALSE /\ worker = "idle" /\ refused = FALSE /\ job = Free
   /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late]
   /\ offence = {}
 
@@ -73,18 +75,18 @@ Write(i) ==
   /\ conn = "scan" => DuringScan
   /\ \/ Set(i, [m[i] EXCEPT !.at = "out", !.fresh = conn # "off"]) /\ UNCHANGED left
      \/ Poll /\ Spend("late") /\ Set(i, [m[i] EXCEPT !.at = "hidden", !.fresh = conn # "off"])
-  /\ UNCHANGED <<conn, managed, worker, refused, job, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
 \* The source shows a message it did not show before. This takes less than the minute by which polls overlap.
 Appears(i) ==
   /\ Quiet /\ m[i].at = "hidden"
   /\ Set(i, [m[i] EXCEPT !.at = "out"])
-  /\ UNCHANGED <<conn, managed, worker, refused, job, left, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
 Edit(i) ==
   /\ Quiet /\ m[i].at = "in" /\ m[i].edit = "none" /\ conn = "on" /\ Spend("edit")
   /\ Set(i, [m[i] EXCEPT !.edit = "out"])
-  /\ UNCHANGED <<conn, managed, worker, refused, job, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, offence>>
 
 -----------------------------------------------------------------------------
 (* SourceRunner *)
@@ -100,10 +102,13 @@ Registered(t, first) ==
              THEN [t[i] EXCEPT !.lane = IF "lane" \in Repair /\ t[i].tag /\ t[i].inbox = "queued" THEN "live" ELSE "history"] ELSE t[i]
     IN [r EXCEPT !.wait = IF @ = "failed" \/ (first /\ @ \in {"permission", "privacy"}) THEN "none" ELSE @]]
 
-\* connect() up to the history scan. A source that is not mounted yet registers nothing here.
+\* connect() up to the history scan. The time without a connection is recorded first (recordInterruption). A source
+\* that is not mounted yet registers nothing here.
 Connect ==
   /\ Quiet /\ conn = "off" /\ conn' = "scan"
-  /\ m' = IF managed THEN Registered(m, FALSE) ELSE m
+  /\ LET t == [i \in Msgs |-> [m[i] EXCEPT !.gap = @ \/ (blind /\ m[i].at # "in")]]
+     IN m' = IF managed THEN Registered(t, FALSE) ELSE t
+  /\ blind' = FALSE
   /\ UNCHANGED <<managed, worker, refused, job, left, offence>>
 
 \* What a finished scan leaves of a message the source did not show yet. Without the overlap no later scan asks for its time.
@@ -117,21 +122,21 @@ ScanEnds ==
       ready == [i \in Msgs |-> [read[i] EXCEPT !.wait = IF @ = "permission" THEN "none" ELSE @]]
   IN /\ Quiet /\ conn = "scan" /\ conn' = "on" /\ managed' = TRUE
      /\ m' = IF managed THEN ready ELSE Registered(read, TRUE)
-     /\ UNCHANGED <<worker, refused, job, left, offence>>
+     /\ UNCHANGED <<blind, worker, refused, job, left, offence>>
 
 \* live(): a pushed message. A source that catches up from history does not move that stream's saved position.
 Push(i) ==
   /\ ~Poll /\ Quiet /\ conn # "off" /\ m[i].at = "out" /\ m[i].fresh
   /\ m' = [k \in Msgs |-> IF k = i THEN Stored(m[k], TRUE)
-                          ELSE IF "position" \in Break /\ k < i /\ m[k].at = "out" THEN [m[k] EXCEPT !.passed = TRUE] ELSE m[k]]
-  /\ UNCHANGED <<conn, managed, worker, refused, job, left, offence>>
+                          ELSE IF "position" \in Break /\ k < i /\ m[k].at = "out" /\ ~m[k].gap THEN [m[k] EXCEPT !.passed = TRUE] ELSE m[k]]
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
 \* pollSync: everything the source shows. Live is what was written since the start of the poll before.
 PollPass ==
   /\ Poll /\ Quiet /\ conn = "on" /\ \E i \in Msgs : m[i].at \in {"out", "hidden"} /\ ~m[i].passed
   /\ m' = [i \in Msgs |-> IF m[i].passed THEN m[i] ELSE IF m[i].at = "out" THEN Stored(m[i], IF "late" \in Repair THEN m[i].fresh ELSE ~m[i].old)
                           ELSE IF m[i].at = "hidden" THEN Unseen(m[i]) ELSE m[i]]
-  /\ UNCHANGED <<conn, managed, worker, refused, job, left, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
 \* The new text is stored: the old row is excluded and the edit takes its place (withdrawn, replaceRevision, received).
 \* An edit the source reports arrives like a message. One found because the text differs is stored with live = false.
@@ -142,13 +147,13 @@ EditStored(i) ==
      IN /\ Set(i, r)
         /\ offence' = offence \cup (IF m[i].tag /\ ~live THEN {"edit became history"} ELSE {})
   /\ job' = IF job.m = i THEN [job EXCEPT !.gone = TRUE] ELSE job
-  /\ UNCHANGED <<conn, managed, worker, refused, left>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, left>>
 
 \* disconnect(), after a watch that ended, a failed poll or a status that says offline.
 Unconnected(t) == [i \in Msgs |-> [t[i] EXCEPT !.fresh = FALSE]]
 Drop ==
   /\ Quiet /\ conn # "off" /\ Spend("drop") /\ conn' = "off"
-  /\ m' = Unconnected(m)
+  /\ m' = Unconnected(m) /\ blind' = ~Poll
   /\ UNCHANGED <<managed, worker, refused, job, offence>>
 
 -----------------------------------------------------------------------------
@@ -157,10 +162,10 @@ Drop ==
 \* An entry whose handler calls the network, as the renewal of a subscription does.
 WorkerWaits ==
   /\ Quiet /\ worker = "idle" /\ Spend("slow") /\ worker' = "waiting"
-  /\ UNCHANGED <<m, conn, managed, refused, job, offence>>
+  /\ UNCHANGED <<m, blind, conn, managed, refused, job, offence>>
 WorkerGoesOn ==
   /\ Quiet /\ worker = "waiting" /\ worker' = "idle"
-  /\ UNCHANGED <<m, conn, managed, refused, job, left, offence>>
+  /\ UNCHANGED <<m, blind, conn, managed, refused, job, left, offence>>
 
 \* consider(): the row is inserted, or ignored if there is one. Without a conversation nobody reads here, and the entry is
 \* over. The connector of an unmounted source is known from the start of its first scan; before that the entry waits.
@@ -171,12 +176,12 @@ Handle(i) ==
   IN /\ Quiet /\ worker = "idle" /\ r.inbox = "queued"
      /\ managed \/ (conn = "scan" /\ "lane" \notin Repair)
      /\ Set(i, [IF managed THEN row ELSE r EXCEPT !.inbox = "leased"])
-     /\ UNCHANGED <<conn, managed, worker, refused, job, left, offence>>
+     /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
 \* commitBatchFenced
 Commit(i) ==
   /\ m[i].inbox = "leased" /\ Set(i, [m[i] EXCEPT !.inbox = "done"])
-  /\ UNCHANGED <<conn, managed, worker, refused, job, left, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
 -----------------------------------------------------------------------------
 (* The reader: ChatWorker.arm and run, createBatchReader, readDetail *)
@@ -188,13 +193,13 @@ Planned(i) == managed /\ Due(i) /\ (~refused \/ "refused" \in Repair)
 Start(i) ==
   /\ Quiet /\ job.m = 0 /\ Planned(i)
   /\ job' = [Free EXCEPT !.m = i, !.stage = IF m[i].judged THEN "deep" ELSE "judge", !.step = "asking"]
-  /\ UNCHANGED <<m, conn, managed, worker, refused, left, offence>>
+  /\ UNCHANGED <<m, blind, conn, managed, worker, refused, left, offence>>
 
 \* A page about the person, a card, a file or another message the agent was given is different now.
 MaterialChanges ==
   /\ Quiet /\ job.m # 0 /\ job.step # "handed" /\ ~job.stale /\ Spend("change")
   /\ job' = [job EXCEPT !.stale = TRUE]
-  /\ UNCHANGED <<m, conn, managed, worker, refused, offence>>
+  /\ UNCHANGED <<m, blind, conn, managed, worker, refused, offence>>
 
 \* ReadingWork.outdated: asked again, and the third time it waits.
 Outdated(r) == IF r.tries >= 2 /\ "bound" \notin Break THEN [r EXCEPT !.tries = 0, !.wait = "permission"] ELSE [r EXCEPT !.tries = @ + 1]
@@ -203,12 +208,12 @@ Newest(i) == \A k \in Msgs : k > i => m[k].at # "in"
 
 \* The agent has answered. What it was given is checked again in the same stretch as what is stored.
 Answered ==
-  LET i == job.m  r == m[i]  blind == "current" \in Break IN
+  LET i == job.m  r == m[i]  unchecked == "current" \in Break IN
   /\ Quiet /\ job.step = "asking"
   /\ IF job.gone THEN job' = Free /\ UNCHANGED <<m, refused, offence>>
      ELSE IF Private
      THEN job' = Free /\ refused' = TRUE /\ Set(i, [r EXCEPT !.wait = "privacy"]) /\ UNCHANGED offence
-     ELSE IF job.stale /\ ~blind
+     ELSE IF job.stale /\ ~unchecked
      THEN job' = Free /\ Set(i, Outdated(r)) /\ UNCHANGED <<refused, offence>>
      ELSE IF job.stage = "judge"
      THEN /\ job' = Free /\ Set(i, [r EXCEPT !.judged = TRUE, !.reads = @ + 1, !.tries = 0]) /\ UNCHANGED refused
@@ -216,7 +221,7 @@ Answered ==
      ELSE /\ UNCHANGED <<refused, offence>>
           /\ IF r.edit = "in" THEN job' = Free /\ Set(i, [r EXCEPT !.deep = TRUE])       \* an edited message gets no draft
              ELSE job' = [job EXCEPT !.step = "handing"] /\ UNCHANGED m
-  /\ UNCHANGED <<conn, managed, worker, left>>
+  /\ UNCHANGED <<blind, conn, managed, worker, left>>
 
 \* readingDraft asks the source several times. The last check and the draft are one stretch. If it is refused, readDetail
 \* closes the stage all the same.
@@ -232,13 +237,13 @@ HandedOver ==
           ELSE over /\ offence' = offence \cup {"reply dropped"}
      ELSE /\ Set(i, [r EXCEPT !.replies = @ + 1]) /\ job' = [job EXCEPT !.step = "handed"]
           /\ offence' = offence \cup (IF job.stale THEN {"reply from old material"} ELSE {})
-  /\ UNCHANGED <<conn, managed, worker, refused, left>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, left>>
 
 \* finishStage, once the gate has answered: at the latest after the undo window.
 StageEnds ==
   /\ Quiet /\ job.step = "handed" /\ job' = Free
   /\ IF job.gone THEN UNCHANGED m ELSE Set(job.m, [m[job.m] EXCEPT !.deep = TRUE])
-  /\ UNCHANGED <<conn, managed, worker, refused, left, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, left, offence>>
 
 \* "failed": the agent did not answer in time or not usably. "permission": something threw, such as one call to the source.
 Fails ==
@@ -247,26 +252,26 @@ Fails ==
        /\ job.step = "handing" => why = "permission"
        /\ IF job.gone THEN UNCHANGED m
           ELSE Set(job.m, [m[job.m] EXCEPT !.wait = IF "said" \in Break THEN "lost" ELSE why])
-  /\ UNCHANGED <<conn, managed, worker, refused, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, offence>>
 
 \* The history lane has its own slot and only judges here. It drafts nothing, and its failures are not shown.
 ReadHistory(i) ==
   /\ Quiet /\ managed /\ ~refused /\ m[i].lane = "history" /\ ~m[i].judged /\ m[i].wait = "none"
   /\ IF Private THEN Set(i, [m[i] EXCEPT !.wait = "privacy"]) /\ refused' = TRUE
      ELSE Set(i, [m[i] EXCEPT !.judged = TRUE, !.reads = @ + 1]) /\ UNCHANGED refused
-  /\ UNCHANGED <<conn, managed, worker, job, left, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, job, left, offence>>
 
 \* Not in the code: what a repair of "parked" would do.
 TriedAgain(i) ==
   /\ "parked" \in Repair /\ Quiet /\ m[i].wait \in {"failed", "permission"} /\ Set(i, [m[i] EXCEPT !.wait = "none"])
-  /\ UNCHANGED <<conn, managed, worker, refused, job, left, offence>>
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, job, left, offence>>
 
 -----------------------------------------------------------------------------
 (* Core dies and starts again. InboxWorker releases the leases of the process before it. *)
 Crash ==
   /\ Spend("crash")
   /\ m' = [i \in Msgs |-> [Unconnected(m)[i] EXCEPT !.tries = 0, !.inbox = IF @ = "leased" THEN "queued" ELSE @]]
-  /\ conn' = "off" /\ managed' = FALSE /\ worker' = "idle" /\ refused' = FALSE /\ job' = Free
+  /\ blind' = FALSE /\ conn' = "off" /\ managed' = FALSE /\ worker' = "idle" /\ refused' = FALSE /\ job' = Free
   /\ UNCHANGED offence
 
 Next ==
