@@ -90,11 +90,12 @@ export class ChatWorker {
   private readonly refused=new Set<string>()
   private replies:ChatReplies
   private readonly slots:Record<WorkBatch['lane'],{cancel?:()=>void;running?:Promise<void>}>={live:{},history:{}}
+  private cancelRetry?:()=>void
   private stopped=true
   private available:(l:Lane,version:string,from:string)=>boolean
   constructor(store:Store,clock:Clock,config:ChatIntakeConfig,connectors:Record<string,UserSessionConnector>,
     available:(l:Lane,version:string,from:string)=>boolean) {
-    this.work=new ReadingWork(store.rawDb)
+    this.work=new ReadingWork(store.rawDb,()=>clock.now().getTime())
     this.depth=new ReadingDepth(store.rawDb)
     this.changed=config.changed
     this.digestMs=config.digestMs??15*60_000
@@ -168,6 +169,7 @@ export class ChatWorker {
     this.store.transaction(()=>{
       if(!l.client.projectPerception)this.store.chats.seed(l.key,version,source,owner,stream,now,0)
       seedArtifacts(this.store,l,version,now)
+      this.takeLiveArrivals(l,version)
       this.work.register(l,version)
       if(restored)this.work.wake(l.scope.owner,['permission','privacy','no_reading_source'],l.scope.session??l.scope.stream)
       // 一次失败的调用不能让这条消息永远停在这里。来源每次挂上时重排一轮，且只重排一轮。
@@ -178,6 +180,14 @@ export class ChatWorker {
       if(l.scope.reminders)for(const saved of this.store.chats.roots(l.key,version))this.enroll(l,version,saved,false)
     })
     this.arm()
+  }
+  /** What arrived live stays live: it gets its place before the rest of the archive is registered as history. */
+  private takeLiveArrivals(l:Lane,version:string) {
+    const {owner,connector,sessionOwner,stream}=l.scope
+    for(const {receipt,received} of this.store.chats.liveArrivals(owner,connector,sessionOwner,version,stream,l.key)){
+      // The inbox still holds it, tries it again and counts the failures.
+      try{this.consider(receipt,received)}catch{continue}
+    }
   }
   private enroll(l:Lane,version:string,saved:SavedChatSignal,changed:boolean) {
     const {signal,root}=saved
@@ -722,6 +732,7 @@ export class ChatWorker {
   private wake(owner:string,trigger:'source'|'limits') {
     if(trigger==='source'){
       this.refused.clear()
+      this.work.forgetFailures()
       this.work.wake(owner,['no_reading_source','provider_error','invalid_response','deadline','permission','unsupported','privacy'])
     }
     this.work.wake(owner,['paused','limit'])
@@ -731,13 +742,22 @@ export class ChatWorker {
   async stop(){
     this.stopped=true
     this.signal.abort()
+    this.cancelRetry?.()
     for(const slot of Object.values(this.slots))slot.cancel?.()
     await Promise.all(Object.values(this.slots).map(slot=>slot.running))
   }
 
   private arm() {
-    if(this.stopped || (this.slots.live.running && this.slots.history.running))return
+    if(this.stopped)return
     const now=this.clock.now().getTime()
+    this.cancelRetry?.()
+    const retryAt=this.work.retryFailed(now)
+    this.cancelRetry=retryAt===undefined?undefined:this.clock.schedule(retryAt-now,()=>this.arm())
+    if(this.refused.size)for(const l of this.lanes){
+      const version=this.refused.has(l.key) && this.versions.get(l.key)
+      if(version)this.work.withhold({scope:l.key,version},'privacy',this.batching,now,!!this.model)
+    }
+    if(this.slots.live.running && this.slots.history.running)return
     const jobs=this.lanes.flatMap(l=>{
       const version=this.versions.get(l.key)
       return !version || this.refused.has(l.key) ? [] :

@@ -15,9 +15,6 @@ const every = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
 // Nothing goes wrong outside unless a check says so. This keeps each path to the steps that matter.
 const calm = { DuringScan: false, Crashes: 0, Drops: 0, Slow: 0, Failures: 0, Changes: 0, Edits: 0 }
 const one = { ...calm, Msgs: [1] }
-// The rules the code does not keep. `finding-*` shows each one broken, `repaired` shows that they can all hold.
-const broken = ['LiveStaysLive', 'ConnectedMeansLive', 'EditKeepsLane', 'NoReplyDropped']
-const repaired = { Repair: ['lane', 'late', 'lost', 'edit', 'handover', 'refused', 'parked'], rules: [...every, ...broken] }
 
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
 const checks = {
@@ -25,26 +22,12 @@ const checks = {
   'code-poll': { Poll: true, Late: 1 },
   'code-resent': { Resent: true, Crashes: 0 },
   'code-changes': { Changes: 3, Edits: 0, Slow: 0 },
-  ends: { Slow: 0, Edits: 0, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryMessageEnds' },
+  'code-private': { Private: true, Slow: 0 },
+  'code-private-resent': { Private: true, Resent: true, Changes: 0, Failures: 0, Slow: 0 },
+  'code-failures': { ...calm, Failures: 6, rules: [...every, 'RetriesEnd'] },
+  ends: { Slow: 0, Edits: 0, SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain' },
+  'ends-private': { Private: true, Slow: 0, Edits: 0, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryLiveMessageEnds' },
   stored: { Poll: true, Late: 1, Slow: 0, Edits: 0, Failures: 0, Changes: 0, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryMessageIsStored' },
-
-  // What the code does not keep. When a defect is repaired, change the step it names and move the check to `broken-*`.
-  'finding-first-scan': { ...one, DuringScan: true, fails: 'LiveStaysLive' },
-  'finding-restart': { ...one, Crashes: 1, fails: 'LiveStaysLive' },
-  'finding-reconnect': { ...one, Drops: 1, Slow: 1, fails: 'LiveStaysLive' },
-  'finding-late': { ...one, Poll: true, Late: 1, fails: 'ConnectedMeansLive' },
-  'finding-lost': { ...one, Poll: true, Overlap: false, Late: 1, fails: 'NothingSkipped' },
-  'finding-edited': { ...one, Resent: true, Edits: 1, fails: 'EditKeepsLane' },
-  'finding-reply-dropped': { ...one, Changes: 1, fails: 'NoReplyDropped' },
-  'finding-not-counted': { ...calm, Private: true, fails: 'NotReadIsShown' },
-  'finding-parked': { ...one, Failures: 1, SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain', fails: 'FailureIsTriedAgain' },
-
-  // Not the code: every finding taken as repaired.
-  repaired: { ...repaired, Resent: true, Slow: 0 },
-  'repaired-worker': { ...repaired, Edits: 0, Changes: 0 },
-  'repaired-poll': { ...repaired, Poll: true, Overlap: false, Late: 1, Slow: 0, Failures: 0 },
-  'repaired-private': { ...repaired, Private: true, Slow: 0 },
-  'repaired-ends': { Repair: repaired.Repair, Slow: 0, Edits: 0, SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain' },
 
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Failures: 1, Changes: 1 },
@@ -56,6 +39,18 @@ const checks = {
   'broken-previous': { ...one, Crashes: 1, Break: ['previous'], fails: 'OneReply' },
   'broken-bound': { ...one, Changes: 3, Break: ['bound'], fails: 'AskedAtMostThreeTimes' },
   'broken-said': { ...one, Failures: 1, Break: ['said'], fails: 'NotReadIsShown' },
+
+  // One for each finding: the repair taken out again.
+  'broken-first-scan': { ...one, DuringScan: true, Break: ['mount'], fails: 'LiveStaysLive' },
+  'broken-restart': { ...one, Crashes: 1, Break: ['lane'], fails: 'LiveStaysLive' },
+  'broken-reconnect': { ...one, Drops: 1, Slow: 1, Break: ['lane'], fails: 'LiveStaysLive' },
+  'broken-late': { ...one, Poll: true, Late: 1, Break: ['late'], fails: 'ConnectedMeansLive' },
+  'broken-lost': { ...one, Poll: true, Late: 1, Break: ['overlap'], fails: 'NothingSkipped' },
+  'broken-edited': { ...one, Resent: true, Edits: 1, Break: ['edit'], fails: 'EditKeepsLane' },
+  'broken-reply-dropped': { ...one, Changes: 1, Break: ['dropped'], fails: 'NoReplyDropped' },
+  'broken-not-counted': { ...calm, Private: true, Break: ['withheld'], fails: 'NotReadIsShown' },
+  'broken-parked': { ...one, Failures: 1, Break: ['parked'], SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain', fails: 'FailureIsTriedAgain' },
+  'broken-retries': { ...one, Failures: 6, Break: ['retries'], fails: 'RetriesEnd' },
 }
 
 const text = value => Array.isArray(value) ? `{${value.map(item => JSON.stringify(item)).join(', ')}}`

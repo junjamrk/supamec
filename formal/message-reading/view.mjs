@@ -29,7 +29,7 @@ const labels = {
   Connect: 'the source connects', ScanEnds: 'the scan is done', Push: 'the source pushes it', PollPass: 'the next poll', Drop: 'the connection drops',
   WorkerWaits: 'the inbox worker waits for the network', WorkerGoesOn: 'the inbox worker goes on', Handle: 'the inbox worker takes it', Commit: 'the inbox entry is closed',
   Start: 'its turn', MaterialChanges: 'something the agent was given changes', HandedOver: 'the last check', StageEnds: 'the gate has answered',
-  Fails: 'a call fails', ReadHistory: 'the agent judges it', TriedAgain: 'tried again', Crash: 'Core dies and starts again',
+  TakenBack: 'the draft is taken back', Fails: 'a call fails', ReadHistory: 'the agent judges it', TriedAgain: 'tried again', Crash: 'Core dies and starts again',
 }
 
 export function step(action, from, to) {

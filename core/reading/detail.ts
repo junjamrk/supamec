@@ -89,10 +89,10 @@ export async function readDetail(
       }
     }
   })
-  if (material && author && replyText && stillAllowed()) {
+  if (material && author && replyText) {
     const trigger = permit ? taskTrigger(store, author, permit.ticket, permit.completed, scope) : author
     const ticket = permit && { ...permit.ticket, completion: trigger.id === author.id ? undefined : trigger.id }
-    const published = await store.context.services.readingDraft?.({
+    const published = !stillAllowed() ? null : await store.context.services.readingDraft?.({
       owner: scope.owner, connector: scope.connector, member: scope.sessionOwner, stream: scope.stream,
       version: job.version, event: trigger.id, rev: trigger.rev, receivedAt: entry.received, replyText, task: ticket,
       replyRisk: heading ? result.answers.replyRisk : 'unsure', settles: heading && result.answers.settles,
@@ -102,6 +102,8 @@ export async function readDetail(
       untrusted: material.untrusted, stillAllowed, model: result.usage.model, needsOwner: entry.judgment.needs_owner,
     })
     if (permit && !permit.current()) return work.wait(job, 'prerequisite')
+    // The reply was refused, so the message has no answer yet. It is asked about again, or shown as not read.
+    if (published === null || !published && !stillAllowed()) return outdated()
     if (published) store.rawDb.prepare('UPDATE reading_items SET notified_at=?,draft=? WHERE scope=? AND version=? AND event=? AND rules IS NULL')
       .run(now(), published, job.scope, job.version, line.id)
   }

@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import type { Ref } from '../domain.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
-import type { ChatBatching } from '../storage/chat-intake.ts'
+import { liveArrivalsSQL, type ChatBatching } from '../storage/chat-intake.ts'
 import type { Finding } from './window.ts'
 import type { UnavailableReason } from './models.ts'
 import { candidateKeys, judgment, rubricVersion, type Judgment } from './rubric.ts'
@@ -24,6 +24,10 @@ export const retryableWaits = ['provider_error', 'deadline', 'invalid_response']
 const digestRetries = 4
 /** How often one message may be asked about when its background keeps changing under the agent. */
 const answerTries = 3
+/** What a failed call leaves behind. It is tried again after these waits, and then stays until its source or reader changes. */
+const failures: readonly WaitReason[] = [...retryableWaits, 'permission']
+const retryWaits = [60_000, 5 * 60_000, 30 * 60_000]
+type Retry = WorkKey & { id: Ref; stage: ReadingStage; reason: WaitReason; tries: number; at: number | null }
 
 const exclusion = z.enum(['muted', 'withdrawn', 'unsupported', 'echo'])
 const row = z.object({
@@ -37,6 +41,7 @@ const row = z.object({
   draft: z.string().nullable(), deep_at: z.number().nullable(), digest_at: z.number().nullable(), linked_at: z.number().nullable(),
 })
 export type WorkItem = z.infer<typeof row>
+function stageKey(job: WorkKey & { stage: ReadingStage }, id: Ref) { return JSON.stringify([job.scope, job.version, job.stage, id]) }
 export function workOrder(a: WorkBatch, b: WorkBatch) {
   if (a.lane === 'history' && b.lane === 'history') {
     const recency = (b.newest ?? 0) - (a.newest ?? 0)
@@ -49,21 +54,28 @@ export function workOrder(a: WorkBatch, b: WorkBatch) {
 export class ReadingWork {
   readonly db: DatabaseSync
   private readonly outdatedAnswers = new Map<string, number>()
-  constructor(db: DatabaseSync) { this.db = db }
+  private readonly retries = new Map<string, Retry>()
+  private readonly now?: () => number
+  /** `now`: failed work of this queue is tried again by time, see `retryFailed`. */
+  constructor(db: DatabaseSync, now?: () => number) { this.db = db; this.now = now }
 
   containsAny(owner: string, source: string, member: Ref, stream: string, ids: readonly Ref[]): boolean {
     return !!this.db.prepare(`SELECT 1 FROM reading_items WHERE owner=? AND source=? AND member=? AND stream=?
       AND event IN (SELECT value FROM json_each(?)) LIMIT 1`).get(owner, source, member, stream, JSON.stringify(ids))
   }
 
+  /** Every stored message gets its row. One that arrived live and is still in the inbox gets it from `put`, when it is taken from there. */
   register(l: ChatLane, version: string) {
     const s = l.scope
     this.db.prepare(`INSERT OR IGNORE INTO reading_items
       (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane)
       SELECT ?,w.scope,w.version,w.event,?,?,?,?,COALESCE(CAST(json_extract(e.data,'$.rev') AS TEXT),''),?,
-        w.occurred,w.received,'history' FROM chat_work w JOIN events e ON e.id=w.event
-      WHERE w.scope=? AND w.version=? AND w.done=0`)
-      .run(s.owner, s.connector, s.sessionOwner, s.stream, s.session ?? s.stream, rubricVersion, l.key, version)
+        w.occurred,w.received,CASE WHEN a.status='failed' THEN 'live' ELSE 'history' END
+      FROM chat_work w JOIN events e ON e.id=w.event
+      LEFT JOIN (${liveArrivalsSQL}) a ON a.event=w.event AND a.connector=? AND a.member=? AND a.version=w.version
+      WHERE w.scope=? AND w.version=? AND w.done=0 AND (a.status IS NULL OR a.status='failed')`)
+      .run(s.owner, s.connector, s.sessionOwner, s.stream, s.session ?? s.stream, rubricVersion,
+        s.owner, s.connector, s.sessionOwner, l.key, version)
     this.db.prepare(`UPDATE reading_items SET session=? WHERE scope=? AND version=? AND session<>?`)
       .run(s.session ?? s.stream, l.key, version, s.session ?? s.stream)
     // The initial poll may deliver changes before this lane is mounted.
@@ -261,7 +273,7 @@ export class ReadingWork {
   finishStage(job: WorkBatch, stage: 'deep' | 'digest', at: number, call: string) {
     const update = this.db.prepare(`UPDATE reading_items SET ${stage}_call=?,${stage}_at=?,${stage}_wait=NULL,
       pending_call=NULL WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
-    for (const id of job.ids) update.run(call, at, job.scope, job.version, id)
+    for (const id of job.ids) { update.run(call, at, job.scope, job.version, id); this.retries.delete(stageKey({ ...job, stage }, id)) }
     if (stage === 'digest') {
       for (const id of job.ids) this.promoteDigestFindingJudgment(job, id, at, call)
     }
@@ -277,13 +289,48 @@ export class ReadingWork {
       WHERE scope=? AND version=? AND event=?`).run(at, at, key.scope, key.version, id)
   }
 
-  wait(job: WorkBatch, reason: WaitReason) {
+  /** `settled`: trying again would not help. */
+  wait(job: WorkBatch, reason: WaitReason, { settled = false } = {}) {
     // 当天的摘读失败一次就记一次，次数用尽才由简报放弃这一段。
     const counted = job.stage === 'digest' && job.lane === 'live'
       && (retryableWaits as readonly string[]).includes(reason)
     const update = this.db.prepare(`UPDATE reading_items SET ${waitColumn[job.stage]}=?, pending_call=NULL
       ${counted ? ',digest_tries=COALESCE(digest_tries,0)+1' : ''} WHERE scope=? AND version=? AND event=? AND rules IS NULL`)
     for (const id of job.ids) update.run(reason, job.scope, job.version, id)
+    // A briefing window that failed is taken up by the next briefing.
+    if (!this.now || counted || !failures.includes(reason)) return
+    for (const id of job.ids) {
+      const key = stageKey(job, id), tries = this.retries.get(key)?.tries ?? 0
+      const pause = settled ? undefined : retryWaits[tries]
+      this.retries.set(key, { scope: job.scope, version: job.version, id, stage: job.stage, reason, tries: tries + 1,
+        at: pause === undefined ? null : this.now() + pause })
+    }
+  }
+
+  /** Puts back what failed long enough ago. Returns when the next one is due. */
+  retryFailed(now: number): number | undefined {
+    let next: number | undefined
+    for (const retry of this.retries.values()) {
+      if (retry.at === null) continue
+      if (retry.at > now) { next = Math.min(next ?? retry.at, retry.at); continue }
+      retry.at = null
+      const column = waitColumn[retry.stage]
+      this.db.prepare(`UPDATE reading_items SET ${column}=NULL WHERE scope=? AND version=? AND event=? AND ${column}=? AND rules IS NULL`)
+        .run(retry.scope, retry.version, retry.id, retry.reason)
+    }
+    return next
+  }
+
+  /** Another reader or another setting: what failed before says nothing about it. */
+  forgetFailures() { this.retries.clear() }
+
+  /** Nothing in this conversation will be read, so each live message still to be read says why. */
+  withhold(key: WorkKey, reason: WaitReason, batch: ChatBatching, now: number, embedded: boolean) {
+    for (;;) {
+      const jobs = this.next(key, batch, now, embedded).filter(job => job.lane === 'live' && (job.stage === 'judge' || job.stage === 'deep'))
+      if (!jobs.length) return
+      for (const job of jobs) this.wait(job, reason)
+    }
   }
 
   /**
@@ -293,7 +340,7 @@ export class ReadingWork {
   outdated(job: WorkBatch) {
     const spent: Ref[] = []
     for (const id of job.ids) {
-      const key = JSON.stringify([job.scope, job.version, job.stage, id])
+      const key = stageKey(job, id)
       const tries = (this.outdatedAnswers.get(key) ?? 0) + 1
       if (tries < answerTries) this.outdatedAnswers.set(key, tries)
       else {
@@ -303,7 +350,7 @@ export class ReadingWork {
     }
     this.db.prepare(`UPDATE reading_items SET pending_call=NULL WHERE scope=? AND version=? AND event IN (SELECT value FROM json_each(?))`)
       .run(job.scope, job.version, JSON.stringify(job.ids))
-    if (spent.length) this.wait({ ...job, ids: spent }, 'permission')
+    if (spent.length) this.wait({ ...job, ids: spent }, 'permission', { settled: true })
   }
 
   grantRestored(owner: string, source: string, member: Ref, version: string) {
@@ -348,5 +395,6 @@ export class ReadingWork {
       pending_call=NULL,judge_checkpoint=NULL,adoption=? WHERE scope=? AND version=? AND event=? AND rules IS NULL AND judged_at IS NULL`)
       .run(JSON.stringify(result), judge, at, JSON.stringify(refs), call ?? null, next, next,
         partner ? JSON.stringify(partner) : null, key.scope, key.version, id)
+    this.retries.delete(stageKey({ ...key, stage: 'judge' }, id))
   }
 }

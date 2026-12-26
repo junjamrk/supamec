@@ -12,8 +12,7 @@ import { Store } from '../storage/store.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 
 // The model in formal/message-reading, played against the real Core. Only the source and the agent's answers are scripted.
-// A test marked `expectFailure` is a finding of that model. Once its defect is fixed the test reports a failure:
-// take the mark away then, and move its check in formal/message-reading/check.mjs from `finding-*` to `broken-*`.
+// Each named test is a defect the model found, now repaired. README.md there says how, and which check takes the repair out again.
 
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms))
 function gate() { let open = () => {}; const opened = new Promise<void>(done => { open = done }); return { open, opened } }
@@ -164,7 +163,7 @@ test('a message missed while Core was off is read, also when Core dies again dur
   await third.eventually(() => third.reading(missed.id)?.judged_at, 'the missed message')
 })
 
-test('first-scan: a message that arrives during the first scan after a start is read as live', { expectFailure: /read as history/ }, async t => {
+test('first-scan: a message that arrives during the first scan after a start is read as live', async t => {
   const core = await desk(t)
   await core.connect()
   await core.passes(5)
@@ -180,7 +179,7 @@ test('first-scan: a message that arrives during the first scan after a start is 
   assert.equal(after.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('restart: a live message is still live when Core dies before the inbox worker takes it', { expectFailure: /read as history/ }, async t => {
+test('restart: a live message is still live when Core dies before the inbox worker takes it', async t => {
   const core = await desk(t)
   await core.connect()
   const release = core.holdWorker()
@@ -193,7 +192,7 @@ test('restart: a live message is still live when Core dies before the inbox work
   assert.equal(after.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('reconnect: a live message is still live when the source reconnects before the inbox worker takes it', { expectFailure: /read as history/ }, async t => {
+test('reconnect: a live message is still live when the source reconnects before the inbox worker takes it', async t => {
   const core = await desk(t)
   await core.connect()
   const release = core.holdWorker()
@@ -219,7 +218,7 @@ async function polled(t: TestContext, history: 'approved' | 'declined') {
   return core
 }
 
-test('late: a message a polled source shows one poll late is read as live', { expectFailure: /read as history/ }, async t => {
+test('late: a message a polled source shows one poll late is read as live', async t => {
   const core = await polled(t, 'approved')
   const row = await core.writes('Where is the checklist?'), hidden = core.source.rows.pop()!
   await core.passes(10)
@@ -228,7 +227,7 @@ test('late: a message a polled source shows one poll late is read as live', { ex
   assert.equal(core.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('lost: a message a polled source shows late is stored, or the missing time is recorded', { expectFailure: /never fetched: connected, restarted/ }, async t => {
+test('lost: a message a polled source shows late is stored, or the missing time is recorded', async t => {
   const core = await polled(t, 'declined')
   const connected = await core.writes('Where is the checklist?')
   let hidden = core.source.rows.pop()!
@@ -247,7 +246,7 @@ test('lost: a message a polled source shows late is stored, or the missing time 
   assert.ok(!missing.length, 'never fetched: ' + missing.join(', '))
 })
 
-test('edited: a live message sent again with other text stays live', { expectFailure: /read as history/ }, async t => {
+test('edited: a live message sent again with other text stays live', async t => {
   const core = await desk(t)
   await core.connect()
   const row = await core.writes('Where is the checklist?')
@@ -260,7 +259,7 @@ test('edited: a live message sent again with other text stays live', { expectFai
   assert.equal(edit()!.lane, 'live', 'It was read as history')
 })
 
-test('reply-dropped: a reply refused because something it used changed is written again', { expectFailure: /nothing says so/ }, async t => {
+test('reply-dropped: a reply refused because something it used changed is written again', async t => {
   const core = await desk(t)
   await core.connect()
   const { services } = core.store.context, draft = services.readingDraft!
@@ -277,7 +276,7 @@ test('reply-dropped: a reply refused because something it used changed is writte
   assert.ok(core.replies(row.id).some(({ state }) => state !== 'denied') || core.reading(row.id)!.deep_wait, 'No reply, and nothing says so')
 })
 
-test('not-counted: a live message of a conversation kept on this Mac is shown as not read', { expectFailure: /not mentioned/ }, async t => {
+test('not-counted: a live message of a conversation kept on this Mac is shown as not read', async t => {
   const core = await desk(t)
   await core.connect()
   // What the reader answers when a conversation must stay on this Mac.
@@ -294,7 +293,7 @@ test('not-counted: a live message of a conversation kept on this Mac is shown as
   assert.deepEqual(reading, [{ code: 'local_only', count: 1 }], 'The message is not mentioned')
 })
 
-test('parked: a message is read after one failed call to the source, without a reconnect', { expectFailure: /Nobody tried again/ }, async t => {
+test('parked: a message is read after one failed call to the source, without a reconnect', async t => {
   const core = await desk(t)
   await core.connect()
   const { decide } = core.reader
@@ -310,7 +309,7 @@ test('parked: a message is read after one failed call to the source, without a r
   assert.ok(core.reading(row.id)!.judged_at, 'Nobody tried again for an hour')
 })
 
-test('wait-counts: an arrival that waited for its source survives one error', { expectFailure: /given up at its first error/ }, async t => {
+test('wait-counts: an arrival that waited for its source survives one error', async t => {
   const store = new Store(':memory:')
   t.after(() => store.close())
   let now = Date.parse('2026-12-24T09:00:00.000Z'), waits = 5, failures = 1

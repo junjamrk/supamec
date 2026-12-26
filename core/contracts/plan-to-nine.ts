@@ -85,7 +85,10 @@ export interface InboxEntry {
   readonly occurredAtMs: number
   readonly receivedAtMs: number
   readonly status: InboxEntryStatus
+  /** How often it was taken out, whatever came of it. */
   readonly attemptCount: number
+  /** How often handling it went wrong. Waiting for something that is not ready does not count. */
+  readonly failureCount: number
   readonly payload: InboxPayload
   readonly lastError?: string
 }

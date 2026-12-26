@@ -10,6 +10,7 @@ import type { AlertHost } from './session-alerts.ts'
 const RETRY_MS = 10 * 60_000
 /** Six hours of trying, for a paused quota or an agent that is away. */
 const MAX_TRIES = 36
+const notFollowedUp: ArrivalOutcome = { state: 'later', reason: 'not_followed_up', afterMs: RETRY_MS, failed: true }
 
 /** What each kind of timer means once it goes off. Nothing here waits for a model or an automation. */
 export function timerDue(host: AlertHost, runtime: InboxSourceRuntime, onScheduleDue: () => void) {
@@ -31,12 +32,12 @@ export function timerDue(host: AlertHost, runtime: InboxSourceRuntime, onSchedul
       if (outcome) asking.delete(timerId)
       return outcome ?? { state: 'later', reason: 'asking' }
     }
-    if (!refs.chats || entry.attemptCount > MAX_TRIES) return { state: 'silent', reason: 'not_followed_up' }
+    if (!refs.chats || entry.failureCount >= MAX_TRIES) return { state: 'silent', reason: 'not_followed_up' }
     asking.set(timerId, undefined)
     void refs.chats.followUp(owner, new Map(note ? [[subject, note]] : []))
       .then(settled => asking.set(timerId, settled.has(subject) ? { state: 'woke', reason: 'follow_up' }
-        : { state: 'later', reason: 'not_followed_up', afterMs: RETRY_MS }))
-      .catch(error => { asking.delete(timerId); config?.onError?.(error) })
+        : notFollowedUp))
+      .catch(error => { asking.set(timerId, notFollowedUp); config?.onError?.(error) })
     return { state: 'later', reason: 'asking' }
   }
 

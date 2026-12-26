@@ -7,7 +7,8 @@ import type { UnifiedInbox } from './unified-inbox.ts'
 export type ArrivalOutcome =
   | { state: 'woke'; reason: string }
   | { state: 'silent'; reason: string }
-  | { state: 'later'; reason: string; afterMs?: number }
+  /** `failed`: it was tried and went wrong. Without it the entry only waits. */
+  | { state: 'later'; reason: string; afterMs?: number; failed?: boolean }
 
 export interface InboxWorkerOptions {
   readonly inbox: UnifiedInbox
@@ -21,7 +22,7 @@ export interface InboxWorkerOptions {
 }
 
 const RETRY_MS = 5_000
-const MAX_ATTEMPTS = 5
+const MAX_FAILURES = 5
 
 export function clockSchedule(clock: Clock | undefined): InboxWorkerOptions['schedule'] {
   return clock ? (ms, run) => clock.schedule(ms, run) : (ms, run) => {
@@ -73,7 +74,7 @@ export class InboxWorker {
       this.again = false
       const lease = inbox.leaseNextDomainBatch({ owner, nowMs: nowMs(), maxEntries: 200, bypassCoalesce: true })
       if (!lease) return
-      const processed: string[] = [], silent: string[] = [], later: string[] = []
+      const processed: string[] = [], silent: string[] = [], later: string[] = [], retried: string[] = []
       const postponed: Array<[inboxId: string, untilMs: number]> = []
       const failed: Array<{ inboxId: string; error: string }> = []
       const verdicts: Array<{ entry: InboxEntry; outcome: Exclude<ArrivalOutcome, { state: 'later' }> }> = []
@@ -83,6 +84,7 @@ export class InboxWorker {
           const outcome = await handle(entry)
           if (outcome.state === 'later') {
             later.push(entry.inboxId)
+            if (outcome.failed) retried.push(entry.inboxId)
             if (outcome.afterMs) postponed.push([entry.inboxId, nowMs() + outcome.afterMs])
             continue
           }
@@ -90,7 +92,8 @@ export class InboxWorker {
           verdicts.push({ entry, outcome })
         } catch (error) {
           onError(error)
-          if (entry.attemptCount < MAX_ATTEMPTS) later.push(entry.inboxId)
+          retried.push(entry.inboxId)
+          if (entry.failureCount + 1 < MAX_FAILURES) later.push(entry.inboxId)
           else failed.push({ inboxId: entry.inboxId, error: error instanceof Error ? error.message : String(error) })
         }
       }
@@ -98,6 +101,7 @@ export class InboxWorker {
         leaseId: lease.leaseId, processedEntryIds: processed, silentEntryIds: silent, mergeToNextWindowIds: later,
         failedEntries: failed, nextWindowDelayMs: RETRY_MS, completedAtMs: nowMs(),
       })
+      if (retried.length) inbox.countFailures(retried)
       for (const [inboxId, untilMs] of postponed) inbox.postpone(inboxId, untilMs)
       if (!leaseStillOwned) continue
       for (const { entry, outcome } of verdicts) {

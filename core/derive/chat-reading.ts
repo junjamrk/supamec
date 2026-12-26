@@ -15,6 +15,7 @@ import { verifyEvidenceQuotes } from '../reading/decision.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { isNativeMatterVisible } from '../personal/matters-projection.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
+import type { StagedReply } from '../reading/draft.ts'
 import { readDetail } from '../reading/detail.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import { candidateAt, readJudgment, replyTracking } from '../reading/rubric.ts'
@@ -404,7 +405,7 @@ export function createBatchReader(input: {
         [{ itemId: event, quote }],
       ).valid
       if (!row || !quoteOk) continue
-      let published: string | undefined
+      let published: StagedReply
       if (replyText && /[?？]$/u.test(replyText)) {
         published = await store.context.services.readingDraft?.({
           owner, connector: lane.scope.connector, member: lane.scope.sessionOwner, stream: lane.scope.stream,
@@ -622,7 +623,7 @@ export function createBatchReader(input: {
           action.summary = detail.summary
           action.quote = detail.quote
           action.dueAt = detail.dueAt
-        } else work.wait({ ...job, stage: 'deep', ids: [id] }, 'invalid_response')
+        } else work.wait({ ...job, stage: 'deep', ids: [id] }, 'invalid_response', { settled: true })
       }
       if (action) choices.push(action)
     }

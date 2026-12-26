@@ -14,7 +14,7 @@ export type ReadingNotice = z.infer<typeof readingNotice>
 const RECENT_MS = 2 * 86_400_000
 const codeOf: Record<string, ReadingNotice['code']> = {
   paused: 'paused', privacy: 'local_only', no_reading_source: 'no_agent',
-  permission: 'failed', deadline: 'failed', invalid_response: 'failed', provider_error: 'failed',
+  permission: 'failed', unsupported: 'failed', deadline: 'failed', invalid_response: 'failed', provider_error: 'failed',
 }
 
 export function readingNotices(store: Store, owner: string, session: string, now: number): ReadingNotice[] {

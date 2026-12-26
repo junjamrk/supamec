@@ -61,6 +61,9 @@ type Inbound = Authority & {
   waiting?: (id: string) => void
 }
 
+/** Taken back before the owner saw it, because what it was written from changed. It may be written again. */
+const materialChanged = 'material_changed'
+
 function mentions(row: Change) {
   return (row.content?.blocks ?? []).flatMap(block => block.type === 'text'
     ? block.spans.flatMap(span => span.type === 'mention' ? [span.ref] : []) : [])
@@ -183,10 +186,10 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   if (level === 'observe' || !latest()) return
   const sourceRef = JSON.stringify(['inbound', record.id, row.id, channel])
   const previous = gate.listIntents(owner, { sourceRef })
-  // 只允许重拟因改线自动取消的同一请求。本人撤回、已送出、结果未明均封存原件。
-  if (previous.some(old => !prepared?.task || old.state !== 'denied' || old.rejectedExplicit ||
+  // 只允许重拟因改线、或因依据变化自动取消的同一请求。本人撤回、已送出、结果未明均封存原件。
+  if (previous.some(old => old.state !== 'denied' || old.rejectedExplicit || old.revertedReason !== materialChanged && (!prepared?.task ||
     old.revertedReason !== 'prerequisite_changed' || old.sourceReply?.task?.anchor !== prepared.task.anchor ||
-    old.sourceReply.task.item !== prepared.task.item || old.sourceReply.task.version !== prepared.task.version)) return
+    old.sourceReply.task.item !== prepared.task.item || old.sourceReply.task.version !== prepared.task.version))) return
   if (previous.length) draft.draftRevision = 1 + Math.max(...previous.map(old => old.draftRevision))
   // Use the same snapshot for scoring and for the final permit. A newly edited triggering message
   // must not inherit the judgment of the text the model originally saw.
@@ -290,9 +293,10 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
   const { intent } = resultSend
   if (prepared && intent.state === 'draft') {
     const prefs = new SessionPreferences(store.rawDb).list(owner).get(record.id)
-    if (!prepared.current() || prefs?.muted || (prefs?.level ?? null) !== record.level ||
+    const holds = prepared.current()
+    if (!holds || prefs?.muted || (prefs?.level ?? null) !== record.level ||
         !currentReply(store, sourceService, entry, intent)) {
-      gate.discardDraft(owner, intent.idempotencyKey, 'superseded_by_message')
+      gate.discardDraft(owner, intent.idempotencyKey, holds ? 'superseded_by_message' : materialChanged)
       deps.changed()
       return
     }
