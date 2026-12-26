@@ -219,19 +219,21 @@ export function assistantControls(ctx) {
     form.querySelector('input,textarea,select')?.focus()
   }
 
-  function programOptions(selected) {
-    const programs = new Set((ui.data.runtime.programs ?? []).filter(p => p.auth === 'ok').map(p => p.id))
-    programs.add('internal')
+  function programOptions(selected, chief = false) {
+    const programs = new Set((ui.data.runtime.programs ?? []).filter(p => p.auth === 'ok' && p.id.startsWith('acp:')).map(p => p.id))
+    if (!chief) programs.add('default')
     if (selected) programs.add(selected)
     return [...programs].map(id => {
-      const label = id.startsWith('provider:') ? ctx.ws.models.find(p => p.id === id.slice(9))?.name || t('settings_provider') : id
+      const provider = /^(?:acp:)?provider:(.+)$/u.exec(id)?.[1]
+      const label = provider ? ctx.ws.models.find(p => p.id === provider)?.name || t('settings_provider')
+        : ['internal', 'default'].includes(id) ? t('setup_program_default') : id
       return option(id, label, selected)
     }).join('')
   }
 
-  function modelField(selected = '') {
-    const choices = ctx.ws.models.filter(m => m.enabled).flatMap(m =>
-      (m.modelIds ?? []).map(id => option(m.id + ':' + id, m.name + ' · ' + id, selected)))
+  function modelField(selected = '', runtimeId = '') {
+    const choices = ctx.ws.models.filter(m => runtimeId === 'acp:provider:' + m.id || runtimeId === 'provider:' + m.id)
+      .flatMap(m => m.modelIds.map(id => option(id, m.name + ' · ' + id, selected)))
     return field('setup_model', input('model', selected, 'list="sx-models" maxlength="160"') +
       `<datalist id="sx-models">${choices.join('')}</datalist>`)
   }
@@ -346,12 +348,13 @@ export function assistantControls(ctx) {
       }, 'setup_revert')
     }
     const fields = {
-      program: () => programField(programOptions(s.spec?.runtimeId)),
-      model: () => modelField(s.spec?.model),
+      program: () => programField(programOptions(s.spec?.runtimeId, s.spec?.role === 'chief')),
+      model: () => modelField(s.spec?.model, s.spec?.runtimeId),
       description: () => descriptionField(s.spec?.description ?? ''),
       brief: () => briefField(s.spec?.systemPrompt),
     }
     form(title, fields[key](), async data => {
+      if (key === 'program' && data.runtimeId !== s.spec?.runtimeId) data.model = ''
       await patch(id, data)
       openSetup(id)
     })

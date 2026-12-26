@@ -36,7 +36,7 @@ import {
   type Participant,
   type Ref,
 } from '../../domain.ts'
-import { LOGICAL_MODEL_ROLES } from '../../model/router.ts'
+import { LOGICAL_MODEL_ROLES } from '../../model/router/types.ts'
 import { withEvaluationModel } from './usage.ts'
 import { ModelFailure, RecordedModel, recordingModel } from '../../model/structured.ts'
 import type { ModelPort } from '../../ports.ts'

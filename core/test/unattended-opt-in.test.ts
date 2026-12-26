@@ -96,7 +96,7 @@ it('private messages are read only by a source the owner chose or a saved key, n
     reader: () => ({}), keyReader: () => ({}),
   } as unknown as ProgramDirectory
   const access = { account: () => 'a'.repeat(64), has: () => true, get: () => undefined, change: () => {} } as unknown as ProviderAccess
-  const connections = new ProviderConnections({ store, owner: OWNER, stateDir: dir, access, now: () => 1, reload() {} })
+  const connections = new ProviderConnections({ store, owner: OWNER, stateDir: dir, access, now: () => 1 })
   const antigravity = { kind: 'program', id: 'antigravity', model: '' } as const
 
   assert.equal(connections.selection('reading'), undefined, 'an installed Antigravity was never enabled')

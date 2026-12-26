@@ -16,7 +16,7 @@ import type {
   ToolSandboxRequirement,
   ToolSourceTag,
 } from '../../tools/registry.ts'
-import type { HarnessLoopTool, ToolReplayPolicy } from '../agent-loop.ts'
+import type { ToolReplayPolicy } from '../schema.ts'
 import { delegationActor, refuseDispatch, refuseTextDelivery } from '../delegation-guard.ts'
 import { HarnessPolicyError, type HarnessEngine, type RegisteredEngineTool } from '../engine.ts'
 import type { HarnessSession, SpawnSource } from '../schema.ts'
@@ -56,7 +56,6 @@ export interface HarnessToolset {
   readonly tools: readonly HarnessTool[]
   readonly byName: ReadonlyMap<string, HarnessTool>
   invoke(name: string, rawArgs: unknown, ctx: HarnessToolContext): Promise<unknown>
-  toLoopTools(ctx: HarnessToolContext): HarnessLoopTool[]
 }
 
 export const HARNESS_TOOL_DESCRIPTORS: Record<

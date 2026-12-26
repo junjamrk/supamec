@@ -282,34 +282,6 @@ export function createSanitizedChunkForwarder(
   }
 }
 
-export function buildToolFreeSynthesisMessages(
-  rows: readonly DurableTranscriptMessage[],
-  fallbackQuestion: string,
-): ChatTurnMessage[] {
-  const out: ChatTurnMessage[] = []
-  const recent = rows.slice(-14)
-  for (const r of recent) {
-    if (r.role === 'user') {
-      const clean = stripLeakedToolCallXml(r.content).cleaned
-      if (clean) out.push({ role: 'user', content: clean })
-    } else if (r.role === 'assistant') {
-      const clean = stripLeakedToolCallXml(r.content).cleaned
-      if (clean) out.push({ role: 'assistant', content: clean })
-    } else if (r.role === 'tool') {
-      const snippet = r.content.slice(0, 1_500)
-      out.push({ role: 'user', content: `[Tool Result (${r.toolName ?? 'tool'})]: ${snippet}` })
-    }
-  }
-  if (out.length === 0) {
-    out.push({ role: 'user', content: fallbackQuestion })
-  }
-  out.push({
-    role: 'user',
-    content: '请基于上述已知上下文与工具结果直接给出最终简洁中文回答，严禁输出任何 <tool_call> 标签或工具调用。',
-  })
-  return out
-}
-
 export interface ContextAssemblerInput {
   question?: string
   assistantName?: string

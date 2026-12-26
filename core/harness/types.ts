@@ -11,20 +11,18 @@ import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { LearningSignal } from '../knowledge/signals.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { RuntimeAdapter, RuntimeRegistry, RuntimeSessionHandle, SandboxTier } from '../runtime/adapter.ts'
 import type { SkillLoader } from '../skills/loader.ts'
 import type { Store } from '../storage/store.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import type { HarnessAgentLoop, HarnessLoopTool } from './agent-loop.ts'
+import type { AgentBinding } from './agent-binding.ts'
 import type { WorkspaceMode as WorkspaceModeV4 } from './agent-spec.ts'
 import type { CodingExecutorHooks } from './coding-evidence.ts'
 import type { SessionFinishContractState } from './finish-contract.ts'
 import type { SessionStylePlaybookState } from './runner/shared.ts'
 import type { LaunchQueue } from './launch-queue.ts'
-import type { LcmContextManager } from './lcm.ts'
 import {
   type AgentSpec,
   type ForkMode,
@@ -63,6 +61,7 @@ export type HarnessPolicyErrorCode =
   | 'workflow_shell_forbidden'
   | 'tool_not_registered'
   | 'invalid_state'
+  | 'no_agent'
   | 'not_found'
 
 export class HarnessPolicyError extends Error {
@@ -250,10 +249,9 @@ export interface HarnessEngineOptions {
   deltaThrottleMs?: number
   nowMs?: () => number
   runtimeRegistry?: RuntimeRegistry
-  modelPort?: ChatModelPort
-  triageModel?: ChatModelPort
+  /** The agent that runs a spec or session whose runtime names none (see agent-binding.ts). Without it such rows cannot run. */
+  agentFor?: (stored: AgentBinding) => AgentBinding | undefined
   workBrainDir?: string
-  defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
   outboundGate?: OutboundGate
   freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
@@ -597,10 +595,7 @@ export interface HarnessCoreState {
   readonly deltaThrottleMs: number
   readonly nowMs: () => number
   readonly runtimeRegistry?: RuntimeRegistry
-  readonly modelPort?: ChatModelPort
-  readonly triageModel?: ChatModelPort
   readonly workBrainDir?: string
-  readonly defaultLoopTools?: (session: HarnessSession, run: HarnessRun) => readonly HarnessLoopTool[]
   readonly outboundGate?: OutboundGate
   readonly freezeRunOutboundIntents?: (runId: string, owner: string, reason: string) => Promise<void> | void
   readonly cancelRunHelpers?: (runId: string, reason: string) => Promise<void> | void
@@ -642,8 +637,6 @@ export interface HarnessCoreState {
   readonly progress: Map<string, SessionProgressTracker>
   readonly tools: Map<string, RegisteredEngineTool>
   readonly executions: Map<string, Promise<void>>
-  readonly loops: Map<string, HarnessAgentLoop>
-  readonly lcmManagers: Map<string, LcmContextManager>
   readonly runtimeHandles: Map<string, RuntimeSessionHandle>
   readonly launchingSessions: Set<string>
   /** Live agent requests blocked on an owner decision, keyed by approvalId. */
@@ -686,6 +679,11 @@ export interface HarnessCoreState {
   validateWorkspaceMode(workspaceMode: WorkspaceMode | WorkspaceModeV4): void
   validateSandboxFloor(runtimeId: string, sandboxTier: SandboxTier): void
   resolveRuntimeAdapter(runtimeId: string): RuntimeAdapter | undefined
+  agentFor(stored: AgentBinding): AgentBinding | undefined
+  /** The program that would run this session now. Undefined for Core's own coordinator rows, which run nothing. */
+  sessionAdapter(session: Pick<HarnessSession, 'runtimeId' | 'model' | 'role'>): RuntimeAdapter | undefined
+  /** What a session on this runtime may be given, at most `requested`. Private text needs an agent on this Mac. */
+  ceilingFor(runtimeId: string, model: string, requested?: ProviderCeiling): ProviderCeiling
   resolveSessionAllowedTools(
     session: HarnessSession | null,
     candidateToolNames: readonly string[],

@@ -28,18 +28,16 @@ export const providerDetails = z.object({
   models: z.array(modelId).max(4096), defaultModel: modelId.optional(),
   costPerMillionInputTokens: z.number().nonnegative().finite().optional(),
   costPerMillionOutputTokens: z.number().nonnegative().finite().optional(),
-  quotaFallback: providerId.optional().describe('The saved provider that takes over while this one is out of quota. Unset means none does.'),
 }).strict()
 
 // This field only crosses the owner-only write boundary. It is never part of a saved provider.
-export const createConnectionBody = providerDetails.extend({ secret: secret.optional() })
-export const replaceConnectionBody = createConnectionBody.extend({ revision, clearSecret: z.boolean().optional() })
+export const replaceConnectionBody = providerDetails.extend({ revision, secret: secret.optional(), clearSecret: z.boolean().optional() })
 export const inspectConnectionBody = z.object({
   baseUrl: url, wireApi: wireApi.optional(), secret: secret.optional(), id: providerId.optional(),
   revision: revision.optional(), inferOnly: z.boolean().optional(),
 }).strict()
 export const testConnectionBody = z.object({ id: providerId, revision, model: modelId }).strict()
-export const connectWithKeyBody = z.object({ name, baseUrl: url, wireApi, secret, model: modelId.optional(),
+export const connectWithKeyBody = z.object({ name, baseUrl: url, wireApi, secret: secret.optional().describe('May be omitted for a loopback service.'), model: modelId.optional(),
   agent: keyAgent.optional().describe('The agent that carries the key. Unset picks the one that fits the protocol.') }).strict()
 export const connectionView = providerDetails.extend({
   agent: keyAgent.optional(),

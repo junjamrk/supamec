@@ -140,12 +140,7 @@ export function switchModelOp(
     throw new HarnessPolicyError('invalid_state', 'I3', `Cannot switch model on stopped session: ${input.sessionId}`)
   }
 
-  const targetCeiling = resolveProviderSensitivityCeiling(
-    input.targetModel,
-    session.runtimeId,
-    input.targetProviderCeiling,
-    core.store.packRegistry?.allFirstPartyModelPrefixes(),
-  )
+  const targetCeiling = core.ceilingFor(session.runtimeId, input.targetModel, input.targetProviderCeiling)
   const effectiveSens = sensitivityFromTaintTags(session.taintTags, session.maxSensitivity)
 
   if (!isSensitivityPermitted(effectiveSens, targetCeiling)) {
@@ -170,7 +165,6 @@ export function switchModelOp(
     )
   }
 
-  const activeLoop = core.loops.get(session.sessionId)
   const liveHandle = core.runtimeHandles.get(session.sessionId)
   const isExternal = isExternalCliRuntime(session.runtimeId)
   const isBusyExternal =
@@ -179,20 +173,7 @@ export function switchModelOp(
     (session.state === 'running' || core.executions.has(session.sessionId))
 
   let updated: HarnessSession
-  if (activeLoop) {
-    activeLoop.switchModel(input.targetModel)
-    updated = core.store.updateSession(
-      session.sessionId,
-      {
-        model: input.targetModel,
-        desiredModel: input.targetModel,
-        appliedModel: input.targetModel,
-        appliedEvidence: 'loop_hot_swap',
-        providerCeiling: targetCeiling,
-      },
-      now,
-    )!
-  } else if (isBusyExternal) {
+  if (isBusyExternal) {
     updated = core.store.updateSession(
       session.sessionId,
       {

@@ -3,11 +3,13 @@ import { isDeepStrictEqual } from 'node:util'
 import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { DEFAULT_AGENT } from '../harness/agent-binding.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
+import { agentFor, bindingOf } from '../runtime/default-agent.ts'
 import type { Store } from '../storage/store.ts'
 import {
   ConnectionError, connectionView, modelInspection, sourceSelection, type ConnectionState, type ConnectionView,
-  type SourceSelection, type createConnectionBody, type replaceConnectionBody, type inspectConnectionBody,
+  type SourceSelection, type replaceConnectionBody, type inspectConnectionBody,
   type testConnectionBody, type usageAssignment, type connectWithKeyBody, type KeyAgent,
 } from './connection-types.ts'
 import {
@@ -23,23 +25,21 @@ import {
 import type { ProviderAccess } from './provider-access.ts'
 import { oneShot } from '../reading/one-shot.ts'
 import { installable, installFailure, validateProxyUrl, validateRegistryUrl, type InstallProgramOptions } from '../runtime/programs/install.ts'
-import { keyProgram, agentModels, ensureKeyProgram, preferredKeyAgentForWire } from '../runtime/programs/key.ts'
+import { keyProgram, agentModels, ensureKeyProgram } from '../runtime/programs/key.ts'
 import { piUsesClaudeSubscription } from '../runtime/programs/pi.ts'
 import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { providerPricing, resolveModelPricing } from './router/pricing.ts'
 import { checkProviderOutput } from './router/provider-output.ts'
-import { ModelBudgetError, type BudgetLimits, providersStoreSchema, type CustomProviderConfig, type ProvidersStoreSnapshot } from './router/types.ts'
+import { ModelBudgetError, providersStoreSchema, type CustomProviderConfig, type ProvidersStoreSnapshot } from './router/types.ts'
 
 interface Options {
   stateDir: string
   store: Store
   owner: string
   access: ProviderAccess
-  budget?: BudgetLimits
   now: () => number
-  reload: () => void
 }
-type Save = z.infer<typeof createConnectionBody> | z.infer<typeof replaceConnectionBody>
+type Save = Omit<z.infer<typeof replaceConnectionBody>, 'revision' | 'clearSecret'>
 type Update = { id: string; revision: string; clearSecret?: boolean }
 type FileState = ProvidersStoreSnapshot
 
@@ -186,7 +186,7 @@ export class ProviderConnections {
   }
 
   private commit(next: FileState, changes: { url: string; id: string; secret?: string }[] = [], chief?: SourceSelection | null) {
-    const { store, access, reload, now } = this.options
+    const { store, access, now } = this.options
     const reader = (settings: FileState) => {
       const source = settings.reading
       const revision = source?.kind === 'provider' && settings.customProviders.find(p => p.id === source.id)?.revision
@@ -225,30 +225,18 @@ export class ProviderConnections {
           const selected = chief?.kind === 'provider'
             ? next.customProviders.find(p => p.id === chief.id)
             : undefined
-          const programs = store.context.services.programs
-          const canRunKeyAcp = Boolean(
-            chief?.kind === 'provider'
-            && current.maxSensitivity !== 'l4'
-            && selected
-            && programs?.keyAgentExecutable?.(preferredKeyAgentForWire(selected.wireApi ?? 'chat'), selected.agent),
-          )
-          const runtimeId = chief
-            ? (chief.kind === 'program'
-                ? 'acp:' + chief.id
-                : (canRunKeyAcp ? 'acp:provider:' : 'provider:') + chief.id)
-            : 'internal'
+          const agent = chief ? bindingOf(chief) : { runtimeId: DEFAULT_AGENT, model: '' }
           if (current.maxSensitivity === 'l4' && chief) {
             if (chief.kind === 'program' || !selected?.baseUrl || !isLocalEndpoint(selected.baseUrl)) {
               throw new ConnectionError('sensitive_local_only', 409)
             }
           }
           store.harness.upsertAgentSpec({
-            ...current, runtimeId, model: chief?.model ?? '', command: null, args: [], nowMs: now(),
+            ...current, ...agent, command: null, args: [], nowMs: now(),
           })
         }
         renameSync(pending, this.path)
         published = true
-        reload()
       })
     } catch (error) {
       if (published) {
@@ -258,7 +246,6 @@ export class ProviderConnections {
         } else rmSync(this.path, { force: true })
       }
       for (const rollback of undo.reverse()) rollback()
-      if (published) reload()
       if (error instanceof ConnectionError) throw error
       throw new ConnectionError('provider_save_failed', 503)
     } finally { rmSync(pending, { force: true }) }
@@ -280,31 +267,30 @@ export class ProviderConnections {
       id: p.id, name: p.name ?? p.id, baseUrl, wireApi: p.wireApi ?? 'chat', decision: p.decision, agent: p.agent,
       models: modelIds(p), defaultModel: p.defaultModel, revision: p.revision, keyStored, local: isLocalEndpoint(baseUrl),
       costPerMillionInputTokens: p.costPerMillionInputTokens, costPerMillionOutputTokens: p.costPerMillionOutputTokens,
-      quotaFallback: p.quotaFallback,
     })
   }
 
+  /** The agent that answers the owner now, also for a chief spec that names none. */
   private thinking(): SourceSelection | null {
-    const s = this.options.store.harness.getAgentSpec(chiefSpecId(this.owner))
-    if (!s || s.owner !== this.owner) return null
-    const { runtimeId, model } = s
-    if (runtimeId.startsWith('acp:provider:')) {
-      const parsed = sourceSelection.safeParse({
-        kind: 'provider',
-        id: runtimeId.slice('acp:provider:'.length),
-        model,
-      })
-      return parsed.success ? parsed.data : null
-    }
-    const target = runtimeId === 'internal' ? model : runtimeId
-    const colon = target.indexOf(':')
-    if (colon <= 0) return null
+    const spec = this.options.store.harness.getAgentSpec(chiefSpecId(this.owner))
+    const agent = spec?.owner === this.owner && agentFor(spec, this.owner, this.options.store.harness, this)
+    if (!agent || !agent.runtimeId.startsWith('acp:')) return null
+    const provider = agent.runtimeId.startsWith('acp:provider:')
     const parsed = sourceSelection.safeParse({
-      kind: runtimeId.startsWith('acp:') ? 'program' : 'provider',
-      id: runtimeId === 'internal' ? target.slice(0, colon) : target.slice(colon + 1),
-      model: runtimeId === 'internal' ? model.slice(colon + 1) : model,
+      kind: provider ? 'provider' : 'program', id: agent.runtimeId.slice(provider ? 'acp:provider:'.length : 'acp:'.length), model: agent.model,
     })
     return parsed.success ? parsed.data : null
+  }
+
+  /** Whether this provider is one the owner saved, so that its key agent can run. */
+  has(id: string): boolean {
+    return this.read().customProviders.some(p => p.id === id && !!p.revision && p.enabled !== false)
+  }
+
+  /** Whether what this agent is given stays on this Mac. The address its program sends to decides, not any name. */
+  onThisMac(runtimeId: string): boolean {
+    if (!runtimeId.startsWith('acp:provider:')) return false
+    try { return this.describe(runtimeId.slice('acp:provider:'.length)).local } catch { return false }
   }
 
   state(): ConnectionState {
@@ -428,6 +414,7 @@ export class ProviderConnections {
     if (revision && revision !== p.revision) throw new ConnectionError('provider_changed', 409)
     const provider = this.view(p)
     const secret = p.authCommand ? this.options.access.require(p.id, provider.baseUrl, p.authCommand.args[0]) : undefined
+    if (!secret && !provider.local) throw new ConnectionError('key_rejected', 409)
     return { provider, secret }
   }
 
@@ -457,7 +444,7 @@ export class ProviderConnections {
     return modelInspection.parse({ ...endpoint, wireApi, models: info.models, decision: info.decision ?? endpoint.decision, carriers })
   }
 
-  private async listModels(target: Pick<ConnectionView, 'baseUrl' | 'wireApi'>, secret: string, net: InstallProgramOptions) {
+  private async listModels(target: Pick<ConnectionView, 'baseUrl' | 'wireApi'>, secret: string | undefined, net: InstallProgramOptions) {
     const directory = this.options.store.context.services.programs
     const [first, second] = modelListEndpoints(target)
     try {
@@ -474,7 +461,8 @@ export class ProviderConnections {
     if (!endpoint) throw new ConnectionError('provider_url')
     const { name, wireApi, secret, agent } = input
     const { baseUrl } = endpoint
-    try { checkProviderOutput(secret, [input.baseUrl, baseUrl, name, input.model]) }
+    if (!secret && !isLocalEndpoint(baseUrl)) throw new ConnectionError('key_rejected', 409)
+    try { if (secret) checkProviderOutput(secret, [input.baseUrl, baseUrl, name, input.model]) }
     catch { throw new ConnectionError('credential_in_metadata') }
     const snapshot = this.read()
     const before = JSON.stringify([snapshot, this.thinking()])
@@ -513,11 +501,9 @@ export class ProviderConnections {
     const changed = previous && previous.baseUrl !== baseUrl
     const models = [...new Set([...(input.defaultModel ? [input.defaultModel] : []), ...input.models])]
     if (!models.length) throw new ConnectionError('model_required')
-    if (input.quotaFallback && (input.quotaFallback === id || !settings.customProviders.some(row => row.id === input.quotaFallback && row.revision))) {
-      throw new ConnectionError('provider_missing', 409)
-    }
     if (update?.clearSecret && input.secret) throw new ConnectionError('credential_conflict')
     const keep = !changed && !update?.clearSecret && previous?.authCommand
+    if (!input.secret && !keep && !isLocalEndpoint(baseUrl)) throw new ConnectionError('key_rejected', 409)
     const curatedDefault = input.defaultModel ?? pickRecommendedModel(baseUrl, models)
     const provider: CustomProviderConfig = {
       id, revision: randomUUID(), name: input.name, baseUrl, models, defaultModel: curatedDefault,
@@ -525,7 +511,6 @@ export class ProviderConnections {
       kind: input.wireApi === 'anthropic' ? 'anthropic' : 'openai-compatible', wireApi: input.wireApi,
       decision: input.decision ?? endpoint.decision, enabled: true, firstParty: isLocalEndpoint(baseUrl),
       costPerMillionInputTokens: input.costPerMillionInputTokens, costPerMillionOutputTokens: input.costPerMillionOutputTokens,
-      quotaFallback: input.quotaFallback,
       ...(keep || input.secret ? { authCommand: {
         command: 'supamec-provider-key', args: [this.options.access.account(id, baseUrl)],
       } } : {}),
@@ -581,7 +566,11 @@ export class ProviderConnections {
   /** An agent the owner picked may still be missing the package that connects it. Finish that before binding it. */
   async prepareProgram({ purpose, selected }: z.infer<typeof usageAssignment>): Promise<void> {
     const directory = this.options.store.context.services.programs
-    if (purpose !== 'thinking' || selected?.kind !== 'program' || !directory) return
+    if (purpose !== 'thinking' || !selected || !directory) return
+    if (selected.kind === 'provider') {
+      if (this.has(selected.id)) await ensureKeyProgram(directory, this.describe(selected.id), this.installOptions())
+      return
+    }
     const id = installable.safeParse(selected.id).data
     const state = directory.list().find(row => row.id === selected.id)?.state
     if (!id || state !== 'adapter_missing' && !directory.installing(id)) return
@@ -689,11 +678,10 @@ export class ProviderConnections {
     // 试答是本人在等结果的时刻，缺的程序就在这里补齐，不必让他回去重列模型。
     const route = await ensureKeyProgram(programs, provider, this.installOptions())
     if (!route) throw new ConnectionError('program_unavailable', 409)
-    const budget = this.options.budget && { limits: this.options.budget, runId: 'provider_test' }
     const pricing = resolveModelPricing(model, providerPricing(provider))
     try {
       await oneShot({
-        ...route, key: { ...provider, secret, budget, pricing }, model, ledger,
+        ...route, key: { ...provider, secret, pricing }, model, ledger,
         context: { origin: 'owner', purpose: 'provider_test' }, signal: AbortSignal.timeout(30_000), outputBound: 32,
         prompt: 'OK', instruction: '只回复 OK，不调用工具。', decode: value => z.string().trim().regex(/^OK[.!。]?$/iu).parse(value),
       })

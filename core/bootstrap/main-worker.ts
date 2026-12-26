@@ -4,7 +4,6 @@ import type { Clock } from '../clock.ts'
 import type { Ref } from '../domain.ts'
 import type { createEngine } from '../main.ts'
 import type { EngineOptions } from './types.ts'
-import type { ChatModelPort } from '../ports.ts'
 import type { OutboundConnector } from '../outbound/gate.ts'
 import type { Capability, ModelPort } from '../ports.ts'
 import type { FrontAppTracker, ProactiveDecisionDispatcher } from '../proactivity/live.ts'
@@ -25,7 +24,6 @@ export function buildPersonalWorkerConfig(params: {
   outboundConnector: OutboundConnector
   grantVersion: string
   triageModel: ModelPort
-  chiefModel: ChatModelPort
   sensitivityPolicy: SensitivityPolicy
   syncCapabilities: Capability[]
   readSource: NonNullable<EngineOptions['personalWorker']>['policy']['readSource']
@@ -40,7 +38,6 @@ export function buildPersonalWorkerConfig(params: {
     outboundConnector,
     grantVersion,
     triageModel,
-    chiefModel,
     sensitivityPolicy,
     syncCapabilities,
     readSource,
@@ -78,7 +75,6 @@ export function buildPersonalWorkerConfig(params: {
         grantVersion,
       },
       chief: {
-        model: chiefModel,
         defaultProject: cfg.defaultProject,
         timeZone: cfg.timeZone,
         streamSensitivity: sensitivityPolicy.streamSensitivity,
@@ -157,7 +153,6 @@ export function buildPersonalWorkerConfig(params: {
       grantVersion,
     },
     chief: assembled?.personalWorker.chief ?? {
-      model: chiefModel,
       defaultProject: cfg.defaultProject,
       timeZone: cfg.timeZone,
       streamSensitivity: sensitivityPolicy.streamSensitivity,

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { defineRoute } from '../contract.ts'
 import {
-  connectWithKeyBody, keyAgent, connectionState, connectionView, createConnectionBody, inspectConnectionBody, localService, modelInspection,
+  connectWithKeyBody, keyAgent, connectionState, connectionView, inspectConnectionBody, localService, modelInspection,
   providerId, replaceConnectionBody, testConnectionBody, usageAssignment,
 } from '../../model/connection-types.ts'
 import { providerPresetSchema } from '../../model/provider-catalog.ts'
@@ -24,12 +24,8 @@ export const inspectConnection = defineRoute({
   body: inspectConnectionBody, response: modelInspection,
 })
 export const connectWithKey = defineRoute({
-  method: 'POST', path: '/api/models/connections/connect', summary: '由本机代理试答，成功后保存到钥匙串并用于幕僚。',
+  method: 'POST', path: '/api/models/connections/connect', summary: 'Test through an agent, then connect a local service or save a key for Mec.',
   body: connectWithKeyBody, response: z.object({ provider: connectionView, agent: keyAgent }),
-})
-export const addConnection = defineRoute({
-  method: 'POST', path: '/api/models/connections', summary: 'Save a provider and store its optional write-only credential in Keychain.',
-  body: createConnectionBody, response: connectionView,
 })
 export const replaceConnection = defineRoute({
   method: 'PUT', path: '/api/models/connections/{id}', summary: 'Replace a provider at a known revision. URL changes revoke credentials and trust.',

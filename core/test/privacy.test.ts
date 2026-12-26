@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { it, type TestContext } from 'node:test'
-import { z } from 'zod'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { AcpRuntimeAdapter } from '../runtime/acp-adapter.ts'
 import { formatRef } from '../domain.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { indexDocument } from '../knowledge/scoped-documents.ts'
-import type { ChatModelPort } from '../ports.ts'
 import { Store } from '../storage/store.ts'
-import { UnifiedToolPlane } from '../tools/registry.ts'
 import { bootAcpDaemon, OWNER, script } from './acp-daemon-fixture.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 import { readingSource } from './reading-source-fixture.ts'
@@ -63,26 +64,28 @@ it('a program learns nothing of a chat kept on this Mac from the to-dos and reco
 })
 
 it('a draft is flagged as sensitive once the chief writes it with the private brain in view', async t => {
-  let given = '', room = ''
-  const chiefModel: ChatModelPort & { firstParty: boolean } = {
-    model: 'internal/chief', firstParty: true,
-    async turn({ messages }) {
-      given = JSON.stringify(messages)
-      const target = `ref:slack/demo/conversation/${room}`
-      return { text: 'Noted.', model: 'internal/chief', latencyMs: 1, usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 },
-        toolCalls: messages.at(-1)!.role === 'tool' ? [] : [{ callId: crypto.randomUUID(), name: 'create_draft', argumentsJson: JSON.stringify({
-          target, targetKind: 'group', text: 'See you there.', sourceRef: target, ownerHasPostedInTarget: true }) }] }
-    },
-  }
-  const d = await bootAcpDaemon(t, { chiefModel })
+  const d = await bootAcpDaemon(t)
+  writeFileSync(join(d.state, 'providers.json'), JSON.stringify({ customProviders: [{
+    id: 'saved', name: 'On this Mac', baseUrl: 'http://127.0.0.1:9/v1', wireApi: 'chat', enabled: true,
+    models: ['m'], defaultModel: 'm', revision: '6f1d3b0c-2a4e-4a9b-9c7d-5e8f0a1b2c3d',
+  }] }))
+  d.daemon.runtimeRegistry()!.register(new AcpRuntimeAdapter({
+    id: 'acp:provider:saved', allowLocalOnlyL4: true, command: process.execPath, env: { STUB_LOG: join(d.root, 'stub.log') },
+    args: [fileURLToPath(new URL('./acp-stub-agent.mjs', import.meta.url))],
+  }))
   d.daemon.dualBrain()!.memfs.writeAndCommit({
     brain: 'private', relPath: 'system/human.md', content: '# Human\n\n- Sees Dr Heron on Mondays.\n', writer: 'owner', commitMessage: 'test' })
   const specs = d.daemon.harness()!.store
   const draft = async (memoryScope: 'work' | 'owner') => {
-    specs.upsertAgentSpec({ ...specs.getAgentSpec(chiefSpecId(OWNER))!, runtimeId: 'internal', model: 'internal/chief', maxSensitivity: 'l4', memoryScope })
-    room = memoryScope
-    await d.ask('Tell the team I will be there')
-    return { saw: given.includes('Dr Heron'), flags: /"redLines":(\[.*?\]),"audience/u.exec(JSON.parse(given).at(-1).output)?.[1] }
+    specs.upsertAgentSpec({ ...specs.getAgentSpec(chiefSpecId(OWNER))!, runtimeId: 'provider:saved', model: 'm', maxSensitivity: 'l4', memoryScope })
+    const target = 'ref:slack/demo/conversation/' + memoryScope
+    const result = await d.ask('Tell the team I will be there ' + script({ op: 'call', name: 'create_draft',
+      args: { target, targetKind: 'group', text: 'See you there.', sourceRef: target, ownerHasPostedInTarget: true } }))
+    assert.equal(result.status, 200, JSON.stringify(result.body))
+    assert.equal(result.body.stoppedReason, 'completed', result.body.answer)
+    const answer = d.log().findLast(row => row.call === 'create_draft')
+    assert.ok(answer && !answer.isError, JSON.stringify(answer))
+    return { saw: lastPrompt(d).includes('Dr Heron'), flags: JSON.stringify(answer.result?.redLines) }
   }
   assert.deepEqual(await draft('work'), { saw: false, flags: '[]' })
   const { saw, flags } = await draft('owner')
@@ -124,33 +127,18 @@ it('a key in a window title is blanked before the chief sees it', async t => {
   assert.doesNotMatch(given, /tok_1234567890abcdef/u)
 })
 
-it('a long tool result marked private only at its end still keeps the session off other companies\' models', async t => {
+it('a private session from an older version cannot resume on a newly connected cloud agent', async t => {
   const store = new Store(':memory:')
-  const plane = new UnifiedToolPlane()
-  let sensitivity = 'normal'
-  plane.register({
-    name: 'read_result', description: 'Reads a result', readOnly: true, replay: 'safe', toolKind: 'read', source: 'core', category: 'read',
-    defaultPolicy: 'always_allow', sandboxRequirement: 'in_process_safe', inputSchema: z.object({}),
-    execute: () => ({ text: 'word '.repeat(4_000), sensitivity }),
-  })
-  const engine = new HarnessEngine({ store: store.harness, toolRegistry: plane, modelPort: {
-    model: 'internal/worker',
-    async turn({ messages }) {
-      return { text: 'Read it.', model: 'internal/worker', latencyMs: 1, usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 },
-        toolCalls: messages.at(-1)!.role === 'tool' ? [] : [{ callId: 'c1', name: 'read_result', argumentsJson: '{}' }] }
-    },
-  } })
+  const engine = new HarnessEngine({ store: store.harness, agentFor: () => ({ runtimeId: 'acp:cloud', model: '' }) })
   t.after(async () => { await engine.shutdownActiveExecutions(); store.close() })
-  const moveAfterReading = async () => {
-    const { run } = engine.startRun({ owner: OWNER, title: 'Read' })
-    const { sessions } = await engine.spawn({ runId: run.runId, mode: 'single', source: 'owner_ui', runtimeId: 'internal', role: 'worker', prompt: 'Read it', autoStart: true })
-    const { sessionId } = sessions[0]!
-    assert.equal(await engine.waitForSessionIdle(sessionId, 10_000), true)
-    return () => engine.switchModel({ sessionId, targetModel: 'openai/gpt' })
-  }
-  assert.doesNotThrow(await moveAfterReading())
-  sensitivity = 'l4'
-  assert.throws(await moveAfterReading(), { code: 'taint_violation' })
+  const { run } = engine.startRun({ owner: OWNER, title: 'Resume' })
+  const session = store.harness.createSession({
+    runId: run.runId, kind: 'worker', depth: 0, parentSessionId: null, runtimeId: 'internal', model: 'internal/private',
+    role: 'worker', workspaceMode: 'inherit', cwd: '/tmp', sandboxTier: 'seatbelt_ro', providerCeiling: 'l4',
+    bootEpoch: 'previous', taintTags: ['l4'], maxSensitivity: 'l4', autonomy: 'ask', budgetTokens: 1000,
+    state: 'waiting', hasLiveExec: false, nowMs: Date.now(),
+  })
+  await assert.rejects(engine.launchSession(session.sessionId, { prompt: 'continue' }), { code: 'taint_violation' })
 })
 
 it('a chat message cannot end the block that marks it as untrusted', async t => {

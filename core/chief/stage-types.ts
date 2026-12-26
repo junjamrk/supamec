@@ -1,8 +1,6 @@
 import type { ChiefObligationSummary, UNVERIFIED_BADGE } from '../contract/validate.ts'
 import type { Verdict, VerdictViolation } from '../contract/verdict.ts'
-import type { HarnessAgentLoop } from '../harness/agent-loop.ts'
 import type { HarnessFacade } from '../harness/facade.ts'
-import type { LcmContextManager } from '../harness/lcm.ts'
 import type { ModelPromptContext } from '../harness/schema.ts'
 import type { HarnessStore } from '../harness/store.ts'
 import type { SharedTaskWithVerification } from '../harness/store/sessions-and-tasks.ts'
@@ -10,13 +8,11 @@ import type { HookBus } from '../hooks/bus.ts'
 import type { LearningSignal } from '../knowledge/signals.ts'
 import type { TrustTag } from '../knowledge/trust.ts'
 import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../ports.ts'
-import type { ModelPort } from '../ports.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { PerceptionStatsSnapshot } from '../proactivity/perception-bridge.ts'
 import type { ToolRegistry, GroundingReceipt as ContractGroundingReceipt } from '../tools/registry.ts'
 import type { ChiefHostFacts } from './host-facts.ts'
 import type { ChiefDispatch } from './dispatch.ts'
-import type { ModelRouter } from '../model/router.ts'
 import type { ChiefIntentClassification } from './intent-router.ts'
 import type { ChiefToolContext, McpShapeTool, SensitivityLevel, toModelToolSpecs } from './tools.ts'
 
@@ -119,13 +115,11 @@ export interface PostTurnEvolutionPayload {
 
 export interface ChiefAgentOptions {
   configuredOwner?: string
-  modelRouter?: ModelRouter
   policyGate?: UnifiedPolicyGate
   hookBus?: HookBus
   harness?: HarnessFacade
   toolRegistry?: ToolRegistry
   workspaceSensor?: { getLatest(owner: string): unknown }
-  triageModel?: ChatModelPort | ModelPort
   defaultContext?: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>
   resolveWakeupContext?: (sessionId: string) => Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'> | undefined
   onProactiveTurn?: ChiefToolContext['onProactiveTurn']
@@ -149,21 +143,18 @@ export interface TurnContextState {
   effectiveModel: string
   dispatch: ChiefDispatch
   caller: 'owner' | 'external'
-  isFirstPartyModel: boolean
+  onThisMac: boolean
   hasLiveHarnessBackend: boolean
   durableStore: HarnessStore
   harness: HarnessFacade
   policyGate?: UnifiedPolicyGate
   hookBus?: HookBus
   toolRegistry: ToolRegistry
-  lcm: LcmContextManager
   intentClassification: ChiefIntentClassification
   perceptionStats?: PerceptionStatsSnapshot
   instructions: string
   modelContext: ModelPromptContext
   contextNonce: string
-  turnTools: readonly McpShapeTool[]
-  turnToolSpecs: ReturnType<typeof toModelToolSpecs>
   resolvedCtx: ChiefToolContext
   citations: Set<string>
   retrievedAttributionTargets: Array<{ brain: 'work' | 'private'; sourceKind: 'claim' | 'page'; sourceId: string; evidenceSnippet?: string }>
@@ -198,7 +189,6 @@ export interface AdaptivePlanResult {
 }
 
 export interface ActiveSessionEntry {
-  loop?: HarnessAgentLoop
   harness: HarnessFacade
   runId: string
   aborted: boolean

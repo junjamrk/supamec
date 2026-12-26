@@ -137,8 +137,6 @@ export function assembleEngineHttpApi(params: {
     computer: refs.computer,
     ...(options.paths ? { paths: options.paths } : {}),
     ...(workspaceContextManager ? { workspaceContextManager } : {}),
-    ...(options.modelRouter ? { modelRouter: options.modelRouter } : {}),
-    ...(options.modelRouters ? { modelRouters: options.modelRouters } : {}),
     ...(restricted?.token ? { authToken: restricted.token } : {}),
     ...(options.security?.sessionTokenSecret ? { sessionTokenSecret: options.security.sessionTokenSecret } : {}),
     outboundGate,

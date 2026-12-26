@@ -2,7 +2,6 @@ import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import type { z } from 'zod'
 import type { McpShapeTool } from '../../chief/tools.ts'
-import type { HarnessLoopTool } from '../../harness/agent-loop.ts'
 import type { AgentSpec, ToolReplayPolicy } from '../../harness/schema.ts'
 import type { PolicyGatePort } from '../../ports.ts'
 import type { SandboxBinaryResolver } from '../../runtime/sandbox.ts'
@@ -41,23 +40,11 @@ export interface RegisteredMcpTool {
   ): Promise<unknown>
 }
 
-export interface McpToolLoopOptions {
-  maxSensitivity?: SensitivityLevel
-  taintTags?: readonly string[]
-  getContext?: () => McpToolExecuteContext
-  policyGate?: PolicyGatePort
-  owner?: string
-  approved?: boolean
-  enforceApproval?: boolean
-  codemodeThreshold?: number
-}
-
 export interface McpToolRegistry {
   list(): RegisteredMcpTool[]
   get(qualifiedName: string): RegisteredMcpTool | undefined
   forAgentSpec(spec: Pick<AgentSpec, 'mcpServers' | 'toolsDeny' | 'maxSensitivity'>): RegisteredMcpTool[]
   toChiefTools(filter?: readonly RegisteredMcpTool[]): McpShapeTool[]
-  toLoopTools(filter?: readonly RegisteredMcpTool[], opts?: McpToolLoopOptions): HarnessLoopTool[]
 }
 
 export type McpTransportFactory = (
@@ -77,7 +64,6 @@ export interface McpClientHubOptions {
   oauthTokenProvider?: (server: NormalizedMcpHttpServerConfig, clientSecret: string | null) => Promise<string>
   dnsResolver?: (hostname: string) => Promise<string[]>
   allowLoopbackHttp?: boolean
-  codemodeThreshold?: number
   reconnect?: {
     enabled?: boolean
     maxAttempts?: number

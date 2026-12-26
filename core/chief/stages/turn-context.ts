@@ -1,4 +1,3 @@
-import { shelveChiefTools } from '../../harness/chief-spec.ts'
 import { chiefTurnLimits } from '../../harness/turn-limits.ts'
 import { carriedConversation, mainQuestion, mainRevision, mainThread } from '../main-conversation.ts'
 import { localTimestamp } from '../../clock.ts'
@@ -6,19 +5,13 @@ import { chiefFocus } from '../../sessions/memory.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import type { ChiefObligationSummary } from '../../contract/validate.ts'
 import { HarnessFacade } from '../../harness/facade.ts'
-import { LcmContextManager } from '../../harness/lcm.ts'
-import { isSensitivityPermitted, maxSensitivityLevel, sensitivityFromTaintTags } from '../../harness/schema.ts'
+import { isSensitivityPermitted, maxSensitivityLevel, sensitivityFromTaintTags, type HarnessSession } from '../../harness/schema.ts'
 import type { HookBus } from '../../hooks/bus.ts'
 import {
   buildChiefFixedTurnContextEnvelope,
   formatChiefFixedTurnContextPrompt,
 } from '../../knowledge/fixed-context-data.ts'
-import { isAcpAdapterId } from '../../runtime/types.ts'
-import { isFirstPartyDreamModel } from '../../knowledge/dream.ts'
 import { extractMemoryTrustTags, isPrivateMemoryScope, type TrustTag } from '../../knowledge/trust.ts'
-import type { ChatModelPort } from '../../ports.ts'
-import type { ModelRouter } from '../../model/router.ts'
-import type { ModelPort } from '../../ports.ts'
 import type { UnifiedPolicyGate } from '../../policy/gate.ts'
 import { ToolRegistry, type GroundingReceipt as ContractGroundingReceipt } from '../../tools/registry.ts'
 import {
@@ -29,10 +22,9 @@ import {
   retrieveChiefTurnMemory,
 } from '../context-assembler.ts'
 import { buildChiefTurnContext, classifyChiefIntent, IntentRouter, type ChiefIntentClassification } from '../intent-router.ts'
-import { bindChiefModel, ChiefSpecError, chatNotice, chiefChatCeiling, memoryNotice, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
+import { ChiefSpecError, chatNotice, chiefChatCeiling, memoryNotice, resolveChiefDispatch, scopeChiefContext } from '../dispatch.ts'
 import type { ChiefAskInput, ChiefAskResult, ChiefToolTrace, TurnContextState } from '../stage-types.ts'
 import {
-  registerChiefToolsInRegistry,
   rehydrateChiefStateFromPersistedTools,
   toModelToolSpecs,
   type ChiefToolContext,
@@ -47,9 +39,7 @@ export interface TurnContextStageInput {
   baseCtx: Omit<ChiefToolContext, 'onCitation' | 'onDraftCreated'>
   requestId: string | undefined
   bootEpoch: string
-  model: ChatModelPort
   configuredOwner?: string
-  modelRouter?: ModelRouter
   baseTools: readonly McpShapeTool[]
   baseToolSpecs: ReturnType<typeof toModelToolSpecs>
   now: () => number
@@ -58,7 +48,6 @@ export interface TurnContextStageInput {
   toolRegistry?: ToolRegistry
   harness?: HarnessFacade
   workspaceSensor?: { getLatest(owner: string): unknown }
-  triageModel?: ChatModelPort | ModelPort
 }
 
 export type TurnContextStageResult =
@@ -80,6 +69,9 @@ export class TurnContextStage {
     const { owner, store } = params.baseCtx
     const question = input.question.trim()
     const durableStore = store.harness
+    const { connections } = store.context.services
+    const dispatchFor = (session: HarnessSession | null) =>
+      resolveChiefDispatch({ store: durableStore, owner, session, configuredOwner: params.configuredOwner, connections })
     let shouldResume = false
     let sessionId = input.sessionId?.trim() || ''
 
@@ -96,8 +88,11 @@ export class TurnContextStage {
         } catch { /* fall through */ }
       }
       if (revision !== undefined) {
-        sessionId = mainThread(store.rawDb, durableStore, owner, revision, requestId, prior, session =>
-          isAcpAdapterId(session.runtimeId) && !isSensitivityPermitted(session.maxSensitivity, chiefChatCeiling(params.baseCtx, session.runtimeId)))
+        // What one thread was given may be more than the agent that answers now may read.
+        sessionId = mainThread(store.rawDb, durableStore, owner, revision, requestId, prior, session => {
+          const { runtimeId, spec } = dispatchFor(session)
+          return !isSensitivityPermitted(session.maxSensitivity, chiefChatCeiling(params.baseCtx, runtimeId, spec))
+        })
       }
       if (prior?.status === 'in_flight') {
         if (prior.bootEpoch === bootEpoch) {
@@ -123,17 +118,10 @@ export class TurnContextStage {
     if (run && (run.owner !== owner || run.state === 'stopped' || run.outboxFrozen)) {
       throw new ChiefSpecError(404, 'Chief run unavailable')
     }
-    const selected = resolveChiefDispatch({
-      store: durableStore, owner, session: existingSession, port: params.model, requestedModel: input.model,
-      configuredOwner: params.configuredOwner, router: params.modelRouter,
-    })
-    const { spec, model: effectiveModel } = selected
-    const isFirstPartyModel = isFirstPartyDreamModel({
-      model: effectiveModel, turn: params.model.turn,
-      firstParty: spec ? selected.firstParty : params.baseCtx.firstPartyModel ?? selected.firstParty,
-    }, store.context.packRegistry.allFirstPartyModelPrefixes())
-    const { baseCtx, noBrain } = scopeChiefContext(params.baseCtx, spec, isFirstPartyModel)
-    const { maxTurns, timeoutMs, maxTotalTokens } = chiefTurnLimits(spec?.budget, input.limits, selected.kind)
+    const dispatch = dispatchFor(existingSession)
+    const { spec, model: effectiveModel, onThisMac } = dispatch
+    const { baseCtx, noBrain } = scopeChiefContext(params.baseCtx, spec, onThisMac)
+    const { maxTurns, timeoutMs, maxTotalTokens } = chiefTurnLimits(spec.budget, input.limits)
     const maxToolChars = Math.max(500, Math.floor(input.limits?.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS))
     const startedAt = params.now()
 
@@ -186,30 +174,18 @@ export class TurnContextStage {
       })
     }
 
-    const chatCeiling = selected.kind === 'acp' ? chiefChatCeiling(params.baseCtx, selected.spec.runtimeId) : undefined
-    const providerCeiling = chatCeiling
-      ?? (isFirstPartyModel && baseCtx.maxSensitivity !== 'normal' ? spec?.maxSensitivity : 'normal')
-    if (spec && (input.sensitivity === 'l4' || input.sensitivity === 'unknown')) {
+    const chatCeiling = chiefChatCeiling(params.baseCtx, dispatch.runtimeId, spec)
+    if (input.sensitivity === 'l4' || input.sensitivity === 'unknown') {
       recordTurnTaint(input.sensitivity)
     }
     const enforceCeiling = () => {
-      if (spec && providerCeiling && !isSensitivityPermitted(turnSensitivity, providerCeiling)) {
+      if (!isSensitivityPermitted(turnSensitivity, chatCeiling)) {
         throw new ChiefSpecError(403, 'Chief cannot process this sensitivity with the selected provider and permissions')
       }
     }
     enforceCeiling()
-    const dispatch = bindChiefModel(selected, () => {
-      enforceCeiling()
-      const session = durableStore.getSession(sessionId)
-      if (!session || session.state === 'stopped' || !spec || !durableStore.getAgentSpec(spec.specId)?.enabled) {
-        throw new ChiefSpecError(409, 'Chief session is no longer available')
-      }
-      durableStore.executionSpec(session)
-      return turnSensitivity
-    })
-    const modelPort = dispatch.kind === 'model' ? dispatch.port : undefined
     const caller: 'owner' | 'external' =
-      (baseCtx.origin === 'owner_local' || (baseCtx.origin === 'system_observation' && isFirstPartyModel)) ? 'owner' : 'external'
+      (baseCtx.origin === 'owner_local' || (baseCtx.origin === 'system_observation' && onThisMac)) ? 'owner' : 'external'
     const kbMaxSens: SensitivityLevel =
       caller === 'external' ? 'normal' : (effectiveMaxSens ?? (input.sensitivity === 'normal' ? 'normal' : 'l4'))
 
@@ -229,7 +205,6 @@ export class TurnContextStage {
     })
 
     const { skillIndexBlock, subagentsIndexBlock } = resolvedTools
-    const candidateTools = baseCtx.summarizingWakeup || dispatch.kind === 'acp' ? [] : resolvedTools.turnTools
     const workspaceSensor = baseCtx.workspaceSensor ?? params.workspaceSensor ?? baseCtx.store.context.services.workspaceSensor
     const workspaceContextText = formatWorkspaceSensorContext(workspaceSensor, baseCtx.owner)
     const perceptionBridge = baseCtx.perceptionBridge ?? baseCtx.store.context.services.perceptionBridge
@@ -267,20 +242,19 @@ export class TurnContextStage {
     enforceCeiling()
     const appliedRuleIds = safeEvoRules.map(r => r.ruleId)
 
-    const rawTriage = baseCtx.triageModel ?? params.triageModel
     const intentClassification: ChiefIntentClassification = baseCtx.summarizingWakeup ? {
       status: 'planned', mode: 'fast_path', confidence: 1, reason: 'Summarize completed child work',
       signals: [], requiresVerification: false, suggestedSubagentCount: 0,
-    } : this.intentRouter.classify({ question, caller, toolNames: candidateTools.map(t => t.name) })
+    } : this.intentRouter.classify({ question, caller })
 
     const policyGate = baseCtx.policyGate ?? params.policyGate
     const hookBus = baseCtx.hookBus ?? params.hookBus
     const explicitHarness = (baseCtx.harness as HarnessFacade | undefined) ?? params.harness
     const hasLiveHarnessBackend = Boolean(explicitHarness?.hasExecutionBackend())
     const harness = explicitHarness ?? new HarnessFacade({
-      store: durableStore, bootEpoch, modelPort, policyGate, hookBus, toolRegistry, nowMs: params.now,
+      store: durableStore, bootEpoch, policyGate, hookBus, toolRegistry, nowMs: params.now,
     })
-    if (dispatch.kind === 'acp' && harness.resolveRuntimeAdapter(dispatch.spec.runtimeId)?.id !== dispatch.spec.runtimeId) {
+    if (harness.resolveRuntimeAdapter(dispatch.runtimeId)?.id !== dispatch.runtimeId) {
       throw new ChiefSpecError(409, 'Chief ACP agent is not registered on this host')
     }
 
@@ -288,7 +262,10 @@ export class TurnContextStage {
       throw new ChiefSpecError(409, 'Chief settings changed. Retry the question')
     }
     if (existingSession) {
-      if (chatCeiling && existingSession.providerCeiling !== chatCeiling) {
+      if (existingSession.runtimeId !== dispatch.runtimeId) {
+        // The thread began on an agent that is no longer the one meant. It goes on with its transcript.
+        durableStore.bindSessionAgent(sessionId, { runtimeId: dispatch.runtimeId, model: effectiveModel, providerCeiling: chatCeiling }, startedAt)
+      } else if (existingSession.providerCeiling !== chatCeiling) {
         durableStore.updateSession(sessionId, { providerCeiling: chatCeiling }, startedAt)
       }
       if (turnTaintTags.size > 0) durableStore.addSessionTaint(sessionId, [...turnTaintTags], startedAt)
@@ -297,23 +274,23 @@ export class TurnContextStage {
       }
     } else {
       const carried = input.mainConversation
-        ? carriedConversation(store.rawDb, durableStore, owner, providerCeiling ?? 'normal') : undefined
+        ? carriedConversation(store.rawDb, durableStore, owner, chatCeiling) : undefined
       for (const { sensitivity, tags } of carried?.taints ?? []) recordTurnTaint(sensitivity, tags)
       // What Core asks on its own is written for the model. The owner sees this title in lists and on cards.
       const ownWords = baseCtx.origin === 'system_observation' ? '处理一条后台提醒' : question
       if (!durableStore.getRun(runId)) {
         durableStore.createRun({
-          runId, owner: baseCtx.owner, title: `${spec?.name ?? 'Mec'}：${ownWords.slice(0, 80) || 'ask'}`,
+          runId, owner: baseCtx.owner, title: `${spec.name ?? 'Mec'}：${ownWords.slice(0, 80) || 'ask'}`,
           goal: ownWords.slice(0, 240), state: 'running', maxDepth: 2, maxChildren: 16, budgetTokens: maxTotalTokens, nowMs: startedAt,
         })
       }
       durableStore.createSession({
-        sessionId, runId, parentSessionId: null, depth: 0, kind: 'chief', agentSpecId: spec?.specId,
-        runtimeId: dispatch.kind === 'acp' ? dispatch.spec.runtimeId : 'internal',
-        model: effectiveModel, role: 'chief', workspaceMode: spec?.workspaceMode ?? 'inherit',
-        cwd: spec?.defaultCwd ?? baseCtx.workspaceRoot ?? process.cwd(),
-        sandboxTier: spec?.sandboxTier ?? 'seatbelt_rw', autonomy: spec?.autonomy,
-        providerCeiling: spec ? providerCeiling : undefined, bootEpoch, taintTags: [...turnTaintTags],
+        sessionId, runId, parentSessionId: null, depth: 0, kind: 'chief', agentSpecId: spec.specId,
+        runtimeId: dispatch.runtimeId,
+        model: effectiveModel, role: 'chief', workspaceMode: spec.workspaceMode ?? 'inherit',
+        cwd: spec.defaultCwd ?? baseCtx.workspaceRoot ?? process.cwd(),
+        sandboxTier: spec.sandboxTier ?? 'seatbelt_rw', autonomy: spec.autonomy,
+        providerCeiling: chatCeiling, bootEpoch, taintTags: [...turnTaintTags],
         maxSensitivity: turnSensitivity, budgetTokens: maxTotalTokens, state: 'running', hasLiveExec: true, nowMs: startedAt,
       }, spec)
       for (const { at, ...message } of carried?.messages ?? []) durableStore.appendTranscriptMessage(sessionId, message, at)
@@ -351,41 +328,33 @@ export class TurnContextStage {
           return { fixedText: formatChiefFixedTurnContextPrompt(built.envelope, built.attachedDocsPrompt) }
         })()
     // The agent's own session keeps what it was given, so the text counts from here on, not only in this turn.
-    if (chatCeiling && turnTaintTags.size > 0) durableStore.addSessionTaint(sessionId, [...turnTaintTags], startedAt)
-    if (chatCeiling && caller === 'owner') {
+    if (turnTaintTags.size > 0) durableStore.addSessionTaint(sessionId, [...turnTaintTags], startedAt)
+    if (caller === 'owner') {
       const notice = chatNotice(chatCeiling, resolvedOriginStream && baseCtx.streamSensitivity?.(resolvedOriginStream))
       fixedEnvelope.fixedText = [fixedEnvelope.fixedText, notice].filter(Boolean).join('\n\n')
     }
     enforceCeiling()
 
-    const session = durableStore.getSession(sessionId)
-    const allowed = harness.resolveSessionAllowedTools(session, candidateTools.map(t => t.name))
-    const turnTools = candidateTools.filter(t => allowed.has(t.name))
-    const turnToolSpecs = resolvedTools.turnToolSpecs.filter(t => allowed.has(t.name))
     const assembled = this.contextAssembler.assemble({
-      question, nonce: durableStore.contextNonce(sessionId), assistantName: spec?.name,
-      toolNames: shelveChiefTools(spec, turnTools).carried.map(t => t.name), skillIndexBlock, subagentsIndexBlock,
+      question, nonce: durableStore.contextNonce(sessionId), assistantName: spec.name,
+      toolNames: [], skillIndexBlock, subagentsIndexBlock,
       fixedContextText: fixedEnvelope.fixedText,
       rawMemoryContext, memoryLines,
       maxMemoryTokens: DEFAULT_CHIEF_MEMORY_TOKEN_BUDGET, conflicts: memoryConflicts,
       workspaceContextText, evolutionRules: safeEvoRules, untrustedBlocks, nowIso: localTimestamp(startedAt),
     })
-    const instructions = [spec?.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')
+    const instructions = [spec.systemPrompt?.trim(), assembled.stablePrefix].filter(Boolean).join('\n\n')
     const modelContext = {
       prefix: [`[本轮上下文]\n${assembled.dynamicTail}`, ...(!noBrain && caller === 'owner' ? [memoryNotice(isMemoryPaused)] : []), '[本轮提问]\n'].join('\n\n'),
-      scope: JSON.stringify([owner, baseCtx.origin, caller, kbMaxSens, isFirstPartyModel, !noBrain && !!baseCtx.memoryRouter,
+      scope: JSON.stringify([owner, baseCtx.origin, caller, kbMaxSens, onThisMac, !noBrain && !!baseCtx.memoryRouter,
         baseCtx.appliesTo, baseCtx.defaultProject, baseCtx.workspaceRoot]),
     }
-    const lcmModelPort: ChatModelPort | undefined = rawTriage && 'turn' in rawTriage ? rawTriage : undefined
-    const lcm = new LcmContextManager({ store: durableStore, sessionId, modelPort: lcmModelPort ?? modelPort, threshold70: 0.70, now: params.now })
-
     const resolvedCtx = buildChiefTurnContext({
       baseCtx, runId, sessionId, harness, policyGate, hookBus, toolRegistry, workspaceSensor,
       citations, retrievedAttributionTargets, draftKeys, citedTrustTags, citedEntityKeys, citedEventRefs,
       citedDecisionRefs, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, turnTaintTags,
       getTurnSensitivity: () => turnSensitivity, recordTurnTaint,
     })
-    registerChiefToolsInRegistry(toolRegistry, turnTools, () => resolvedCtx)
     if (requestId) {
       durableStore.upsertDurableRequest({
         owner, scope: 'chief_ask', requestId, status: 'in_flight', bootEpoch, sessionId, nowMs: startedAt,
@@ -397,11 +366,11 @@ export class TurnContextStage {
       state: {
         question, requestId, bootEpoch, sessionId, runId, shouldResume, startedAt,
         stageTimingMs: Number((performance.now() - tPerf0).toFixed(3)),
-        maxTurns, timeoutMs, maxTotalTokens, maxToolChars, effectiveModel, dispatch, caller, isFirstPartyModel,
+        maxTurns, timeoutMs, maxTotalTokens, maxToolChars, effectiveModel, dispatch, caller, onThisMac,
         hasLiveHarnessBackend,
-        durableStore, harness, policyGate, hookBus, toolRegistry, lcm, intentClassification,
+        durableStore, harness, policyGate, hookBus, toolRegistry, intentClassification,
         ...(perceptionStats ? { perceptionStats } : {}),
-        instructions, modelContext, contextNonce: assembled.nonce, turnTools, turnToolSpecs, resolvedCtx, citations, retrievedAttributionTargets,
+        instructions, modelContext, contextNonce: assembled.nonce, resolvedCtx, citations, retrievedAttributionTargets,
         draftKeys, toolCalls, groundingReceipts, citedTrustTags, citedObligations, citedEntityKeys, citedEventRefs,
         citedDecisionRefs, citedKnowledgeRevisions, citedClaimRevisions, citedKbPageShas, recordedCallIds, rehydratedCallIds,
         turnTaintTags, evolutionScopeKey, appliedRuleIds, getTurnSensitivity: () => turnSensitivity, recordTurnTaint,

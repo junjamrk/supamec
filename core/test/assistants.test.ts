@@ -1,3 +1,4 @@
+import { answeringAgent } from './scripted-agent.ts'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -59,7 +60,6 @@ it('a switched-off assistant takes no new work and its schedule pauses, and what
   assert.equal(d.log().some(e => e.prompt?.includes('more work')), false)
 })
 
-const answer = { model: 'm', text: 'looked', toolCalls: [], latencyMs: 0, usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 } }
 function stateFile(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'supamec-assistants-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -68,7 +68,7 @@ function stateFile(t: TestContext) {
 
 it('an assistant cannot make one that may do more than itself', async t => {
   const store = new Store(':memory:')
-  const harness = new HarnessFacade({ store: store.harness, modelPort: { model: 'm', turn: async () => answer } })
+  const harness = new HarnessFacade({ store: store.harness, ...answeringAgent(() => ({ text: 'looked' })) })
   t.after(async () => { await harness.shutdownActiveExecutions(); store.close() })
   const base = { owner: 'o', name: 'Reader', role: 'reader', runtimeId: 'internal', sandboxTier: 'seatbelt_ro' as const, tools: ['file_read'], memoryScope: 'run', autonomy: 'observe' as const }
   const { specId } = harness.defineAgent({ ...base, specId: 'reader' })
@@ -85,7 +85,7 @@ it('scheduled work that could not start is tried again by a later Core, once, un
   const path = stateFile(t)
   async function core(able: boolean) {
     const store = new Store(path)
-    const harness = new HarnessFacade({ store: store.harness, wakeupCoalesceMs: 0, ...(able && { modelPort: { model: 'm', turn: async () => answer } }) })
+    const harness = new HarnessFacade({ store: store.harness, wakeupCoalesceMs: 0, ...(able && answeringAgent(() => ({ text: 'looked' }))) })
     const { delegations, openLoops, mailbox } = store
     const work = new DelegationCoordinator({ delegations, openLoops, mailbox, runtimeDeps: { getHarness: () => harness, hasPendingProjection: () => false } })
     let open = true

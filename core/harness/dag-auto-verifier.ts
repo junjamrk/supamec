@@ -254,7 +254,7 @@ export async function executeAutonomousDagVerification(
   // Without a verifier of its own, work done on a connected program is checked by a separate session on that program.
   const generator = core.store.getSession(input.generatorSessionId)
   const borrowed = !spec && generator && isAcpAdapterId(generator.runtimeId) ? generator : undefined
-  if (!core.modelPort && !borrowed && !(spec && core.resolveRuntimeAdapter(spec.runtimeId))) {
+  if (!borrowed && !(spec && core.sessionAdapter(spec))) {
     return { executed: false, approved: false, reason: 'no_execution_backend' }
   }
   let generateTask = verifyTask

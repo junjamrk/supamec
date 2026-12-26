@@ -370,6 +370,10 @@ export class HarnessStore {
     return this.sessionsAndTasks.getSession(sessionId)
   }
 
+  bindSessionAgent(sessionId: string, agent: Parameters<SessionsAndTasksStore['bindSessionAgent']>[1], nowMs = Date.now()): HarnessSession | null {
+    return this.sessionsAndTasks.bindSessionAgent(sessionId, agent, nowMs)
+  }
+
   listSessions(opts: { runId?: string; state?: HarnessState; parentSessionId?: string } = {}): HarnessSession[] {
     return this.sessionsAndTasks.listSessions(opts)
   }

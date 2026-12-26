@@ -12,10 +12,6 @@ struct NativeModelSource: Hashable {
 
   var selected: AssignConnectionBody.Selected { .init(kind: kind, id: id, model: .string(model)) }
   var option: Self { kind == .program ? Self(kind: kind, id: id, model: "") : self }
-
-  func uses(_ provider: AddConnectionResponse?) -> Bool {
-    kind == .provider && id == provider?.id
-  }
 }
 
 extension AssignConnectionResponse {
@@ -46,9 +42,7 @@ extension AssignConnectionResponse {
 
 struct NativeModelDirectory {
   let programs: [ListProgramsResponse.Program]
-  let presets: [ConnectionCatalogResponse.Preset]
-  let services: [ScanLocalServicesResponse.Service]
-  var state: AssignConnectionResponse
+  let state: AssignConnectionResponse
 
   func label(_ source: NativeModelSource) -> String {
     let name = source.kind == .program
@@ -70,8 +64,7 @@ struct NativeModelDirectory {
 struct NativeMarketModels: View {
   private enum Sheet: Hashable, Identifiable {
     case assign(NativeModelPurpose)
-    case add
-    case edit(AddConnectionResponse)
+    case edit(ReplaceConnectionResponse)
     case local(ScanLocalServicesResponse.Service)
     var id: Self { self }
   }
@@ -81,9 +74,12 @@ struct NativeMarketModels: View {
   let changed: () async -> Void
   @StateObject private var action = NativeConnectionAction()
   @StateObject private var reading = NativeConnectionAction()
-  @State private var directory: NativeModelDirectory?
+  @State private var services: [ScanLocalServicesResponse.Service]?
+  private var directory: NativeModelDirectory? {
+    agents.state.map { NativeModelDirectory(programs: agents.programs, state: $0) }
+  }
   @State private var sheet: Sheet?
-  @State private var removal: AddConnectionResponse?
+  @State private var removal: ReplaceConnectionResponse?
   @State private var receipt: String?
   @State private var dirty = false
   @State private var readingVersion = 0
@@ -98,6 +94,27 @@ struct NativeMarketModels: View {
         NativeAgentTiles(scope: scope, agents: agents, changed: settled).nativeMarketCard()
       }
       NativeUsageLine(scope: scope).id(readingVersion)
+      if let receipt {
+        Label(receipt, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+          .accessibilityIdentifier("settings.model.result")
+      }
+      if let error = action.error { NativeMarketFailure(message: error) }
+      if action.busy { ProgressView(sessionText("connect_loading")).controlSize(.small) }
+      if let directory {
+        VStack(alignment: .leading, spacing: 12) {
+          NativeMarketHeading(title: "connect_roles")
+          ForEach([NativeModelPurpose.thinking, .reading, .shadow], id: \.self) { purpose in
+            role(purpose, directory)
+          }
+          if !directory.state.providers.isEmpty {
+            Divider()
+            NativeMarketHeading(title: "settings_providers")
+            ForEach(directory.state.providers, id: \.id) { provider in providerRow(provider) }
+          }
+        }
+        .disabled(action.busy || reading.busy)
+        .nativeMarketCard()
+      }
       DisclosureGroup(sessionText("agent_key_title"), isExpanded: $addingKey) {
         NativeAgentKeyForm(scope: scope, agents: agents, changed: settled).padding(.top, 10)
       }
@@ -105,7 +122,7 @@ struct NativeMarketModels: View {
       .nativeMarketCard()
       DisclosureGroup(sessionText("agent_advanced"), isExpanded: $advanced) {
         VStack(alignment: .leading, spacing: 14) { details }.padding(.top, 10)
-          .onAppear { if directory == nil { scan() } }
+          .onAppear { if services == nil { scan() } }
       }
       .accessibilityIdentifier("settings.advanced")
     }
@@ -123,12 +140,15 @@ struct NativeMarketModels: View {
         switch item {
         case .assign(let purpose):
           NativeMarketAssignment(scope: scope, directory: directory, purpose: purpose, finish: finish)
-        case .add:
-          providerSheet(directory)
         case .edit(let provider):
-          providerSheet(directory, provider: provider)
+          NativeConnectionEditor(scope: scope, provider: provider, finish: finish)
         case .local(let server):
-          providerSheet(directory, server: server)
+          NativeMarketSheet(title: server.name, busy: false, close: { finish(false) }) {
+            NativeAgentKeyForm(scope: scope, agents: agents, local: server, changed: {
+              finish(false)
+              await settled()
+            })
+          } footer: { EmptyView() }
         }
       }
     }
@@ -194,39 +214,19 @@ struct NativeMarketModels: View {
   /// The simple controls and the advanced ones show the same choices, so a change in one refreshes the other.
   private func settled() async {
     switching = false
-    if directory != nil, let state = agents.state { directory?.state = state }
     readingVersion += 1
     await changed()
   }
 
   @ViewBuilder private var details: some View {
-    if let receipt {
-      Label(receipt, systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-        .accessibilityIdentifier("settings.model.result")
-    }
-    if let error = action.error { NativeMarketFailure(message: error) }
-    if action.busy { ProgressView(sessionText("connect_loading")).controlSize(.small) }
     if let directory {
       Group {
-        NativeMarketHeading(title: "connect_roles")
-        ForEach([NativeModelPurpose.thinking, .reading, .shadow], id: \.self) { purpose in
-          role(purpose, directory)
-        }
         NativeMarketReading(scope: scope, programs: directory.programs).id(readingVersion)
-        NativeMarketHeading(title: "settings_providers")
-        if directory.state.providers.isEmpty {
-          Text(sessionText("settings_empty_providers")).foregroundStyle(.secondary)
-        }
-        ForEach(directory.state.providers, id: \.id) { provider in providerRow(provider) }
-        Button { sheet = .add } label: {
-          Label(sessionText("settings_add_provider"), systemImage: "plus")
-        }
-        .accessibilityIdentifier("settings.model.add")
         NativeMarketHeading(title: "connect_servers")
-        if directory.services.isEmpty {
+        if services?.isEmpty == true {
           Text(sessionText("connect_servers_empty")).foregroundStyle(.secondary)
         }
-        ForEach(directory.services, id: \.baseUrl) { service in
+        ForEach(services ?? [], id: \.baseUrl) { service in
           NativeMarketRow(symbol: "desktopcomputer", title: service.name, detail: service.baseUrl) {
             Button(sessionText("settings_add_provider")) { sheet = .local(service) }
               .accessibilityIdentifier("settings.model.local." + service.name)
@@ -242,12 +242,6 @@ struct NativeMarketModels: View {
       Button(sessionText("connect_rescan")) { scan() }
         .accessibilityIdentifier("settings.model.scan")
     }
-  }
-
-  private func providerSheet(_ directory: NativeModelDirectory, provider: AddConnectionResponse? = nil,
-                             server: ScanLocalServicesResponse.Service? = nil) -> some View {
-    NativeMarketProviderSheet(scope: scope, directory: directory, provider: provider, server: server,
-                              committed: { dirty = true }, finish: finish)
   }
 
   private func finish(_ saved: Bool) {
@@ -266,7 +260,7 @@ struct NativeMarketModels: View {
     }
   }
 
-  private func providerRow(_ provider: AddConnectionResponse) -> some View {
+  private func providerRow(_ provider: ReplaceConnectionResponse) -> some View {
     let detail = [provider.defaultModel, sessionText(provider.keyStored ? "settings_stored" : "connect_no_key")]
       .compactMap { $0 }.joined(separator: " · ")
     let decision = provider.decision.map { $0 == .systemone ? "System One" : sessionText("connect_native") }
@@ -288,16 +282,14 @@ struct NativeMarketModels: View {
     receipt = nil
     action.run(scope, failure: "connect_refresh_failed") {
       let programs = try await scope.connection(CoreAPI.refreshPrograms()).programs
-      async let catalog = scope.connection(CoreAPI.connectionCatalog())
       async let local = scope.connection(CoreAPI.scanLocalServices())
       async let connections = scope.connection(CoreAPI.listConnections())
-      let (presets, services, state) = try await (catalog.presets, local.services, connections)
+      let (found, state) = try await (local.services, connections)
       try scope.check()
       guard Set(programs.map(\.id)).count == programs.count,
-            Set(presets.map(\.id)).count == presets.count,
-            Set(services.map(\.baseUrl)).count == services.count,
+            Set(found.map(\.baseUrl)).count == found.count,
             Set(state.providers.map(\.id)).count == state.providers.count else { throw CoreError.badResponse }
-      directory = NativeModelDirectory(programs: programs, presets: presets, services: services, state: state)
+      services = found
       agents.accept(programs)
       agents.accept(state)
       readingVersion += 1
@@ -316,11 +308,10 @@ struct NativeMarketModels: View {
 
   private func update(_ request: CoreRequest<AssignConnectionResponse>) async throws {
     let state = try await scope.connection(request)
-    directory?.state = state
     agents.accept(state)
   }
 
-  private func paidTest(_ provider: AddConnectionResponse) {
+  private func paidTest(_ provider: ReplaceConnectionResponse) {
     receipt = nil
     action.run(scope, failure: "connect_test_failed") {
       guard let model = provider.defaultModel ?? provider.models.first else { throw CoreError.badResponse }
@@ -332,7 +323,7 @@ struct NativeMarketModels: View {
     }
   }
 
-  private func remove(_ provider: AddConnectionResponse) {
+  private func remove(_ provider: ReplaceConnectionResponse) {
     receipt = nil
     action.run(scope) {
       let request = CoreAPI.removeConnection(id: provider.id, revision: provider.revision)

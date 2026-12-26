@@ -1,7 +1,6 @@
 import { HELPER_STRIPPED_TOOLS } from '../../tools/registry.ts'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { ChatModelPort } from '../../ports.ts'
 import {
   terminateProcessGroup,
   type RuntimeAdapter,
@@ -10,7 +9,6 @@ import {
 } from '../../runtime/adapter.ts'
 import { canonicalizePath } from '../../runtime/sandbox/env.ts'
 import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
-import type { HarnessAgentLoop } from '../agent-loop.ts'
 import { isChiefSpec } from '../chief-spec.ts'
 import { SKILL_READING_TOOLS } from '../skill-access.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
@@ -18,11 +16,13 @@ import { isDefaultChiefTool, usesDefaultChiefTools } from '../chief-spec.ts'
 import { repositoryTestCommand } from '../host-checks.ts'
 import type { AgentSpec, WorkspaceMode as WorkspaceModeV4 } from '../agent-spec.ts'
 import { LaunchQueue } from '../launch-queue.ts'
-import { createLcmTools, LcmContextManager } from '../lcm.ts'
+import { createLcmTools } from '../lcm/tools.ts'
+import { namesNoAgent } from '../agent-binding.ts'
 import { getStoreDb } from '../run-controls.ts'
 import {
   EXTERNAL_CLI_RUNTIMES,
   extractCanonicalRuntimeId,
+  resolveProviderSensitivityCeiling,
   INTERNAL_RUNTIMES,
   isExternalCliRuntime,
   type HarnessEvent,
@@ -69,8 +69,6 @@ export function createHarnessCoreState(
   const progress = new Map<string, SessionProgressTracker>()
   const tools = new Map<string, RegisteredEngineTool>()
   const executions = new Map<string, Promise<void>>()
-  const loops = new Map<string, HarnessAgentLoop>()
-  const lcmManagers = new Map<string, LcmContextManager>()
   const runtimeHandles = new Map<string, RuntimeSessionHandle>()
   const launchingSessions = new Set<string>()
   const approvalWaiters: HarnessCoreState['approvalWaiters'] = new Map()
@@ -79,7 +77,6 @@ export function createHarnessCoreState(
   const inflightHandoffs = new Map<string, Promise<HandoffResult>>()
 
   const runtimeRegistry: RuntimeRegistry | undefined = options.runtimeRegistry
-  const modelPort: ChatModelPort | undefined = options.modelPort
   const remoteWorkspacePreparer = options.remoteWorkspacePreparer
   const worktreePreparer = options.worktreePreparer ?? defaultWorktreePreparer
 
@@ -219,6 +216,9 @@ export function createHarnessCoreState(
     return undefined
   }
 
+  const agentFor: HarnessCoreState['agentFor'] = stored =>
+    namesNoAgent(stored.runtimeId) ? options.agentFor?.({ runtimeId: stored.runtimeId, model: stored.model }) : stored
+
   const matchesToolPattern = (toolName: string, pattern: string): boolean => {
     if (pattern === '*') return true
     if (pattern.endsWith('*')) {
@@ -314,10 +314,7 @@ export function createHarnessCoreState(
     deltaThrottleMs,
     nowMs,
     runtimeRegistry,
-    modelPort,
-    triageModel: options.triageModel,
     workBrainDir: options.workBrainDir,
-    defaultLoopTools: options.defaultLoopTools,
     outboundGate: options.outboundGate,
     freezeRunOutboundIntents: options.freezeRunOutboundIntents,
     cancelRunHelpers: options.cancelRunHelpers,
@@ -369,8 +366,6 @@ export function createHarnessCoreState(
     progress,
     tools,
     executions,
-    loops,
-    lcmManagers,
     runtimeHandles,
     launchingSessions,
     approvalWaiters,
@@ -461,6 +456,17 @@ export function createHarnessCoreState(
       }
     },
     resolveRuntimeAdapter,
+    agentFor,
+    sessionAdapter: (session) => {
+      const agent = namesNoAgent(session.runtimeId) && session.role === 'chief_coordinator' ? undefined : agentFor(session)
+      return agent && resolveRuntimeAdapter(agent.runtimeId)
+    },
+    ceilingFor: (runtimeId, model, requested) => {
+      const allowed = isAcpAdapterId(resolveRuntimeAdapter(runtimeId)?.id ?? extractCanonicalRuntimeId(runtimeId))
+        ? options.agentReadCeiling?.(runtimeId) : undefined
+      if (allowed === 'l4') return requested ?? allowed
+      return resolveProviderSensitivityCeiling(model, runtimeId, requested ?? allowed, store.packRegistry?.allFirstPartyModelPrefixes())
+    },
     resolveSessionAllowedTools,
   }
   return core

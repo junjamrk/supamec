@@ -325,19 +325,18 @@ private struct NativeMarketStage: View {
 
   /// An ACP agent is named by its program when Core has one for it (`acp:opencode` → OpenCode).
   private func programName(_ runtimeId: String) -> String {
-    if runtimeId.hasPrefix("provider:") {
-      return providerNames[String(runtimeId.dropFirst(9))] ?? sessionText("settings_provider")
+    if let providerID = NativeAssistantPrograms.providerID(runtimeId) {
+      return providerNames[providerID] ?? sessionText("settings_provider")
     }
-    if runtimeId == "internal" { return sessionText("setup_program_internal") }
+    if NativeAssistantPrograms.followsMec(runtimeId) { return sessionText("setup_program_default") }
     guard runtimeId.hasPrefix("acp:"), runtimeId.count > 4 else { return runtimeId }
     let id = String(runtimeId.dropFirst(4))
     return sessionText("setup_program_acp", ["name": navigation.agents.programs.first { $0.id == id }?.label ?? id])
   }
 
-  /// The spec's model is one the owner bound; without one the program decides, and the built-in loop uses the main model.
   private func modelName(_ spec: AgentSpec) -> String {
     if !spec.model.isEmpty { return sessionText("setup_model_bound", ["model": spec.model]) }
-    return sessionText(spec.runtimeId == "internal" ? "setup_main_model" : "setup_default_model")
+    return sessionText(NativeAssistantPrograms.followsMec(spec.runtimeId) ? "setup_main_model" : "setup_default_model")
   }
 
   private func filterMarketSources(_ items: [SourceListing]) -> [SourceListing] {
@@ -417,8 +416,8 @@ private struct NativeMarketStage: View {
       let list = try await scope.client.send(CoreAPI.listHarnessSpecs()).specs
       guard list.allSatisfy({ $0.owner == scope.id.owner }),
             Set(list.map(\.specId)).count == list.count else { throw CoreError.identityChanged }
-      if list.contains(where: { $0.runtimeId.hasPrefix("provider:") }) {
-        let catalog = try? await scope.client.send(CoreAPI.listModelProviders())
+      if list.contains(where: { NativeAssistantPrograms.providerID($0.runtimeId) != nil }) {
+        let catalog = try? await scope.client.send(CoreAPI.listConnections())
         try scope.check()
         providerNames = catalog?.providers.reduce(into: [:]) { $0[$1.id] = $1.name } ?? [:]
       } else {

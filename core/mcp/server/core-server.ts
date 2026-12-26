@@ -312,7 +312,7 @@ export function createCoreMcpServer(options: CoreMcpServerOptions): CoreMcpServe
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const finish = request.params.name === 'finish' ? finishTool() : undefined
     if (finish) {
-      const result = await finish.execute(request.params.arguments ?? {}, { toolCallId: String(extra.requestId), signal: extra.signal })
+      const result = await finish.execute(request.params.arguments ?? {})
       return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: (result as { ok?: boolean })?.ok === false }
     }
     if (request.params.name === FIND_TOOL) {

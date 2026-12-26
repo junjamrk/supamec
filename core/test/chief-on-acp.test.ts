@@ -108,31 +108,6 @@ it('a private exchange does not follow the owner to a chief that may not see it'
   assert.doesNotMatch(lastPrompt(d), /Osprey/u)
 })
 
-it('a chief on a directly called model also keeps its conversation after a failed turn', async t => {
-  const seen: string[] = []
-  const d = await bootAcpDaemon(t, { chiefModel: {
-    model: 'test:chief',
-    async turn(request) {
-      const text = JSON.stringify(request.messages)
-      seen.push(text)
-      if (request.messages.at(-1)?.role === 'user' && text.endsWith('FAIL"}]')) throw new Error('provider down')
-      return { text: 'noted', toolCalls: [], model: 'test:chief', latencyMs: 1,
-        usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
-    },
-  } })
-  await d.patchChief({ runtime_id: 'internal', model: 'test:chief' })
-  const first = await d.ask('the meeting is in room Osprey')
-  assert.equal(first.body.stoppedReason, 'completed', JSON.stringify(first.body))
-  assert.equal((await d.ask('please FAIL')).body.stoppedReason, 'model_error')
-  const next = await d.ask('which room?')
-  assert.equal(next.body.sessionId, first.body.sessionId, JSON.stringify(next.body))
-  assert.match(seen.at(-1)!, /room Osprey/u)
-  await d.patchChief({ system_prompt: 'Answer briefly.' })
-  const moved = await d.ask('and now?')
-  assert.notEqual(moved.body.sessionId, first.body.sessionId)
-  assert.match(seen.at(-1)!, /room Osprey/u)
-})
-
 it('calls to Core tools raise no question of their own, whichever way the agent spells them', async t => {
   const d = await bootAcpDaemon(t)
   const answer = await d.ask(script(

@@ -1,3 +1,4 @@
+import { answeringAgent } from './scripted-agent.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -140,16 +141,9 @@ function privateChildFixture(t: TestContext) {
     },
   })
   const harness = new HarnessEngine({
-    store: store.harness, runtimeRegistry: registry, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 10,
-    modelPort: {
-      model: 'internal/private-test',
-      async turn() {
-        return {
-          model: 'internal/private-test', text: 'PRIVATE-L4: the salary is 12345', toolCalls: [], latencyMs: 1,
-          usage: { inputTokens: 1, outputTokens: 1, cachedInputTokens: 0, totalTokens: 2 },
-        }
-      },
-    },
+    store: store.harness, runCanaryProbeOnSpawn: false, wakeupCoalesceMs: 10,
+    ...answeringAgent(() => ({ text: 'PRIVATE-L4: the salary is 12345' }), registry),
+    agentReadCeiling: id => id === 'acp:worker' ? 'l4' : 'normal',
   })
   t.after(async () => { (leadTurn as AsyncEventQueue<RuntimeEvent> | null)?.close(); await harness.shutdownActiveExecutions() })
   store.harness.upsertAgentSpec({

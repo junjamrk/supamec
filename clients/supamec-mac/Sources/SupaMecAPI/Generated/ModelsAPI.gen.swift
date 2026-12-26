@@ -2,12 +2,6 @@
 import Foundation
 
 extension CoreAPI {
-  /// Save a provider and store its optional write-only credential in Keychain.
-  /// `POST /api/models/connections`
-  public static func addConnection(_ body: AddConnectionBody) -> CoreRequest<AddConnectionResponse> {
-    CoreRequest(method: .post, path: ["api", "models", "connections"], body: body)
-  }
-
   /// Set the thinking, reading or shadow source. Reading constitutes trust for ordinary conversations.
   /// `PUT /api/models/connections/uses`
   public static func assignConnection(_ body: AssignConnectionBody) -> CoreRequest<AssignConnectionResponse> {
@@ -20,7 +14,7 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "models", "connections", "catalog"])
   }
 
-  /// 由本机代理试答，成功后保存到钥匙串并用于幕僚。
+  /// Test through an agent, then connect a local service or save a key for Mec.
   /// `POST /api/models/connections/connect`
   public static func connectWithKey(_ body: ConnectWithKeyBody) -> CoreRequest<ConnectWithKeyResponse> {
     CoreRequest(method: .post, path: ["api", "models", "connections", "connect"], body: body)
@@ -62,12 +56,6 @@ extension CoreAPI {
     CoreRequest(method: .get, path: ["api", "models", "connections"])
   }
 
-  /// Configured model providers and the model each logical role resolves to.
-  /// `GET /api/models/providers`
-  public static func listModelProviders() -> CoreRequest<ListModelProvidersResponse> {
-    CoreRequest(method: .get, path: ["api", "models", "providers"])
-  }
-
   /// Pin the reading level of an owner conversation. Null resumes automatic allocation.
   /// `PATCH /api/models/reading/depth`
   public static func pinReadingDepth(_ body: PinReadingDepthBody) -> CoreRequest<PinReadingDepthResponse> {
@@ -82,7 +70,7 @@ extension CoreAPI {
 
   /// Replace a provider at a known revision. URL changes revoke credentials and trust.
   /// `PUT /api/models/connections/{id}`
-  public static func replaceConnection(id: String, _ body: ReplaceConnectionBody) -> CoreRequest<AddConnectionResponse> {
+  public static func replaceConnection(id: String, _ body: ReplaceConnectionBody) -> CoreRequest<ReplaceConnectionResponse> {
     CoreRequest(method: .put, path: ["api", "models", "connections", id], body: body)
   }
 

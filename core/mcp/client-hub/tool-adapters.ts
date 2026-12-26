@@ -1,11 +1,6 @@
 import type { ChiefToolContext, McpShapeTool } from '../../chief/tools.ts'
-import type { HarnessLoopTool } from '../../harness/agent-loop.ts'
 import type { PolicyGatePort } from '../../ports.ts'
-import type {
-  McpToolExecuteContext,
-  McpToolLoopOptions,
-  RegisteredMcpTool,
-} from './types.ts'
+import type { RegisteredMcpTool } from './types.ts'
 
 export function mapMcpToChiefTools(tools: readonly RegisteredMcpTool[]): McpShapeTool[] {
   return tools.map(tool => ({
@@ -15,71 +10,6 @@ export function mapMcpToChiefTools(tools: readonly RegisteredMcpTool[]): McpShap
       return tool.execute((input ?? {}) as Record<string, unknown>, {
         maxSensitivity: ctx?.maxSensitivity, taintTags: ctx?.getTurnTaint?.()?.taintTags,
         policyGate: rec.policyGate, owner: rec.owner, approved: rec.approved, enforceApproval: tool.requiresApproval,
-      })
-    },
-  }))
-}
-
-export function buildCodemodeLoopTools(
-  source: readonly RegisteredMcpTool[],
-  opts: McpToolLoopOptions = {},
-): HarnessLoopTool[] {
-  const byName = new Map(source.map(t => [t.name, t]))
-  const resolveExecCtx = (): McpToolExecuteContext => {
-    const dynamic = opts.getContext?.()
-    return {
-      maxSensitivity: dynamic?.maxSensitivity ?? opts.maxSensitivity, taintTags: dynamic?.taintTags ?? opts.taintTags,
-      policyGate: dynamic?.policyGate ?? opts.policyGate, owner: dynamic?.owner ?? opts.owner,
-      approved: dynamic?.approved ?? opts.approved, enforceApproval: opts.enforceApproval ?? true,
-    }
-  }
-  const discoverTool: HarnessLoopTool = {
-    name: 'mcp_discover', replay: 'safe',
-    description: `Discover available remote MCP tools (${source.length} registered) by keyword or serverId before calling mcp_call.`,
-    parameters: { type: 'object', properties: { query: { type: 'string', description: 'Optional substring filter over tool name/description' }, serverId: { type: 'string', description: 'Optional MCP serverId filter' } } },
-    execute: async (params) => {
-      const q = typeof params?.query === 'string' ? params.query.trim().toLowerCase() : ''
-      const sid = typeof params?.serverId === 'string' ? params.serverId.trim() : ''
-      const matches = source
-        .filter(t => (!sid || t.serverId === sid) && (!q || t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)))
-        .map(t => ({ name: t.name, serverId: t.serverId, description: t.description, readOnly: t.readOnly, requiresApproval: t.requiresApproval, sensitivityCeiling: t.sensitivityCeiling, inputSchema: t.inputJsonSchema }))
-      return { count: matches.length, tools: matches }
-    },
-  }
-  const callTool: HarnessLoopTool = {
-    name: 'mcp_call', replay: 'unsafe',
-    description: 'Invoke a discovered MCP tool by qualified name (e.g. mcp.<server>.<tool>) with validated arguments.',
-    parameters: { type: 'object', properties: { tool: { type: 'string', description: 'Qualified MCP tool name' }, arguments: { type: 'object', description: 'Arguments matching the tool inputSchema' } }, required: ['tool'] },
-    execute: async (params) => {
-      const name = typeof params?.tool === 'string' ? params.tool.trim() : ''
-      const target = byName.get(name)
-      if (!target) throw new Error(`Unknown MCP tool in codemode: ${name}`)
-      const args = (params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)) ? (params.arguments as Record<string, unknown>) : {}
-      const parsed = target.inputSchema.parse(args)
-      const execCtx = resolveExecCtx()
-      return target.execute(parsed, { ...execCtx, enforceApproval: execCtx.enforceApproval ?? target.requiresApproval })
-    },
-  }
-  return [discoverTool, callTool]
-}
-
-export function mapMcpToLoopTools(
-  source: readonly RegisteredMcpTool[],
-  defaultCodemodeThreshold: number | undefined,
-  opts?: McpToolLoopOptions,
-): HarnessLoopTool[] {
-  const threshold = opts?.codemodeThreshold ?? defaultCodemodeThreshold
-  if (threshold !== undefined && threshold >= 0 && source.length > threshold) {
-    return buildCodemodeLoopTools(source, opts)
-  }
-  return source.map(tool => ({
-    name: tool.name, description: tool.description, parameters: tool.inputJsonSchema, replay: tool.replay,
-    execute: async (params: Record<string, unknown>) => {
-      const dynamic = opts?.getContext?.()
-      return tool.execute(params ?? {}, {
-        maxSensitivity: dynamic?.maxSensitivity ?? opts?.maxSensitivity, taintTags: dynamic?.taintTags ?? opts?.taintTags,
-        policyGate: dynamic?.policyGate ?? opts?.policyGate, owner: dynamic?.owner ?? opts?.owner,
-        approved: dynamic?.approved ?? opts?.approved, enforceApproval: opts?.enforceApproval ?? tool.requiresApproval,
       })
     },
   }))

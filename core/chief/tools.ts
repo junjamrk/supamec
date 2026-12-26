@@ -221,7 +221,6 @@ export interface ChiefToolContext {
   readonly workspaceRoot?: string
   readonly appliesTo?: readonly string[]
   readonly allowedRoots?: readonly string[]
-  readonly triageModel?: import('../ports.ts').ModelPort
   readonly firstPartyModel?: boolean
   readonly onProactiveTurn?: (payload: {
     sessionId: string

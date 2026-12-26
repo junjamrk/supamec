@@ -40,7 +40,7 @@ private struct NativeSetupEditor: View {
   @State private var original: GetHarnessSpecResponse?
   @State private var draft = NativeSetupDraft()
   @State private var programs: NativeAssistantPrograms?
-  @State private var providers: [ModelProviderStatus] = []
+  @State private var providers: [ReplaceConnectionResponse] = []
   @State private var skills: [ListSkillsResponse.Item]?
   @State private var history: [AgentSpecRevision]?
   @State private var historyError: String?
@@ -68,6 +68,7 @@ private struct NativeSetupEditor: View {
   private var fields: Binding<NativeSetupDraft> {
     Binding(get: { draft }, set: { updated in
       var next = updated
+      if next.program != draft.program && next.model == draft.model { next.model = "" }
       if next.scope == "owner" && SuperAgentSpec.isExternalCliRuntime(next.program) {
         next.scope = next.program == draft.program ? draft.scope : "work"
       }
@@ -223,7 +224,7 @@ private struct NativeSetupEditor: View {
     catalogLoading = true
     catalogFailed = false
     async let runtime = context.client.send(CoreAPI.probeRuntimes(), timeout: 45)
-    async let models = context.client.send(CoreAPI.listModelProviders())
+    async let models = context.client.send(CoreAPI.listConnections())
     async let catalog = context.client.send(CoreAPI.listSkills())
     do {
       let value = try await models

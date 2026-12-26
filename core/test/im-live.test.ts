@@ -138,7 +138,7 @@ test('messages from before the source was connected are kept as history and wake
   publish(row())
   const stateDir=mkdtempSync(join(tmpdir(),'im-daemon-'))
   const dbPath=join(stateDir,'daemon.db')
-  const daemon=createSuperAgentDaemon({clock:new VirtualClock(now+1000),hasModelCredentials:()=>false,
+  const daemon=createSuperAgentDaemon({clock:new VirtualClock(now+1000),
     config:{stateDir,dbPath,apiPort:0,owner,observeOnly:true,packs:{enabled:['im-ingress'],config:{}},connectors:{'im-ingress':{dingtalk:config}}}})
   t.after(async()=>{await daemon.stop();rmSync(stateDir,{recursive:true,force:true})})
   await daemon.start()

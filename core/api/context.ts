@@ -21,7 +21,6 @@ import type { DreamEngine } from '../knowledge/dream.ts'
 import { EvolutionService } from '../knowledge/evolution/index.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { LogicalRole, ModelRouter } from '../model/router.ts'
 import type { UnifiedBriefingService } from '../notifications/briefings.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { PersonalAccess } from './routes/personal.ts'
@@ -95,8 +94,6 @@ export interface SuperAgentApiDeps {
   readonly egressBroker?: unknown
   readonly workspaceRoot?: string
   readonly workspaceContextManager?: WorkspaceContextManager
-  readonly modelRouter?: ModelRouter
-  readonly modelRouters?: Partial<Record<LogicalRole, ModelRouter>>
   readonly paths?: MecPaths
   readonly triageModel?: ModelPort
   readonly skillsDir?: string

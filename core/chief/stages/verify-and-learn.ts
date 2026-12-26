@@ -162,7 +162,7 @@ export class VerifyAndLearnStage {
       question: turn.question, rawAnswer, validatedAnswer: validated.answer, validationOutcome: validated.validation.outcome,
       violations: validated.validation.violations, turnSensitivity: turn.getTurnSensitivity() as SensitivityLevel,
       baseCtx, runId: turn.runId, sessionId: turn.sessionId, aborted, approvalBlockedReason, stoppedReason,
-      toolCalls: turn.toolCalls, failedCallsAndFixes, recentToolFailures,
+      runtimeId: turn.dispatch.runtimeId, toolCalls: turn.toolCalls, failedCallsAndFixes, recentToolFailures,
       retrievedAttributionTargets: turn.retrievedAttributionTargets,
       nowMs: now(), emitSignal: (s) => this.emitLearningSignal(baseCtx, s, params.onLearningSignal),
     })

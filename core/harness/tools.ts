@@ -1,4 +1,3 @@
-import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { SensitivityLevel } from '../chief/tools.ts'
 import type { Ref } from '../domain.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
@@ -6,7 +5,6 @@ import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { FunnelStore } from '../storage/funnel.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import { resolveToolReplayPolicy, type HarnessLoopTool } from './agent-loop.ts'
 import type { HarnessEngine } from './engine.ts'
 import type { SpawnSource } from './schema.ts'
 import { createControlAndLifecycleTools } from './tools/control-tools.ts'
@@ -89,38 +87,6 @@ export function createHarnessTools(
       const parsed = tool.inputSchema.parse(rawArgs ?? {})
       return tool.execute(parsed, ctx)
     },
-    toLoopTools(ctx) {
-      const agentTurnCtx: HarnessToolContext = {
-        ...ctx,
-        source: 'agent',
-        isAgentTurn: true,
-      }
-      const session = ctx.sessionId ? engine.store.getSession(ctx.sessionId) : null
-      const allowedNames = engine.resolveSessionAllowedTools(
-        session,
-        tools.map((t) => t.name),
-        ctx.parentAllowedTools,
-      )
-      return tools
-        .filter((tool) => allowedNames.has(tool.name))
-        .map((tool): HarnessLoopTool => {
-          const schemaObj = zodToJsonSchema(tool.inputSchema, {
-            name: tool.name,
-            $refStrategy: 'none',
-          }) as { definitions?: Record<string, Record<string, unknown>> } & Record<string, unknown>
-          const parameters = schemaObj.definitions?.[tool.name] ?? schemaObj
-          return {
-            name: tool.name,
-            description: tool.description,
-            parameters,
-            replay: resolveToolReplayPolicy(tool),
-            execute: async (params) => {
-              const parsed = tool.inputSchema.parse(params ?? {})
-              return tool.execute(parsed, agentTurnCtx)
-            },
-          }
-        })
-    },
   }
 }
 
@@ -145,7 +111,7 @@ export function registerHarnessToolsInRegistry(
       description: tool.description,
       inputSchema: tool.inputSchema,
       readOnly: tool.readOnly,
-      replay: resolveToolReplayPolicy(tool),
+      replay: tool.replay ?? (tool.readOnly ? 'safe' : 'unsafe'),
       toolKind: tool.readOnly ? 'read' : 'harness',
       source: tool.source ?? 'harness',
       category: tool.category ?? (tool.readOnly ? 'read' : 'orchestration'),

@@ -19,7 +19,7 @@ export function readingAgentPort(reader: () => ReadingModels | undefined): Model
         purpose: usageContext?.purpose ?? request.purpose, stage: 'digest', instruction: request.instructions,
         evidence: request.context, output: request.output, tokens: 8_192,
       }, {
-        sensitivity: request.sensitivity, session: usageContext?.session, source: usageContext?.source,
+        origin: usageContext?.origin, sensitivity: request.sensitivity, session: usageContext?.session, source: usageContext?.source,
         signal: signal ?? abortSignal, timeoutMs: 180_000,
       })
       if (result?.status === 'answered') return result.answers

@@ -8,7 +8,7 @@ import SwiftUI
 struct NativeSetupFields<Automations: View>: View {
   @Binding var draft: NativeSetupDraft
   let programs: NativeAssistantPrograms?
-  let providers: [ModelProviderStatus]
+  let providers: [ReplaceConnectionResponse]
   let original: AgentSpec?
   let skills: String
   let editSkills: () -> Void
@@ -127,10 +127,10 @@ struct NativeSetupFields<Automations: View>: View {
   }
 
   private var programField: some View {
-    let choices = programs?.choices ?? []
+    let choices = programs?.choices.filter { original?.role != "chief" || $0 != "default" } ?? []
     let name = { (id: String) in
-      if id.hasPrefix("provider:") {
-        return providers.first { $0.id == String(id.dropFirst(9)) }?.name ?? sessionText("settings_provider")
+      if let providerID = NativeAssistantPrograms.providerID(id) {
+        return providers.first { $0.id == providerID }?.name ?? sessionText("settings_provider")
       }
       return programs?.name(id) ?? NativeAssistantPrograms.label(id)
     }
@@ -170,7 +170,7 @@ struct NativeSetupFields<Automations: View>: View {
 
   /// web data/workspace.js modelName.
   private var defaultModel: String {
-    sessionText(draft.program == "internal" ? "setup_main_model" : "setup_default_model")
+    sessionText(NativeAssistantPrograms.followsMec(draft.program) ? "setup_main_model" : "setup_default_model")
   }
 
   @ViewBuilder private var modelField: some View {
@@ -184,14 +184,14 @@ struct NativeSetupFields<Automations: View>: View {
           .accessibilityIdentifier("setup.model")
         Menu {
           Button(defaultModel) { draft.model = "" }
-          ForEach(providers.filter(\.enabled).sorted { $0.id < $1.id }, id: \.id) { provider in
+          ForEach(providers.filter { $0.id == NativeAssistantPrograms.providerID(draft.program) }, id: \.id) { provider in
             let models = ([provider.defaultModel].compactMap { $0 } + provider.models).reduce(into: [String]()) {
               if !$1.isEmpty && !$0.contains($1) { $0.append($1) }
             }
             if !models.isEmpty {
-              Section(provider.name ?? provider.id) {
+              Section(provider.name) {
                 ForEach(models, id: \.self) { id in
-                  Button((provider.name ?? provider.id) + " · " + id) { draft.model = provider.id + ":" + id }
+                  Button(provider.name + " · " + id) { draft.model = id }
                 }
               }
             }

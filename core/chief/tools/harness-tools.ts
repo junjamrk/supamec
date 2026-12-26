@@ -134,7 +134,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
         sandboxTier: input.sandboxTier,
         model: input.model,
         maxSensitivity: input.maxSensitivity,
-        firstPartyModel: ctx.firstPartyModel,
+        onThisMac: ctx.harness?.runsOnThisMac(input) === true,
         requirePolicyGate: true,
       })
       const spec = ctx.harness
@@ -323,7 +323,7 @@ export function createHarnessChiefTools(): readonly McpShapeTool[] {
           title: input.runTitle ?? `Chief: ${effectiveRole}`,
           goal: input.prompt?.slice(0, 400) ?? effectiveRole,
           rootSession: {
-            runtimeId: 'internal', role: 'chief_coordinator',
+            role: 'chief_coordinator',
             maxSensitivity: turnTaint.maxSensitivity, taintTags: [...turnTaint.taintTags], autonomy: 'ask',
           },
         })

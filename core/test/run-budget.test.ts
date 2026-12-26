@@ -1,3 +1,4 @@
+import { answeringAgent } from './scripted-agent.ts'
 import assert from 'node:assert/strict'
 import { it, type TestContext } from 'node:test'
 import { HarnessEngine } from '../harness/engine.ts'
@@ -9,16 +10,17 @@ function limitedRun(t: TestContext, budgetTokens: number) {
   t.after(() => store.close())
   const turn = { tokens: 100, count: 0 }
   /** Core after a start. A second call is the next start on the same data. */
-  const start = () => new HarnessEngine({ store: store.harness, modelPort: { model: 'internal/test', async turn() {
+  const start = () => new HarnessEngine({ store: store.harness, ...answeringAgent(() => {
     turn.count += 1
-    return { text: 'done', toolCalls: [], model: 'internal/test', latencyMs: 1,
-      usage: { inputTokens: turn.tokens, cachedInputTokens: 0, outputTokens: 0, totalTokens: turn.tokens } }
-  } } })
+    return { text: 'done', tokens: turn.tokens }
+  }) })
   const engine = start()
+  const limit = engine.defineAgent({ owner: 'owner', specId: 'limited', name: 'Limited', role: 'worker',
+    runtimeId: 'acp:worker', sandboxTier: 'seatbelt_ro', budget: { maxTokens: budgetTokens } })
   const { run, rootSession } = engine.startRun({ owner: 'owner', title: 'Limited', budgetTokens, maxChildren: 25, maxDepth: 3,
     rootSession: { runtimeId: 'internal', cwd: '/tmp', sandboxTier: 'seatbelt_ro', budgetTokens } })
   const helper = async (tokens: number, options: { parent?: string; prompt?: string } = {}) => (await engine.spawn({
-    runId: run.runId, parentSessionId: options.parent ?? rootSession!.sessionId, mode: 'single', budgetTokens: tokens, cwd: '/tmp',
+    runId: run.runId, agentSpecId: limit.specId, parentSessionId: options.parent ?? rootSession!.sessionId, mode: 'single', budgetTokens: tokens, cwd: '/tmp',
     ...(options.prompt ? { prompt: options.prompt, autoStart: true } : { autoStart: false }) })).sessions[0]!.sessionId
   const refused = (tokens: number, parent?: string) => assert.rejects(helper(tokens, { parent }), { code: 'budget_exceeded' })
   const left = () => store.harness.getRun(run.runId)!.budgetTokensRemaining
@@ -78,7 +80,7 @@ it('a limit counts what was used before Core restarted', async t => {
   await engine.waitForSessionIdle(sessionId, 5_000)
   await engine.shutdownActiveExecutions('quit')
   const next = start()
-  for (const [step, state] of [['Step 2', 'waiting'], ['Step 3', 'blocked'], ['Step 4', 'blocked']] as const) {
+  for (const [step, state] of [['Step 2', 'waiting'], ['Step 3', 'waiting'], ['Step 4', 'blocked']] as const) {
     await next.steerSession(sessionId, step)
     await next.waitForSessionIdle(sessionId, 5_000)
     assert.equal(store.getSession(sessionId)!.state, state, step)

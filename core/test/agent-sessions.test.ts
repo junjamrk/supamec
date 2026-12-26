@@ -1,13 +1,10 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { VirtualClock } from '../clock.ts'
-import { HarnessAgentLoop } from '../harness/agent-loop.ts'
 import { HarnessEngine } from '../harness/engine.ts'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
 import { Store } from '../storage/store.ts'
@@ -106,36 +103,6 @@ it('a question that arrives twice at once is asked once', async t => {
   const answers = await Promise.all([ask(question, { requestId }), ask(question, { requestId })])
   assert.deepEqual(answers.map(answer => answer.body.answer), ['only once', 'only once'])
   assert.equal(log().filter(e => e.prompt?.includes('only once')).length, 1)
-})
-
-it('a turn cut off by a crash goes on without repeating what it did, or what may have been done', async t => {
-  // The loop for a chief on a directly called model. Goes with that lane.
-  const dir = mkdtempSync(join(tmpdir(), 'supamec-loop-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const path = join(dir, 'core.sqlite'), sessionId = 'session'
-  const before = new Store(path)
-  const tools = [{ name: 'finished', replay: 'safe' }, { name: 'reading', replay: 'safe' }, { name: 'sending', replay: 'unsafe' }] as const
-  before.harness.appendTranscriptMessage(sessionId, { role: 'user', content: 'Check and send.' }, 1)
-  before.harness.appendTranscriptMessage(sessionId, { role: 'assistant', content: '', toolCalls: tools.map(({ name }) => ({ callId: name, name, argumentsJson: '{}' })) }, 2)
-  for (const { name, replay } of tools) before.harness.beginToolCheckpoint({ sessionId, toolCallId: name, toolName: name, argsJson: '{}', replayPolicy: replay, nowMs: 3 })
-  before.harness.completeToolCheckpoint({ sessionId, toolCallId: 'finished', status: 'completed', resultJson: '{"found":"yes"}', nowMs: 4 })
-  before.close()
-
-  const store = new Store(path)
-  t.after(() => store.close())
-  const ran: string[] = []
-  let heard = ''
-  const loop = new HarnessAgentLoop({
-    sessionId, model: 'm', durableStore: store.harness,
-    modelPort: { model: 'm', async turn(request) {
-      heard = JSON.stringify(request.messages)
-      return { text: 'Done.', toolCalls: [], model: 'm', latencyMs: 1, usage: { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, totalTokens: 2 } }
-    } },
-    tools: tools.map(({ name, replay }) => ({ name, replay, description: name, parameters: { type: 'object' }, execute() { ran.push(name); return {} } })),
-  })
-  assert.equal((await loop.resume()).text, 'Done.')
-  assert.deepEqual(ran, ['reading'])
-  assert.match(heard, /found.*interrupted/u, 'the model knows what came back and what did not')
 })
 
 it('a helper the owner interrupts frees its place and goes on in the same session', async t => {

@@ -12,7 +12,8 @@ import { HarnessEngine } from '../harness/engine.ts'
 import type { AgentSpecSyncService } from '../harness/spec-sync.ts'
 import { registerHarnessToolsInRegistry, type HarnessToolset } from '../harness/tools.ts'
 import type { HookBus } from '../hooks/bus.ts'
-import { isFirstPartyDreamModel, type DreamConsolidator, type DreamEngine } from '../knowledge/dream.ts'
+import { agentFor } from '../runtime/default-agent.ts'
+import type { DreamConsolidator, DreamEngine } from '../knowledge/dream.ts'
 import {
   distillSemanticStyleFromCorrectionAsync,
   resumePendingStyle,
@@ -200,8 +201,7 @@ export function wireHarnessAndChief(params: {
     resolveStreamSession: params.resolveStreamSession,
     dualBrain,
     runtimeRegistry,
-    modelPort: config?.chief?.model,
-    ...(triageChatModel ? { triageModel: triageChatModel } : {}),
+    agentFor: stored => agentFor(stored, ownerForKnowledge, store.harness, store.context.services.connections),
     workBrainDir: dualBrain.workBrainDir,
     memoryRouter,
     specSync,
@@ -219,16 +219,6 @@ export function wireHarnessAndChief(params: {
     agentReadCeiling: runtimeId => agentReadCeiling(store.context.services.connections, runtimeId),
     mcpDbPath: options.dbPath,
     mcpBrainsDir: dualBrain.baseDir,
-    defaultLoopTools: (session, run) =>
-      refs.harnessTools
-        ? refs.harnessTools.toLoopTools({
-            runId: run.runId,
-            owner: run.owner,
-            sessionId: session.sessionId,
-            source: 'agent',
-            isAgentTurn: true,
-          })
-        : [],
     outboundGate,
     onLearningSignal: () => {
       scheduleL0Dream()
@@ -312,23 +302,17 @@ export function wireHarnessAndChief(params: {
     })
   })
 
-  const chiefFirstPartyModel = config?.chief?.model
-    ? isFirstPartyDreamModel(config.chief.model, store.context.packRegistry.allFirstPartyModelPrefixes())
-    : false
   const chief = config?.chief
     ? new ChiefAgent(
-        config.chief.model,
         chiefTools,
         () => options.clock.now().getTime(),
         harness.bootEpoch,
         {
           configuredOwner: ownerForKnowledge,
-          modelRouter: options.modelRouters?.chief ?? options.modelRouter,
           policyGate,
           hookBus,
           harness,
           toolRegistry: toolPlane,
-          ...(triageChatModel ? { triageModel: triageChatModel } : {}),
           onProactiveTurn: (payload) => {
             refs.api?.publishCustom('chief.proactive_turn', payload)
             refs.api?.inboxEvents.changed(payload.owner)
@@ -338,7 +322,7 @@ export function wireHarnessAndChief(params: {
             store,
             clock: options.clock,
             origin: 'system_observation',
-            firstPartyModel: chiefFirstPartyModel,
+            firstPartyModel: false,
             policyGate,
             hookBus,
             toolRegistry: toolPlane,
