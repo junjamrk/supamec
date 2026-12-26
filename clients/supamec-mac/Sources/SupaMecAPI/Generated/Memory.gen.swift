@@ -1100,15 +1100,18 @@ public struct WriteMemoryBody: Codable, Hashable, Sendable {
   public var value: String
   public var reason: String?
   public var sourceRef: String?
+  /// Who may read it: `work` is given to every assistant, `private` stays with the owner. Without it the entry is private. The profile sections are always private.
+  public var brain: BrainKind?
   public var provenance: Provenance?
 
-  public init(section: MemorySection, project: String? = nil, key: String, value: String, reason: String? = nil, sourceRef: String? = nil, provenance: Provenance? = nil) {
+  public init(section: MemorySection, project: String? = nil, key: String, value: String, reason: String? = nil, sourceRef: String? = nil, brain: BrainKind? = nil, provenance: Provenance? = nil) {
     self.section = section
     self.project = project
     self.key = key
     self.value = value
     self.reason = reason
     self.sourceRef = sourceRef
+    self.brain = brain
     self.provenance = provenance
   }
 }

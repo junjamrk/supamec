@@ -24,6 +24,20 @@ export function isPrivateMemoryScope(scope?: string | null): boolean {
   return scope === 'private' || scope?.startsWith('private:') === true
 }
 
+/**
+ * The brain a memory written by or for the owner is filed in. The writer names it: a profile and a private scope are
+ * always private, and so is anything that does not say it is for the owner's agents to read.
+ */
+export function brainForMemory(memory: { section: string; project?: string; brain?: BrainKind }): BrainKind {
+  const personal = memory.section === 'user' || memory.section === 'soul' || isPrivateMemoryScope(memory.project)
+  return memory.brain === 'work' && !personal ? 'work' : 'private'
+}
+
+/** How sensitive a memory is, by what its record says. One that does not say is private. */
+export function memorySensitivity(memory: { brain?: BrainKind; sensitivity?: SensitivityLevel }): SensitivityLevel {
+  return memory.sensitivity ?? (memory.brain === 'work' ? 'normal' : 'l4')
+}
+
 export const UNVERIFIED_MEMORY_TRUST_TAGS: ReadonlySet<TrustTag> = immutableSet([
   'agent_dreamed',
   'third_party_untrusted',

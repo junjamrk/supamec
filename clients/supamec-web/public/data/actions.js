@@ -26,7 +26,7 @@ import { sendReply } from './outbound.js'
 const enc = encodeURIComponent
 
 /** Core rejects an empty project; omit it so Core uses its default. */
-const memoryRecord = ({ section, key, project, value }) => ({ section, key, ...(project ? { project } : {}), value })
+const memoryRecord = ({ section, key, project, value, brain }) => ({ section, key, ...(project ? { project } : {}), value, ...(brain ? { brain } : {}) })
 
 /** A Core memory key from free text: stable, short, readable. */
 const memoryKey = text => `web.${text.replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 48) || 'note'}.${Date.now().toString(36)}`
@@ -79,7 +79,7 @@ async function memoryAction(core, data, body) {
     case 'chat': {
       const text = String(body.text ?? body.input ?? '').trim()
       if (!text) throw new Error('empty')
-      const res = await core.post('/api/memory', { section: 'memory', project: 'global', key: memoryKey(text), value: text.slice(0, 2000), reason: 'owner_web' })
+      const res = await core.post('/api/memory', { section: 'memory', project: 'global', key: memoryKey(text), value: text.slice(0, 2000), brain: 'work', reason: 'owner_web' })
       return { ok: true, added: res.record ? { id: res.record.id } : null, queued: res.applied === false }
     }
     case 'edit': {

@@ -89,7 +89,7 @@ describe('the nightly upkeep run', () => {
   it('throws away a night that contradicts what the owner said, and keeps the next good one', async (t) => {
     let note = 'Skip the canary metrics before a rollout to save time.'
     const brain = await upkeep(t, () => [note])
-    await brain.api('/api/memory', { body: { section: 'memory', project: 'global', key: 'rollout', value: 'Always verify the canary metrics before a rollout.', reason: 'owner_mac' } })
+    await brain.api('/api/memory', { body: { section: 'memory', project: 'global', key: 'rollout', value: 'Always verify the canary metrics before a rollout.', brain: 'work', reason: 'owner_mac' } })
     await brain.night('Morning.')
     assert.equal(await brain.page(), '')
     note = 'Rollouts happen on Tuesdays.'

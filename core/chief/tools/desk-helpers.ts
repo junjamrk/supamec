@@ -78,13 +78,8 @@ export function isMemoryRecordAllowed(
 ): boolean {
   if (!ctx.maxSensitivity || ctx.maxSensitivity === 'l4') return true
   let level: SensitivityLevel = record.sensitivity ?? 'normal'
-  if (level === 'normal') {
-    const combined = `${record.project}\0${record.key}\0${record.sourceRef}`
-    if (/\b(?:l4|private-brain|private_brain|secret|credential|password)\b/iu.test(combined)) {
-      level = 'l4'
-    } else if (ctx.streamSensitivity && record.sourceRef.startsWith('ref:')) {
-      level = ctx.streamSensitivity(record.sourceRef as Ref)
-    }
+  if (level === 'normal' && ctx.streamSensitivity && record.sourceRef.startsWith('ref:')) {
+    level = ctx.streamSensitivity(record.sourceRef as Ref)
   }
   return isSensitivityAllowed(level, ctx.maxSensitivity)
 }

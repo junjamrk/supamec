@@ -1,5 +1,5 @@
 import { ClaimsStore } from '../knowledge/claims-store.ts'
-import { normalizeSensitivity, type SensitivityLevel } from '../knowledge/trust.ts'
+import { brainForMemory, normalizeSensitivity, type BrainKind, type SensitivityLevel } from '../knowledge/trust.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { stableId } from './record-keys.ts'
 import { withStoreSavepoint } from './savepoint.ts'
@@ -37,6 +37,8 @@ export interface OwnerMemoryWrite {
   reason?: string
   sourceRef?: string
   origin: 'owner_local'
+  /** The writer's choice. Without it the memory is kept in the private brain. */
+  brain?: BrainKind
   at: number
 }
 
@@ -187,10 +189,11 @@ export class OwnerMemoryStore {
       const id = stableId('mem', [input.owner, input.section, project, key])
       const sourceRef = input.sourceRef ?? 'owner:local'
       const claimSubject = `${project}:${input.section}:${key}`
+      const brain = brainForMemory({ section: input.section, project, brain: input.brain })
       if (this.memoryRouter?.write) {
         void this.memoryRouter.write({
           owner: input.owner,
-          brain: input.section === 'user' || input.section === 'soul' ? 'private' : 'work',
+          brain,
           subjectId: claimSubject,
           predicate: input.section === 'fact' ? 'status_note' : 'preference',
           qualifier: key,
@@ -198,7 +201,7 @@ export class OwnerMemoryStore {
           sourceRef,
           sourceQuote: input.reason ?? value,
           trustTag: 'owner_verified',
-          sensitivity: input.section === 'user' || input.section === 'soul' ? 'l4' : 'normal',
+          sensitivity: brain === 'private' ? 'l4' : 'normal',
           at: input.at,
         })
       } else {
@@ -206,7 +209,7 @@ export class OwnerMemoryStore {
         if (!claims) throw new Error('Missing claims store')
         withStoreSavepoint(this.db, () => claims.writeCompatibilityRecord({
           owner: input.owner, id, subject: claimSubject, key, value, at: input.at, sourceRef,
-          brain: input.section === 'user' || input.section === 'soul' ? 'private' : 'work',
+          brain,
           predicate: input.section === 'fact' ? 'status_note' : 'preference',
           quote: input.reason ?? value,
         }))

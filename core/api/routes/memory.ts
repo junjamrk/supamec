@@ -6,7 +6,7 @@ import { sessionMemory } from '../../sessions/memory.ts'
 import { reply } from '../contract.ts'
 import type { ClaimStatus, KbClaimRecord } from '../../knowledge/claims-store.ts'
 import { formatDreamBriefSummary, type DreamPageConsolidation } from '../../knowledge/dream.ts'
-import type { BrainKind, TrustTag } from '../../knowledge/trust.ts'
+import { brainForMemory, type BrainKind, type TrustTag } from '../../knowledge/trust.ts'
 import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
 import { MemfsPreCommitError } from '../../knowledge/memfs-guards.ts'
 import { isL4Record } from '../../security/http-csrf.ts'
@@ -117,7 +117,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         return true
       }
       const prov = resolveRequestProvenance(req, auth, parsed.data.provenance)
-      const { section, project, key, value } = parsed.data
+      const { section, project, key, value, brain } = parsed.data
       if (prov.untrusted) {
         if (section === 'user' || section === 'soul') throw new ApiError(403, 'Only the local owner can change the private profile')
         // Only a verified session names the assistant; its write stays in its own notes.
@@ -143,7 +143,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         throw new ApiError(400, 'Invalid private profile field')
       }
       const writeInput = {
-        owner, section, project, key, value,
+        owner, section, project, key, value, brain,
         reason: parsed.data.reason,
         sourceRef: parsed.data.sourceRef ?? prov.sourceRef ?? `${prov.sourceLabel}:http`,
         origin: 'owner_local' as const,
@@ -158,7 +158,7 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       if (!profile && !deps.memoryRouter) {
         await (deps.perceptionBridge ?? deps.store.context.services.perceptionBridge)?.registerOwnerVerified({
           owner,
-          brain: 'work',
+          brain: brainForMemory(writeInput),
           kind: 'memory',
           predicate: section === 'fact' ? 'invariant' : 'decision',
           // The project the store recorded (global when the write named none), so both describe one claim.

@@ -117,32 +117,6 @@ export function formatRelativeDateFrame(targetIsoOrMs: string | number, nowMs: n
   return `${dateStr}, ${diffDays}d ago`
 }
 
-export function inferMemorySensitivity(
-  row: {
-    section?: unknown
-    project?: unknown
-    key?: unknown
-    value?: unknown
-    sourceRef?: unknown
-    source_ref?: unknown
-    sensitivity?: unknown
-  },
-): SensitivityLevel {
-  if (row.sensitivity === 'normal' || row.sensitivity === 'l4' || row.sensitivity === 'unknown') {
-    return row.sensitivity
-  }
-  const sec = String(row.section ?? '').trim().toLowerCase()
-  if (sec === 'soul' || sec === 'user') return 'l4'
-  const combined = `${String(row.project ?? '')}\0${String(row.key ?? '')}\0${String(row.sourceRef ?? row.source_ref ?? '')}\0${String(row.value ?? '')}`
-  if (/\b(?:l4|private[-_]brain|secret|credential|password|passwd|salary|compensation)\b/iu.test(combined)) {
-    return 'l4'
-  }
-  if (detectL4OrSecretLeak(combined).leaked) {
-    return 'l4'
-  }
-  return 'normal'
-}
-
 export function gentlePageDecayFactor(updatedAtMs: number, nowMs: number): number {
   if (!updatedAtMs || !Number.isFinite(updatedAtMs)) return 1.0
   const ageDays = Math.max(0, (nowMs - updatedAtMs) / 86_400_000)
