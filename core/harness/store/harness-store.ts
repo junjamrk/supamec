@@ -740,10 +740,6 @@ export class HarnessStore {
     return this.diffNotes.listDiffNotes(sessionId, opts)
   }
 
-  markDiffNotesSent(noteIds: readonly string[], nowMs = Date.now()): number {
-    return this.diffNotes.markDiffNotesSent(noteIds, nowMs)
-  }
-
   // ---- LCM Summary Nodes & Transcript Slice/Search ----
 
   insertSummaryNode(input: Parameters<TranscriptsAndEventsStore['insertSummaryNode']>[0]): SummaryNodeRecord {

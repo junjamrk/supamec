@@ -27,7 +27,6 @@ import { DualBrainKB } from '../knowledge/dual-brain.ts'
 import { createPeopleDirectory } from './people.ts'
 import { MemoryRouter } from '../knowledge/memory-router.ts'
 import { openScopedVectors } from '../knowledge/memory/scoped-vectors.ts'
-import { ProposalApplier } from '../knowledge/proposal-applier.ts'
 import { McpClientHub } from '../mcp/client-hub.ts'
 import type { ChatModelPort } from '../ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -103,7 +102,6 @@ export interface WiredCoreSubsystems {
   defaultDreamEvalRunner: DreamEvalRunner
   dreamEngine: DreamEngine
   diffService: DiffService
-  proposalApplier: ProposalApplier
   codeIntelStore: CodeIntelStore
   workspaceContextManager: WorkspaceContextManager
   disposePackBindings: () => Promise<void>
@@ -316,7 +314,6 @@ export async function wireCoreSubsystems(params: {
   }
   packCleanups.push(packRegistry.bindSkillLoader(skillLoader))
   workspaceContextManager.bindRuntime({ skillLoader })
-  const proposalApplier = new ProposalApplier({ store, dualBrain, skillLoader, policyGate })
 
   const sensorBus = new SensorBus({
     onError: config?.onError,
@@ -436,7 +433,6 @@ export async function wireCoreSubsystems(params: {
     defaultDreamEvalRunner,
     dreamEngine,
     diffService,
-    proposalApplier,
     codeIntelStore,
     workspaceContextManager,
     disposePackBindings: async () => {

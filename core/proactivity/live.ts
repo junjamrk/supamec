@@ -22,14 +22,6 @@ export interface ProactiveNotificationRecord {
   deliveredMacOs: boolean
 }
 
-export function sanitizeNotificationText(raw: string): string {
-  const cleaned = raw
-    .replace(/[\r\n\t]+/gu, ' ')
-    .replace(/[\u0000-\u001f\u007f]/gu, '')
-    .trim()
-  return [...cleaned].slice(0, 240).join('')
-}
-
 // An embedded host may acknowledge a delivery. A queued request alone is not confirmation.
 export type MacOsNotifier = (title: string, body: string, subtitle?: string) => unknown
 

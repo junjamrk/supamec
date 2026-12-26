@@ -7,6 +7,7 @@ import { it, type TestContext } from 'node:test'
 import { gunzipSync } from 'node:zlib'
 import { migrateLegacyStateDir } from '../storage/legacy-state-migration.ts'
 import { resolveMecPaths } from '../storage/paths.ts'
+import { agentConversation } from './agent-conversation-fixture.ts'
 import { defaultInstall } from './default-install.ts'
 
 const released = join(import.meta.dirname, 'fixtures/released')
@@ -63,6 +64,21 @@ for (const file of readdirSync(released).filter(name => name.endsWith('.gz')).so
     assert.equal(backup.prepare("SELECT 1 FROM sqlite_schema WHERE name='matters'").get(), undefined)
   })
 }
+
+it('a conversation silenced with a quick mute of an earlier release shows as muted, and unmuting it works', async t => {
+  const { conversation, session, api, calls, eventually, clock, store, owner } = await agentConversation(t)
+  for (const [kind, target] of [['stream', conversation.room], ['sender', conversation.peer]] as const) {
+    store.rawDb.prepare('INSERT INTO quick_mutes VALUES (?, ?, ?, ?, ?, 1, ?, NULL)').run(kind, owner, kind, target, 'Noisy', clock.now().getTime())
+    const wasRead = (text: string) => calls().some(call => JSON.stringify(call).includes(text))
+    conversation.say('peer', `Before, by ${kind}?`)
+    await clock.advanceBy(60_000)
+    const { session: { id, muted } } = await session()
+    assert.equal(muted, true, kind)
+    assert.equal((await api('/api/sessions/' + encodeURIComponent(id), { method: 'PATCH', body: { muted: false } })).session.muted, false)
+    conversation.say('peer', `After, by ${kind}?`)
+    await eventually(() => wasRead(`After, by ${kind}?`), 'the message after unmuting to be read')
+  }
+})
 
 function legacyHome(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), 'legacy-home-'))

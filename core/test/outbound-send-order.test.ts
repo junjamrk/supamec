@@ -179,7 +179,6 @@ describe('the send flow keeps the order the model checks', () => {
   type Core = ReturnType<ReturnType<typeof lab>['boot']>
   const acts: Record<string, (core: Core, room: ReturnType<typeof lab>) => unknown> = {
     'cancels it': core => core.gate.rejectDraft(owner, core.draft().idempotencyKey),
-    'edits it': core => core.gate.editDraft(owner, core.draft().idempotencyKey, { kind: 'send', text: 'The green one.' }),
     'stops all sending and resumes': core => { core.gate.setStop(owner, true); core.gate.setStop(owner, false) },
     'lowers the level': (core, room) => lower(core, room, 'ask'),
     'lowers the level and restores it': (core, room) => { lower(core, room, 'ask'); lower(core, room, 'auto_undo') },

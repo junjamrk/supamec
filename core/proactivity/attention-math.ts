@@ -7,8 +7,6 @@ export type AttentionConfidence = number | 'high' | 'medium' | 'low'
 export const DEADLINE_ALERT_MS = 15 * 60_000
 export const deadlineNear = (hours?: number) => hours !== undefined && hours <= DEADLINE_ALERT_MS / 3_600_000
 export const DEFAULT_CALIBRATION_DAYS = 7
-export const DEFAULT_CALIBRATION_MIN_SAMPLES = 10
-export const DEFAULT_CALIBRATION_MIN_POSITIVE_RATE = 0.8
 export const DEFAULT_MAC_IDLE_SECONDS = 300
 export const DEFAULT_HEARTBEAT_STALE_SECONDS = 20
 export const DEFAULT_MEETING_MUTE_GRACE_MS = 45_000

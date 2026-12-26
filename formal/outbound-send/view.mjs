@@ -55,7 +55,6 @@ const labels = {
   CountAndCall: "the source is called",
   RecordOutcome: "the answer is recorded",
   OwnerCancels: "the owner cancels",
-  OwnerEdits: "the owner edits",
   OwnerStops: "the owner stops all sending",
   OwnerResumes: "the owner resumes sending",
   OwnerObserves: "the owner turns live sending off",

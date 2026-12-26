@@ -264,18 +264,4 @@ export interface ProposalRecord {
   resolvedAt: number | null
 }
 
-export interface ProposalExecutionResult {
-  applied: boolean
-  detail?: string
-  commitSha?: string
-  skillPath?: string
-}
-
-export interface ProposalExecutor {
-  applyProposal(
-    proposal: ProposalRecord,
-    opts?: { nowMs?: number },
-  ): Promise<ProposalExecutionResult> | ProposalExecutionResult
-}
-
 export type { BrainKind, SensitivityLevel }

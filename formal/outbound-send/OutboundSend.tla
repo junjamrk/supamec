@@ -33,10 +33,10 @@ Elapsed  == 1   \* the undo window has passed
 Overdue  == 2   \* more than 30 minutes old
 MuchLater == 3  \* at least another 30 minutes after that
 
-NoRow == [state |-> "none", level |-> "ask", post |-> FALSE, rev |-> 1, age |-> InWindow,
+NoRow == [state |-> "none", level |-> "ask", post |-> FALSE, age |-> InWindow,
           levelMoved |-> FALSE, stopSeen |-> FALSE, rejected |-> FALSE, linked |-> TRUE,
           calls |-> 0, copies |-> 0, asked |-> TRUE, blind |-> FALSE, returned |-> FALSE, wrong |-> {}]
-Idle == [at |-> "idle", d |-> 0, by |-> "clock", rev |-> 1, level |-> "ask", approved |-> FALSE, told |-> "none"]
+Idle == [at |-> "idle", d |-> 0, by |-> "clock", level |-> "ask", approved |-> FALSE, told |-> "none"]
 
 Has(g) == g \notin Break
 
@@ -85,7 +85,6 @@ WrongNow(a, d) ==
   LET r == row[d]
       auto == att[a].by # "owner"
   IN  (IF r.state = "denied" THEN {"cancelled"} ELSE {})
-      \cup (IF r.rev # att[a].rev THEN {"edited"} ELSE {})
       \cup (IF conv.stopped \/ (auto /\ r.stopSeen) THEN {"stopped"} ELSE {})
       \cup (IF auto /\ (conv.level # "auto" \/ r.levelMoved) THEN {"level"} ELSE {})
       \cup (IF ~conv.live THEN {"observe"} ELSE {})
@@ -142,7 +141,7 @@ ClockStarts(a, d) ==
   /\ Turn /\ a \in Free /\ Pending(d) /\ row[d].level = "undo" /\ ~conv.stopped
   /\ ~(\E o \in On(d) : att[o].by = "clock") \/ ~Has("oneRun")
   /\ row[d].age >= Elapsed \/ ~Has("window")
-  /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "firing", !.d = d, !.level = "undo", !.rev = row[d].rev]]
+  /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "firing", !.d = d, !.level = "undo"]]
   /\ UNCHANGED <<row, reading, conv, core, left>>
 
 (* tryExecuteAutoUndoFlow after its permit: read the row again, then policy.                                     *)
@@ -201,7 +200,6 @@ RechecksDone(a) ==
 SameRow(a, d) ==
   /\ Pending(d) \/ ~Has("state")
   /\ row[d].level = att[a].level \/ ~Has("snapshot")
-  /\ row[d].rev = att[a].rev \/ ~Has("revision")
 WindowPassed(a, d) == att[a].level # "undo" \/ row[d].age >= Elapsed \/ ~Has("window")
 FinalGuard(a, d) ==
   IF att[a].by = "owner"
@@ -260,12 +258,6 @@ OwnerCancels(d) ==
      /\ conv' = IF lower THEN [conv EXCEPT !.level = "ask"] ELSE conv
   /\ UNCHANGED <<att, reading>>
 
-(* editDraftBody: a new revision, and an automatic draft becomes one that asks.                                  *)
-OwnerEdits(d) ==
-  /\ OwnerDoes /\ Pending(d) /\ row[d].rev = 1
-  /\ row' = [row EXCEPT ![d].rev = 2, ![d].level = "ask", ![d].returned = TRUE]
-  /\ UNCHANGED <<att, reading, conv>>
-
 (* SessionPreferences.apply: lowering the level or muting, and putting it back. Both move autonomy_at.           *)
 OwnerSetsLevel(l) ==
   /\ OwnerDoes /\ conv.level # l
@@ -298,7 +290,7 @@ OwnerApproves(a, d) ==
   /\ ~\E o \in On(d) : att[o].by = "owner"
   /\ row[d].level = "undo" => row[d].age >= Elapsed
   /\ OwnerPermit(d)
-  /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "claiming", !.d = d, !.by = "owner", !.rev = row[d].rev, !.level = row[d].level]]
+  /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "claiming", !.d = d, !.by = "owner", !.level = row[d].level]]
   /\ UNCHANGED <<row, reading, conv>>
 
 (* resendUnknown asks the source. If it shows the message, the row is settled and nothing is made. Otherwise the *)
@@ -308,7 +300,7 @@ OwnerResends(d, shown) ==
   /\ OwnerDoes /\ row[d].state = "unknown" /\ On(d) = {}
   /\ shown => row[d].copies > 0 /\ Has("askFirst")
   /\ row' = IF shown THEN [row EXCEPT ![d].state = "confirmed", ![d].asked = TRUE]
-            ELSE [row EXCEPT ![d] = [NoRow EXCEPT !.state = "draft", !.post = row[d].post, !.rev = row[d].rev,
+            ELSE [row EXCEPT ![d] = [NoRow EXCEPT !.state = "draft", !.post = row[d].post,
                                              !.linked = row[d].linked /\ Has("link"), !.copies = row[d].copies,
                                              !.blind = row[d].blind \/ (~Has("askFirst") /\ ~row[d].asked),
                                              !.wrong = row[d].wrong]]
@@ -327,7 +319,7 @@ TimePasses ==
        /\ row' = [d \in Drafts |-> [row[d] EXCEPT !.age = age[d]]]
   /\ UNCHANGED <<att, reading, conv, core, left>>
 
-(* expireUnattendedIntents: 30 minutes from creation, for a draft that asked from the start and was not edited.  *)
+(* expireUnattendedIntents: 30 minutes from creation, for a draft that asked from the start.                     *)
 Expires(d) ==
   /\ Turn /\ Pending(d) /\ ~Automatic(row[d].level) /\ row[d].age >= Overdue
   /\ ~row[d].returned \/ ~Has("keepReturned")
@@ -369,7 +361,7 @@ Next ==
   \/ \E a \in Attempts : ClockChecks(a) \/ ChecksDone(a) \/ CheckThrows(a) \/ ReviewerApproves(a) \/ ReviewerRefuses(a)
                          \/ RechecksDone(a) \/ Claim(a) \/ CountAndCall(a) \/ RecordOutcome(a)
   \/ \E a \in Attempts, arrived \in BOOLEAN, told \in {"confirmed", "unknown", "refused"} : SourceAnswers(a, arrived, told)
-  \/ \E d \in Drafts : OwnerCancels(d) \/ OwnerEdits(d)
+  \/ \E d \in Drafts : OwnerCancels(d)
   \/ \E d \in Drafts, shown \in BOOLEAN : OwnerResends(d, shown) \/ SourceAsked(d, shown)
   \/ \E l \in {"auto", "ask"} : OwnerSetsLevel(l)
   \/ OwnerStops \/ OwnerResumes \/ OwnerObserves
@@ -384,7 +376,6 @@ SentAtMostOnce == \A d \in Drafts : row[d].calls <= 1
 
 Never(reason) == \A d \in Drafts : reason \notin row[d].wrong
 NotAfterCancel == Never("cancelled")
-NotAfterEdit == Never("edited")
 NotAfterStop == Never("stopped")
 NotAfterLevelChange == Never("level")
 NotWhileObserving == Never("observe")
@@ -402,7 +393,7 @@ DraftHasAKeeper == core = "up" => \A d \in Drafts : Pending(d) => row[d].level #
 
 OneReviewAtATime == \A d \in Drafts : Cardinality({a \in On(d) : att[a].at = "reviewing"}) <= 1
 
-(* What the product took on and gave back, or the owner edited, waits for the owner or for a newer message.      *)
+(* What the product took on and gave back waits for the owner or for a newer message.                            *)
 NotExpiredUnseen == \A d \in Drafts : row[d].state = "expired" => ~row[d].returned
 
 (* An unknown outcome is shown to the owner at once. The source has answered about it, or the sweep will ask.    *)

@@ -18,5 +18,3 @@ export interface ThreadTransitionResult {
   affectedLoops: OpenLoopRecord[]
   waitTimersReset: boolean
 }
-export interface SourceFreshnessStatus { source: string; lastSyncedAtMs: number | null; ageMs: number | null; stale: boolean }
-export interface SourceFreshnessReport { partial: boolean; stale: boolean; refusedAutoClose: boolean; thresholdMs: number; staleSources: SourceFreshnessStatus[]; checkedSources: SourceFreshnessStatus[] }

@@ -21,7 +21,6 @@ import { ClueFrames } from '../clues/clue-frames.ts'
 import type { CrossSourceResolver, SituationMatchDecision } from '../ingest/artifact-resolver.ts'
 import { artifactAnchors } from '../clues/linker.ts'
 import { ClaimEvidence } from './claim-evidence.ts'
-import { CsrPprGraph } from './csr-ppr.ts'
 import type { SituationLoops } from '../../proactivity/loop-ledger/situations.ts'
 import { extractChatLoopCandidates, extractArtifactLoopCandidates, type LoopMutationSummary } from './loop-candidates.ts'
 import { mapEdgeRow, mapEpisodeRow, mapSituationRow, maxSensitivity } from './situation-mappers.ts'
@@ -54,7 +53,6 @@ export class SituationGraph {
   readonly resolver: CrossSourceResolver
   readonly claims: ClaimEvidence
   readonly loops: SituationLoops
-  readonly ppr: CsrPprGraph
 
   private readonly frames: ClueFrames
 
@@ -73,7 +71,6 @@ export class SituationGraph {
     this.frames = new ClueFrames(opts.db, opts.resolver.clues.index)
     this.claims = new ClaimEvidence(opts.claimsStore)
     this.loops = opts.loops
-    this.ppr = new CsrPprGraph(opts.db)
   }
 
   prepareEpisodeAssimilation(
@@ -150,7 +147,6 @@ export class SituationGraph {
     }
 
     this.refreshSituationLifecycle(situation.situationId, episode.endTs)
-    this.ppr.markDirty()
 
     return {
       situation: this.getSituation(situation.situationId)!,
@@ -242,7 +238,6 @@ export class SituationGraph {
     }
 
     this.refreshSituationLifecycle(situation.situationId, event.timestampMs)
-    this.ppr.markDirty()
 
     return {
       situation: this.getSituation(situation.situationId)!,
@@ -467,7 +462,6 @@ export class SituationGraph {
         sensitivity: maxSensitivity(from.episode.sensitivity, into.episode.sensitivity), validFromMs: at, createdAtMs: at,
       })
     }
-    this.ppr.markDirty()
   }
 
   /** Only the installed account's exact, queued event is provisional. Manual seeds never enter this lane. */
@@ -488,7 +482,6 @@ export class SituationGraph {
     this.db.prepare(`UPDATE situations SET lifecycle='active', title=?, context_revision=context_revision+1
       WHERE owner=? AND situation_id=? AND lifecycle='emerging'`).run(title, owner, situationId)
     this.fts.upsert(`sit:${situationId}`, 'situation', owner, title, synthesizedContext)
-    this.ppr.markDirty()
   }
 
   private createSituationFromEpisode(episode: EpisodeRecord, opts: { split?: boolean, pending?: boolean } = {}): SituationRecord {

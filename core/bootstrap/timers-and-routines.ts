@@ -61,7 +61,6 @@ export function createRoutineExecutor(params: BuiltinDependencies & {
       getHarness: () => refs.harness,
       proactiveArbitrator,
       hasPendingProjection: (key) => store.archive.hasPendingProjectionForEvent(key),
-      getActiveWorkspace: (owner) => store.context.services.workspaceSensor?.getLatest(owner)?.activeRepoPath ?? undefined,
       onNotifyInbox: (owner) => refs.api?.inboxEvents.changed(owner),
       onError: config?.onError,
     })

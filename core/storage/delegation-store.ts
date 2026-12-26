@@ -481,39 +481,6 @@ export class DelegationStore {
     })
   }
 
-  invalidateBySourceRevision(
-    owner: string,
-    logicalEventKey: string,
-    newSourceRevision: string,
-    nowMs = Date.now(),
-  ): DelegationRecord[] {
-    return this.inTx(() => {
-      const rows = this.db
-        .prepare(
-          `SELECT delegation_id FROM delegation_records
-           WHERE owner = ? AND logical_event_key = ? AND source_revision != ?
-             AND lifecycle_state NOT IN ('cancelled', 'superseded')`,
-        )
-        .all(owner, logicalEventKey, newSourceRevision) as Array<{ delegation_id: string }>
-      const updated: DelegationRecord[] = []
-      for (const row of rows) {
-        this.db
-          .prepare(
-            `UPDATE delegation_records
-             SET lifecycle_state = 'superseded',
-                 lease_epoch = lease_epoch + 1,
-                 last_error = ?,
-                 updated_at = ?
-             WHERE delegation_id = ?`,
-          )
-          .run(`Invalidated by revision ${newSourceRevision}`, nowMs, row.delegation_id)
-        const rec = this.getById(row.delegation_id)
-        if (rec) updated.push(rec)
-      }
-      return updated
-    })
-  }
-
   listByOwner(
     owner: string,
     opts: { state?: DelegationLifecycleState; artifactRef?: string; limit?: number } = {},

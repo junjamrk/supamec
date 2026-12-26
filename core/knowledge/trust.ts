@@ -1,10 +1,5 @@
 import { immutableSet } from '../sdk/collections.ts'
 import type { SensitivityLevel } from '../chief/tools.ts'
-import {
-  resolveSendPolicy,
-  type ResolveSendPolicyInput,
-  type SendTransportPlan,
-} from '../outbound/send-plan.ts'
 
 export type { SensitivityLevel }
 
@@ -23,11 +18,6 @@ export type BrainKind = 'private' | 'work'
 export function isPrivateMemoryScope(scope?: string | null): boolean {
   return scope === 'private' || scope?.startsWith('private:') === true
 }
-
-export const UNVERIFIED_MEMORY_TRUST_TAGS: ReadonlySet<TrustTag> = immutableSet([
-  'agent_dreamed',
-  'third_party_untrusted',
-])
 
 export interface MemoryCitation {
   trustTag: TrustTag
@@ -57,11 +47,6 @@ export function normalizeTrustTag(
   return isTrustTag(value) ? value : fallback
 }
 
-export function isUnverifiedTrustTag(tag: unknown): boolean {
-  if (!isTrustTag(tag)) return true
-  return UNVERIFIED_MEMORY_TRUST_TAGS.has(tag)
-}
-
 export function trustWeight(tag: TrustTag): number {
   switch (tag) {
     case 'owner_verified':
@@ -87,31 +72,6 @@ export function normalizeSensitivity(
   return fallback
 }
 
-/**
- * Loophole 5 closure:
- * Any outbound draft citing `agent_dreamed` or `third_party_untrusted` memory
- * (or unrecognized/unverified trust tags, or `'l4'`/`'unknown'` sensitivity)
- * requires human confirmation and must lower `silent_auto` -> `ask`.
- */
-export function requiresHumanConfirmationFromMemory(
-  citations: readonly MemoryCitationLike[],
-): boolean {
-  for (const item of citations) {
-    if (typeof item === 'string') {
-      if (isUnverifiedTrustTag(item)) return true
-      continue
-    }
-    const tag = item.trustTag
-    if (tag === undefined || isUnverifiedTrustTag(tag)) {
-      return true
-    }
-    if (item.sensitivity === 'l4' || item.sensitivity === 'unknown') {
-      return true
-    }
-  }
-  return false
-}
-
 export function extractMemoryTrustTags(
   citations: readonly MemoryCitationLike[],
 ): TrustTag[] {
@@ -124,27 +84,6 @@ export function extractMemoryTrustTags(
     }
   }
   return [...tags]
-}
-
-export function resolveMemoryOutboundPolicy(
-  citations: readonly MemoryCitationLike[],
-  sendPolicyInput: Omit<ResolveSendPolicyInput, 'memoryTrustTags'>,
-): {
-  requiresHumanConfirmation: boolean
-  memoryTrustTags: TrustTag[]
-  transportPlan: SendTransportPlan
-} {
-  const memoryTrustTags = extractMemoryTrustTags(citations)
-  const requiresHumanConfirmation = requiresHumanConfirmationFromMemory(citations)
-  const transportPlan = resolveSendPolicy({
-    ...sendPolicyInput,
-    memoryTrustTags,
-  })
-  return {
-    requiresHumanConfirmation,
-    memoryTrustTags,
-    transportPlan,
-  }
 }
 
 export function canAccessBrainSensitivity(

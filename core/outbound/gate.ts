@@ -1,19 +1,15 @@
-import type { ExtensibleSendChannel, Op } from '../domain.ts'
 import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
 import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
-import { analyzeDraftEditDiff, isPublicSafeStyleRule, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
-import { classifyDraftEditAttribution, recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance, type AppliedRuleProvenance, type AppliedRuleSnapshot } from '../knowledge/evolution/causal-attribution.ts'
-import { MemoryAttributionLedger } from '../knowledge/memory/attribution.ts'
-import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
+import { recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance, type AppliedRuleProvenance, type AppliedRuleSnapshot } from '../knowledge/evolution/causal-attribution.ts'
+import type { OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { DEFAULT_BREAKER_STREAM } from './breaker.ts'
 import type { StreamBreakerDetails } from './breaker.ts'
-import { scanOutboundDrift } from './drift-guard.ts'
 import { OutboundEchoRegistry } from './echo.ts'
-import { buildAndSaveDraftFlow, parseDraftOperation, prepareDraft } from './gate-drafts.ts'
+import { buildAndSaveDraftFlow, parseDraftOperation } from './gate-drafts.ts'
 import type { Clock } from '../clock.ts'
 import { awaitsAutoSend, pendingSessionSend, undoStatusOf, type UndoStatus } from './undo.ts'
 import { persistIntentUpdateDb } from './intent-store-channels.ts'
@@ -40,7 +36,6 @@ import {
   type ContextRevProvider,
   type CreateDraftInput,
   type CreateDraftResult,
-  type DraftEditIntakeSignal,
   type DraftInitiator,
   type ExecuteAutoUndoResult,
   type ExecuteAutoSendResult,
@@ -48,13 +43,11 @@ import {
   type KnowledgeRevisionSnapshot,
   type OutboundConnector,
   type OutboundGateDeps,
-  type PreviewIntentResult,
   type RecoveryReport,
   type ResolveUnknownResult,
   type SnapshotProvider,
   type UnknownResolutionAction,
 } from './gate-types.ts'
-import { collectCitedSources, hasMemoryAttributionsTable } from './cited-sources.ts'
 import { logOutcome } from './outcome-log.ts'
 import { computeIntentIdempotencyKey, extractDomainIntentText, extractOpText, OutboundError, type IntentFilter, type OutboundIntentRecord, type StopState } from './intents.ts'
 import { isSourceIntent } from './intent-policy.ts'
@@ -71,7 +64,6 @@ export {
   type ContextRevProvider,
   type CreateDraftInput,
   type CreateDraftResult,
-  type DraftEditIntakeSignal,
   type DraftInitiator,
   type ExecuteAutoUndoResult,
   type ExecuteAutoSendResult,
@@ -80,7 +72,6 @@ export {
   type OutboundConnector,
   type OutboundDriftWarning,
   type OutboundGateDeps,
-  type PreviewIntentResult,
   type RecoveryReport,
   type ResolveUnknownResult,
   type SnapshotProvider,
@@ -88,8 +79,6 @@ export {
 }
 
 export type CreateDraftWithRulesInput = CreateDraftInput & { appliedRules?: readonly AppliedRuleSnapshot[] }
-const MAX_DRAFT_EDIT_INTAKE_LOG = 200
-
 export class OutboundGate {
   private readonly ctx: GateContext
   private armUndo?: (intent: OutboundIntentRecord) => void
@@ -99,10 +88,7 @@ export class OutboundGate {
   private readonly silentRuns = new Set<string>()
   /** When to ask a source again about a send nobody confirmed. One that has answered is not asked again by the sweep. */
   private readonly sourceAsks = new Map<string, { at: number; wait: number }>()
-  private readonly attributionLedger?: MemoryAttributionLedger
   private depsEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
-  private readonly onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
-  private readonly draftEditIntakeLog: DraftEditIntakeSignal[] = []
 
   constructor(deps: OutboundGateDeps) {
     const ttl = deps.approvalTtlMs ?? RECOVERY_APPROVAL_TTL_MS
@@ -110,10 +96,7 @@ export class OutboundGate {
       throw new RangeError('approvalTtlMs must be a non-negative safe integer')
     }
     const nowMs = () => deps.clock.now().getTime()
-    this.attributionLedger = deps.attributionLedger
-      ?? (hasMemoryAttributionsTable(deps.store.rawDb) ? new MemoryAttributionLedger(deps.store.rawDb, nowMs) : undefined)
     this.depsEvolutionService = deps.evolutionService
-    this.onDraftEditIntake = deps.onDraftEditIntake
     const echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
     const policyGate = deps.policyGate ?? (deps.store.hasV3Schema() ? new UnifiedPolicyGate(deps.store.rawDb, { nowMs }) : undefined)
     this.ctx = {
@@ -200,13 +183,6 @@ export class OutboundGate {
 
   setRuntimeMode(owner: string, patch: UpdateOutboundRuntimeConfigInput): OutboundRuntimeConfigRecord {
     return this.ctx.store.setRuntimeMode(owner, patch, this.ctx.nowMs(), runtimeDefaults(this.ctx))
-  }
-
-  evaluateDraftPlan(
-    input: CreateDraftInput,
-    opts?: { dryRun?: boolean; initiativeOverride?: number },
-  ): SendTransportPlan {
-    return prepareDraft(this.ctx, input, opts).transportPlan
   }
 
   private buildAndSaveDraft(
@@ -324,51 +300,6 @@ export class OutboundGate {
     }
   }
 
-  async previewIntent(
-    owner: string,
-    key: string,
-    opts?: {
-      opOverride?: Op
-      text?: string
-      situationId?: string
-      channelOverride?: ExtensibleSendChannel
-    },
-  ): Promise<PreviewIntentResult> {
-    const intent = this.ctx.store.getIntent(owner, key)
-    if (!intent) {
-      throw new OutboundError(404, 'not_found', 'Outbound intent not found')
-    }
-    const opOverride = opts?.opOverride ?? (
-      opts?.text !== undefined && (intent.op.kind === 'send' || intent.op.kind === 'reply' || intent.op.kind === 'edit')
-        ? { ...intent.op, text: opts.text }
-        : undefined
-    )
-    const scanText = opts?.text ?? (extractOpText(opOverride ?? intent.op) || extractDomainIntentText(intent.domainIntent))
-    const driftWarning = scanText.trim().length > 0
-      ? scanOutboundDrift({
-          db: this.ctx.store.rawDb,
-          owner,
-          text: scanText,
-          situationId: opts?.situationId ?? intent.contextScopeKey,
-          nowMs: this.ctx.nowMs(),
-        })
-      : undefined
-    const preview = this.ctx.channelRouter
-      ? await this.ctx.channelRouter.previewDiff(intent, {
-          ...(opOverride !== undefined ? { opOverride } : {}),
-          ...(opts?.channelOverride !== undefined ? { channelOverride: opts.channelOverride } : {}),
-          db: this.ctx.store.rawDb,
-          ...(opts?.situationId !== undefined ? { situationId: opts.situationId } : {}),
-          ...(driftWarning ? { driftWarning } : {}),
-        })
-      : null
-    return {
-      intent,
-      preview,
-      ...(driftWarning ? { driftWarning } : {}),
-    }
-  }
-
   private recordApprovedFormat(outcome: OutboundIntentRecord, explicitEdited: boolean): OutboundIntentRecord {
     if (!isChatDelivery(this.ctx, outcome) || !this.depsEvolutionService || outcome.state !== 'confirmed' || !outcome.appliedRules?.length || outcome.manualResolution) return outcome
     const currentText = extractOpText(outcome.op)
@@ -438,86 +369,6 @@ export class OutboundGate {
 
   markVisible(owner: string, key: string, continuousMs = 0): OutboundIntentRecord {
     return this.ctx.store.markVisible(owner, key, this.ctx.nowMs(), continuousMs)
-  }
-
-  editDraft(owner: string, key: string, newOp: Op): OutboundIntentRecord {
-    const at = this.ctx.nowMs()
-    const previous = this.ctx.store.getIntent(owner, key)
-    const updated = this.ctx.store.editDraftBody(owner, key, newOp, at)
-    if (!isChatDelivery(this.ctx, updated)) return updated
-    const previousText = previous ? extractOpText(previous.op) : ''
-    const editedText = extractOpText(updated.op)
-    if (previousText.trim().length > 0 && editedText.trim().length > 0 && previousText !== editedText) {
-      const diff = analyzeDraftEditDiff(previousText, editedText)
-      const publicSafeRules = diff.summaryRules.filter(isPublicSafeStyleRule)
-      const citedSources = collectCitedSources(updated)
-      const scopeKey = updated.contextScopeKey ?? updated.contactRef ?? updated.target
-      const evo = this.depsEvolutionService
-      const attribution = classifyDraftEditAttribution({
-        beforeText: previousText,
-        afterText: editedText,
-        // Later revisions and passive room matches were never generated from the rule.
-        appliedRules: previous?.draftRevision === 1 ? previous.appliedRules?.filter(rule => {
-          if (rule.provenance !== 'explicit_generation') return false
-          const current = evo?.store.getRule(owner, rule.ruleId)
-          return current && current.status !== 'tombstoned' && current.ruleText === rule.ruleText
-            && (current.scopeKey === scopeKey || current.scopeKey === 'global')
-        }) : [],
-      })
-      const appliedRuleIds = attribution.violatedRules.map(r => r.ruleId)
-      const ledger = this.attributionLedger
-        ?? (hasMemoryAttributionsTable(this.ctx.store.rawDb) ? new MemoryAttributionLedger(this.ctx.store.rawDb, this.ctx.nowMs) : undefined)
-      const styleResult = learnStyleFromCorrection({
-      history: this.ctx.styleLearningHistory,
-        owner,
-        kind: 'draft_edited',
-        scopeKey,
-        originalText: previousText,
-        editedText,
-        memfs: this.ctx.styleMemfs,
-        playbookPath: this.ctx.stylePlaybookPath,
-        attributionLedger: ledger,
-        citedSources,
-        conversationId: updated.target,
-        nowMs: at,
-      })
-      const intakeSignal: DraftEditIntakeSignal & { appliedRuleIds?: string[] } = {
-        owner,
-        idempotencyKey: updated.idempotencyKey,
-        scopeKey,
-        originalText: previousText,
-        editedText,
-        diff,
-        publicSafeRules,
-        styleResult,
-        citedSources,
-        ...(appliedRuleIds.length > 0 ? { appliedRuleIds } : {}),
-        at,
-      }
-      if (this.draftEditIntakeLog.length >= MAX_DRAFT_EDIT_INTAKE_LOG) {
-        this.draftEditIntakeLog.shift()
-      }
-      this.draftEditIntakeLog.push(intakeSignal)
-      if (evo) {
-        try {
-          evo.enqueueDraftEdited(intakeSignal)
-        } catch {
-          // Async evolution intake must never block draft editing
-        }
-      }
-      try {
-        this.onDraftEditIntake?.(intakeSignal)
-      } catch {
-        // Intake callback failures must never block draft editing
-      }
-      logOutcome(this.ctx.store.rawDb, 'edit', updated, at)
-    }
-    return updated
-  }
-
-  getDraftEditIntakeSignals(owner?: string): DraftEditIntakeSignal[] {
-    if (!owner) return [...this.draftEditIntakeLog]
-    return this.draftEditIntakeLog.filter(s => s.owner === owner)
   }
 
   discardDraft(owner: string, key: string, reason: string): OutboundIntentRecord {

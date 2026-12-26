@@ -131,7 +131,13 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
   if (pinned === false && (record.kind === 'superagent' || record.kind === 'brain')) {
     throw new ApiError(400, 'This session is always pinned')
   }
-  new SessionPreferences(deps.store.rawDb).apply(record, patch.data, nowMs)
+  const preferences = new SessionPreferences(deps.store.rawDb)
+  if (patch.data.muted === false && 'quickMuted' in seed && seed.quickMuted) {
+    // Kept as the conversation's own mute for a moment, so that what arrived meanwhile is not answered automatically.
+    preferences.apply(record, { muted: true }, nowMs)
+    deps.store.funnel.liftMutes(owner, { streams: seed.streams, authors: seed.kind === 'person' ? seed.authors : [] }, nowMs)
+  }
+  preferences.apply(record, patch.data, nowMs)
   if (patch.data.level !== undefined) {
     new ShadowAutonomyCalibrator(deps.store.rawDb).invalidateOpenSuggestions(owner, id)
   }

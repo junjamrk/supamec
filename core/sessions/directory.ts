@@ -38,7 +38,7 @@ export class SessionDirectory {
         ...seed, id, owner, avatar: sessionAvatar({ ...seed, id, avatar: seed.specAvatar }),
         ...transitionAttention({ type: 'reconcile', signals: seed.signals ?? {} }),
         ...((seed.kind === 'person' || seed.kind === 'group') && { aiLabel: choice?.aiLabel ?? true }),
-        level: choice?.level ?? null, muted: choice?.muted ?? false,
+        level: choice?.level ?? null, muted: !!choice?.muted || 'quickMuted' in seed && !!seed.quickMuted,
         pinned: seed.kind === 'superagent' || seed.kind === 'brain' || !!choice?.pinned,
         updatedAt: Math.max(seed.updatedAt, choice?.updatedAt ?? 0),
         ...(seed.kind === 'worktree' && { remote: seed.key[0] === 'remote' }),

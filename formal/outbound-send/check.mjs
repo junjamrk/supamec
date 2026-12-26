@@ -28,7 +28,6 @@ const checks = {
   'broken-one-run': { ...small, OwnerActs: 0, Crashes: 0, Break: ['oneRun'], fails: 'OneReviewAtATime' },
   'broken-state': { OwnerActs: 1, Crashes: 0, Kinds: ['undo'], Break: ['state'], fails: 'SentAtMostOnce' },
   'broken-cancel': { ...small, Break: ['state', 'level', 'autonomyAt'], fails: 'NotAfterCancel' },
-  'broken-edit': { ...small, Break: ['snapshot', 'revision'], fails: 'NotAfterEdit' },
   'broken-stop': { ...small, Break: ['stopHolds'], fails: 'NotAfterStop' },
   'broken-stop-snapshot': { ...small, Break: ['snapshot'], fails: 'NotAfterStop' },
   'broken-level': { ...small, Break: ['claimPermit'], fails: 'NotAfterLevelChange' },

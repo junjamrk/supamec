@@ -130,7 +130,9 @@ export type SessionSeed = Projection & (
   /** `supplied` marks an assistant that came with the product and that the owner has not changed. */
   | { kind: 'assistant'; specId: string; supplied?: boolean }
   | { kind: 'brain' }
-  | { kind: 'person' | 'group' | 'connection'; streams: string[]; authors: string[]; readers?: string[]; source: z.infer<typeof sourceSchema> }
+  | { kind: 'person' | 'group' | 'connection'; streams: string[]; authors: string[]; readers?: string[]; source: z.infer<typeof sourceSchema>
+    /** An earlier release silenced it with a quick mute, which still applies. */
+    quickMuted?: boolean }
   | { kind: 'worktree'; cwd: string; runIds: string[]; foregroundSpecId?: string }
   | { kind: 'app'; packId: string; stopped?: z.infer<typeof appStopped> }
 )
