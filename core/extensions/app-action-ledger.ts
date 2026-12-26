@@ -146,6 +146,10 @@ export class AppActionLedger {
     return this.getAction(owner, actionLogId)
   }
 
+  setOutboundIntent(owner: string, actionLogId: string, outboundIntentId: string): void {
+    this.db.prepare('UPDATE app_action_ledger SET outbound_intent_id = ? WHERE owner = ? AND action_log_id = ?').run(outboundIntentId, owner, actionLogId)
+  }
+
   listExecutingActions(owner?: string): AppActionLedgerEntry[] {
     const rows = owner
       ? (this.db.prepare("SELECT * FROM app_action_ledger WHERE owner = ? AND outcome = 'executing'").all(owner) as Array<Record<string, unknown>>)

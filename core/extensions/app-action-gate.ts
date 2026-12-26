@@ -135,8 +135,10 @@ export class AppActionGate {
           execRes = { outcome: 'denied', error: err instanceof Error ? err.message : String(err) }
         }
         const desiredOutcome = execRes.outcome
-        if (desiredOutcome === 'denied') this.rejectDraftIfPending(opts.owner, opts.outboundIntentId)
-        const sent = readSentWrite(this.deps.storage.getAction(opts.owner, opts.actionLogId)?.result)
+        const row = this.deps.storage.getAction(opts.owner, opts.actionLogId)
+        const outboundIntentId = row?.outboundIntentId
+        if (desiredOutcome === 'denied') this.rejectDraftIfPending(opts.owner, outboundIntentId)
+        const sent = readSentWrite(row?.result)
         const resultPayload = {
           ...(desiredOutcome === 'executed'
             ? (execRes.data && typeof execRes.data === 'object' ? execRes.data : { data: execRes.data })
@@ -159,7 +161,7 @@ export class AppActionGate {
           actionLogId: opts.actionLogId,
           outcome: actualOutcome,
           simulatedPaperExecution: opts.meta.simulatedPaperExecution,
-          ...(opts.outboundIntentId ? { outboundIntentId: opts.outboundIntentId } : {}),
+          ...(outboundIntentId ? { outboundIntentId } : {}),
           ...(execRes.data !== undefined ? { data: execRes.data } : {}),
           ...(execRes.error ? { reason: execRes.error } : {}),
           ...(opts.redLines ? { redLines: opts.redLines } : {}),
@@ -279,6 +281,45 @@ export class AppActionGate {
     return channelId
   }
 
+  private createDraft(
+    gate: OutboundGate,
+    install: InstalledDirectoryAppRecord,
+    action: AppActionManifest,
+    request: Pick<PendingDispatchMeta, 'caller' | 'args'> & { readonly amount: { readonly currency: string; readonly amount: number } | null },
+    requestedLevel: AutonomyLevel,
+  ) {
+    const tier = classifyAction(install, action)
+    const destination = appActionTarget(install, action.id)
+    const actionIntent: ActionIntent = {
+      channel: this.ensureGateChannel(install), kind: `app.${action.kind}`, target: destination,
+      redLines: leavesThisMac(tier) ? ['business_write'] : [],
+      payload: {
+        appId: install.appId, actionId: action.id, caller: request.caller, args: request.args,
+        simulatedPaperExecution: tier.paper, involvesMoney: tier.money,
+        ...(request.amount && { structuredAmount: { currency: request.amount.currency, amount: request.amount.amount } }),
+      },
+    }
+    return gate.createDraft({
+      owner: install.owner, initiatedBy: request.caller === 'app_ui' ? 'owner' : 'agent',
+      project: `app.${install.appId}`, sourceRef: `app:${install.appId}:${randomUUID()}`,
+      target: destination, grantVersion: install.snapshotSha256, audience: [],
+      provenance: [{ kind: 'entity', ref: destination, sensitivity: 'normal' }],
+      knowledgeRevisions: [], requestedLevel, actionIntent,
+    })
+  }
+
+  /**
+   * An unattended draft expires after half an hour, but a request waits for the owner as long as it is shown.
+   * An expired draft never reached the worker, so the owner's approval continues with a new one for the same request.
+   */
+  private renewDraft(gate: OutboundGate, install: InstalledDirectoryAppRecord, action: AppActionManifest, meta: PendingDispatchMeta): string {
+    const entry = this.deps.storage.getAction(install.owner, meta.actionLogId)!
+    const amount = entry.amount === null ? null : { amount: entry.amount, currency: entry.currency ?? action.monetary.currency ?? 'USD' }
+    const { idempotencyKey } = this.createDraft(gate, install, action, { caller: meta.caller, args: meta.args, amount }, 'ask')
+    this.deps.storage.setOutboundIntent(install.owner, meta.actionLogId, idempotencyKey)
+    return idempotencyKey
+  }
+
   private async dispatchThroughGate(
     install: InstalledDirectoryAppRecord,
     action: AppActionManifest,
@@ -291,6 +332,9 @@ export class AppActionGate {
       return { outcome: 'denied', error: `OutboundGate is unavailable to settle persisted outbound intent '${outboundIntentId}'` }
     }
     if (this.deps.outboundGate && outboundIntentId) {
+      const gate = this.deps.outboundGate
+      const expired = () => meta.approvedByOwner && gate.getIntent(install.owner, outboundIntentId!)?.expired === true
+      if (expired()) outboundIntentId = this.renewDraft(gate, install, action, meta)
       // M2: Always ensure channel writer is registered even after Core restart with a fresh OutboundChannelRouter!
       this.ensureGateChannel(install)
       const draft = this.deps.outboundGate.getIntent(install.owner, outboundIntentId)
@@ -307,7 +351,10 @@ export class AppActionGate {
           acknowledgedRedLines,
         }, { local: !leavesThisMac(classifyAction(install, action)) })
         // Once the worker has run, only its settled result counts, whatever became of the gate's own record.
-        return this.lastWorkerResult.get(outboundIntentId)
+        const result = this.lastWorkerResult.get(outboundIntentId)
+        // It can also expire between the approval and the hand-over.
+        if (!result && expired()) return await this.dispatchThroughGate(install, action, outboundIntentId, meta, acknowledgedRedLines)
+        return result
           ?? { outcome: 'denied', error: `OutboundGate state=${submitted.state}` }
       } catch (err) {
         return this.lastWorkerResult.get(outboundIntentId)
@@ -388,36 +435,13 @@ export class AppActionGate {
     }
 
     const redLines: string[] = []
-    const intentRedLines: ActionIntent['redLines'] = []
-    if (isLiveMoney) {
-      redLines.push('money_or_financial_order')
-      intentRedLines.push('business_write')
-    }
-    if (writesOutside) {
-      redLines.push('business_write')
-      if (!intentRedLines.includes('business_write')) intentRedLines.push('business_write')
-    }
+    if (isLiveMoney) redLines.push('money_or_financial_order')
+    if (writesOutside) redLines.push('business_write')
 
     let outboundIntentId: string | undefined
     let draftRequiresConfirmation = false
     if (this.deps.outboundGate) {
-      const channelId = this.ensureGateChannel(install)
-      const destination = appActionTarget(install, action.id)
-      const actionIntent: ActionIntent = {
-        channel: channelId, kind: `app.${action.kind}`, target: destination, redLines: intentRedLines,
-        payload: {
-          appId: install.appId, actionId: action.id, caller: input.caller, args: input.args,
-          simulatedPaperExecution, involvesMoney: isLiveMoney,
-          ...(amountInfo ? { structuredAmount: { currency: amountInfo.currency, amount: amountInfo.amount } } : {}),
-        },
-      }
-      const draft = this.deps.outboundGate.createDraft({
-        owner: input.owner, initiatedBy: input.caller === 'app_ui' ? 'owner' : 'agent',
-        project: `app.${install.appId}`, sourceRef: `app:${install.appId}:${randomUUID()}`,
-        target: destination, grantVersion: install.snapshotSha256, audience: [],
-        provenance: [{ kind: 'entity', ref: destination, sensitivity: 'normal' }],
-        knowledgeRevisions: [], requestedLevel: effectiveLevel, actionIntent,
-      })
+      const draft = this.createDraft(this.deps.outboundGate, install, action, { caller: input.caller, args: input.args, amount: amountInfo }, effectiveLevel)
       outboundIntentId = draft.idempotencyKey
       const isExternalOrMoney = isLiveMoney || writesOutside
       const resolved = resolveDraftConfirmation(draft, effectiveLevel, redLines, { isExternalOrMoney, simulatedPaperExecution })

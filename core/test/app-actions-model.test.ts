@@ -19,8 +19,7 @@ import { MIGRATIONS } from '../storage/migrations/index.ts'
 import { defaultInstall, installApp, until } from './default-install.ts'
 
 // The model in formal/app-actions, played against the real gate, worker process and proxy.
-// A test marked `expectFailure` is a finding of that model. Once its defect is fixed the test reports a failure:
-// remove the mark, and the finding from formal/app-actions/README.md.
+// Each test named `<finding>: …` is an order of events that model found to break the code of its time.
 
 const workerCode = (version: number) => `
 const wait = ms => new Promise(done => setTimeout(done, ms))
@@ -205,12 +204,13 @@ test('stuck: an order is settled although another program got the old process nu
   assert.deepEqual(ids.map(outcome), ['unknown', 'unknown'], 'The order is still executing')
 })
 
-test('expired: an order shown as waiting for approval can be approved', { expectFailure: /cannot be approved/ }, async t => {
-  const { order, decide, clock, gate, outcome } = await broker(t)
+test('expired: an order shown as waiting for approval can be approved', async t => {
+  const { order, decide, clock, gate, outcome, seen } = await broker(t)
   const id = await order('a')
   await clock.advanceBy(31 * 60_000)
-  gate.expireUnattended('alice')
-  if (outcome(id) !== 'pending_owner_approval') return
+  assert.equal(gate.expireUnattended('alice').length, 1)
+  assert.equal(outcome(id), 'pending_owner_approval')
   const result = await decide(id, 'approve')
   assert.equal(result.outcome, 'executed', `It was shown as waiting and cannot be approved: ${result.reason}`)
+  assert.equal(seen.length, 1)
 })

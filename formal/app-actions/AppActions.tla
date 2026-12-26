@@ -12,8 +12,7 @@ CONSTANTS
   Kind,        \* "order": leaves this Mac and always asks. "paper": changes the app's own book, may run by itself
   Limit,       \* maxDailyAmount. Every row costs 1
   Days, Crashes, Deaths, Edits, Polls, Disables, Expiries,   \* how often each of these may happen
-  Break,       \* checks taken out of the code, to see a rule fail
-  Repair       \* changes to the code that would close a finding
+  Break        \* checks taken out of the code, to see a rule fail
 
 Poll == 0       \* who waits for a wake: a row, a due source poll, or nobody
 Nobody == -1
@@ -139,13 +138,13 @@ SayNo(r) ==
                  requests, runs, ran, approvedFor, settledNo, told, offence>>
 
 (* UnifiedPolicyGate.expireUnattendedIntents in core/policy/gate.ts, every 5 minutes: a draft older than 30 minutes
-   is denied. The ledger row is not told. *)
+   is denied. The ledger row is not told and waits on. It can also happen just after the owner approved. *)
 DraftExpires(r) ==
-  /\ Quiet /\ row[r] = "pending" /\ draft[r] /\ left.expiry > 0
+  /\ Quiet /\ draft[r] /\ left.expiry > 0
+  /\ row[r] = "pending" \/ (work[r] = "gate" /\ approvedFor[r] # 0)
   /\ left' = [left EXCEPT !.expiry = @ - 1]
   /\ draft' = [draft EXCEPT ![r] = FALSE]
-  /\ row' = [row EXCEPT ![r] = IF "expiry" \in Repair THEN "denied" ELSE @]
-  /\ UNCHANGED <<day, snap, sentNote, exec, process, folder, server, today, past>>
+  /\ UNCHANGED <<row, day, snap, sentNote, exec, process, folder, server, today, past>>
 
 (* commitScheduledUndo, from its timer. A restart arms the timer again. *)
 UndoWindowEnds(r) ==
@@ -185,6 +184,14 @@ GateRefuses(r) ==
   /\ Settle([x \in {r} |-> "refused"])
   /\ UNCHANGED <<day, snap, sentNote, draft, seen, process, folder, server, today, left,
                  requests, runs, ran, approvedFor, saidNo, settledNo, offence>>
+
+(* dispatchThroughGate finds the draft of an approved row expired, and goes on with a new one: renewDraft. *)
+DraftIsRenewed(r) ==
+  /\ Quiet /\ work[r] = "gate" /\ ~draft[r]
+  /\ IF "renew" \in Break
+     THEN /\ Settle([x \in {r} |-> "refused"]) /\ offence' = offence \cup {"refused as expired"} /\ UNCHANGED draft
+     ELSE /\ draft' = [draft EXCEPT ![r] = TRUE] /\ UNCHANGED <<row, told, work, grant, offence>>
+  /\ UNCHANGED <<day, snap, sentNote, seen, process, folder, server, today, left, requests, runs, ran, approvedFor, saidNo, settledNo>>
 
 GatePasses(r) ==
   /\ Quiet /\ work[r] = "gate" /\ draft[r]
@@ -413,6 +420,7 @@ Next ==
   \/ SwitchOff
   \/ \E r \in Rows : GateRefuses(r)
   \/ \E r \in Rows : GatePasses(r)
+  \/ \E r \in Rows : DraftIsRenewed(r)
   \/ Wake \/ WorkerReady \/ StopStarts \/ StopEnds \/ WorkerDies
   \/ IdleTimerEnds \/ PollDue \/ PollAnswered
   \/ \E r \in Rows : WorkerSends(r)
@@ -451,11 +459,9 @@ OutsideWithinLimit == \A d \in 1..Days : Cardinality({r \in Rows : day[r] = d /\
 NoApprovalOverUnknown == "approved over unknown" \notin offence
 OnlySwitchingOffStopsAnOrder == proc = "stopping" /\ Running # {} => SwitchingOff
 NothingSentOverUnknown == "sent over unknown" \notin offence
+PendingCanBeApproved == "refused as expired" \notin offence
 OwnerIsTold == \A r \in Rows : row[r] = "unknown" => told[r]
 ExecutingWillEnd == \A r \in Rows : row[r] = "executing" => work[r] # "idle"
 
 EveryExecutionEnds == \A r \in Rows : row[r] = "executing" ~> row[r] # "executing"
-
-(* Rules the code breaks today. Each is a finding in README.md. *)
-PendingCanBeApproved == \A r \in Rows : row[r] = "pending" => draft[r]
 =============================================================================

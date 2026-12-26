@@ -10,15 +10,13 @@ The question is about the order of events, so this is a TLA+ model that TLC chec
 
 ```sh
 node formal/app-actions/check.mjs                        # everything, about 80 seconds
-node formal/app-actions/check.mjs code finding-stuck     # only these checks
-node --test core/test/app-actions-model.test.ts          # the findings against the real code, about 15 seconds
+node formal/app-actions/check.mjs code broken-pid        # only these checks
+node --test core/test/app-actions-model.test.ts          # the orders of events it found, against the real code, about 15 seconds
 ```
 
-The first run downloads the pinned checker and a Java runtime into `~/.cache/supamec-formal` (`formal/tools.sh`). There are four kinds of check:
+The first run downloads the pinned checker and a Java runtime into `~/.cache/supamec-formal` (`formal/tools.sh`). There are two kinds of check:
 
-- `code`, `limit`, `paper`, `ends`, `chart`: the code as it is. Every rule it keeps must hold.
-- `finding-*`: a rule the code breaks today. The check expects exactly that break.
-- `repaired*`: with all findings closed, every rule must hold. This shows that no finding hides another one.
+- `code`, `limit`, `paper`, `ends`, `chart`: the code as it is. Every rule must hold.
 - `broken-*`: one check taken out of the code. The rule that guards it must break.
 
 ## Rules the code keeps
@@ -37,17 +35,24 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `NoApprovalOverUnknown` | While one outcome is unknown, no further order can be approved. | that check is gone (`broken-unresolved`) |
 | `NothingSentOverUnknown` | An order that was already approved does not leave either. | the check before sending is gone (`broken-held`) |
 | `OnlySwitchingOffStopsAnOrder` | A running action is not cut off by the idle timer or by new files. Only switching the app off stops it. | the idle timer runs during an action (`broken-idle`), a restart does not wait for it (`broken-hold`) |
+| `PendingCanBeApproved` | An approval is not refused because the request has waited for long. | an expired draft is not replaced (`broken-renew`) |
 | `OwnerIsTold` | The owner gets a notice for every outcome that becomes unknown. | a start settles old rows in silence (`broken-told`) |
 | `ExecutingWillEnd`, `EveryExecutionEnds` | A row that says `executing` has somebody working on it, and ends. | a start does not settle old rows (`broken-recovery`), or takes any program with the old process number for the one that ran the action (`broken-pid`) |
 
 ## Findings
 
-Each one was replayed against the real gate, worker process and proxy by the test of the same name in `core/test/app-actions-model.test.ts`. Those tests are marked as expected failures.
+The model found eight orders of events that broke a rule. Each was replayed against the real gate, worker process and proxy, and is fixed. The replay is the test of the same name in `core/test/app-actions-model.test.ts`, and a `broken-*` check takes the fix out again.
 
-**expired** (`PendingCanBeApproved`). An order is shown as waiting but can no longer be approved.
-1. An app asks for an order, which also creates an outbound draft.
-2. After 30 minutes `expireUnattendedIntents` denies the draft. The ledger row stays `pending_owner_approval` and keeps its share of the limit for new requests.
-3. The owner approves. The row turns to `denied` with "no longer pending".
+| Finding | What went wrong | What holds now |
+|---|---|---|
+| idle-stop | A poll that ended during an order set the idle timer to 5 seconds, and the worker was stopped in the middle of the order. | There is no idle timer while an action runs, and new files restart the worker only after it. |
+| newer-code | A worker file saved after the approval was loaded and got the order with the right to send. | The worker runs from a copy of one version, and an action is handed only to the version it was approved for. |
+| older-code | A worker file saved while the folder was invalid was forgotten, and old code ran an order for the new version. | A worker that holds another version is replaced first. |
+| sent-over-unknown | A second approved order left after the first had become unknown. | The check is made again just before sending, across all orders of the app that move money. |
+| late-answer | The owner settled an order as not done while the server was still answering, and the answer was dropped. | An order can be settled by hand only once no answer can come. |
+| not-told | An order whose outcome was lost in a restart became unknown without a notice. | The notice is written together with the outcome, also at the start of Core. |
+| stuck | Another program had the old process number, so the order stayed `executing`. | A process counts only if it started before the order did. |
+| expired | The draft behind an order expired after 30 minutes, and approving the order that was still shown was refused. | The approval goes on with a new draft. |
 
 ## How the model maps to the code
 
@@ -60,6 +65,7 @@ Files are in `core/extensions/` unless a path is given. One step is one stretch 
 | `UndoWindowEnds` | `AppActionGate.commitScheduledUndo` |
 | `OwnerSettles` | `AppActionGate.resolveUnknown` |
 | `DraftExpires` | `UnifiedPolicyGate.expireUnattendedIntents` in `core/policy/gate.ts` |
+| `DraftIsRenewed` | `AppActionGate.dispatchThroughGate`, `renewDraft` |
 | `SwitchOff`, `StopEnds` | `DirectoryAppRuntime.disableApp` |
 | `GateRefuses`, `GatePasses` | `AppActionGate.dispatchThroughGate`, `runApproveAndSubmitFlow` in `core/outbound/gate-flows.ts`, the channel writer in `ensureGateChannel`, `AppActionExecutor.execute` up to its wait |
 | `Wake`, `WorkerReady` | `AppProcessHost.wakeAppProcessUnlocked`, `spawnWorker`, the copy made in `buildAppWorkerSpawnSpec`, then `invokeWorkerAction` or `runScheduledSourcePoll`; `lifecycle/init` in `app-worker-bootstrap.mjs` |
