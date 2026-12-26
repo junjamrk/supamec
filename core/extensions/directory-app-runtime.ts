@@ -323,7 +323,7 @@ export class DirectoryAppRuntime {
     this.processHost.clearSourcePollSchedules(appId)
     this.chiefBridge.unregisterAppTools(appId)
     this.storage.setInstallEnabled(this.owner, appId, false, 'integrity_mismatch', this.nowMs())
-    await this.processHost.stopIdleAppProcess(appId)
+    await this.processHost.shutdownAppProcess(appId)
     this.notify({
       owner: this.owner, appId, kind: 'integrity_mismatch', timestampMs: this.nowMs(),
       title: `${this.storage.getInstall(this.owner, appId)?.manifest.name ?? appId} was switched off`,
@@ -344,7 +344,7 @@ export class DirectoryAppRuntime {
       this.processHost.clearSourcePollSchedules(install.appId)
       this.chiefBridge.unregisterAppTools(install.appId)
       this.storage.setInstallEnabled(this.owner, install.appId, false, 'integrity_mismatch', this.nowMs())
-      void this.processHost.stopIdleAppProcess(install.appId).catch((err) => {
+      void this.processHost.shutdownAppProcess(install.appId).catch((err) => {
         this.onErrorHook?.(`integrityStop:${install.appId}`, err)
       })
       this.broadcastStreamEvent(install.appId, {
@@ -671,7 +671,7 @@ export class DirectoryAppRuntime {
 
   async disableApp(appId: string, reason = 'disabled_by_owner'): Promise<InstalledDirectoryAppRecord> {
     this.processHost.clearSourcePollSchedules(appId)
-    await this.processHost.stopIdleAppProcess(appId)
+    await this.processHost.shutdownAppProcess(appId)
     this.chiefBridge.unregisterAppTools(appId)
     const updated = this.storage.setInstallEnabled(this.owner, appId, false, reason, this.nowMs())
     if (!updated) throw new Error(`App '${appId}' not found`)
@@ -684,7 +684,7 @@ export class DirectoryAppRuntime {
     if (!existing) return false
     this.hotReloader.unwatchApp(appId)
     this.processHost.clearSourcePollSchedules(appId)
-    await this.processHost.stopIdleAppProcess(appId)
+    await this.processHost.shutdownAppProcess(appId)
     this.chiefBridge.unregisterAppTools(appId)
     this.processHost.forgetApp(appId)
     withStoreSavepoint(this.storage.rawDb, () => {

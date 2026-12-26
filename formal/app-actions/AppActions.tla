@@ -11,7 +11,7 @@ CONSTANTS
   Rows,        \* ledger rows, asked for in this order
   Kind,        \* "order": leaves this Mac and always asks. "paper": changes the app's own book, may run by itself
   Limit,       \* maxDailyAmount. Every row costs 1
-  Days, Crashes, Deaths, Edits, Polls, Disables, Expiries,   \* how often each of these may happen
+  Days, Crashes, Deaths, Edits, Polls, Disables, Changes, Expiries,   \* how often each of these may happen
   Break        \* checks taken out of the code, to see a rule fail
 
 Poll == 0       \* who waits for a wake: a row, a due source poll, or nobody
@@ -57,7 +57,7 @@ Init ==
   /\ proc = "asleep" /\ loaded = 0 /\ queue = <<>> /\ idle = "off" /\ poll = "none" /\ pollSlept = FALSE
   /\ enabled = TRUE /\ installed = 1 /\ disk = 1 /\ diskValid = TRUE /\ reloadDue = FALSE /\ workerTouched = FALSE
   /\ server = All("none") /\ today = 1
-  /\ left = [crash |-> Crashes, death |-> Deaths, edit |-> Edits, poll |-> Polls, disable |-> Disables,
+  /\ left = [crash |-> Crashes, death |-> Deaths, edit |-> Edits, poll |-> Polls, disable |-> Disables, change |-> Changes,
              expiry |-> Expiries]
   /\ requests = All(0) /\ runs = All(0) /\ ran = All(0) /\ approvedFor = All(0)
   /\ saidNo = All(FALSE) /\ settledNo = All(FALSE) /\ told = All(FALSE) /\ offence = {}
@@ -70,7 +70,8 @@ Head1 == Head(queue)
 Running == {r \in Rows : work[r] = "running"}
 SwitchingOff == \E i \in 1..Len(queue) : queue[i].why = "disable"
 Holding ==
-  /\ queue # <<>> /\ Head1.op = "restart" /\ proc = "running"
+  /\ queue # <<>> /\ Head1.op \in {"stop", "restart"} /\ proc = "running"
+  /\ Head1.why \notin Break
   /\ Running # {} /\ ~SwitchingOff /\ "hold" \notin Break
 Quiet == queue = <<>> \/ proc \in {"spawning", "stopping"} \/ Holding
 
@@ -167,7 +168,13 @@ OwnerSettles(r) ==
   /\ UNCHANGED <<day, snap, sentNote, draft, exec, process, folder, server, today, left,
                  requests, runs, ran, approvedFor, saidNo, told, offence>>
 
-(* DirectoryAppRuntime.disableApp: waits for the worker to stop, then writes enabled = 0 (in StopEnds). *)
+ChangeWorker(why) ==
+  /\ Quiet /\ enabled /\ proc = "running" /\ left.change > 0
+  /\ left' = [left EXCEPT !.change = @ - 1]
+  /\ queue' = Append(queue, [op |-> IF why = "manual" THEN "stop" ELSE "restart", who |-> Nobody, why |-> why])
+  /\ UNCHANGED <<ledger, exec, proc, loaded, idle, poll, pollSlept, folder, server, today, past>>
+
+(* disableApp updates enabled in StopEnds. *)
 SwitchOff ==
   /\ Quiet /\ enabled /\ left.disable > 0
   /\ left' = [left EXCEPT !.disable = 0]
@@ -418,6 +425,7 @@ Next ==
   \/ \E r \in Rows : DraftExpires(r)
   \/ \E r \in Rows : OwnerSettles(r)
   \/ SwitchOff
+  \/ ChangeWorker("manual") \/ ChangeWorker("permissions")
   \/ \E r \in Rows : GateRefuses(r)
   \/ \E r \in Rows : GatePasses(r)
   \/ \E r \in Rows : DraftIsRenewed(r)
