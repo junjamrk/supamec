@@ -6,7 +6,7 @@
 
 `AttentionEngine` 统一处理实时状态、打扰成本、配额和用户反馈。感知侧的 `ProactiveAttentionGate` 及桥接层的深度专注缓冲并入该引擎。迁移 `attention_posteriors` 中的反馈统计及 `proactive_proposals` 中的既有提议，保留各自的所有者和处理状态。
 
-一批输入进入等待后，即使再无新事件到达，定时器也要触发 `flushMicroBatch`。验收检查专注时的延迟、到期后的单次处理，以及迁移前后的反馈和待处理提议。[感知与专注状态回归](../../core/test/fusion-challenger-perception-drift.test.ts) · [0012 数据校验](0012-migration-backups.md)
+一批输入进入等待后，即使再无新事件到达，定时器也要触发 `flushMicroBatch`。验收检查专注时的延迟、到期后的单次处理，以及迁移前后的反馈和待处理提议。[打断时机回归](../../core/test/twin-interrupts.test.ts) · [0012 数据校验](0012-migration-backups.md)
 
 ## 修订：提议栈退役（迁移 062）
 
