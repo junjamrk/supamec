@@ -65,9 +65,10 @@ it('a plug-in runs inside Core only with a signature the owner trusts, over exac
   assert.equal((await hookBus.emitBeforeMemoryWrite({ owner: 'me', brain: 'work', content: 'x' })).blocked, true)
 
   writeFileSync(join(signed, 'rules.json'), '{"changed":true}')
-  await assert.rejects(loader.loadPack(signed), /integrity/iu)
+  const refusal = async () => (await loader.loadAll()).failed.find(each => each.id === 'signed')?.error ?? ''
+  assert.match(await refusal(), /integrity/iu)
   seal(signed)
-  await assert.rejects(loader.loadPack(signed), /signature/iu, 'a new checksum does not make the change signed')
+  assert.match(await refusal(), /signature/iu, 'a new checksum does not make the change signed')
 })
 
 it('an unsigned plug-in runs in the sandbox, reaches only the hosts it was granted, and asks before each use otherwise', async t => {

@@ -542,14 +542,6 @@ export class ScenarioPackRegistry {
     return await loader.loadAll()
   }
 
-  async loadDynamicPack(
-    pluginDir: string,
-    opts: Omit<ScenarioLoaderOptions, 'packRegistry'> = {},
-  ) {
-    const loader = await this.ensureDynamicLoader(opts.pluginsDir, opts)
-    return await loader.loadPack(pluginDir)
-  }
-
   async disableDynamicPack(packId: string): Promise<ScenarioLoaderStatus | null> {
     if (!this.dynamicLoader) return null
     const status = await this.dynamicLoader.disablePack(packId)

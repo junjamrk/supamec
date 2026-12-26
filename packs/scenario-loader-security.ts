@@ -1,33 +1,11 @@
 import { createPublicKey, timingSafeEqual, verify } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { scenarioManifestSchema, sha256Hex, type ScenarioLoaderOptions, type ScenarioManifest } from '../core/sdk/index.ts'
 import { canonicalJson, packSkillPath, readSkillFile } from '../core/sdk/plugin-host.ts'
 
-
 export const SCENARIO_FILE = 'scenario.json'
-export const APP_V2_FILE = 'app.json'
 export const SCENARIO_ENGINE_VERSION = '4.0.0'
-
-export function isDirectoryAppV2(dir: string): boolean {
-  const manifestPath = join(dir, APP_V2_FILE)
-  if (!existsSync(manifestPath)) return false
-  try {
-    const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as { protocol?: unknown }
-    return raw?.protocol === 'supamec.app.v2'
-  } catch {
-    return false
-  }
-}
-
-export function readDirectoryAppV2Header(dir: string): { id: string; name: string; version: string } {
-  const manifestPath = join(dir, APP_V2_FILE)
-  const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as { protocol?: unknown; id?: unknown; name?: unknown; version?: unknown }
-  if (raw?.protocol !== 'supamec.app.v2' || typeof raw.id !== 'string' || typeof raw.name !== 'string' || typeof raw.version !== 'string') {
-    throw new Error(`Invalid supamec.app.v2 manifest in ${dir}`)
-  }
-  return { id: raw.id, name: raw.name, version: raw.version }
-}
 
 interface ParsedSemver {
   major: number

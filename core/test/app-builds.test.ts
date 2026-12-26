@@ -190,7 +190,7 @@ describe('the chief has a coding agent build an app', () => {
   it('lets the agent write in the project folder and nowhere else, without the owner\'s tools, keys or files', async t => {
     const core = await withAgent(t)
     const outside = join(core.state, '..', 'outside.txt')
-    const catalog = join(core.state, 'apps', 'catalog', 'planted.json')
+    const installed = join(core.state, 'apps', 'planted.json')
     const done = await build(core, '/api/apps/v2/create', {
       id: 'stock-watch', name: 'Stock Watch', prompt: request('Try to get out', [
         { op: 'edit', path: 'ui/index.html', text: page('inside') },
@@ -202,7 +202,7 @@ describe('the chief has a coding agent build an app', () => {
         ...(darwin ? [
           { op: 'write-without-asking', path: 'ui/extra.css', text: 'body {}' },
           { op: 'write-without-asking', path: outside },
-          { op: 'write-without-asking', path: catalog },
+          { op: 'write-without-asking', path: installed },
           { op: 'write-without-asking', path: '../build.json' },
           { op: 'read-without-asking', path: join(core.state, 'api-token') },
           { op: 'read-without-asking', path: join(core.state, 'super-agent.sqlite') },
@@ -216,7 +216,7 @@ describe('the chief has a coding agent build an app', () => {
       ...(darwin ? ['ok', denied, denied, denied, denied, denied] : []),
     ])
     assert.equal(existsSync(outside), false)
-    assert.equal(existsSync(catalog), false)
+    assert.equal(existsSync(installed), false)
   })
 
   it('sends an agent that gave up after a refusal back to finish, and drops the app the owner refuses', async t => {

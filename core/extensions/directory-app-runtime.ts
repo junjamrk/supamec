@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import type {
   AppPermissionManifest,
   AppProcessState,
@@ -38,7 +38,7 @@ import {
   type AppProcessSnapshot,
 } from './app-process-host.ts'
 import { inspectDiskSnapshotIntegrity } from './app-process-spawn.ts'
-import { summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
+import { lintValidatedAppDirectory, type AppPublishLintDetails } from './app-publish-linter.ts'
 import { forgetApp, publisherChange } from './app-publishers.ts'
 import { AppRegistryService } from './app-registry.ts'
 import {
@@ -64,19 +64,17 @@ import {
   installDirectoryAppFromBundle,
   installDirectoryAppFromRegistry,
   lintInstalledDirectoryApp,
-  mountDirectoryAppForLoader,
-  verifyDirectoryAppForLoader,
+  mountDirectoryAppProject,
   type DirectoryAppInstallDeps,
   type InspectedAppBundleSummary,
 } from './directory-app-installer.ts'
 import type { AppActionDecision, AppStreamEvent, DirectoryAppListEntry, DirectoryAppRuntimeOptions } from './directory-app-runtime-types.ts'
-import type { DirectoryAppLoaderPort } from './scenario-loader-ports.ts'
 
 function tenantHash(owner: string): string {
   return createHash('sha256').update(owner).digest('hex').slice(0, 32)
 }
 
-export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
+export class DirectoryAppRuntime {
   readonly owner: string
   readonly tenantDir: string
   readonly installedRootDir: string
@@ -207,10 +205,9 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
       owner: opts.owner, installedRootDir: this.installedRootDir, storage: this.storage,
       buildsRootDir: join(this.tenantDir, 'builds'), pendingRootDir: this.pendingRootDir, nowMs: this.nowMs, onError: reportError,
       codingAgentRunner: opts.codingAgentRunner, onBuildFinished: opts.onAppBuildFinished,
-      holdForApproval: (sourceDir) => mountDirectoryAppForLoader({
-        sourceDir, owner: this.owner, enabled: true, storage: this.storage, nowMs: this.nowMs,
+      holdForApproval: (sourceDir) => mountDirectoryAppProject({
+        sourceDir, owner: this.owner, storage: this.storage, nowMs: this.nowMs,
         register: (args) => this.registerOrReloadUnlocked(args),
-        enableApp: (id, enableOpts) => this.enableApp(id, enableOpts), disableApp: (id, r) => this.disableApp(id, r),
       }),
       withActivationLock: (appId, fn) => this.withAppActivationLock(appId, fn),
       verifyIntegrity: (install) => this.assertSignedPackageIntegrity(install),
@@ -709,24 +706,20 @@ export class DirectoryAppRuntime implements DirectoryAppLoaderPort {
   listInboxEmissions(appId?: string, limit = 50): readonly AppChiefInboxRecord[] { return this.chiefBridge.listRecentEmissions(appId, limit) }
   listActionHistory(appId: string, limit = 100): AppActionLedgerEntry[] { return this.storage.listActions(this.owner, appId, limit) }
 
-  verifyDirectoryApp(sourceDir: string) { return verifyDirectoryAppForLoader(sourceDir) }
-  mountFromLoader(input: { readonly sourceDir: string; readonly owner: string; readonly enabled: boolean; readonly explicitEnable?: boolean; readonly approvedDigest?: string }) {
-    return mountDirectoryAppForLoader({
-      ...input, storage: this.storage, nowMs: this.nowMs,
-      register: (args) => this.registerOrReloadDirectoryApp(args),
-      enableApp: (id, enableOpts) => this.enableApp(id, enableOpts),
-      disableApp: (id, r) => this.disableApp(id, r),
+  /** Takes in a project folder the owner put into the plugins folder. It is linted here because nobody has looked at it yet. */
+  async mountProject(sourceDir: string): Promise<void> {
+    const validated = validateAppDirectory(sourceDir)
+    const { id } = validated.manifest
+    if (id !== basename(sourceDir)) throw new Error(`Directory app '${id}' must be in a folder of the same name`)
+    const audit = lintValidatedAppDirectory(validated)
+    if (!audit.passed) {
+      const reasons = [...audit.embeddedSecretFindings, ...audit.undeclaredEgressFindings, ...audit.undeclaredPermissionFindings]
+      throw new Error(`Directory app '${id}' failed security lint: ${reasons.join('; ')}`)
+    }
+    await mountDirectoryAppProject({
+      sourceDir, owner: this.owner, storage: this.storage, nowMs: this.nowMs,
+      register: args => this.registerOrReloadDirectoryApp(args),
     })
-  }
-  async unmountFromLoader(appId: string, disableInRuntime: boolean): Promise<void> {
-    await this.stopIdleAppProcess(appId)
-    this.chiefBridge.unregisterAppTools(appId)
-    if (disableInRuntime && this.storage.getInstall(this.owner, appId)) await this.disableApp(appId, 'unloaded_by_loader')
-  }
-  getLoaderStatus(appId: string) {
-    const live = this.storage.getInstall(this.owner, appId)
-    if (!live) return null
-    return { enabled: live.enabled, version: live.version, permissions: live.enabled ? summarizeManifestPermissions(live.manifest) : [] }
   }
 
   async close(): Promise<void> {
@@ -747,10 +740,4 @@ export function getOrCreateDirectoryAppRuntime(input: DirectoryAppRuntimeOptions
   let rt = byOwner.get(input.owner)
   if (!rt) { rt = new DirectoryAppRuntime(input); byOwner.set(input.owner, rt) }
   return rt
-}
-
-export function attachDirectoryAppRuntime(storeKey: object, runtime: DirectoryAppRuntime): void {
-  const host = storeKey as DirectoryAppRuntimeStoreHost
-  const byOwner = host.__directoryAppRuntimes ?? (host.__directoryAppRuntimes = new Map())
-  byOwner.set(runtime.owner, runtime)
 }

@@ -1,6 +1,4 @@
 import { ScenarioPackRuntime } from '../extensions/scenario-pack-runtime.ts'
-import type { DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
-import { createLazyDirectoryAppLoaderPort } from './app-coding-runner.ts'
 import { streamSchema } from '../domain.ts'
 import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -244,10 +242,6 @@ export async function wireCoreSubsystems(params: {
   })
   packCleanups.push(() => packRuntime.close())
 
-  const lazyDirectoryAppPort = createLazyDirectoryAppLoaderPort(
-    ownerForKnowledge,
-    () => store.context.services.directoryAppRuntime,
-  )
   const pluginsDir = options.pluginsDir
     ?? (options.dbPath !== ':memory:' ? join(dirname(options.dbPath), 'plugins') : undefined)
   if (pluginsDir) {
@@ -258,8 +252,6 @@ export async function wireCoreSubsystems(params: {
       hookBus,
       mcpClientHub,
       toolPlane,
-      directoryAppRuntime: lazyDirectoryAppPort,
-      owner: ownerForKnowledge,
       ...(options.trustedPluginIds ? { trustedPluginIds: options.trustedPluginIds } : {}),
       ...(options.trustedPublicKeys ? { trustedPublicKeys: options.trustedPublicKeys } : {}),
     }).catch(err => config?.onError?.(err))
