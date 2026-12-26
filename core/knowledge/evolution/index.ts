@@ -52,7 +52,5 @@ export {
   type ImplicitObservationInput,
   type PostTurnEvolutionContext,
   type QuickDismissalSignal,
-  type VerifiedOutcome,
   type RuleFeedbackResult,
 } from './types.ts'
-export { DecisionLoop, type DecisionBatch, type DecisionScope, type DecisionState, type DecisionTask } from './decision-loop.ts'

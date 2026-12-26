@@ -691,7 +691,6 @@ export function wireProactivitySubsystems(params: {
       {
         onTrigger: async (routine) => {
           try {
-            if (options.appMarket?.isAppSpec(routine.agentSpecId)) return
             const outcome = await triggerRoutineExecution(routine, {
               nowMs: options.clock.now().getTime(),
               sourceEvent: {

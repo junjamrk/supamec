@@ -89,16 +89,12 @@ public struct ScenarioPackSummary: Codable, Hashable, Sendable {
 
 extension ScenarioPackSummary {
   public enum Trust: CoreStringEnum {
-    case data
     case declarative
-    case sandboxedUi
     case trustedWorker
     case undocumented(String)
 
     public static let wireValues: [(Trust, String)] = [
-      (.data, "data"),
       (.declarative, "declarative"),
-      (.sandboxedUi, "sandboxed-ui"),
       (.trustedWorker, "trusted-worker"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }

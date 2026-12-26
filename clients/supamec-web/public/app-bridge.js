@@ -211,7 +211,6 @@ export function projectSurface(raw, expected) {
     appId,
     resource: expected,
     surfaceResource: raw.resource,
-    isV2: Boolean(raw.appId || (Array.isArray(raw.tabs) && raw.tabs.length > 0) || raw.manifest),
     html: injectGuestSdk(raw.html),
     rawHtml: raw.html,
     digest: raw.digest,

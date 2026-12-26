@@ -18,7 +18,7 @@ import SupaMecAPI
     "actions": [],
   ])
   let parsed = try NativeSurfacePayload.parse(
-    from: payloadData, expectedSurface: "ui://stock-desk", expectedAppId: "stock-desk", forceV2: true
+    from: payloadData, expectedSurface: "ui://stock-desk", expectedAppId: "stock-desk"
   )
   #expect(parsed.html.utf8.count > 2 * 1024 * 1024)
 
@@ -33,7 +33,7 @@ import SupaMecAPI
   ])
   #expect(throws: CoreError.badResponse) {
     _ = try NativeSurfacePayload.parse(
-      from: oversizedData, expectedSurface: "ui://stock-desk", expectedAppId: "stock-desk", forceV2: true
+      from: oversizedData, expectedSurface: "ui://stock-desk", expectedAppId: "stock-desk"
     )
   }
 

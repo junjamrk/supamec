@@ -9,7 +9,7 @@ import { badge, chiefSetupId, cliIconHtml, frame, group, icon, item, levelContro
 import { assistantControls } from './assistant-ui.js'
 import { briefingPage, chiefBriefing, sessionResults } from './automation-results.js'
 import { brainPage } from './brain-ui.js'
-import { conversationPage, feedPage } from './conversation-ui.js'
+import { conversationPage, reviewFeed } from './conversation-ui.js'
 import { reviewDelivery, reviseDelivery, decideCard, settleSend } from './session-delivery.js'
 import { firstConnection, openDepth } from './reading-session.js'
 import { settingsPage, settingsModal } from './settings-ui.js'
@@ -266,8 +266,7 @@ export function createWorkspace(host) {
     }
     const row = ctx.ws.sessions.find(s => 'view:' + s.id === ui.route)
     const conversation = row?.kind === 'person' || row?.kind === 'group'
-    const liveRoom = ctx.ws.sessionsAvailable && (conversation || row?.kind === 'connection' ||
-      (row?.kind === 'app' && !hasAppSurface(row)))
+    const liveRoom = ctx.ws.sessionsAvailable && (conversation || row?.kind === 'connection')
     if (state.room && (!liveRoom || state.room.id !== row.id || state.room.owner !== row.owner)) closeRoom()
     if (!row) {
       detail.clear()
@@ -299,12 +298,11 @@ export function createWorkspace(host) {
     if (isBuiltinStructuredSurface(s)) {
       return builtinStructuredPage(ctx, s)
     }
-    if (s.kind === 'worktree' || s.kind === 'app') {
+    if (s.kind === 'worktree') {
       const results = sessionResults(ctx, s.id, s.results)
-      const page = s.kind === 'worktree' ? worktreePage : feedPage
-      return page({ ...ctx, frame: (hud, stream, ...rest) => frame(hud, results + stream, ...rest) }, s)
+      return worktreePage({ ...ctx, frame: (hud, stream, ...rest) => frame(hud, results + stream, ...rest) }, s)
     }
-    return conversation ? conversationPage(ctx, s) : feedPage(ctx, s)
+    return conversation ? conversationPage(ctx, s) : reviewFeed(ctx, s)
   }
 
   function renderPage() {

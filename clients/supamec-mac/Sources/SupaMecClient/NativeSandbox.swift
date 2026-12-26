@@ -55,7 +55,6 @@ struct NativeSurfaceTab: Identifiable, Equatable, Sendable {
 struct NativeSurfacePayload: Sendable {
   static let maxRenderedHtmlBytes = 4 * 1024 * 1024
 
-  let isV2: Bool
   let appId: String?
   let tabId: String?
   let resource: String
@@ -85,7 +84,7 @@ struct NativeSurfacePayload: Sendable {
     return resource == appBase || resource.hasPrefix(appBase + "/")
   }
 
-  static func parse(from data: Data, expectedSurface: String, expectedAppId: String, forceV2: Bool) throws -> NativeSurfacePayload {
+  static func parse(from data: Data, expectedSurface: String, expectedAppId: String) throws -> NativeSurfacePayload {
     let raw = try CoreJSON.decode(JSONValue.self, from: data)
     guard let resource = raw["resource"]?.stringValue,
           let html = raw["html"]?.stringValue,
@@ -124,10 +123,8 @@ struct NativeSurfacePayload: Sendable {
       if case .number(let n) = raw["revision"] { return String(Int(n)) }
       return ""
     }()
-    let isV2 = forceV2 || raw["protocol"]?.stringValue == "supamec.app.v2" || raw["appId"]?.stringValue != nil
-
     return NativeSurfacePayload(
-      isV2: isV2, appId: raw["appId"]?.stringValue, tabId: raw["tabId"]?.stringValue,
+      appId: raw["appId"]?.stringValue, tabId: raw["tabId"]?.stringValue,
       resource: resource, html: html, digest: digest, revisionTag: revTag,
       tabs: parsedTabs, actions: parsedActions, rawJSON: raw
     )
@@ -191,7 +188,6 @@ struct NativeSurfaceActionRow: Identifiable, Equatable {
   let redLines: [String]
   let amountLabel: String?
   let createdAt: Int
-  let isV2: Bool
   /// The request that left before the outcome was lost.
   var sentWrite: String?
 
@@ -261,21 +257,10 @@ struct NativeSurfaceActionRow: Identifiable, Equatable {
     return NativeSurfaceActionRow(
       id: id, action: action, state: state, statusBadge: badge,
       argsJSON: NativeSurfacePayload.prettyJSON(raw["args"] ?? raw["input"] ?? .object([:])),
-      reason: reason, redLines: redLines, amountLabel: amountLabel, createdAt: createdAt, isV2: true,
+      reason: reason, redLines: redLines, amountLabel: amountLabel, createdAt: createdAt,
       sentWrite: raw["result"]?["_sentWrite"].map { sent in
         "\(sent["method"]?.stringValue ?? "") \(sent["host"]?.stringValue ?? "")\(sent["path"]?.stringValue ?? "")"
       }
-    )
-  }
-
-  @MainActor static func fromV1(_ item: GetSessionActionsResponse.Item) -> NativeSurfaceActionRow {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    let jsonText = (try? String(decoding: encoder.encode(item.input), as: UTF8.self)) ?? "{}"
-    let st: StateKind = item.status == .pending ? .pendingApproval : item.status == .approved ? .approved : .rejected
-    return NativeSurfaceActionRow(
-      id: item.id, action: item.action, state: st, statusBadge: sessionText("package_" + item.status.rawValue),
-      argsJSON: jsonText, reason: item.reason, redLines: item.redLines, amountLabel: nil, createdAt: item.createdAt, isV2: false
     )
   }
 }

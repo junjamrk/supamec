@@ -1,7 +1,4 @@
 import { CodingAgentUnavailable, type AppCodingAgentRunner } from '../extensions/app-builds.ts'
-import { validateAppDirectory } from '../extensions/directory-app-manifest.ts'
-import type { DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
-import type { DirectoryAppLoaderPort } from '../extensions/scenario-loader-ports.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import type { HarnessEngine } from '../harness/engine.ts'
 import {
@@ -127,38 +124,5 @@ export function createHostCodingAgentRunner({ store, owner, harness, runtimes, n
         runtimes.unregister(runtimeId)
       },
     }
-  }
-}
-
-export function createLazyDirectoryAppLoaderPort(
-  owner: string,
-  getRuntime: () => DirectoryAppRuntime | undefined,
-): DirectoryAppLoaderPort {
-  const requireRuntime = (): DirectoryAppRuntime => {
-    const rt = getRuntime()
-    if (!rt) throw new Error('DirectoryAppRuntime is not initialized on this host')
-    return rt
-  }
-  return {
-    owner,
-    verifyDirectoryApp: (sourceDir) => {
-      const rt = getRuntime()
-      if (rt) return rt.verifyDirectoryApp(sourceDir)
-      const validated = validateAppDirectory(sourceDir)
-      return {
-        id: validated.manifest.id,
-        name: validated.manifest.name,
-        version: validated.manifest.version,
-        snapshotSha256: validated.snapshotSha256,
-        permissions: [],
-      }
-    },
-    mountFromLoader: (input) => requireRuntime().mountFromLoader(input),
-    unmountFromLoader: async (appId, disableInRuntime) => {
-      const rt = getRuntime()
-      if (rt) await rt.unmountFromLoader(appId, disableInRuntime)
-    },
-    getLoaderStatus: (appId) => getRuntime()?.getLoaderStatus(appId) ?? null,
-    disableApp: (appId, reason) => requireRuntime().disableApp(appId, reason),
   }
 }

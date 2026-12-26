@@ -6,8 +6,7 @@ import { handleSessionDeliveries } from './session-deliveries.ts'
 import { deliveryView } from '../../sessions/delivery.ts'
 import { unconfirmedNotices } from '../../sessions/unconfirmed-sends.ts'
 import { replyContext } from '../../sessions/reply-context.ts'
-import { applicationMessages } from '../../sessions/applications.ts'
-import { handleSessionActions } from './session-actions.ts'
+import { handleSessionSurface } from './session-surface.ts'
 import { reply } from '../contract.ts'
 import { ApiError, readJson, type ApiRouteContext } from '../context.ts'
 import { openWith } from '../../sessions/open-matters.ts'
@@ -38,7 +37,7 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
   const id = path[3]
   if (id && path[4] === 'knowledge') return handleBrain(ctx)
   if (id && path[4] === 'deliveries') return handleSessionDeliveries(ctx, id)
-  if (id && (path[4] === 'surface' || path[4] === 'actions')) return handleSessionActions(ctx, id)
+  if (id && path[4] === 'surface') return handleSessionSurface(ctx, id)
   if (id && req.method === 'POST' && path.length === 6 && path[4] === 'calibration' && path[5] === 'accept') {
     let rawBody: unknown
     try {
@@ -96,7 +95,6 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
     const person = seed.kind === 'person' && deps.memoryRouter?.people.forSession(owner, seed)
     const received = person ? person.evidence.filter(event => event.direction === 'inbound').length : 0
     const messages = 'streams' in seed ? sessionMessages(deps.store, seed)
-      : seed.kind === 'app' ? applicationMessages(deps.appMarket, owner, seed)
       : seed.kind === 'superagent' ? chiefMessages(deps.store.rawDb, record) : []
     const context = (seed.kind === 'person' || seed.kind === 'group') && deps.outboundGate
       ? replyContext(deps.store, deps.sourceService, { record, seed }) : undefined

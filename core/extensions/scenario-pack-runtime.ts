@@ -48,7 +48,7 @@ async function releaseAll(releases: readonly Release[], uninstall: boolean): Pro
 }
 
 function requiresRestart(pack?: ScenarioPack): boolean {
-  return Boolean(pack && (pack.observations?.length || pack.connectors?.length || pack.capabilities?.length || pack.createRuntimeConnectors ||
+  return Boolean(pack && (pack.connectors?.length || pack.capabilities?.length || pack.createRuntimeConnectors ||
     pack.createVoiceService || pack.createPeopleDirectory || pack.policyDefaults || pack.firstPartyModelPrefixes?.length || pack.sensitiveEnvPatterns?.length ||
     pack.sensitiveAppNames?.length || pack.perceptionVocabulary || pack.imAppPatterns?.length || pack.urgentCategories?.length || pack.domainContractKeywords?.length ||
     pack.packAuthorizedDomains?.length || pack.recognizers?.length || pack.cardHandlers?.length))
@@ -272,17 +272,6 @@ export class ScenarioPackRuntime {
     await releaseAll(releases, uninstall)
     this.unindexPackMaps(id, uninstall)
     this.mounted.delete(id)
-  }
-
-  async activateApp(pack: ScenarioPack) {
-    if (!pack.id.startsWith('app.') || this.registry.get(pack.id)) throw new Error('Application id in use')
-    await this.mount(pack)
-  }
-
-  async retireApp(pack: ScenarioPack) {
-    if (this.registry.get(pack.id) !== pack) return
-    await this.unmount(pack.id, true)
-    this.managed.delete(pack.id)
   }
 
   change(id: string, action: 'enable' | 'disable' | 'reload'): Promise<{ enabled: boolean; version?: string; restartRequired?: boolean }> {

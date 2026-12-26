@@ -1,34 +1,11 @@
 import { createPublicKey, timingSafeEqual, verify } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { scenarioManifestSchema, sha256Hex, type ScenarioLoaderOptions, type ScenarioManifest } from '../core/sdk/index.ts'
 import { canonicalJson, packSkillPath, readSkillFile } from '../core/sdk/plugin-host.ts'
 
-type DynamicScenario = Extract<ScenarioManifest, { trust: 'trusted-worker' | 'declarative' }>
-
 export const SCENARIO_FILE = 'scenario.json'
-export const APP_V2_FILE = 'app.json'
 export const SCENARIO_ENGINE_VERSION = '4.0.0'
-
-export function isDirectoryAppV2(dir: string): boolean {
-  const manifestPath = join(dir, APP_V2_FILE)
-  if (!existsSync(manifestPath)) return false
-  try {
-    const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as { protocol?: unknown }
-    return raw?.protocol === 'supamec.app.v2'
-  } catch {
-    return false
-  }
-}
-
-export function readDirectoryAppV2Header(dir: string): { id: string; name: string; version: string } {
-  const manifestPath = join(dir, APP_V2_FILE)
-  const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as { protocol?: unknown; id?: unknown; name?: unknown; version?: unknown }
-  if (raw?.protocol !== 'supamec.app.v2' || typeof raw.id !== 'string' || typeof raw.name !== 'string' || typeof raw.version !== 'string') {
-    throw new Error(`Invalid supamec.app.v2 manifest in ${dir}`)
-  }
-  return { id: raw.id, name: raw.name, version: raw.version }
-}
 
 interface ParsedSemver {
   major: number
@@ -98,11 +75,8 @@ export function readScenario(dir: string) {
   if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) throw new Error(`Missing regular ${SCENARIO_FILE} in ${dir}`)
   const raw: unknown = JSON.parse(readFileSync(path, 'utf8'))
   const manifest = scenarioManifestSchema.parse(raw)
-  if (manifest.trust !== 'trusted-worker' && manifest.trust !== 'declarative') {
-    throw new Error(`Unsupported dynamic scenario trust '${manifest.trust}'`)
-  }
   // Sign the supplied fields, including values that schema defaults or trimming would normalize.
-  const { integrity, signature, ...signed } = raw as DynamicScenario
+  const { integrity, signature, ...signed } = raw as ScenarioManifest
   return { manifest, canonical: canonicalJson(signed), source: canonicalJson(raw) }
 }
 
@@ -148,7 +122,7 @@ export function buildCanonicalScenarioSigningPayload(
   return Buffer.from(`supamec.scenario.v1:${manifest.id}@${manifest.version}:${digest.toLowerCase()}`)
 }
 
-function verifySignature(manifest: DynamicScenario, digest: string, keys: ScenarioLoaderOptions['trustedPublicKeys']) {
+function verifySignature(manifest: ScenarioManifest, digest: string, keys: ScenarioLoaderOptions['trustedPublicKeys']) {
   if (!manifest.signature || !keys) return false
   const encoded = manifest.signature.replace(/^ed25519:/u, '')
   const signature = Buffer.from(encoded, 'base64')

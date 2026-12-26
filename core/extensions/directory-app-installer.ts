@@ -13,7 +13,7 @@ import {
   keyId,
 } from './app-distribution.ts'
 import { describePermissions, type PlainPermission } from './app-plain-permissions.ts'
-import { lintAppForPublish, lintValidatedAppDirectory, summarizeManifestPermissions, type AppPublishLintDetails } from './app-publish-linter.ts'
+import { lintAppForPublish, lintValidatedAppDirectory, type AppPublishLintDetails } from './app-publish-linter.ts'
 import { BUNDLED_PUBLISHER, claimAppId, type AcceptedPublisherChange } from './app-publishers.ts'
 import type { AppRegistryService } from './app-registry.ts'
 import { diffGrant, requestSnapshotApproval } from './app-grants.ts'
@@ -414,32 +414,13 @@ export async function executePermissionDecision(input: {
   return { approvedPermissions: nextApproved, reloaded: reloaded.hotReloadApplied }
 }
 
-export function verifyDirectoryAppForLoader(sourceDir: string) {
-  const validated = validateAppDirectory(sourceDir)
-  const audit = lintValidatedAppDirectory(validated)
-  if (!audit.passed) {
-    const reasons = [
-      ...audit.embeddedSecretFindings,
-      ...audit.undeclaredEgressFindings,
-      ...audit.undeclaredPermissionFindings,
-    ]
-    throw new Error(`Directory app '${validated.manifest.id}' failed security lint: ${reasons.join('; ')}`)
-  }
-  return {
-    id: validated.manifest.id,
-    name: validated.manifest.name,
-    version: validated.manifest.version,
-    snapshotSha256: validated.snapshotSha256,
-    permissions: summarizeManifestPermissions(validated.manifest),
-  }
-}
-
-export async function mountDirectoryAppForLoader(input: {
+/**
+ * Records a project folder that is already on disk. A new one does not run until the owner approves its exact files, and an
+ * installed one never gains a permission this way.
+ */
+export async function mountDirectoryAppProject(input: {
   readonly sourceDir: string
   readonly owner: string
-  readonly enabled: boolean
-  readonly explicitEnable?: boolean
-  readonly approvedDigest?: string
   readonly storage: AppHostStorage
   readonly nowMs: () => number
   readonly register: (args: {
@@ -447,110 +428,31 @@ export async function mountDirectoryAppForLoader(input: {
     readonly directoryPath: string
     readonly manifest: DirectoryAppManifest
     readonly approvedPermissions?: AppPermissionManifest
-    readonly ownerApprovedSnapshot?: boolean
     readonly initialEnabled?: boolean
     readonly initialDisabledReason?: string | null
     readonly nowMs: number
   }) => Promise<{ readonly permissionApprovalRequired: boolean }>
-  readonly enableApp: (appId: string, opts?: { readonly approvedDigest?: string }) => Promise<unknown>
-  readonly disableApp: (appId: string, reason?: string) => Promise<unknown>
-}) {
-  const validated = validateAppDirectory(input.sourceDir)
-  const appId = validated.manifest.id
-  const existing = input.storage.getInstall(input.owner, appId)
-  const digestApproved = Boolean(input.approvedDigest && input.approvedDigest === validated.snapshotSha256)
-
-  // B4: Newly discovered loader V2 apps remain INACTIVE with default-deny permissions until approved by digest!
+}): Promise<void> {
+  const { owner, sourceDir, storage, nowMs, register } = input
+  const { manifest, snapshotSha256 } = validateAppDirectory(sourceDir)
+  const existing = storage.getInstall(owner, manifest.id)
+  if (existing && existing.disabledReason !== 'awaiting_owner_approval') {
+    const { permissionApprovalRequired } = await register({ owner, directoryPath: sourceDir, manifest, nowMs: nowMs() })
+    if (permissionApprovalRequired) throw new Error(`Directory app '${manifest.id}' requested unapproved permission growth`)
+    return
+  }
   if (!existing) {
-    const initialEnabled = Boolean(input.enabled && digestApproved)
-    const approvedPermissions = digestApproved ? validated.manifest.permissions : DEFAULT_DENY_PERMISSIONS
-    await input.register({
-      owner: input.owner,
-      directoryPath: input.sourceDir,
-      manifest: validated.manifest,
-      approvedPermissions,
-      initialEnabled,
-      initialDisabledReason: initialEnabled ? null : (digestApproved ? 'disabled_by_loader' : 'awaiting_owner_approval'),
-      nowMs: input.nowMs(),
+    await register({
+      owner, directoryPath: sourceDir, manifest, approvedPermissions: DEFAULT_DENY_PERMISSIONS,
+      initialEnabled: false, initialDisabledReason: 'awaiting_owner_approval', nowMs: nowMs(),
     })
-    if (!digestApproved) {
-      input.storage.createPermissionRequest({
-        owner: input.owner,
-        appId,
-        requested: validated.manifest.permissions,
-        reason: 'Newly discovered V2 app awaits explicit digest approval before activation',
-        stagedSnapshotSha256: validated.snapshotSha256,
-        nowMs: input.nowMs(),
-      })
-    }
-    const current = input.storage.getInstall(input.owner, appId)
-    return {
-      id: appId,
-      name: validated.manifest.name,
-      version: validated.manifest.version,
-      enabled: current?.enabled ?? false,
-      permissions: current?.enabled ? summarizeManifestPermissions(validated.manifest) : [],
-    }
   }
-
-  // #6 / M7: Handle rediscovery of an existing app still in `awaiting_owner_approval` cleanly across all 4 (explicitEnable, digestApproved) cases!
-  const approvingInitial = Boolean(
-    existing.disabledReason === 'awaiting_owner_approval'
-    && digestApproved
-    && (input.explicitEnable || input.enabled),
-  )
-  if (existing.disabledReason === 'awaiting_owner_approval' && !approvingInitial) {
-    if (input.explicitEnable) {
-      throw new Error(`Directory app '${appId}' requires explicit approvedDigest '${validated.snapshotSha256}' before enabling`)
-    }
-    const pendingGrants = input.storage.listPermissionRequests(input.owner, appId, 'pending')
-    if (!pendingGrants.some((g) => g.stagedSnapshotSha256 === validated.snapshotSha256)) {
-      input.storage.createPermissionRequest({
-        owner: input.owner,
-        appId,
-        requested: validated.manifest.permissions,
-        reason: 'Discovered V2 app awaits explicit digest approval before activation',
-        stagedSnapshotSha256: validated.snapshotSha256,
-        nowMs: input.nowMs(),
-      })
-    }
-    return {
-      id: appId,
-      name: validated.manifest.name,
-      version: validated.manifest.version,
-      enabled: false,
-      permissions: [],
-    }
-  }
-
-  // Security (H5/H7): NEVER auto-approve permission growth on remount of an existing app!
-  const res = await input.register({
-    owner: input.owner,
-    directoryPath: input.sourceDir,
-    manifest: validated.manifest,
-    approvedPermissions: approvingInitial ? validated.manifest.permissions : undefined,
-    ownerApprovedSnapshot: approvingInitial,
-    nowMs: input.nowMs(),
+  if (storage.listPermissionRequests(owner, manifest.id, 'pending').some(grant => grant.stagedSnapshotSha256 === snapshotSha256)) return
+  storage.createPermissionRequest({
+    owner, appId: manifest.id, requested: manifest.permissions,
+    reason: 'Newly discovered V2 app awaits explicit digest approval before activation',
+    stagedSnapshotSha256: snapshotSha256, nowMs: nowMs(),
   })
-  if (res.permissionApprovalRequired) {
-    throw new Error(`Directory app '${appId}' requested unapproved permission growth`)
-  }
-
-  // M7: Activate when explicitly enabled or when configured `approvedV2Digests` approves an awaiting discovery;
-  // otherwise preserve runtime disabled state on remount!
-  if ((input.explicitEnable || approvingInitial) && input.enabled && !existing.enabled) {
-    await input.enableApp(appId, { approvedDigest: input.approvedDigest })
-  } else if (!input.enabled && existing.enabled) {
-    await input.disableApp(appId, 'disabled_by_loader')
-  }
-  const current = input.storage.getInstall(input.owner, appId)
-  return {
-    id: appId,
-    name: validated.manifest.name,
-    version: validated.manifest.version,
-    enabled: current?.enabled ?? false,
-    permissions: current?.enabled ? summarizeManifestPermissions(validated.manifest) : [],
-  }
 }
 
 export async function executeRegisterOrReloadApp(input: {

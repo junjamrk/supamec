@@ -24,15 +24,9 @@ struct NativeRoomIdentity: Hashable {
     remote = session.remote
   }
 
-  /// Core answers a session with streams from those streams, and a stream-less app with its pack's feed, whose stream
-  /// is the workflow subject (core/api/routes/sessions.ts, core/sessions/applications.ts).
+  /// Core answers a session with the messages of its streams (core/api/routes/sessions.ts).
   func owns(_ message: SessionMessage) -> Bool {
-    guard !message.id.isEmpty else { return false }
-    if let streams { return streams.contains(message.stream) }
-    guard kind == .app, let packID, !packID.isEmpty, surface == "builtin:feed" || surface == "builtin:review" else {
-      return false
-    }
-    return message.author == packID && !message.isSelf
+    !message.id.isEmpty && streams?.contains(message.stream) == true
   }
 }
 

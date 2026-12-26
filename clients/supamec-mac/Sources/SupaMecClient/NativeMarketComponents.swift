@@ -1,13 +1,11 @@
 import SwiftUI
 import SupaMecAPI
 
-/// Trust badge colours follow the web: trusted workers in the agent colour, sandboxed UI as a warning.
+/// Trust badge colours follow the web: trusted workers in the agent colour.
 func nativeMarketTrust(_ value: String) -> NativeMarketPill? {
   switch value {
   case "trusted-worker": return NativeMarketPill(text: sessionText("settings_trust_worker"), color: Theme.agent)
-  case "sandboxed-ui": return NativeMarketPill(text: sessionText("settings_trust_ui"), color: .orange)
   case "declarative": return NativeMarketPill(text: sessionText("package_trust_declarative"))
-  case "data": return NativeMarketPill(text: sessionText("settings_trust_data"))
   default: return nil
   }
 }

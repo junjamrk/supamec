@@ -29,7 +29,7 @@ const RULES = immutableMap<string, Rule>([
 ])
 
 /** Never reachable remotely, whatever the method. Listed for clarity; anything unlisted is refused too. */
-export const REMOTE_REFUSED_RESOURCES = immutableSet(['setup', 'mcp', 'remote', 'webhooks', 'app-events', 'voice', 'vault'])
+export const REMOTE_REFUSED_RESOURCES = immutableSet(['setup', 'mcp', 'remote', 'webhooks', 'voice', 'vault'])
 
 /** `path` is the split URL path: `['', 'api', resource, ...]`. */
 export function remoteRouteAllowed(method: string, path: readonly string[]): boolean {

@@ -106,7 +106,7 @@ struct ChiefBuiltAppCard: View {
       ]
       page = try NativeSurfacePayload.parse(
         from: CoreJSON.encode(JSONValue.object(surface)), expectedSurface: "ui://" + preview.appId,
-        expectedAppId: preview.appId, forceV2: true
+        expectedAppId: preview.appId
       )
     } catch {
       // A refused app or a decided update has no preview any more. The message above still says what happened.

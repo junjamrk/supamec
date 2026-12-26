@@ -33,19 +33,7 @@ export const EVOLUTION_RULE_STATUSES = [
 export type EvolutionRuleStatus = (typeof EVOLUTION_RULE_STATUSES)[number]
 export const evolutionRuleStatusSchema = z.enum(EVOLUTION_RULE_STATUSES)
 
-// A host-side evaluator reads the actual artifact independently of the executor.
-// Unknown evaluations have no effect. This is deliberately not an HTTP request type.
-const exactId = z.string().min(1).max(512).refine(s => s.trim() === s && !s.includes('\0'))
-export const verifiedOutcomeSchema = z.object({
-  owner: exactId, scopeKey: exactId, ruleId: exactId, ruleText: z.string().min(1).max(4000),
-  taskId: exactId, decision: exactId,
-  evidence: z.object({
-    kind: z.literal('independent_read_back'), taskId: exactId, conditions: z.record(exactId, exactId).optional(),
-    reference: exactId, version: exactId, expectedDecision: exactId, actualDecision: exactId, passed: z.boolean(),
-  }).strict(),
-}).strict()
-export type VerifiedOutcome = z.infer<typeof verifiedOutcomeSchema>
-export type RuleEvidence = VerifiedOutcome['evidence'] | {
+export interface RuleEvidence {
   kind: 'approved_format'; taskId: string; reference: string; version: string
 }
 export interface RuleFeedbackResult {

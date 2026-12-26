@@ -8,22 +8,10 @@ extension CoreAPI {
     CoreRequest(method: .post, path: ["api", "sessions", sessionId, "deliveries", deliveryId, "decision"], body: body)
   }
 
-  /// Approve or reject one bound action in the owner UI.
-  /// `POST /api/sessions/{sessionId}/actions/{actionId}/decision`
-  public static func decideSessionAction(sessionId: String, actionId: String, _ body: DecideSessionActionBody) -> CoreRequest<SessionActionResult> {
-    CoreRequest(method: .post, path: ["api", "sessions", sessionId, "actions", actionId, "decision"], body: body)
-  }
-
   /// Open one owner session and its related work.
   /// `GET /api/sessions/{sessionId}`
   public static func getSession(sessionId: String) -> CoreRequest<SessionDetail> {
     CoreRequest(method: .get, path: ["api", "sessions", sessionId])
-  }
-
-  /// Read recent action decisions for this installation and version.
-  /// `GET /api/sessions/{sessionId}/actions`
-  public static func getSessionActions(sessionId: String) -> CoreRequest<GetSessionActionsResponse> {
-    CoreRequest(method: .get, path: ["api", "sessions", sessionId, "actions"])
   }
 
   /// Owner sessions, filtered by scenario, attention or content reference.

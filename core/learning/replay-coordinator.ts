@@ -19,11 +19,8 @@ import { parseSkillMarkdown } from '../skills/parse.ts'
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import { learningArtifactId } from './artifacts.ts'
 import type { GenerationLedger, GenerationRecord } from './generations.ts'
-import { decisionSkill, proposeRecordedRule, RecordedDecision, recordedCounterfactualRunner } from './recorded-replay.ts'
 import type { LearningService } from './service.ts'
 import { checkRepeatedSuccess, type SkillPromotionGateResult } from './skill-gate.ts'
-
-export { runRecordedSkillEpisode, recordedCounterfactualRunner } from './recorded-replay.ts'
 
 export interface SkillPublisher {
   publish(input: { name: string, markdown: string, revision: string, source: 'learned' }): { revision: string, path: string }
@@ -106,28 +103,13 @@ export class ReplayCoordinator implements EvolutionReplay {
   }
 
   run(): Promise<ReplayReport> {
-    const next = this.pending.then(() => this.replayScopes())
+    const next = this.pending.then(() => this.replaySkills())
     this.pending = next.then(() => {}, () => {})
     return next
   }
 
-  private async replayScopes(): Promise<ReplayReport> {
-    const { db, owner } = this.deps
+  private async replaySkills(): Promise<ReplayReport> {
     const report: ReplayReport = { promoted: 0, generations: [], skipped: 0, errors: [] }
-    const scopes = db.prepare(`SELECT DISTINCT scope_key FROM decision_tasks
-      WHERE owner=? AND json_extract(outcome_json, '$.verifierId') = 'host-readback' ORDER BY scope_key`).all(owner)
-    for (const { scope_key: scopeKey } of scopes) {
-      if (typeof scopeKey !== 'string') continue
-      try {
-        const generation = await this.replayScope(scopeKey)
-        if (generation) {
-          report.generations.push(generation.generationId)
-          report.promoted++
-        } else report.skipped++
-      } catch (error) {
-        report.errors.push({ scopeKey, reason: error instanceof Error ? error.message : String(error) })
-      }
-    }
     await this.replayVerifiedTrajectorySkills(report)
     return report
   }
@@ -247,7 +229,6 @@ export class ReplayCoordinator implements EvolutionReplay {
             promoted: true,
             reason: gate.reason,
             replay: gate,
-            sprt: gate.sprt,
             checkedAt: at,
           }, at)
         }
@@ -273,62 +254,8 @@ export class ReplayCoordinator implements EvolutionReplay {
     }
   }
 
-  private async replayScope(scopeKey: string) {
-    const { db, owner, learning, evolution } = this.deps
-    if (!/^[\w.:-]{1,240}$/u.test(scopeKey) || /^(?:global|private|local_private)(?:$|[.:])/iu.test(scopeKey)) return null
-    const key = { owner, scopeKey }
-    const selected = evolution.decisions.inspect(key).selected
-    const current = selected && evolution.store.getRule(owner, selected)
-    if (current && (current.status === 'owner_locked' || current.payload.replayGeneration)) return null
-    const tasks = RecordedDecision.load(db, key)
-    const proposal = proposeRecordedRule(tasks)
-    if (!proposal || current && current.ruleText !== proposal.ruleText) return null
-    const { ruleText, heldOut } = proposal
-    const body = decisionSkill(scopeKey, ruleText)
-    const at = this.now()
-    if (evolution.isSkillTombstoned(owner, body.slug, at).tombstoned) return null
-    const common = { owner, topic: body.slug, audience: scopeKey, sourceTasks: tasks.map(t => t.taskId), nowMs: at }
-    const rule = learning.propose({ ...common, kind: 'rule', body: { kind: 'rule', scopeKey, ruleText } })
-    const skill = learning.propose({ ...common, kind: 'skill', body })
-    if ([rule, skill].some(a => a.status === 'retired' || a.status === 'active')) return null
-    if (rule.body.kind !== 'rule' || skill.body.kind !== 'skill') throw new Error('Invalid decision artifacts')
-
-    const run = recordedCounterfactualRunner(rule.body, tasks)
-    for (const task of tasks) {
-      if (learning.ledger.getTask(owner, task.taskId)) continue
-      const replay = task.replayCase()
-      const baseline = await run('without', replay)
-      withStoreSavepoint(db, () => {
-        learning.ledger.recordTask({ owner, ...replay, nowMs: task.receipt.observedAt })
-        learning.recordEvidence(owner, task.taskId, [task.receipt, ...baseline])
-      })
-    }
-
-    const regression = await evolution.runZeroRegressionCheck({
-      owner, scopeKey, sourceKind: 'preference', ruleText, payload: { decisionPolicy: true }, nowMs: at,
-    })
-    if (!regression.passed) {
-      for (const candidate of [rule, skill]) {
-        learning.ledger.recordGateResult(owner, candidate.artifactId, {
-          promoted: false, reason: regression.reason, checkedAt: at,
-        }, at)
-      }
-      return null
-    }
-    const gate = await evolution.replaySkill(skill.body.slug, skill.body.markdown, heldOut.map(t => t.episode()))
-    const replay = new ActiveReplay(issuer, this.deps, skill.artifactId, gate)
-    try {
-      const result = await learning.promote({
-        owner, artifactId: rule.artifactId, run, cases: heldOut.map(t => t.replayCase()), skill: replay, nowMs: at,
-      })
-      return result.generation
-    } finally {
-      replay.close()
-    }
-  }
-
   #publish(generation: GenerationRecord, replay?: SkillReplay): void {
-    const { db, learning, evolution, skillPublisher } = this.deps
+    const { learning, evolution, skillPublisher } = this.deps
     const { owner, generationId, createdAt } = generation
     const artifacts = generation.added.map(id => learning.ledger.getArtifact(owner, id))
     const skill = artifacts.find(a => a?.kind === 'skill')
@@ -345,53 +272,24 @@ export class ReplayCoordinator implements EvolutionReplay {
 
     const { scopeKey, ruleText } = rule.body
     const key = { owner, scopeKey }
-    const isTrajectorySkill = scopeKey === `skill:${slug}` && ruleText === `${TRAJECTORY_RULE_PREFIX}${slug}`
-
-    if (isTrajectorySkill) {
-      if (skill.artifactId !== learningArtifactId(skill) || rule.artifactId !== learningArtifactId(rule) ||
-          skill.gate?.promoted !== true || rule.gate?.promoted !== true ||
-          replay.gate.episodesChecked < 1 || !isDeepStrictEqual(rule.sourceTasks, skill.sourceTasks)) {
-        throw new Error('Invalid workflow candidate or missing runs')
-      }
-      const evidence = new Set(generation.evidenceIds)
-      for (const taskId of skill.sourceTasks) {
-        const stored = learning.ledger.getTask(owner, taskId)
-        const rows = learning.ledger.evidenceForTask(owner, taskId)
-        if (!stored || stored.audience !== scopeKey || !rows.some(r => r.tier === 'machine' && evidence.has(r.evidenceId))) {
-          throw new Error('Missing machine trajectory evidence for skill promotion')
-        }
-      }
-      const ruleId = evolution.store.activateReplayedDecision({
-        ...key, sourceKind: 'skill_candidate', ruleText, payload: { trajectorySkill: true, skillSlug: slug }, nowMs: createdAt,
-      }, skill.sourceTasks.length, generation, replay)
-      learning.ledger.bindDecisionRule(owner, rule.artifactId, ruleId)
-    } else {
-      const recorded = RecordedDecision.load(db, key)
-      const proposal = proposeRecordedRule(recorded)
-      if (proposal?.ruleText !== ruleText || !isDeepStrictEqual(skill.body, decisionSkill(scopeKey, ruleText)) ||
-          skill.artifactId !== learningArtifactId(skill) || rule.artifactId !== learningArtifactId(rule) ||
-          skill.gate?.promoted !== true || rule.gate?.promoted !== true ||
-          !isDeepStrictEqual(replay.gate.cases?.map(c => c.taskId), proposal.heldOut.map(t => t.taskId)) ||
-          !isDeepStrictEqual(recorded.map(t => t.taskId).sort(), rule.sourceTasks) ||
-          !isDeepStrictEqual(rule.sourceTasks, skill.sourceTasks)) {
-        throw new Error('Replay inputs or candidates changed')
-      }
-      const evidence = new Set(generation.evidenceIds)
-      for (const task of proposal.heldOut) {
-        const receiptId = evidenceId(task.receipt)
-        const stored = learning.ledger.getTask(owner, task.taskId)
-        if (stored?.taskKind !== 'decision' || stored.audience !== scopeKey || !isDeepStrictEqual(stored.input, task.input) ||
-            !evidence.has(receiptId) || !learning.ledger.evidenceForTask(owner, task.taskId).some(row =>
-              row.evidenceId === receiptId && row.tier === 'machine' && isDeepStrictEqual(row.evidence, task.receipt))) {
-          throw new Error('Missing or changed holdout evidence')
-        }
-      }
-      const ruleId = evolution.store.activateReplayedDecision({
-        ...key, sourceKind: 'preference', ruleText, payload: { decisionPolicy: true, skillSlug: slug }, nowMs: createdAt,
-      }, proposal.training.length, generation, replay)
-      evolution.decisions.selectReplayed(key, ruleId)
-      learning.ledger.bindDecisionRule(owner, rule.artifactId, ruleId)
+    if (scopeKey !== `skill:${slug}` || ruleText !== `${TRAJECTORY_RULE_PREFIX}${slug}` ||
+        skill.artifactId !== learningArtifactId(skill) || rule.artifactId !== learningArtifactId(rule) ||
+        skill.gate?.promoted !== true || rule.gate?.promoted !== true ||
+        replay.gate.episodesChecked < 1 || !isDeepStrictEqual(rule.sourceTasks, skill.sourceTasks)) {
+      throw new Error('Invalid workflow candidate or missing runs')
     }
+    const evidence = new Set(generation.evidenceIds)
+    for (const taskId of skill.sourceTasks) {
+      const stored = learning.ledger.getTask(owner, taskId)
+      const rows = learning.ledger.evidenceForTask(owner, taskId)
+      if (!stored || stored.audience !== scopeKey || !rows.some(r => r.tier === 'machine' && evidence.has(r.evidenceId))) {
+        throw new Error('Missing machine trajectory evidence for skill promotion')
+      }
+    }
+    const ruleId = evolution.store.activateReplayedDecision({
+      ...key, sourceKind: 'skill_candidate', ruleText, payload: { trajectorySkill: true, skillSlug: slug }, nowMs: createdAt,
+    }, skill.sourceTasks.length, generation, replay)
+    learning.ledger.bindDecisionRule(owner, rule.artifactId, ruleId)
 
     const published = skillPublisher.publish({ name: slug, markdown, revision: generationId, source: 'learned' })
     try {

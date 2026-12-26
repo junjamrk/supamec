@@ -32,7 +32,7 @@ import {
   type SuperAgentApiDeps,
 } from './context.ts'
 import { handleChiefAndOpsRoutes } from './routes/chief-and-ops.ts'
-import { handleAppEvents, handleApps } from './routes/apps.ts'
+import { handleApps } from './routes/apps.ts'
 import { handleSources } from './routes/sources.ts'
 import { handleSessions } from './routes/sessions.ts'
 import { handleCanvas } from './routes/canvas.ts'
@@ -57,7 +57,6 @@ export async function handleSuperAgentRoute(
 ): Promise<boolean> {
   normalizeMecHeaders(req.headers)
   if (path[1] !== 'api') return false
-  if (path[2] === 'app-events') return handleAppEvents(req, res, path, access?.owner ?? deps.owner, deps)
   if (path[2] === 'policy' && path[3] === 'autonomy' && path.length === 4 && (req.method === 'GET' || req.method === 'PUT')) {
     const auth = authenticateRequest(req, res, access, deps)
     if (!auth) return true

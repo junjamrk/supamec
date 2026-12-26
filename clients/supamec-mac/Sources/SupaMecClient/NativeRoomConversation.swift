@@ -114,7 +114,6 @@ struct NativeRoomConversation: View {
           VStack(alignment: .leading, spacing: 16) {
             switch kind {
             case .connection: reviews
-            case .app: packFeed
             default: conversation
             }
             if let answer = room.answer {
@@ -247,19 +246,6 @@ struct NativeRoomConversation: View {
     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
     .accessibilityElement(children: .contain)
     .accessibilityIdentifier("room.waiting." + item.id)
-  }
-
-  @ViewBuilder private var packFeed: some View {
-    NativeRoomResults(detail: detail, navigation: room.context.navigation)
-    if detail.messages.isEmpty {
-      note(sessionText("conv_pack_empty"))
-    }
-    ForEach(detail.messages, id: \.id) { message in
-      NativeRoomPanel {
-        content(message)
-        meta(message)
-      }
-    }
   }
 
   @ViewBuilder private var reviews: some View {
@@ -483,14 +469,13 @@ struct NativeRoomConversation: View {
   // MARK: Composer
 
   private enum Chip: String {
-    case help, whisper, auto, summary, why
+    case help, whisper, auto, summary
   }
 
-  /// The web's chips for this page (conversation-ui.js conversationPage, packFeed); GitHub has none.
+  /// The web's chips for this page (conversation-ui.js conversationPage); GitHub has none.
   private var chips: [Chip] {
     switch kind {
     case .connection: return []
-    case .app: return room.episodes.isEmpty ? [] : [.why]
     default:
       var chips: [Chip] = canCompose ? [.whisper] : []
       if !group && room.assistant != nil { chips.insert(.help, at: 0) }
@@ -527,16 +512,12 @@ struct NativeRoomConversation: View {
     case .summary:
       Button(sessionText("conv_summary")) { room.askChief(asking: sessionText("conv_summary")) }
         .accessibilityIdentifier("conv.chip.summary")
-    case .why:
-      Button(sessionText("conv_why")) { room.askChief(asking: sessionText("conv_why")) }
-        .accessibilityIdentifier("conv.chip.why")
     }
   }
 
   private var placeholder: String {
     switch kind {
     case .connection: return sessionText("conv_handoff")
-    case .app: return sessionText("conv_prompt")
     default:
       if !canCompose { return sessionText("tree_ask") }
       if room.privateMode { return sessionText("conv_whisper") }

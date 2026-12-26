@@ -132,7 +132,6 @@ export function assembleEngineHttpApi(params: {
   const api = createApi(store, refs.sources, caps, options.clock, restricted, refs.chats, refs.verifyBriefing, {
     owner: ownerForKnowledge,
     remoteAccess,
-    appMarket: options.appMarket,
     ...(options.security?.vault ? { vault: options.security.vault } : {}),
     sourceService: refs.sourceService,
     computer: refs.computer,

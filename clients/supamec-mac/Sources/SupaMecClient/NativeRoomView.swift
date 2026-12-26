@@ -188,9 +188,6 @@ private struct NativeRoomStage: View {
       let count = room.episodes.count
       guard count > 0 else { return [] }
       return [(sessionText(count == 1 ? "conv_review" : "conv_reviews", ["n": String(count)]), .red)]
-    case .app:
-      let text = session.subtitle.map(sessionCatalogLabel) ?? session.source.map(sessionSourceLabel) ?? session.packId
-      return text.map { [($0, Theme.green)] } ?? []
     default:
       if session.kind == .person, let card = detail.person {
         guard card.waitingOnMe > 0 || card.waitingOnThem > 0 else { return [(sessionText("conv_nothing_open"), Theme.green)] }

@@ -146,20 +146,6 @@ export class LearningLedger {
     }))
   }
 
-  /**
-   * Distinct machine-evidence sources across the given tasks. Two test runs of the same
-   * command at the same commit are one source, not two.
-   */
-  independentMachineSources(owner: string, taskIds: readonly string[]): string[] {
-    const sources = new Set<string>()
-    for (const taskId of new Set(taskIds)) {
-      for (const row of this.evidenceForTask(owner, taskId)) {
-        if (row.tier === 'machine') sources.add(row.source)
-      }
-    }
-    return [...sources].sort()
-  }
-
   upsertArtifact(input: {
     owner: string, kind: LearningArtifactKind, topic: string, audience: string, body: LearningArtifactBody,
     sourceTasks: readonly string[], status?: LearningArtifactStatus, gate?: Record<string, unknown>, nowMs?: number,

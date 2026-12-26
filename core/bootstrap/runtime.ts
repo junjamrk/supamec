@@ -1,6 +1,6 @@
 import { enforceLocalOnlySources } from '../connectors/local-only.ts'
 import { bindSourceService, prepareReading } from './reading.ts'
-import { ReplayCoordinator, runRecordedSkillEpisode } from '../learning/replay-coordinator.ts'
+import { ReplayCoordinator } from '../learning/replay-coordinator.ts'
 import { streamSessionId } from '../sessions/memory.ts'
 import { ComputerService } from '../computer/service.ts'
 import { sessionAllowed } from '../sessions/authority.ts'
@@ -8,7 +8,6 @@ import { seedAutomations } from '../proactivity/automation-catalog.ts'
 import { chiefSpecId } from '../harness/chief-spec.ts'
 import { hostTimeZone } from '../clock.ts'
 import { bindRoutineRecovery } from './automation-reading.ts'
-import { ObservationRuntime } from '../extensions/observation-runtime.ts'
 import { packSchedules } from '../proactivity/pack-schedules.ts'
 import { rmSync } from 'node:fs'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
@@ -414,7 +413,6 @@ export function createEngine(configured: EngineOptions) {
       active.activeOutboundGate = outboundGate
 
       const evolutionService = new EvolutionService({
-        skillEpisodeRunner: runRecordedSkillEpisode,
         db: store.rawDb,
         owner: ownerForKnowledge,
         dualBrain,
@@ -490,7 +488,7 @@ export function createEngine(configured: EngineOptions) {
       })
       const publishVerified = async () => {
         const report = await replay.run()
-        for (const error of report.errors) config?.onError?.(Error('Decision replay failed: ' + error.reason))
+        for (const error of report.errors) config?.onError?.(Error('Skill replay failed: ' + error.reason))
         if (report.promoted) refs.api?.inboxEvents.changed(ownerForKnowledge)
       }
       active.activeHarness = harness
@@ -650,17 +648,6 @@ export function createEngine(configured: EngineOptions) {
         ...refs.sources.filter(source => !source.isPrivate).map(source => source.start()),
         refs.worker?.start(),
       ])
-      const observations=new ObservationRuntime({
-        publishVerified,
-        localWorkflow:options.localWorkflow,
-        store,owner:ownerForKnowledge,clock:options.clock,registry:packRegistry,market:options.appMarket,
-        privateAccess:!!access?.token && access.owner===ownerForKnowledge,configs:options.packConfigs,
-        reserved:Object.keys(runtimeConnectors),scheduler:routineScheduler,decisions:evolutionService.decisions,
-        bridge:proactivity.perceptionBridge,trigger:proactivity.triggerRoutineExecution,inbox:store.context.services.inboxSourceRuntime!,
-        onError:config?.onError ?? (err=>console.error('Observation failed',err)),
-      })
-      lifecycle.defer('observation_sources',()=>observations.close())
-      await observations.start()
       await publishVerified().catch(error => config?.onError?.(error))
       const address = await api.listen(options.apiPort)
       refs.coreMcpServerUrl = `${address}/mcp`

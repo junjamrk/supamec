@@ -3,7 +3,6 @@ import { dirname, join } from 'node:path'
 import { registerChiefToolsInRegistry } from '../chief/tools.ts'
 import { InboxSourceRuntime, resolveInboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { createRegisterMcpSourceTool } from '../connectors/mcp-source.ts'
-import type { InboxPort } from '../contracts/plan-to-nine.ts'
 import { createHostReadSourceBridge, createHostScopedAgentRunner } from '../extensions/app-host-adapters.ts'
 import { DIRECTORY_APP_MANIFEST_FILE } from '../extensions/directory-app-manifest.ts'
 import { getOrCreateDirectoryAppRuntime, type DirectoryAppRuntime } from '../extensions/directory-app-runtime.ts'
@@ -16,7 +15,6 @@ import type { RuntimeRegistry } from '../runtime/adapter.ts'
 import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
 import { appSessionId } from '../sessions/applications.ts'
 import { SessionPreferences } from '../sessions/state.ts'
-import { resolveStateDir } from '../storage/paths.ts'
 import type { Store } from '../storage/store.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
 import { createAppBuildAnnouncer } from './app-build-announcer.ts'
@@ -24,6 +22,7 @@ import { createAppAlertReader } from './app-alerts.ts'
 import { createAppNoticeDelivery } from './app-notices.ts'
 import { createHostCodingAgentRunner } from './app-coding-runner.ts'
 import { triageModelPort } from './reading.ts'
+import { retireOldApps } from './retired-apps.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
 const CHIEF_FREE_TOOLS = [
@@ -107,7 +106,7 @@ export function wirePlan9RuntimeServices(params: {
     outboundGate.setIndependentReviewer(createAgentReviewer(store.context.services.judge, () => options.clock.now().getTime()), true)
   }
 
-  // 5. Track H: Wire DirectoryAppRuntime (`supamec.app.v2`) + codingAgentRunner without duplicate pack reloads.
+  // 5. Track H: Wire DirectoryAppRuntime (`supamec.app.v2`) + codingAgentRunner.
   const nowMs = () => options.clock.now().getTime()
   const codingAgentRunner = createHostCodingAgentRunner({
     store, owner: ownerForKnowledge, harness: () => refs.harness, runtimes: runtimeRegistry, nowMs,
@@ -115,13 +114,8 @@ export function wirePlan9RuntimeServices(params: {
   servicesBag.appCodingAgentRunner = codingAgentRunner
   let directoryAppRuntime: DirectoryAppRuntime | undefined
   const stateDir = options.paths?.stateDir
-    ?? (options.dbPath !== ':memory:' ? dirname(options.dbPath) : (options.appMarket ? resolveStateDir() : undefined))
+    ?? (options.dbPath !== ':memory:' ? dirname(options.dbPath) : undefined)
   if (stateDir) {
-    const extServices = store.context.services as unknown as {
-      inboxPort?: InboxPort
-      unifiedInbox?: InboxPort
-      inboxSourceRuntime?: { readonly inbox?: InboxPort }
-    }
     const modelPort = triageModelPort(options, config)
     directoryAppRuntime = getOrCreateDirectoryAppRuntime({
       storeKey: store,
@@ -130,7 +124,7 @@ export function wirePlan9RuntimeServices(params: {
       db: store.rawDb,
       outboundGate,
       toolPlane,
-      inboxPort: inboxRuntime.inbox ?? extServices.inboxPort ?? extServices.unifiedInbox ?? extServices.inboxSourceRuntime?.inbox,
+      inboxPort: inboxRuntime.inbox,
       perceptionBridge,
       usageLedger: store.context.services.usage,
       egressBroker: options.security?.egressBroker,
@@ -146,7 +140,7 @@ export function wirePlan9RuntimeServices(params: {
       timeZone: config?.chief?.timeZone ?? config?.briefing?.timeZone,
     })
     servicesBag.directoryAppRuntime = directoryAppRuntime
-    options.appMarket?.attachDirectoryRuntime(directoryAppRuntime)
+    retireOldApps({ store, runtime: directoryAppRuntime, nowMs, onError: err => config?.onError?.(err) })
     inboxRuntime.configure({
       onAppEvent: createAppAlertReader({
         store, owner: ownerForKnowledge, clock: options.clock, runtime: () => directoryAppRuntime, refs, onError: err => config?.onError?.(err),
@@ -158,7 +152,7 @@ export function wirePlan9RuntimeServices(params: {
         if (!entry.isDirectory() || entry.name.startsWith('.')) continue
         const appDir = join(pluginsDir, entry.name)
         if (!existsSync(join(appDir, DIRECTORY_APP_MANIFEST_FILE))) continue
-        void packRegistry.loadDynamicPack(appDir).catch(err => config?.onError?.(err))
+        void directoryAppRuntime.mountProject(appDir).catch(err => config?.onError?.(err))
       }
     }
   }

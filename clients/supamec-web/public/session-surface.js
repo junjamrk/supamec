@@ -10,8 +10,7 @@ import { moneyChoice, moneyDomainsHtml, readMoneyDomains, saveMoneyDomains } fro
  * - Multi-tab switcher bar (`ui://<appId>/<tabId>`) + `<2s` live hot-reload on SSE app file changes.
  * - Top-bar `"改这个" (Modify with Chief)` button jumping to Chief carrying `chiefFocus`.
  * - Serialized FIFO `confirmHostModal` queue with deterministic dismiss/teardown resolution.
- * - Upfront V2 vs V1 selection for `actions.invoke` (reconciling `actionLogId` & `pending_owner_approval`
- *   including money actions without duplicate V1 fallback) and Core-confirmed `permissions.request`.
+ * - Core-confirmed `actions.invoke` (reconciling `actionLogId` & `pending_owner_approval`) and `permissions.request`.
  */
 
 export const hasAppSurface = session => typeof session?.surface === 'string' && session.surface.startsWith('ui://')
@@ -126,8 +125,6 @@ export function actionCardHtml(esc, row, declaration) {
 export function mountSessionSurface(root, session, ctx) {
   const { ui, apiGet, apiPost, esc, mobile = false } = ctx
   const { id, owner, surface: resource, stopped } = session
-  let isV2 = false
-  const sessionPath = '/core/sessions/' + encodeURIComponent(id)
   const lang = isEn()
   let bridge = null
   let timer = null
@@ -233,14 +230,7 @@ export function mountSessionSurface(root, session, ctx) {
 
   async function fetchSurfaceResponse(tabOverride = activeTabId) {
     const qs = tabOverride ? `?tab=${encodeURIComponent(tabOverride)}` : ''
-    if (isV2) {
-      return apiGet(`/core/apps/v2/${encodeURIComponent(resolvedAppId())}/surface${qs}`)
-    }
-    const res = await apiGet(`${sessionPath}/surface${qs}`)
-    if (res?.protocol || res?.appId || Array.isArray(res?.tabs)) {
-      isV2 = true
-    }
-    return res
+    return apiGet(`/core/apps/v2/${encodeURIComponent(resolvedAppId())}/surface${qs}`)
   }
 
   function renderTabs() {
@@ -341,7 +331,7 @@ export function mountSessionSurface(root, session, ctx) {
   }
 
   async function refreshPendingPermissionBanner() {
-    if (!isV2 || !current() || !permBannerBtn) return
+    if (!current() || !permBannerBtn) return
     const encApp = encodeURIComponent(resolvedAppId())
     try {
       const res = await apiGet(`/core/apps/v2/${encApp}/permissions`)
@@ -377,11 +367,10 @@ export function mountSessionSurface(root, session, ctx) {
   }
 
   async function loadHistory() {
-    if (!current() || (!isV2 && !surface?.actions?.length)) return
+    if (!current()) return
     const encApp = encodeURIComponent(resolvedAppId())
     try {
-      const historyPath = isV2 ? `/core/apps/v2/${encApp}/actions` : `${sessionPath}/actions`
-      const { items = [] } = await apiGet(historyPath)
+      const { items = [] } = await apiGet(`/core/apps/v2/${encApp}/actions`)
       if (!current()) return
       errorEl.hidden = true
       const normalized = items.map(normalizeActionHistoryRow)
@@ -406,7 +395,7 @@ export function mountSessionSurface(root, session, ctx) {
         const ack = card.querySelector('[data-ack]')
         const cancelUndo = card.querySelector('[data-cancel-undo]')
 
-        if (cancelUndo && isV2 && row.id) {
+        if (cancelUndo && row.id) {
           cancelUndo.onclick = async () => {
             cancelUndo.disabled = true
             try {
@@ -447,10 +436,7 @@ export function mountSessionSurface(root, session, ctx) {
           if (approve) approve.disabled = true
           reject.disabled = true
           try {
-            const decisionPath = isV2
-              ? `/core/apps/v2/${encApp}/actions/${encodeURIComponent(row.id)}/decision`
-              : `${sessionPath}/actions/${encodeURIComponent(row.id)}/decision`
-            await apiPost(decisionPath, {
+            await apiPost(`/core/apps/v2/${encApp}/actions/${encodeURIComponent(row.id)}/decision`, {
               decision,
               acknowledgedRedLines: decision === 'approve' && (!needsAck || Boolean(ack?.checked)),
             })
@@ -474,9 +460,8 @@ export function mountSessionSurface(root, session, ctx) {
     }
   }
 
-  function ensureDataSubscription(appId, rawTopic) {
-    const topic = isV2 ? '*' : (typeof rawTopic === 'string' && rawTopic.trim() ? rawTopic.trim() : '*')
-    const key = `${appId}:${topic}`
+  function ensureDataSubscription(appId) {
+    const key = appId
     if (dataStreams.has(key) || !ctx.core?.stream) return
     const ctrl = new AbortController()
     dataStreams.set(key, ctrl)
@@ -500,11 +485,11 @@ export function mountSessionSurface(root, session, ctx) {
       if (kind === 'ready' || kind === 'process_state' || kind === 'reload_error') {
         return
       }
-      if (isV2 && kind && kind !== 'data') return
+      if (kind && kind !== 'data') return
       const val = data && typeof data === 'object' && ('data' in data || 'payload' in data)
         ? (data.data !== undefined ? data.data : data.payload)
         : data
-      const evTopic = (data && typeof data === 'object' && (data.topic || data.channel)) || (rawTopic || '*')
+      const evTopic = (data && typeof data === 'object' && (data.topic || data.channel)) || '*'
       bridge?.pushDataFrame({
         appId,
         topic: evTopic,
@@ -516,12 +501,7 @@ export function mountSessionSurface(root, session, ctx) {
         ts: data?.ts ?? Date.now(),
       })
     }
-    const query = topic !== '*' ? { topic } : undefined
-    const eventsUrl = isV2
-      ? `/api/apps/v2/${encodeURIComponent(appId)}/events`
-      : `/api/apps/${encodeURIComponent(appId)}/data`
-    void ctx.core.stream('GET', eventsUrl, {
-      query,
+    void ctx.core.stream('GET', `/api/apps/v2/${encodeURIComponent(appId)}/events`, {
       signal: ctrl.signal,
       onEvent,
     }).catch(() => { dataStreams.delete(key) })
@@ -534,7 +514,6 @@ export function mountSessionSurface(root, session, ctx) {
     const fresh = await fetchSurfaceResponse(tabOverride)
     if (!current() || myGen !== surfaceGeneration) return
     surface = projectSurface(fresh, resource)
-    if (surface.isV2) isV2 = true
     if (tabOverride) activeTabId = tabOverride
     renderTabs()
     bridge?.hotReloadSurface(surface, activeTabId)
@@ -555,18 +534,13 @@ export function mountSessionSurface(root, session, ctx) {
     const specificTopic = rawTopic !== '*' ? rawTopic : null
 
     if (toolName === 'data.subscribe') {
-      ensureDataSubscription(appId, rawTopic)
+      ensureDataSubscription(appId)
       const dataUrl = specificTopic ? `${v2Base}/data?topic=${encodeURIComponent(specificTopic)}` : `${v2Base}/data`
       const latestRes = await apiGet(dataUrl)
       const val = latestRes && 'data' in latestRes ? latestRes.data : (latestRes?.payload ?? null)
       return { subscribed: true, appId, topic: rawTopic, channel: rawTopic, data: val, latest: val }
     }
     if (toolName === 'data.unsubscribe') {
-      if (!isV2) {
-        const key = `${appId}:${rawTopic}`
-        dataStreams.get(key)?.abort()
-        dataStreams.delete(key)
-      }
       return { unsubscribed: true, topic: rawTopic, channel: rawTopic }
     }
     if (toolName === 'data.latest') {
@@ -587,7 +561,7 @@ export function mountSessionSurface(root, session, ctx) {
       return apiPost(`${v2Base}/storage`, body)
     }
     if (toolName === 'actions.history') {
-      return isV2 ? apiGet(`${v2Base}/actions`) : apiGet(`${sessionPath}/actions`)
+      return apiGet(`${v2Base}/actions`)
     }
     if (toolName === 'agent.ask' || toolName === 'agent.decide') {
       const mode = toolName === 'agent.ask' ? 'ask' : 'decide'
@@ -662,13 +636,7 @@ export function mountSessionSurface(root, session, ctx) {
     throw new Error('Unsupported RPC method')
   }
 
-  async function handleActionInvoke({ action, declaration, input, structuredAmount, requestId, digest }) {
-    if (!isV2) {
-      const result = await apiPost(`${sessionPath}/actions`, { action, input, requestId, digest })
-      await loadHistory()
-      return result
-    }
-
+  async function handleActionInvoke({ action, declaration, input, structuredAmount, requestId }) {
     const startGen = surfaceGeneration
     const encApp = encodeURIComponent(resolvedAppId())
     const isPaperDecl = Boolean(declaration?.monetary?.tradingMode === 'paper_simulation' || declaration?.monetary?.risk === 'paper_trade')
@@ -781,7 +749,6 @@ export function mountSessionSurface(root, session, ctx) {
       const response = await fetchSurfaceResponse()
       if (!current()) return
       surface = projectSurface(response, resource)
-      if (surface.isV2) isV2 = true
       renderTabs()
       refreshBtn.onclick = () => void loadHistory()
       void loadHistory()
@@ -814,7 +781,7 @@ export function mountSessionSurface(root, session, ctx) {
         activeTabId,
         onready() {
           clearTimeout(timer)
-          if (surface?.appId) ensureDataSubscription(surface.appId, '*')
+          if (surface?.appId) ensureDataSubscription(surface.appId)
         },
         onaction: handleActionInvoke,
         onrpc: handleBridgeRpc,

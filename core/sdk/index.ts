@@ -1,6 +1,4 @@
 export * from './pack.ts'
-export type { PrepareLocalWorkflow, LocalWorkflowResult } from '../extensions/host-workflow.ts'
-export { observationSource, type ObservationEntry, signalV1, type SignalV1, type ObservationSourceV1 } from '../connectors/observation-source.ts'
 export {
   type Command,
   createCommandGrammarHelpers,
@@ -163,9 +161,7 @@ export { readJournalSnapshot } from '../connectors/journal.ts'
 export { createEventQueue, type EventQueue } from '../connectors/event-queue.ts'
 export { ConnectorSetupError } from '../connectors/manifest.ts'
 export { createManualDelivery, type ManualTarget, type ManualTransport } from '../outbound/manual-delivery.ts'
-export { appPermissions, type AppGrant } from '../extensions/scenario-compiler.ts'
 export {
-  scenarioManifestSchema, catalogScenarioSchema, scenarioActionSchema,
-  type ScenarioManifest, type CatalogScenario,
+  scenarioManifestSchema, scenarioActionSchema, type ScenarioManifest,
 } from '../extensions/scenario-manifest.ts'
 export { defineSource, type SourceAdapter, type SourceContext, type SourceDescription } from '../connectors/source-adapter.ts'

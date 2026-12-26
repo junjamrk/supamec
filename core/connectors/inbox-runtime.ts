@@ -21,8 +21,6 @@ export const PACK_WEBHOOK = 'webhook:'
 interface InboxHandlers {
   /** Apply the wake rules to one archived message or item and hand it to the reader if they say so. */
   readonly onArrival?: (receipt: SourceReceipt, entry: InboxEntry) => ArrivalOutcome
-  /** An app's or pack's observation. */
-  readonly onObservation?: (entry: InboxEntry) => ArrivalOutcome
   /** A verified delivery to a pack. */
   readonly onPackWebhook?: (entry: InboxEntry) => Promise<ArrivalOutcome>
   /** An item of a declared source. */
@@ -198,7 +196,8 @@ export class InboxSourceRuntime {
       return this.handlers.onArrival?.(payload.receipt, entry) ?? { state: 'silent', reason: 'no_reader' }
     }
     if (payload.kind === 'timer_due') return this.handlers.onTimerDue?.(entry) ?? { state: 'later', reason: 'no_handler' }
-    if (payload.kind === 'observation_v1') return this.handlers.onObservation?.(entry) ?? { state: 'later', reason: 'no_handler' }
+    // Left by an app of the kind that no longer runs. Nothing writes these any more.
+    if (payload.kind === 'observation_v1') return { state: 'silent', reason: 'source_gone' }
     if (payload.kind === 'app_event') return this.handlers.onAppEvent?.(entry) ?? { state: 'later', reason: 'no_handler' }
     if (payload.kind === 'webhook' && entry.sourceId.startsWith(PACK_WEBHOOK)) {
       return this.handlers.onPackWebhook?.(entry) ?? { state: 'later', reason: 'no_handler' }

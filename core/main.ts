@@ -17,8 +17,6 @@ import {
 } from '../packs/catalog.ts'
 import { createSourceAdapters } from '../packs/sources.ts'
 import { ScenarioLoader } from '../packs/scenario-loader.ts'
-import { prepareLocalWorkflow } from '../packs/local-workflows/index.ts'
-import { AppMarket } from './extensions/app-market.ts'
 import { CoreContext } from './context.ts'
 import { ReadSlots } from './adapters/read-slot.ts'
 import { ScenarioPackRegistry, type PackCatalog, type ScenarioPack } from './pack-ports.ts'
@@ -452,11 +450,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
     apiPort: cfg.apiPort,
     remote: cfg.remote,
     packs: syncPacks,
-    localWorkflow: !cfg.observeOnly && !cfg.observeByDefault && cfg.capabilities.write ? prepareLocalWorkflow : undefined,
-    appMarket: new AppMarket({
-      owner: resolvedPersonalWorker?.owner ?? assembled?.personalAccess?.owner ?? cfg.owner,
-      stateDir, bundled: resolve(import.meta.dirname, '../apps/catalog'),
-    }),
     packIds: asyncPackIds,
     hostManagedConnectorKinds: ['im'],
     packConfigs: cfg.packs.config,
