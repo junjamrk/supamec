@@ -172,11 +172,11 @@ Drain(h) ==
 StartRefused(h) ==
   LET r == [s[h] EXCEPT !.exec = "none"]
       failed == [Touched(r) EXCEPT !.sess = "blocked", !.cut = "refused"] IN
-  CASE r.sess = "stopped" /\ r.via # "batch" -> Give(h, r) /\ UNCHANGED hand
-    [] r.via = "batch"                                                              \* launchSpawnedChildSession, then the rollback
+  CASE r.sess = "stopped" -> Give(h, r) /\ UNCHANGED hand
+    [] r.via = "batch" /\ (Cardinality(Tasks) = 1 \/ "rollback" \in Break)
          -> s' = RolledBack([s EXCEPT ![h] = r]) /\ hand' = 0
     [] r.via = "step" -> Give(h, Killed(r)) /\ UNCHANGED hand                      \* the same for a batch of one
-    [] r.via = "queue" -> Give(h, failed) /\ UNCHANGED hand                         \* handleQueuedLaunchFailure keeps the entry
+    [] r.via \in {"queue", "batch"} -> Give(h, failed) /\ UNCHANGED hand                         \* handleQueuedLaunchFailure keeps the entry
     [] r.via = "retry" -> Give(h, IF r.said > 0 THEN failed ELSE Empty(failed)) /\ UNCHANGED hand   \* it had been given all that
     [] OTHER -> Give(h, Left(r, "notice")) /\ UNCHANGED hand                        \* withdraw: flushWakeups tries again; the owner gets the error
 
@@ -416,7 +416,8 @@ OwnerWrites(h) ==
 Recovered(r0) ==
   LET r == IF "saved" \in Break THEN Empty(r0) ELSE r0
       had == r.queue # "none"
-      was == IF r.task # "claimed" \/ had THEN "none"
+      was == IF r.task = "step" /\ ~had /\ r.sess = "running" /\ r.ended = "none" THEN "unassigned"
+             ELSE IF r.task # "claimed" \/ had THEN "none"
              ELSE IF r.sess = "blocked" THEN "failed"
              ELSE IF r.sess = "waiting" /\ r.ended = "finished" THEN "settling"
              ELSE IF r.ended = "none" THEN "working" ELSE "none"      \* lastTurn: its last turn has no recorded end
@@ -425,6 +426,7 @@ Recovered(r0) ==
   IN IF r.sess \in {"none", "stopped"} THEN back
      ELSE IF ~(r.begun \/ had) THEN Stopped(back)
      ELSE IF r.sess = "blocked" /\ "failed" \notin Break THEN [back EXCEPT !.abort = FALSE]
+     ELSE IF was = "unassigned" /\ "idle" \notin Break THEN [again EXCEPT !.sess = "blocked"]
      ELSE IF was = "settling" /\ "settle" \notin Break THEN [again EXCEPT !.review = "valid"]
      ELSE IF was = "working" /\ "goon" \notin Break THEN Add(again, "resume", 0)
      ELSE again
@@ -434,7 +436,7 @@ Restart(before) ==
   /\ offence' = offence \cup (IF \E h \in Tasks : before[h].queue # "none" /\ s'[h].queue = "none" THEN {"queue lost"} ELSE {})
   /\ hand' = 0 /\ toPause' = {} /\ pausing' = 0
   /\ flow' = [turn |-> "none", call |-> FALSE, next |-> 1, making |-> FALSE, busy |-> 0]     \* nothing runs it any more
-  /\ UNCHANGED <<paused, frozen, flow>>
+  /\ UNCHANGED <<paused, frozen>>
 
 Crash ==
   /\ hand # -1 /\ left.crash > 0 /\ left' = [left EXCEPT !.crash = @ - 1]
@@ -509,6 +511,8 @@ DoneOnlyIfAssigned == \A h \in Tasks : s[h].task = "done" => s[h].knows
 RestartedWithAssignment == "restarted without assignment" \notin offence
 MessageIsKept == \A h \in Tasks : s[h].owed <= s[h].said
 DependentStarts == \A h \in Tasks : s[h].task = "open" /\ s[h].sess = "waiting" /\ ~frozen => ~Ready(s, h)
+SiblingsSurvive == Cardinality(Tasks) > 1 /\ "batch" \notin Break => \A h \in Tasks : s[h].task # "gone"
+UnassignedIsVisible == \A h \in Tasks : s[h].cut = "unassigned" => s[h].sess # "waiting" \/ s[h].queue # "none" \/ s[h].exec # "none"
 BatchFailsForCause == "batch undone" \notin offence
 CutWorkGoesOn == \A h \in Tasks : ~(Stranded(h) /\ s[h].cut = "working")
 FinishedWorkIsSettled == \A h \in Tasks : ~(Stranded(h) /\ s[h].cut = "settling")

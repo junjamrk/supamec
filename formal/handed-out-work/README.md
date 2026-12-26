@@ -40,7 +40,8 @@ The first run downloads the pinned checker and a Java runtime into `~/.cache/sup
 | `RestartedWithAssignment` | A helper that did not start gets its task at the next try. | the entry goes before the start (`broken-failed-start`) |
 | `MessageIsKept` | An accepted message reaches a program or is still stored. | it is replaced (`broken-message-lost`) or passed to nobody (`broken-write-lost`) |
 | `DependentStarts` | A task whose predecessor is done does not stay open. | a message starts its helper before that (`broken-dependent`) |
-| `BatchFailsForCause`, `BatchSurvivesRestart` | A batch is handed out as a whole, and undone only because a start failed. | helpers are created one after the other (`broken-batch`, `broken-half-batch`) |
+| `SiblingsSurvive`, `UnassignedIsVisible` | A failed launch leaves sibling tasks intact. A crash during an unassigned turn leaves the helper blocked for owner review. | a start failure erases the batch (`broken-rollback`), or recovery marks the helper idle (`broken-idle`) |
+| `BatchFailsForCause`, `BatchSurvivesRestart` | A batch is handed out atomically. | helpers are created one after the other (`broken-batch`, `broken-half-batch`) |
 | `CutWorkGoesOn`, `FinishedWorkIsSettled`, `FailureStaysVisible` | After a restart, cut-off work goes on, an ended turn is reviewed, and a failure is still shown. | recovery skips one of them (`broken-cut-work`, `broken-cut-settling`, `broken-failure-hidden`) |
 | `NoStepAfterItsTurn` | No step of a workflow is handed out or starts once the chief's turn that owns it was stopped or ended without finishing. | the workflow only listens to its tool call (`broken-workflow-turn`), or is not asked again before the step is stored (`broken-workflow-handing`) |
 | `StepsStopWithTheirTurn` | The step that works at that moment is stopped with the turn. | the signal reaches the workflow and not its step (`broken-workflow-step`) |
@@ -102,7 +103,7 @@ Three tasks with a helper each, the third waiting for the first, and one or two 
 - After a restart nothing runs the workflow any more. A step that was queued still starts. When Core closes, `beginClosing` keeps the cut-off answer from counting as Stop.
 - A program gets its prompt right before Core stores that it has it. A crash between the two could give it the task twice.
 - The events that end a turn are stored in the same stretch as the turn itself.
-- When one start of a batch fails, or its helper is stopped while starting, the whole batch is taken back, as before.
+- A single spawn can roll back. With multiple helpers a failed start keeps its assignment for retry. The workflow step has no shared task row and exercises recovery of an interrupted, unassigned helper.
 - The review only waits when the host has to run a check. That is when the check leaves files behind or the helper works in the owner's own folder.
 
 **Left out:** what the review says and why, tasks that need a separate verifier, limits on tokens, money and turns, approvals, forks, helpers that run inside Core (`runner/turn-executor.ts`), stall detection, the chief's own turn and how it reads its wake-ups, delegations by routines, which `recoverRetryableDelegationsFlow` starts again itself, a request that is handed out twice, and of workflows: parallel steps, steps that are tools, helpers reused from an earlier turn, and a step that outlasts its time limit.

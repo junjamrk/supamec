@@ -622,11 +622,15 @@ export class HarnessStore {
           if (told !== 'kill' && told !== 'stop_run' && canResume(sess)) {
             const helper = sess.kind !== 'chief' && sess.kind !== 'coordinator' && sess.role !== 'chief_coordinator'
             const failed = helper && sess.state === 'blocked' && sess.blockedReason !== null
-            if (helper && !failed && this.wasCutOff(sess)) this.orchestration.queueContinuation(sess, now)
+            const interrupted = helper && !failed && this.wasCutOff(sess)
+            const unassigned = interrupted && !this.listTasks(sess.runId, { status: 'claimed' }).some(task => task.claimedBySessionId === sess.sessionId)
+            if (interrupted && !unassigned) this.orchestration.queueContinuation(sess, now)
+            const state = failed || unassigned ? 'blocked' : 'waiting'
             this.updateSession(
               sess.sessionId,
               {
-                state: failed ? 'blocked' : 'waiting',
+                state,
+                ...(unassigned ? { blockedReason: 'interrupted_without_task' } : {}),
                 bootEpoch: opts.currentBootEpoch,
                 pid: null,
                 pgid: null,
@@ -643,7 +647,7 @@ export class HarnessStore {
               payload: {
                 previousBootEpoch: sess.bootEpoch,
                 currentBootEpoch: opts.currentBootEpoch,
-                state: failed ? 'blocked' : 'waiting',
+                state,
                 nativeSessionId: sess.nativeSessionId,
                 replayedSideEffects: false,
               },
@@ -705,7 +709,6 @@ export class HarnessStore {
 
   /** It worked on a task when Core died. One the owner had just interrupted waits, unless a pause did that. */
   private wasCutOff(session: HarnessSession): boolean {
-    if (!this.listTasks(session.runId, { status: 'claimed' }).some(task => task.claimedBySessionId === session.sessionId)) return false
     if (this.orchestration.hasPendingLaunch(session.sessionId)) return false
     if (session.abortIntent === 'interrupt' && !this.orchestration.isPaused(session.runId)) return false
     const { started, end } = this.lastTurn(session)

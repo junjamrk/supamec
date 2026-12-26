@@ -1,3 +1,4 @@
+import { handleQueuedLaunchFailure } from './launch-queue.ts'
 import { isChiefSpec } from './chief-spec.ts'
 import { tighterLimit } from './turn-limits.ts'
 import { canonicalizePath, isPathInside } from '../runtime/sandbox/env.ts'
@@ -459,14 +460,20 @@ export function buildChildLaunchRequest(params: {
   }
 }
 
-/** A helper whose program does not start is stopped, and `spawn` takes its batch back. */
-export async function launchSpawnedChildSession(core: HarnessCoreState, sessionId: string, start: () => Promise<HarnessSession>): Promise<HarnessSession> {
+export async function launchSpawnedChildSession(core: HarnessCoreState, sessionId: string, batchSize: number, start: () => Promise<HarnessSession>): Promise<HarnessSession> {
   const styled = core.sessionStyles.get(sessionId)?.stylePlaybook !== undefined
   if (styled) setSessionStylePlaybookState(core, sessionId, { launchedDirectlyBySpawner: true })
   try {
     return await start()
   } catch (launchErr) {
     if (core.closed) throw launchErr
+    if (batchSize > 1) {
+      const item = core.launchQueue.pending(sessionId)
+      if (item) handleQueuedLaunchFailure(core, item, launchErr)
+      const session = core.store.getSession(sessionId)
+      if (session && (session.state === 'blocked' || session.state === 'stopped')) return session
+      throw launchErr
+    }
     const failAt = core.nowMs()
     core.store.updateSession(
       sessionId,

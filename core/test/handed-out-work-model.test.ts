@@ -305,3 +305,35 @@ test('called-finished: a run with a task that was stopped does not read "complet
   assert.equal(after.task('b')!.status, 'blocked')
   assert.notEqual(after.engine.getRunCockpit(runId).stage, 'completed', 'The run reads completed')
 })
+
+test('one failed start keeps both siblings and the failed assignment for retry', async t => {
+  const { engine, runId, starting, refuse, handOut, task, helper, working, prompts } = await desk(t, 3)
+  const release = starting.hold('second job')
+  const batch = handOut(runId, [
+    { taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }, { taskId: 'c', title: 'third job' },
+  ])
+  const b = await until(() => task('b')?.claimedBySessionId, 'second assignment')
+  refuse.add(b)
+  release()
+  const { sessions } = await batch
+  assert.equal(sessions.length, 3)
+  await working(task('a')!.claimedBySessionId!)
+  await working(task('c')!.claimedBySessionId!)
+  assert.equal(helper(b)!.state, 'blocked')
+  await engine.steerSession(b, 'try again')
+  await working(b)
+  assert.match(prompts(b).join('\n'), /second job/u)
+})
+
+test('an interrupted helper without a task is visibly blocked after a crash', async t => {
+  const { engine, runId, dir, crash, working } = await desk(t)
+  const { sessions } = await engine.spawn({
+    runId, mode: 'single', role: 'worker', runtimeId: 'acp:worker', source: 'owner_ui', cwd: dir,
+    sandboxTier: 'seatbelt_ro', autoStart: true, prompt: 'draft an answer',
+  })
+  const id = sessions[0]!.sessionId
+  await working(id)
+  const after = crash()
+  assert.equal(after.helper(id)?.state, 'blocked')
+  assert.equal(after.engine.isSessionActivelyExecuting(id), false)
+})
