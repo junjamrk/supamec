@@ -1,7 +1,7 @@
 import type { CoreContext } from '../context.ts'
 import type { FSWatcher } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
-import type { PluginHostGrants, ScenarioPack, ScenarioPackRegistry, ChannelWriter, VoiceStreamPort } from '../pack-ports.ts'
+import type { PluginHostGrants, ScenarioPack, ScenarioPackRegistry, ChannelWriter } from '../pack-ports.ts'
 import type { Capabilities } from '../capabilities.ts'
 import type { ChiefAgent } from '../chief/agent.ts'
 import type { SensitivityLevel } from '../chief/tools.ts'

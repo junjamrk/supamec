@@ -1,5 +1,4 @@
 import {
-  isExternalCliRuntime,
   isSensitivityPermitted,
   mergeTaintTags,
   sensitivityFromTaintTags,

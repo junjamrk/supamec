@@ -12,10 +12,8 @@ import type { EgressBroker } from '../security/egress-broker.ts'
 import type { SecretVault } from '../security/vault.ts'
 import type { CanonicalToolDescriptor, UnifiedToolPlane } from '../tools/registry.ts'
 import {
-  DEFAULT_MCP_HUB_CONFIG_PATH,
   loadMcpHubConfig,
   normalizeServerEntry,
-  parseMcpHubConfig,
   resolveMcpConfigPath,
   sanitizeServerId,
   SECRET_ENV_PERSIST_RE,

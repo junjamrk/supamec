@@ -7,14 +7,14 @@ import type { SharedTaskWithVerification } from '../harness/store/sessions-and-t
 import type { HookBus } from '../hooks/bus.ts'
 import type { LearningSignal } from '../knowledge/signals.ts'
 import type { TrustTag } from '../knowledge/trust.ts'
-import type { ChatModelPort, ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../ports.ts'
+import type { ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../ports.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { PerceptionStatsSnapshot } from '../proactivity/perception-bridge.ts'
 import type { ToolRegistry, GroundingReceipt as ContractGroundingReceipt } from '../tools/registry.ts'
 import type { ChiefHostFacts } from './host-facts.ts'
 import type { ChiefDispatch } from './dispatch.ts'
 import type { ChiefIntentClassification } from './intent-router.ts'
-import type { ChiefToolContext, McpShapeTool, SensitivityLevel, toModelToolSpecs } from './tools.ts'
+import type { ChiefToolContext, SensitivityLevel } from './tools.ts'
 
 export interface ChiefLimits {
   maxTurns?: number

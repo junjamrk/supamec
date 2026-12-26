@@ -9,7 +9,6 @@ import {
 } from '../../runtime/adapter.ts'
 import { canonicalizePath } from '../../runtime/sandbox/env.ts'
 import { ACP_TIERS, isAcpAdapterId } from '../../runtime/types.ts'
-import { isChiefSpec } from '../chief-spec.ts'
 import { SKILL_READING_TOOLS } from '../skill-access.ts'
 import { isWorktree } from '../checkpoint-tree.ts'
 import { isDefaultChiefTool, usesDefaultChiefTools } from '../chief-spec.ts'

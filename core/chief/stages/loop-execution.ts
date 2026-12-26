@@ -20,7 +20,7 @@ export interface LoopExecutionStageInput {
 
 export class LoopExecutionStage {
   async execute(params: LoopExecutionStageInput): Promise<LoopExecutionOutput> {
-    const { input, turn, plan, now, activeSessions } = params
+    const { input, turn, now } = params
     const usage: ChatTurnUsage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
     const failedCallsAndFixes: Array<{ tool: string; error: string; fix?: string }> = []
     const recentToolFailures = new Map<string, { tool: string; error: string }>()

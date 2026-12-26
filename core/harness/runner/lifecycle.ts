@@ -20,7 +20,6 @@ import type { MailboxRouter } from '../mailbox.ts'
 import { isChiefSpec } from '../chief-spec.ts'
 import {
   sensitivityFromTaintTags,
-  type AgentSpec,
   type HarnessRun,
   type HarnessSession,
   type ProviderCeiling,
@@ -390,15 +389,14 @@ export class SessionRunner {
       return this.waitForSessionUnwind(sessionId, 5_000).then(() => {
         const refreshed = this.core.store.getSession(sessionId) ?? session
         if (refreshed.state === 'stopped') throw new HarnessPolicyError('invalid_state', 'I1', `Cannot resume stopped session: ${sessionId}`)
-        return this.resumeSessionReady(refreshed, run, opts)
+        return this.resumeSessionReady(refreshed, opts)
       })
     }
-    return this.resumeSessionReady(session, run, opts)
+    return this.resumeSessionReady(session, opts)
   }
 
   private resumeSessionReady(
     session: HarnessSession,
-    run: HarnessRun,
     opts: { prompt?: string; systemPrompt?: string; maxTurns?: number; postResultToBoard?: boolean; timeoutMs?: number; onEvent?: (event: unknown) => void | Promise<void> },
   ): Promise<HarnessSession> {
     const { sessionId } = session

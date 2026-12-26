@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, mkdirSync, writeFileSync, linkSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
-import { z } from 'zod'
 import { zodToJsonSchema } from 'zod-to-json-schema'
 import type { ModelPort, ModelRequest } from '../ports.ts'
 

@@ -16,7 +16,7 @@ import { eraseSourceEvents } from '../storage/source-erasure.ts'
 import type { OutboundChannelRouter } from '../outbound/router.ts'
 import type { Store } from '../storage/store.ts'
 import type { createSourcesAndWorkspaceWatcher } from './connectors.ts'
-import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+import type { EngineOptions, MutableBootRefs } from './types.ts'
 
 interface SourceSetup {
   options: EngineOptions

@@ -7,10 +7,8 @@ import { assertAgentWorkspace } from '../spawner-policy.ts'
 import {
   extractCanonicalRuntimeId,
   isExternalCliRuntime,
-  isFirstPartyModelPrefix,
   isSensitivityPermitted,
   normalizeTaintTags,
-  resolveProviderSensitivityCeiling,
   sensitivityFromTaintTags,
   type AgentSpec,
   type HarnessRun,

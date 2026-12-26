@@ -23,7 +23,6 @@ import { LearningService } from '../learning/service.ts'
 import type { DualBrainKB } from '../knowledge/dual-brain.ts'
 import type { MemoryRouter } from '../knowledge/memory-router.ts'
 import type { McpClientHub } from '../mcp/client-hub.ts'
-import type { ChatModelPort } from '../ports.ts'
 import type { OutboundGate } from '../outbound/gate.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { DeferredAgencyCoordinator } from '../proactivity/engine.ts'
@@ -63,7 +62,6 @@ export function wireHarnessAndChief(params: {
   skillLoader: SkillLoader
   mcpClientHub: McpClientHub
   runtimeRegistry: RuntimeRegistry
-  triageChatModel: ChatModelPort | undefined
   deferredAgency: DeferredAgencyCoordinator
   delegationCoordinator?: import('../proactivity/delegation-coordinator.ts').DelegationCoordinator
   evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
@@ -96,7 +94,6 @@ export function wireHarnessAndChief(params: {
     skillLoader,
     mcpClientHub,
     runtimeRegistry,
-    triageChatModel,
     deferredAgency,
     delegationCoordinator,
     evolutionService,
