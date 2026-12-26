@@ -6,7 +6,6 @@ import { handleInbound } from '../sessions/inbound.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import type { SourceFrame } from '../perception/pipeline.ts'
 import { projectSourceChange } from '../perception/source-events.ts'
-import { PerceptionJudge } from '../perception/judge.ts'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { CardRouter } from '../derive/card-router.ts'
 import { participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
@@ -36,7 +35,6 @@ import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './ty
 import { hostTimeZone } from '../clock.ts'
 
 export interface ProactivityBundle {
-  perceptionJudge: PerceptionJudge
   openLoops: UnifiedLoopLedger
   deferredAgency: DeferredAgencyCoordinator
   routineScheduler: RoutineScheduler
@@ -145,8 +143,6 @@ export function wireProactivitySubsystems(params: {
     nowMs: () => options.clock.now().getTime(),
     loops: store.openLoops,
   })
-  const perceptionJudge = new PerceptionJudge(store.rawDb, () => options.clock.now().getTime())
-  const ambientModel = config?.chatIntake ? config.chatIntake.model : config?.triageModel
   const { ambientEngagement, latestAmbientReplies } = wireAmbientReading({ store, ownerForKnowledge, refs, config, clock: options.clock })
 
   const briefingService = new UnifiedBriefingService({
@@ -336,7 +332,7 @@ export function wireProactivitySubsystems(params: {
     if (!connector || connector.projectPerception || !gate || !service?.managesInbound(source, member, connector)) return
     const scope = refs.chats?.scope(source, member, row.stream)
     return {
-      store, policyGate, sourceService: service, gate, judge: perceptionJudge, model: ambientModel,
+      store, policyGate, sourceService: service, gate,
       owner: ownerForKnowledge, source, member, row, version: grantVersion, at, clock: options.clock,
       sensitivity: scope?.sensitivity ?? config?.chief?.streamSensitivity?.(row.stream) ?? 'unknown',
       changed: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
@@ -536,7 +532,6 @@ export function wireProactivitySubsystems(params: {
   }
 
   return {
-    perceptionJudge,
     openLoops,
     deferredAgency,
     routineScheduler,

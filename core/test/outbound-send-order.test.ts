@@ -10,7 +10,6 @@ import { OutboundGate } from '../outbound/gate.ts'
 import type { OutboundIntentRecord } from '../outbound/intents.ts'
 import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
-import { PerceptionJudge } from '../perception/judge.ts'
 import { AUTO_UNDO_WINDOW_MS, type AutonomyLevel } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { conversation, sessionAllowed } from '../sessions/authority.ts'
@@ -119,7 +118,7 @@ function lab(t: TestContext) {
       archive: (row: Change) => { assert.ok(store.transaction(() => store.ingest('slack', row, dm, true, row.occurredAt, member))) },
       read: (row: Change) => handleInbound({
         ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
-        judge: new PerceptionJudge(store.rawDb), verify: async () => true, changed() {},
+        verify: async () => true, changed() {},
       } as never, {
         owner, connector: 'slack', member, stream: dm, version: 'fixture', event: row.id, rev: undefined, receivedAt: now(),
         replyText: 'The blue one.', replyRisk: 'clear', model: 'fixture', needsOwner: true, current: () => true, stillAllowed: () => true,

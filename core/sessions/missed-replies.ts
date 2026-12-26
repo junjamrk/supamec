@@ -2,7 +2,6 @@ import { plainText, type Change, type Ref } from '../domain.ts'
 import type { SourceService } from '../connectors/source-service.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { AutomationResult } from '../proactivity/automation-results.ts'
-import { collapseNoResponse } from '../proactivity/ambient-engagement.ts'
 import { evaluateAntiPingPong } from '../proactivity/anti-pingpong.ts'
 import type { Store } from '../storage/store.ts'
 import { suggestionsPaused } from './cards.ts'
@@ -16,10 +15,6 @@ const levelName: Record<AutonomyLevel, string> = {
 
 type Receipt = {
   store: Store; owner: string; source: string; member: Ref; version: string; row: Change; at: number
-}
-
-export function judgmentScope({ owner, source, member, row }: Receipt) {
-  return JSON.stringify(['session', owner, source, member, row.stream])
 }
 
 /** The message an owner's own reply answers. */
@@ -48,12 +43,8 @@ function silent(receipt: Receipt, session: string, event: Ref) {
     const sourceRef = JSON.stringify(['inbound', session, event, channel])
     if (store.outbound.listIntents(owner, { sourceRef, limit: 1 }).length) return false
   }
-  if (read && Number(read.judged_at) <= at &&
-      (read.speak === 0 || (read.deep_at != null && Number(read.deep_at) <= at))) return true
-  const result = db.prepare(`SELECT verdict->>'$.ambient.engage' AS engage, verdict->>'$.ambient.replyText' AS reply
-    FROM perception_judgments WHERE scope=? AND grant_version=? AND event_id=? AND verdict->>'$.judgedAt'<=?`)
-    .get(judgmentScope(receipt), version, event, at)
-  return result && (result.engage === 0 || (result.engage === 1 && collapseNoResponse(result.reply as string | null).suppressed))
+  return !!read && Number(read.judged_at) <= at &&
+    (read.speak === 0 || (read.deep_at != null && Number(read.deep_at) <= at))
 }
 
 export function recordMissedReply(receipt: Receipt, record: SessionRecord) {
