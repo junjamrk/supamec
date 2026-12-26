@@ -58,13 +58,18 @@ it('the nightly run never shows an agent in the cloud what it learned in private
   assert.doesNotMatch(shown, /Okonkwo/u)
 })
 
-// The list of owner memories given to the work run is filtered by its words, not by the brain each one is kept in.
-it('the nightly run never shows an agent in the cloud what the owner wrote privately about themselves', { expectFailure: /a private note left the Mac/ }, async (t) => {
+it('the nightly run never shows an agent in the cloud what the owner wrote privately about themselves', async (t) => {
   const shown = await shownAtNight(t, async (brain) => {
     const { record } = await brain.api('/api/memory', { body: { section: 'user', project: 'global', key: 'clinic', value: 'Sees Dr. Lima monthly.', reason: 'owner_mac' } })
     assert.equal(record.brain, 'private')
   })
   assert.doesNotMatch(shown, /Lima/u, 'a private note left the Mac')
+})
+
+it('what the owner wrote about themselves in a version without brains is not copied to the page agents read', async (t) => {
+  const shown = await shownAtNight(t, brain => brain.store.rawDb.prepare(`INSERT INTO owner_memory(id, owner, section, project, key, value, revision, status, source_ref, updated_at)
+    VALUES ('old', ?, 'user', 'global', 'focus', 'Recovering from the Lima surgery', 1, 'active', 'owner:local', 1)`).run(brain.owner))
+  assert.doesNotMatch(shown, /Lima/u)
 })
 
 it('a key cannot be saved in the brain agents read', async (t) => {

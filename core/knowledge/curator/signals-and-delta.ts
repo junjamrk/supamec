@@ -547,13 +547,11 @@ export function collectReflectorInputs(opts: {
     // ignore_rules optional
   }
 
-  // 6. Legacy owner_memory + open candidates (filtered for brain sensitivity)
+  // 6. Owner memories + open candidates. Where each is kept decides; a record that does not say is private.
   const ownerMemory = opts.store.ownerMemory.listMemory(opts.owner).filter((m) => {
     if (isPrivate) return true
-    const combined = `${m.project}\0${m.key}\0${m.sourceRef}\0${m.value}`
-    if (/\b(?:l4|private[-_]brain|secret|credential|password)\b/iu.test(combined) || detectL4OrSecretLeak(combined).leaked) {
-      return false
-    }
+    if (m.brain !== 'work' || m.sensitivity !== 'normal') return false
+    if (detectL4OrSecretLeak(`${m.project}\0${m.key}\0${m.sourceRef}\0${m.value}`).leaked) return false
     if (m.sourceRef.startsWith('ref:')) {
       if (!opts.streamSensitivity) return false
       return opts.streamSensitivity(m.sourceRef) === 'normal'
@@ -571,8 +569,7 @@ export function collectReflectorInputs(opts: {
     if (isPrivate) return true
     if (!c.stream || !c.stream.startsWith('ref:')) return false
     if (!opts.streamSensitivity || opts.streamSensitivity(c.stream) !== 'normal') return false
-    const combined = `${c.project}\0${c.title}\0${c.quote}\0${c.reason}`
-    return !/\b(?:l4|private[-_]brain|secret|credential|password)\b/iu.test(combined) && !detectL4OrSecretLeak(combined).leaked
+    return !detectL4OrSecretLeak(`${c.project}\0${c.title}\0${c.quote}\0${c.reason}`).leaked
   }).slice(0, 25).filter(c => !opts.scope ||
     [c.stream, c.sender, c.anchor, ...c.evidence.map(e => e.ref)].every(opts.scope.reference)).map(c => ({
     title: c.title.slice(0, 160),

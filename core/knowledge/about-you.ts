@@ -17,9 +17,6 @@ const FACTS_HEADING = '## Current Profile & Working Context'
 /** A night that changes more than 50 pages is reverted, so person pages are spread over several passes. */
 const MAX_PERSON_PAGES = 30
 
-const PUBLIC_PROFILE_SAFE_KEY_RE =
-  /^(?:display[_-]?name|name|role|title|timezone|tz|language|locale|working[_-]?hours|response[_-]?style|comm[_-]?style|tone|format|preference|team|organization|department|focus|bio|public[_-])/iu
-
 export function isShareablePublicLine(line: string): boolean {
   const trimmed = line.trim()
   if (!trimmed) return false
@@ -87,39 +84,6 @@ export interface AboutYouConsolidationResult {
   personSlugsWritten: string[]
 }
 
-function listPublicRawOwnerMemoryRows(
-  store: Store,
-  owner: string,
-): Array<{ section: string; key: string; value: string }> {
-  try {
-    const db = store.rawDb
-    const hasTable = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'owner_memory'").get(),
-    )
-    if (!hasTable) return []
-    const cols = new Set(
-      (db.prepare("PRAGMA table_info('owner_memory')").all() as Array<{ name?: string }>).map(c => String(c.name ?? '')),
-    )
-    const sensExpr = cols.has('sensitivity') ? "COALESCE(sensitivity, 'normal')" : "'normal'"
-    const brainExpr = cols.has('brain') ? "COALESCE(brain, 'work')" : "'work'"
-    const rows = db.prepare(`
-      SELECT section, key, value, ${sensExpr} AS sensitivity, ${brainExpr} AS brain
-      FROM owner_memory
-      WHERE owner = ? AND status = 'active' AND section IN ('user', 'preference', 'style', 'identity')
-      ORDER BY updated_at DESC
-    `).all(owner) as Array<{ section?: string; key?: string; value?: string; sensitivity?: string; brain?: string }>
-    return rows
-      .filter(r => String(r.sensitivity ?? 'normal') === 'normal' && String(r.brain ?? 'work') === 'work')
-      .map(r => ({
-        section: String(r.section ?? ''),
-        key: String(r.key ?? ''),
-        value: String(r.value ?? ''),
-      }))
-  } catch {
-    return []
-  }
-}
-
 /**
  * Zero-confirmation "About You" & Person Page synthesis (`I1`, `I3`):
  * 1. Reads the dated facts `learnFacts` keeps current (`agent_consolidated`), and what the owner verified.
@@ -144,16 +108,7 @@ export function consolidateAboutYouAndPeople(params: {
   const preferenceLines: string[] = []
   const styleLines: string[] = []
 
-  // 1. Public fields from raw active normal-sensitivity owner_memory rows ONLY (never calling listCompatMemory / human.md / soul.md!)
-  for (const rec of listPublicRawOwnerMemoryRows(params.store, params.owner)) {
-    if (rec.section === 'user' && !PUBLIC_PROFILE_SAFE_KEY_RE.test(rec.key)) continue
-    const candidate = `${rec.key}: ${rec.value.trim()}`
-    if (!isShareablePublicLine(candidate)) continue
-    if (rec.section === 'user') identityLines.push(`- **${rec.key}**: ${rec.value.trim()}`)
-    else preferenceLines.push(`- **${rec.key}**: ${rec.value.trim()}`)
-  }
-
-  // 2. Active work-brain owner claims (strictly active verified + agent_consolidated, never contested/dreamed)
+  // 1. Active work-brain owner claims (strictly active verified + agent_consolidated, never contested/dreamed)
   const ownerSubjects = ['global', 'owner', params.owner, 'self', ABOUT_YOU_SLUG]
   const ownerClaims = params.claims.queryClaims({
     owner: params.owner,
@@ -177,7 +132,7 @@ export function consolidateAboutYouAndPeople(params: {
     }
   }
 
-  // 4. Global & channel speaking styles from speaking_styles table + style-playbook
+  // 2. Global & channel speaking styles from speaking_styles table + style-playbook
   try {
     const db = params.store.rawDb
     const hasStyles = Boolean(
@@ -317,13 +272,6 @@ export function readShareableAboutYouMarkdown(params: {
   }
   if (!params.store) return ''
   const lines: string[] = []
-  for (const rec of listPublicRawOwnerMemoryRows(params.store, params.owner)) {
-    if (rec.section === 'user' && !PUBLIC_PROFILE_SAFE_KEY_RE.test(rec.key)) continue
-    const candidate = `${rec.key}: ${rec.value.trim()}`
-    if (isShareablePublicLine(candidate)) {
-      lines.push(`- **${rec.key}**: ${rec.value.trim()}`)
-    }
-  }
   try {
     const activeClaims = params.store.claims.queryClaims({
       owner: params.owner,
