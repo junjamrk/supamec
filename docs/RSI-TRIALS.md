@@ -2,13 +2,13 @@
 
 > 状态：冻结的研究存档（见 [FROZEN.md](FROZEN.md)）。产品内的学习走 `core/learning/`，只从经过验证的结果学习。
 
-[跨任务实测](VERIFIED-TRANSFER.md)单列了真实仓库、公开会议日程、无记忆与相似度检索对照。以下历史数据衡量的是决策选择，不能与迁移实验合并计算。
+[跨任务实测](https://github.com/junjamrk/supamec/blob/e1e47ab04c3ad7ec995ff4343117b9fb3159ee58/docs/VERIFIED-TRANSFER.md)单列了真实仓库、公开会议日程、无记忆与相似度检索对照。以下历史数据衡量的是决策选择，不能与迁移实验合并计算。
 
 2026-12-15 的本地试验验证了跨批次保存、选策略、实际应用和独立回读。统计结论为 **证据不足**。两项任务各有 18 个留出样例，每个分组仅 3 个工作流簇。题目来自可重放的合成项目约定。不能据此判断真实项目长期收益、开放式编程水平或完整社区智能体的排名。
 
 ## 如何接入
 
-应用内的派工策略另见[本地工作流](LOCAL-WORKFLOWS.md)。其中自动批次回归验证实际执行路线，真实小模型测试验证能否产出合格副本。两组数据均未计入下方独立留出实验。
+应用内的派工策略另见[本地工作流](https://github.com/junjamrk/supamec/blob/0345dd7c775710df082edd87e1b9a1e49f59ca10/docs/LOCAL-WORKFLOWS.md)。其中自动批次回归验证实际执行路线，真实小模型测试验证能否产出合格副本。两组数据均未计入下方独立留出实验。
 
 依赖 Core Store 的 054 迁移。入口在 [EvolutionService](../core/knowledge/evolution/service.ts) 的 `decisions`，仅供可信宿主使用。应用提供当前可选动作、有限分类特征及原有决策。宿主在动作执行后读取独立证据。无须接入 IM。
 
