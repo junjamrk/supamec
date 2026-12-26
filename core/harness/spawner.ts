@@ -4,12 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { isTaskDependencySatisfied } from './store/sessions-and-tasks.ts'
 import { configureSessionFinishContract } from './finish-contract.ts'
 import { recordZeroCopyLcmForkAnchor } from './lcm-fork.ts'
-import {
-  cancelQueuedSessionLaunch,
-  enqueueSessionForConcurrency,
-  tryAcquireConcurrencySlot,
-} from './launch-queue.ts'
-import { isHarnessRunPaused } from './run-controls.ts'
+import { queuedLaunch } from './launch-queue.ts'
 import {
   extractStylePlaybookBody,
   readEffectiveStylePlaybook,
@@ -32,13 +27,12 @@ import {
 import {
   HarnessPolicyError,
   type HarnessCoreState,
-  type LaunchSessionInput,
   type SpawnInput,
   type SpawnResult,
 } from './types.ts'
 
 export interface SpawnerRunnerBridge {
-  launchSession(sessionId: string, input: LaunchSessionInput): Promise<HarnessSession>
+  startQueued(sessionId: string): Promise<HarnessSession>
   killSession?(sessionId: string, opts?: { reason?: string; cascadeChildren?: boolean }): Promise<HarnessSession[]>
 }
 
@@ -165,8 +159,7 @@ export class SessionSpawner {
       priorPlannedSessionIds && priorPlannedSessionIds.length === plannedCount
         ? priorPlannedSessionIds
         : Array.from({ length: plannedCount }, () => `sess_${randomUUID()}`)
-    const createdTasks: SharedTask[] = []
-    const createdSessions: HarnessSession[] = []
+    let handedOut: { sessions: HarnessSession[]; tasks: SharedTask[] } | undefined
     let allocatedSliceTokens = 0
 
     if (requestId) {
@@ -226,19 +219,6 @@ export class SessionSpawner {
         allocatedSliceTokens = cas.allocatedTokens
       }
 
-      if (input.mode === 'tasks' && input.tasks?.length) {
-        createdTasks.push(...this.core.store.createTasks(input.tasks.map(task => ({
-          taskId: task.taskId,
-          runId: run.runId,
-          title: task.title,
-          description: task.description,
-          requiredRole: task.requiredRole ?? input.role ?? spec?.role ?? null,
-          dependsOn: task.dependsOn,
-          requiresVerification: task.requiresVerification,
-          nowMs: now,
-        }))))
-      }
-
       const explicitPrompt = typeof input.prompt === 'string' ? input.prompt.trim() : ''
       const shouldLaunch =
         input.autoStart === true || (input.autoStart !== false && explicitPrompt.length > 0)
@@ -255,8 +235,7 @@ export class SessionSpawner {
         })
       }
 
-      for (let idx = 0; idx < spawnCount; idx++) {
-        const sessionId = plannedSessionIds[idx]!
+      const workspaces = plannedSessionIds.slice(0, spawnCount).map((sessionId) => {
         let worktreePath: string | null = null
         let effectiveCwd = baseCwd
         if (workspaceMode === 'worktree') {
@@ -281,309 +260,284 @@ export class SessionSpawner {
             `Writable workspaceMode '${workspaceMode}' requires isolated Git worktree or configured remote workspace`,
           )
         }
+        return { worktreePath, effectiveCwd }
+      })
 
-        const taskForShard = input.mode === 'tasks' ? createdTasks[idx] : undefined
-        const taskHasUnmetDeps = Boolean(
-          taskForShard &&
-          taskForShard.dependsOn.some((depId) => {
-            const dep = this.core.store.getTask(depId)
-            return dep?.runId !== run.runId || !isTaskDependencySatisfied(dep)
-          }),
-        )
-        const runPaused = isHarnessRunPaused(this.core, run.runId)
-        let reservedSlot = false
-        if (shouldLaunch && !taskHasUnmetDeps && !runPaused) {
-          reservedSlot = tryAcquireConcurrencySlot(this.core, sessionId)
-        }
-        const queueForSlotOrPause = !taskHasUnmetDeps && shouldLaunch && (runPaused || !reservedSlot)
-        const shardInitialState: 'running' | 'waiting' =
-          taskHasUnmetDeps || queueForSlotOrPause || shouldLaunch ? 'waiting' : initialState
-        const initialSummary = input.summary ?? (taskForShard ? `Assigned task: ${taskForShard.title}` : null)
-        let clonedTranscriptCount = 0
-        const {
-          forkMode,
-          resolvedNativeSessionId,
-          forkSnapshotAudit,
-          forkSummary,
-          useZeroCopyLcmFork,
-        } = resolveForkExecutionPlan({
-          input,
-          parent,
-          targetRuntimeId,
-          initialSummary,
-        })
-
-        const { created: sess, focus } = this.core.store.runInTransaction(() => {
-          const explicitWorkspace = source === 'owner_ui' && Boolean(input.cwd?.trim())
-          const created = this.core.store.createSession({
-            sessionId,
-            runId: run.runId,
-            parentSessionId: parent?.sessionId ?? null,
-            depth,
-            agentSpecId: spec?.specId ?? null,
-            kind: targetKind,
-            runtimeId: targetRuntimeId,
-            model: targetModel,
-            providerCeiling: targetProviderCeiling,
-            role: taskForShard?.requiredRole ?? input.role ?? spec?.role ?? parent?.role ?? 'worker',
-            workspaceMode,
-            cwd: effectiveCwd,
-            worktreePath,
-            sandboxTier: targetSandboxTier,
-            nativeSessionId: resolvedNativeSessionId,
-            bootEpoch: this.core.bootEpoch,
-            taintTags: combinedTaintTags,
-            maxSensitivity: effectiveSensitivity,
-            autonomy: childAutonomy,
-            budgetTokens: perChildBudget,
-            desiredPermission: input.readOnly ? 'read_only' : spec?.workspacePermission ?? null,
-            state: shardInitialState,
-            hasLiveExec: false,
-            forkMode,
-            summary: forkSummary,
-            nowMs: now,
-          }, spec)
-          const focus = dispatchSessionId({
-            run, session: created, explicitWorkspace, worktreeSessionId: input.worktreeSessionId,
-            resolveStreamSession: this.core.resolveStreamSession,
-          })
-          if (input.worktreeSessionId && focus !== input.worktreeSessionId) {
-            throw new HarnessPolicyError('invalid_state', 'I1', 'Worktree session changed during dispatch')
-          }
-          if (forkMode && parent && (parent.agentSpecId !== created.agentSpecId
-            || (focus !== undefined && focus !== productSessionId(this.core.store, parent)))) {
-            throw new HarnessPolicyError('invalid_state', 'I1', 'Cannot fork history across memory scopes')
-          }
-          if (forkMode === 'transcript_clone' && parent) {
-            const cloned = this.core.store.cloneTranscriptForFork(parent.sessionId, created.sessionId, {
-              upToSeq: input.forkUpToSeq,
+      // Every task, its helper and what that helper is to do are stored at once. Nothing waits in here, so no other
+      // helper can take a task of this batch, and a crash leaves all of it or none.
+      handedOut = this.core.store.runInTransaction(() => {
+        const createdTasks: SharedTask[] = input.mode === 'tasks' && input.tasks?.length
+          ? this.core.store.createTasks(input.tasks.map(task => ({
+              taskId: task.taskId,
+              runId: run.runId,
+              title: task.title,
+              description: task.description,
+              requiredRole: task.requiredRole ?? input.role ?? spec?.role ?? null,
+              dependsOn: task.dependsOn,
+              requiresVerification: task.requiresVerification,
               nowMs: now,
+            })))
+          : []
+        const createdSessions: HarnessSession[] = []
+        for (const [idx, { worktreePath, effectiveCwd }] of workspaces.entries()) {
+          const sessionId = plannedSessionIds[idx]!
+          const taskForShard = input.mode === 'tasks' ? createdTasks[idx] : undefined
+          const taskHasUnmetDeps = Boolean(
+            taskForShard &&
+            taskForShard.dependsOn.some((depId) => {
+              const dep = this.core.store.getTask(depId)
+              return dep?.runId !== run.runId || !isTaskDependencySatisfied(dep)
+            }),
+          )
+          const shardInitialState = shouldLaunch ? 'waiting' : initialState
+          const initialSummary = input.summary ?? (taskForShard ? `Assigned task: ${taskForShard.title}` : null)
+          let clonedTranscriptCount = 0
+          const {
+            forkMode,
+            resolvedNativeSessionId,
+            forkSnapshotAudit,
+            forkSummary,
+            useZeroCopyLcmFork,
+          } = resolveForkExecutionPlan({
+            input,
+            parent,
+            targetRuntimeId,
+            initialSummary,
+          })
+
+          const { created: sess, focus } = (() => {
+            const explicitWorkspace = source === 'owner_ui' && Boolean(input.cwd?.trim())
+            const created = this.core.store.createSession({
+              sessionId,
+              runId: run.runId,
+              parentSessionId: parent?.sessionId ?? null,
+              depth,
+              agentSpecId: spec?.specId ?? null,
+              kind: targetKind,
+              runtimeId: targetRuntimeId,
+              model: targetModel,
+              providerCeiling: targetProviderCeiling,
+              role: taskForShard?.requiredRole ?? input.role ?? spec?.role ?? parent?.role ?? 'worker',
+              workspaceMode,
+              cwd: effectiveCwd,
+              worktreePath,
+              sandboxTier: targetSandboxTier,
+              nativeSessionId: resolvedNativeSessionId,
+              bootEpoch: this.core.bootEpoch,
+              taintTags: combinedTaintTags,
+              maxSensitivity: effectiveSensitivity,
+              autonomy: childAutonomy,
+              budgetTokens: perChildBudget,
+              desiredPermission: input.readOnly ? 'read_only' : spec?.workspacePermission ?? null,
+              state: shardInitialState,
+              hasLiveExec: false,
+              forkMode,
+              summary: forkSummary,
+              nowMs: now,
+            }, spec)
+            const focus = dispatchSessionId({
+              run, session: created, explicitWorkspace, worktreeSessionId: input.worktreeSessionId,
+              resolveStreamSession: this.core.resolveStreamSession,
             })
-            clonedTranscriptCount = cloned.clonedMessages
-          }
-          if (taskForShard) {
-            const assignment = { runId: run.runId, taskId: taskForShard.taskId, sessionId, nowMs: now }
-            if (taskHasUnmetDeps) {
-              this.core.store.orchestration.reserveDispatch({ ...assignment, owner: run.owner })
-            } else {
-              const claim = this.core.store.claimTask({ ...assignment, expectedVersion: taskForShard.version })
-              if (!claim.claimed) throw new HarnessPolicyError('invalid_state', 'I1', claim.reason ?? 'Task claim failed')
-              if (!queueForSlotOrPause) {
-                this.core.store.orchestration.markDispatched(run.runId, taskForShard.taskId, sessionId, now)
+            if (input.worktreeSessionId && focus !== input.worktreeSessionId) {
+              throw new HarnessPolicyError('invalid_state', 'I1', 'Worktree session changed during dispatch')
+            }
+            if (forkMode && parent && (parent.agentSpecId !== created.agentSpecId
+              || (focus !== undefined && focus !== productSessionId(this.core.store, parent)))) {
+              throw new HarnessPolicyError('invalid_state', 'I1', 'Cannot fork history across memory scopes')
+            }
+            if (forkMode === 'transcript_clone' && parent) {
+              const cloned = this.core.store.cloneTranscriptForFork(parent.sessionId, created.sessionId, {
+                upToSeq: input.forkUpToSeq,
+                nowMs: now,
+              })
+              clonedTranscriptCount = cloned.clonedMessages
+            }
+            if (taskForShard) {
+              const assignment = { runId: run.runId, taskId: taskForShard.taskId, sessionId, nowMs: now }
+              if (taskHasUnmetDeps) {
+                this.core.store.orchestration.reserveDispatch({ ...assignment, owner: run.owner })
+              } else {
+                const claim = this.core.store.claimTask({ ...assignment, expectedVersion: taskForShard.version })
+                if (!claim.claimed) throw new HarnessPolicyError('invalid_state', 'I1', claim.reason ?? 'Task claim failed')
               }
             }
+            return { created, focus }
+          })()
+
+          if (useZeroCopyLcmFork && parent) {
+            recordZeroCopyLcmForkAnchor(this.core, parent, sess.sessionId, { upToSeq: input.forkUpToSeq, nowMs: now })
           }
-          return { created, focus }
-        })
 
-        if (useZeroCopyLcmFork && parent) {
-          recordZeroCopyLcmForkAnchor(this.core, parent, sess.sessionId, { upToSeq: input.forkUpToSeq, nowMs: now })
-        }
+          const sessDenySet = new Set<string>(input.toolsDeny ?? [])
+          if (input.readOnly === true) sessDenySet.add('__READ_ONLY__')
+          if (sessDenySet.size > 0) this.core.sessionToolsDeny.set(sess.sessionId, sessDenySet)
 
-        const sessDenySet = new Set<string>(input.toolsDeny ?? [])
-        if (input.readOnly === true) sessDenySet.add('__READ_ONLY__')
-        if (sessDenySet.size > 0) this.core.sessionToolsDeny.set(sess.sessionId, sessDenySet)
+          this.core.progress.set(sess.sessionId, { lastProgressAt: now, lastSignature: 'spawned', noProgressPolls: 0 })
 
-        this.core.progress.set(sess.sessionId, { lastProgressAt: now, lastSignature: 'spawned', noProgressPolls: 0 })
+          if (input.outputSchema) {
+            configureSessionFinishContract(this.core, sess.sessionId, {
+              outputSchema: input.outputSchema,
+              strict: input.strictOutputSchema !== false,
+              taskId: taskForShard?.taskId ?? input.assignedTaskId,
+            })
+          }
 
-        if (input.outputSchema) {
-          configureSessionFinishContract(this.core, sess.sessionId, {
-            outputSchema: input.outputSchema,
-            strict: input.strictOutputSchema !== false,
-            taskId: taskForShard?.taskId ?? input.assignedTaskId,
-          })
-        }
+          const explicitPlaybook = sanitizeStylePlaybookBody((input as { stylePlaybook?: string }).stylePlaybook)
+          const promptPlaybook = extractStylePlaybookBody(input.systemPrompt) || extractStylePlaybookBody(spec?.systemPrompt)
+          const { scope } = resolveEffectiveMemoryScope(spec?.memoryScope, { isExternal: isExternalCliRuntime(targetRuntimeId) })
+          const resolvedPlaybook = scope === 'none' || scope === 'run' ? undefined :
+            explicitPlaybook || promptPlaybook || readEffectiveStylePlaybook(this.core, run.owner, {
+              allowPrivateBrain: scope === 'owner' && spec?.maxSensitivity === 'l4' && effectiveSensitivity === 'l4' && targetProviderCeiling === 'l4',
+            }) || undefined
 
-        const explicitPlaybook = sanitizeStylePlaybookBody((input as { stylePlaybook?: string }).stylePlaybook)
-        const promptPlaybook = extractStylePlaybookBody(input.systemPrompt) || extractStylePlaybookBody(spec?.systemPrompt)
-        const { scope } = resolveEffectiveMemoryScope(spec?.memoryScope, { isExternal: isExternalCliRuntime(targetRuntimeId) })
-        const resolvedPlaybook = scope === 'none' || scope === 'run' ? undefined :
-          explicitPlaybook || promptPlaybook || readEffectiveStylePlaybook(this.core, run.owner, {
-            allowPrivateBrain: scope === 'owner' && spec?.maxSensitivity === 'l4' && effectiveSensitivity === 'l4' && targetProviderCeiling === 'l4',
-          }) || undefined
-
-        this.core.emitAndRecordEvent({
-          runId: run.runId,
-          sessionId: sess.sessionId,
-          kind: input.mode === 'fork' ? 'session.forked' : 'session.spawned',
-          taintTags: sess.taintTags,
-          payload: {
-            mode: input.mode,
-            kind: sess.kind,
-            source,
-            parentSessionId: parent?.sessionId ?? null,
-            depth,
-            runtimeId: sess.runtimeId,
-            model: sess.model,
-            workspaceMode: sess.workspaceMode,
-            worktreePath: sess.worktreePath,
-            sandboxTier: sess.sandboxTier,
-            workspacePermission: sess.desiredPermission,
-            memoryScope: spec?.memoryScope ?? null,
-            productSessionId: focus,
-            command: spec?.command ?? null,
-            args: spec?.args ?? [],
-            effort: spec?.effort ?? 'medium',
-            egress: spec?.egress ?? null,
-            autonomy: sess.autonomy,
-            budgetTokens: sess.budgetTokens,
-            forkMode,
-            zeroCopyLcm: useZeroCopyLcmFork || undefined,
-            ...(resolvedPlaybook ? { stylePlaybook: resolvedPlaybook } : {}),
-            clonedTranscriptCount: forkMode === 'transcript_clone' ? clonedTranscriptCount : undefined,
-            forkedFromNativeSessionId: input.mode === 'fork' ? parent?.nativeSessionId ?? null : undefined,
-          },
-          nowMs: now,
-          canonicalSse: {
-            event: 'session.created',
-            payload: {
-              sessionId: sess.sessionId,
-              parentSessionId: sess.parentSessionId,
-              role: sess.role,
-              kind: sess.kind,
-              state: sess.state,
-              workspaceMode: sess.workspaceMode,
-            },
-          },
-        })
-
-        if (forkSnapshotAudit && parent) {
           this.core.emitAndRecordEvent({
             runId: run.runId,
             sessionId: sess.sessionId,
-            kind: 'session.fork_snapshot',
+            kind: input.mode === 'fork' ? 'session.forked' : 'session.spawned',
             taintTags: sess.taintTags,
             payload: {
-              parentSessionId: parent.sessionId,
-              targetRuntimeId,
-              forkMode: 'summary_snapshot',
-              reason: 'Parent session had no nativeSessionId for external CLI fork; fell back to explicit audited summary_snapshot',
+              mode: input.mode,
+              kind: sess.kind,
+              source,
+              parentSessionId: parent?.sessionId ?? null,
+              depth,
+              runtimeId: sess.runtimeId,
+              model: sess.model,
+              workspaceMode: sess.workspaceMode,
+              worktreePath: sess.worktreePath,
+              sandboxTier: sess.sandboxTier,
+              workspacePermission: sess.desiredPermission,
+              memoryScope: spec?.memoryScope ?? null,
+              productSessionId: focus,
+              toolsDeny: [...sessDenySet],
+              command: spec?.command ?? null,
+              args: spec?.args ?? [],
+              effort: spec?.effort ?? 'medium',
+              egress: spec?.egress ?? null,
+              autonomy: sess.autonomy,
+              budgetTokens: sess.budgetTokens,
+              forkMode,
+              zeroCopyLcm: useZeroCopyLcmFork || undefined,
+              ...(resolvedPlaybook ? { stylePlaybook: resolvedPlaybook } : {}),
+              clonedTranscriptCount: forkMode === 'transcript_clone' ? clonedTranscriptCount : undefined,
+              forkedFromNativeSessionId: input.mode === 'fork' ? parent?.nativeSessionId ?? null : undefined,
             },
+            nowMs: now,
+            canonicalSse: {
+              event: 'session.created',
+              payload: {
+                sessionId: sess.sessionId,
+                parentSessionId: sess.parentSessionId,
+                role: sess.role,
+                kind: sess.kind,
+                state: sess.state,
+                workspaceMode: sess.workspaceMode,
+              },
+            },
+          })
+
+          if (forkSnapshotAudit && parent) {
+            this.core.emitAndRecordEvent({
+              runId: run.runId,
+              sessionId: sess.sessionId,
+              kind: 'session.fork_snapshot',
+              taintTags: sess.taintTags,
+              payload: {
+                parentSessionId: parent.sessionId,
+                targetRuntimeId,
+                forkMode: 'summary_snapshot',
+                reason: 'Parent session had no nativeSessionId for external CLI fork; fell back to explicit audited summary_snapshot',
+              },
+              nowMs: now,
+            })
+          }
+
+          if (this.core.hookBus) {
+            void this.core.hookBus.emit('onSubagentSpawn', {
+              runId: run.runId,
+              sessionId: sess.sessionId,
+              parentSessionId: sess.parentSessionId,
+              role: sess.role,
+              runtimeId: sess.runtimeId,
+              state: sess.state,
+            })
+          }
+
+          this.core.store.markSessionBudgetSliced(sess.sessionId, now, parentHoldsSlice ? 'parent' : 'run')
+          if (resolvedPlaybook) {
+            setSessionStylePlaybookState(this.core, sess.sessionId, {
+              stylePlaybook: resolvedPlaybook,
+              launchedDirectlyBySpawner: false,
+            })
+          }
+          if (shouldLaunch) {
+            const launch = buildChildLaunchRequest({ run, sess, spec, input, taskForShard, explicitPrompt, resolvedPlaybook })
+            const promised = { runId: run.runId, sessionId, launch }
+            if (taskHasUnmetDeps) this.core.launchQueue.defer(queuedLaunch(this.core, { ...promised, reason: 'waiting_on_upstream_task' }))
+            else this.core.launchQueue.put(queuedLaunch(this.core, promised))
+          }
+          createdSessions.push(sess)
+        }
+        if (requestId) {
+          this.core.store.upsertDurableRequest({
+            owner: run.owner,
+            scope: 'harness_spawn',
+            requestId,
+            status: 'completed',
+            bootEpoch: this.core.bootEpoch,
+            runId: run.runId,
+            sessionId: createdSessions[0]?.sessionId ?? null,
+            responseJson: JSON.stringify({
+              sessionIds: createdSessions.map((s) => s.sessionId),
+              taskIds: createdTasks.map((t) => t.taskId),
+            }),
             nowMs: now,
           })
         }
+        return { sessions: createdSessions, tasks: createdTasks }
+      })
 
-        if (this.core.hookBus) {
-          void this.core.hookBus.emit('onSubagentSpawn', {
-            runId: run.runId,
-            sessionId: sess.sessionId,
-            parentSessionId: sess.parentSessionId,
-            role: sess.role,
-            runtimeId: sess.runtimeId,
-            state: sess.state,
-          })
-        }
-
-        this.core.store.markSessionBudgetSliced(sess.sessionId, now, parentHoldsSlice ? 'parent' : 'run')
-        if (resolvedPlaybook) {
-          setSessionStylePlaybookState(this.core, sess.sessionId, {
-            stylePlaybook: resolvedPlaybook,
-            launchedDirectlyBySpawner: false,
-          })
-        }
-        let finalSess = sess
-        if (taskHasUnmetDeps && shouldLaunch) {
-          const { launchInput } = buildChildLaunchRequest({
-            run,
-            sess,
-            spec,
-            input,
-            taskForShard,
-            explicitPrompt,
-            resolvedPlaybook,
-          })
-          this.core.launchQueue.defer(run.runId, sess.sessionId, launchInput, now)
-        } else if (shouldLaunch && !taskHasUnmetDeps) {
-          if (queueForSlotOrPause) {
-            const { launchInput } = buildChildLaunchRequest({
-              run,
-              sess,
-              spec,
-              input,
-              taskForShard,
-              explicitPrompt,
-              resolvedPlaybook,
-            })
-            enqueueSessionForConcurrency(this.core, {
-              runId: run.runId,
-              sessionId: sess.sessionId,
-              op: 'launch',
-              launch: launchInput,
-              reason: runPaused ? 'run_paused' : 'queued_for_concurrency',
-            })
-            finalSess = this.core.store.getSession(sess.sessionId) ?? sess
-          } else {
-            // Release pre-reservation immediately before launchSession reacquires synchronously in the same tick
-            if (reservedSlot) this.core.launchingSessions.delete(sess.sessionId)
-            finalSess = await launchSpawnedChildSession({
-              core: this.core,
-              launchSession: (sid, launchReq) => this.runner.launchSession(sid, launchReq),
-              run,
-              sess,
-              spec,
-              input,
-              taskForShard,
-              explicitPrompt,
-              resolvedPlaybook,
-            })
-          }
-        }
-
-        createdSessions.push(finalSess)
+      const { tasks } = handedOut
+      const sessions: HarnessSession[] = []
+      for (const { sessionId } of handedOut.sessions) {
+        sessions.push(await launchSpawnedChildSession(this.core, sessionId, () => this.runner.startQueued(sessionId)))
       }
-
-      const refreshedTasks = createdTasks.map((t) => this.core.store.getTask(t.taskId) ?? t)
-      if (requestId) {
-        this.core.store.upsertDurableRequest({
-          owner: run.owner,
-          scope: 'harness_spawn',
-          requestId,
-          status: 'completed',
-          bootEpoch: this.core.bootEpoch,
-          runId: run.runId,
-          sessionId: createdSessions[0]?.sessionId ?? null,
-          responseJson: JSON.stringify({
-            sessionIds: createdSessions.map((s) => s.sessionId),
-            taskIds: refreshedTasks.map((t) => t.taskId),
-          }),
-          nowMs: this.core.nowMs(),
-        })
-      }
-      return { sessions: createdSessions, tasks: refreshedTasks }
+      return { sessions, tasks: tasks.map((t) => this.core.store.getTask(t.taskId) ?? t) }
     } catch (error) {
+      // What was handed out is stored. Core takes it up again when it is back.
+      if (this.core.closed) throw error
       for (const pid of plannedSessionIds) {
         this.core.launchingSessions.delete(pid)
+        this.core.launchQueue.remove(pid)
       }
-      if (createdSessions.length < plannedCount) {
-        const failNow = this.core.nowMs()
-        let assignedToCreatedRunSlice = 0
-        for (const s of createdSessions) {
-          cancelQueuedSessionLaunch(this.core, s.sessionId)
-          if (this.core.store.getSessionBudgetSliceSource(s.sessionId) === 'run') {
-            assignedToCreatedRunSlice += s.budgetTokens
+      const failNow = this.core.nowMs()
+      let assignedToCreatedRunSlice = 0
+      for (const s of handedOut?.sessions ?? []) {
+        if (this.core.store.getSessionBudgetSliceSource(s.sessionId) === 'run') {
+          assignedToCreatedRunSlice += s.budgetTokens
+        }
+        try {
+          if (this.runner.killSession) {
+            await this.runner.killSession(s.sessionId, { reason: 'spawn_batch_rollback', cascadeChildren: true })
+          } else {
+            this.core.store.updateSession(
+              s.sessionId,
+              { state: 'stopped', hasLiveExec: false, abortIntent: null, stopRequestedAt: failNow, blockedReason: 'spawn_batch_rollback' },
+              failNow,
+            )
           }
-          try {
-            if (this.runner.killSession) {
-              await this.runner.killSession(s.sessionId, { reason: 'spawn_batch_rollback', cascadeChildren: true })
-            } else {
-              this.core.store.updateSession(
-                s.sessionId,
-                { state: 'stopped', hasLiveExec: false, abortIntent: null, stopRequestedAt: failNow, blockedReason: 'spawn_batch_rollback' },
-                failNow,
-              )
-            }
-            this.core.store.returnSessionUnusedBudget(s.sessionId, failNow)
-          } catch { /* best-effort rollback */ }
-        }
-        if (createdTasks.length > 0) {
-          try {
-            this.core.store.deleteUnclaimedTasks(createdTasks.map(t => t.taskId), new Set())
-          } catch { /* best-effort rollback */ }
-        }
-        const unassignedRunSlice = Math.max(0, allocatedSliceTokens - assignedToCreatedRunSlice)
-        if (unassignedRunSlice > 0) {
-          this.core.store.returnUnusedBudget(run.runId, unassignedRunSlice, failNow)
-        }
+          this.core.store.returnSessionUnusedBudget(s.sessionId, failNow)
+        } catch { /* best-effort rollback */ }
+      }
+      if (handedOut?.tasks.length) {
+        try {
+          this.core.store.deleteUnclaimedTasks(handedOut.tasks.map(t => t.taskId), new Set())
+        } catch { /* best-effort rollback */ }
+      }
+      const unassignedRunSlice = Math.max(0, allocatedSliceTokens - assignedToCreatedRunSlice)
+      if (unassignedRunSlice > 0) {
+        this.core.store.returnUnusedBudget(run.runId, unassignedRunSlice, failNow)
       }
       if (requestId) {
         const msg = error instanceof Error ? error.message : String(error)

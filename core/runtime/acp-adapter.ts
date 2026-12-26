@@ -215,6 +215,7 @@ export class AcpRuntimeAdapter implements RuntimeAdapter {
 
     try {
       const prompt = await this.openSession(session, this.ephemeral ? { ...input, nativeSessionId: undefined } : input, permission)
+      if (input.mayBegin?.() === false) throw new Error('refused')
       this.push(session, { type: 'started', pid: handle.pid, pgid: handle.pgid, nativeSessionId: handle.nativeSessionId })
       this.runTurn(session, prompt)
       return handle

@@ -80,6 +80,22 @@ export class OrchestrationStore {
     return Boolean(this.db.prepare('SELECT 1 FROM harness_pending_launches WHERE session_id = ?').get(sessionId))
   }
 
+  isPaused(runId: string): boolean {
+    ensureBrainMemoryControlsSchema(this.db)
+    return Boolean(this.db.prepare('SELECT 1 FROM harness_run_controls WHERE run_id = ? AND paused = 1').get(runId))
+  }
+
+  /** A crash cut this helper off: it goes on where it stopped, with the tools it was denied when it was sent out. */
+  queueContinuation(session: { runId: string; sessionId: string }, nowMs: number): void {
+    ensureBrainMemoryControlsSchema(this.db)
+    const sent = this.db.prepare(`SELECT json_extract(payload_json, '$.toolsDeny') AS denied FROM harness_events
+      WHERE run_id = ? AND session_id = ? AND kind IN ('session.spawned', 'session.forked') ORDER BY seq LIMIT 1`).get(session.runId, session.sessionId)
+    this.db.prepare(`
+      INSERT INTO harness_pending_launches(session_id, run_id, state, op, launch_json, tools_deny_json, reason, enqueued_at)
+      VALUES (?, ?, 'queued', 'resume', '{"prompt":""}', ?, ?, ?)
+    `).run(session.sessionId, session.runId, String(sent?.denied ?? '[]'), this.isPaused(session.runId) ? 'run_paused' : 'interrupted_by_restart', nowMs)
+  }
+
   listDispatches(input: TaskScope & { activeOnly?: boolean }): TaskDispatch[] {
     const rows = this.db.prepare(`
       SELECT d.dispatch_id AS dispatchId, t.run_id AS runId, d.task_id AS taskId, d.session_id AS sessionId,

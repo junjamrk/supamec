@@ -10,11 +10,7 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const base = readFileSync(join(here, 'HandedOutWork.cfg'), 'utf8')
-const kept = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
-const found = ['PauseHolds', 'NoWorkAfterDone', 'AssignmentIsKept', 'DoneOnlyIfAssigned', 'RestartedWithAssignment', 'MessageIsKept', 'DependentStarts',
-  'BatchFailsForCause', 'CutWorkGoesOn', 'FinishedWorkIsSettled', 'FailureStaysVisible', 'BatchSurvivesRestart',
-  'StoppedStaysStopped', 'FinishedMeansDone']
-const Repair = ['pause', 'message', 'batch', 'restart', 'revive', 'stage']
+const every = [...base.matchAll(/^INVARIANT (\w+)$/gm)].map(([, rule]) => rule)
 
 // Nothing goes wrong outside unless a check says so. This keeps each path to the steps that matter.
 const calm = { Crashes: 0, Failures: 0, Pauses: 0, Messages: 0, Spare: false }
@@ -27,33 +23,13 @@ const checks = {
   code: {},
   'code-two-slots': { Cap: 2, Pauses: 0 },
   'code-control': { Tasks: [1, 2], Then: 2, Crashes: 0, Stops: 1, Kills: 1, Writes: 1, Messages: 1, Failures: 0 },
+  'code-owner': { Tasks: [1, 2], Then: 2, Kills: 1, Writes: 2 },
   'code-quit': { Cap: 2, Crashes: 0, Quits: 1 },
   ends: { ...calm, Failures: 2, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryTaskEnds' },
-  repaired: { Repair, rules: [...kept, ...found] },
-  'repaired-control': { Repair, Tasks: [1, 2], Then: 2, Crashes: 0, Stops: 1, Kills: 1, Writes: 1, rules: [...kept, ...found] },
-  'repaired-quit': { Repair, Cap: 2, Crashes: 0, Quits: 1, rules: [...kept, ...found] },
-
-  'repaired-ends': { ...calm, Repair, Failures: 1, Crashes: 1, Messages: 1, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryTaskEnds' },
+  'ends-crash': { ...calm, Failures: 1, Crashes: 1, Messages: 1, SPECIFICATION: 'FairSpec', PROPERTY: 'EveryTaskEnds' },
 
   // Small enough for /statechart to draw whole, with view.mjs.
   chart: { ...one, Crashes: 1, Failures: 1 },
-
-  'finding-pause': { ...one, Pauses: 1, fails: 'PauseHolds' },
-  'finding-pause-finished': { ...pair, Cap: 2, Pauses: 1, fails: 'NoWorkAfterDone' },
-  'finding-message': { ...pair, Messages: 1, fails: 'AssignmentIsKept' },
-  'finding-message-done': { ...pair, Messages: 1, fails: 'DoneOnlyIfAssigned' },
-  'finding-message-early': { ...pair, Messages: 1, fails: 'NoWorkAfterDone' },
-  'finding-failed-start': { ...pair, Failures: 1, Writes: 1, fails: 'RestartedWithAssignment' },
-  'finding-message-lost': { ...pair, Messages: 2, fails: 'MessageIsKept' },
-  'finding-write-lost': { ...one, Writes: 1, fails: 'MessageIsKept' },
-  'finding-dependent': { ...chain, Messages: 1, Cap: 2, fails: 'DependentStarts' },
-  'finding-batch': { ...calm, Cap: 2, Spare: true, fails: 'BatchFailsForCause' },
-  'finding-cut-work': { ...one, Crashes: 1, fails: 'CutWorkGoesOn' },
-  'finding-cut-settling': { ...one, Quits: 1, fails: 'FinishedWorkIsSettled' },
-  'finding-failure-hidden': { ...one, Crashes: 1, Failures: 1, fails: 'FailureStaysVisible' },
-  'finding-half-batch': { ...pair, Cap: 2, Crashes: 1, fails: 'BatchSurvivesRestart' },
-  'finding-revived': { ...one, Pauses: 1, Kills: 1, fails: 'StoppedStaysStopped' },
-  'finding-called-finished': { ...pair, Quits: 1, fails: 'FinishedMeansDone' },
 
   'broken-busy': { ...one, Messages: 1, Break: ['busy'], fails: 'OneProgramPerHelper' },
   'broken-deps': { ...chain, Break: ['deps'], fails: 'WaitsForPredecessors' },
@@ -64,13 +40,31 @@ const checks = {
   'broken-retry': { ...one, Failures: 2, Break: ['retry'], fails: 'TriedAgainOnce' },
   'broken-wake': { ...one, Break: ['wake'], fails: 'FinishedWakesParent' },
   'broken-requeue': { ...one, Pauses: 1, Break: ['requeue'], fails: 'ClaimedWorkMoves' },
+  // One per finding that was fixed: with its fix taken out, the rule breaks as it did before.
+  'broken-pause-starting': { ...one, Pauses: 1, Break: ['starting'], fails: 'PauseHolds' },
+  'broken-pause-finished': { ...pair, Cap: 2, Pauses: 1, Break: ['recheck'], fails: 'NoWorkAfterDone' },
+  'broken-pause-crash': { ...one, Pauses: 1, Crashes: 1, Break: ['durable'], fails: 'ClaimedWorkMoves' },
+  'broken-revived': { ...one, Pauses: 1, Kills: 1, Break: ['revive'], fails: 'StoppedStaysStopped' },
+  'broken-message-replaces': { ...pair, Messages: 1, Break: ['replace'], fails: 'AssignmentIsKept' },
+  'broken-message-done': { ...pair, Messages: 1, Break: ['replace'], fails: 'DoneOnlyIfAssigned' },
+  'broken-message-early': { ...pair, Messages: 1, Break: ['aside'], fails: 'NoWorkAfterDone' },
+  'broken-message-lost': { ...pair, Messages: 2, Break: ['replace'], fails: 'MessageIsKept' },
+  'broken-write-lost': { ...one, Writes: 1, Break: ['dropped'], fails: 'MessageIsKept' },
+  'broken-failed-start': { ...pair, Failures: 1, Writes: 1, Break: ['early'], fails: 'RestartedWithAssignment' },
+  'broken-dependent': { ...chain, Messages: 1, Cap: 2, Break: ['aside'], fails: 'DependentStarts' },
+  'broken-batch': { ...calm, Cap: 2, Spare: true, Break: ['batch'], fails: 'BatchFailsForCause' },
+  'broken-half-batch': { ...pair, Cap: 2, Crashes: 1, Break: ['batch'], fails: 'BatchSurvivesRestart' },
+  'broken-cut-work': { ...one, Crashes: 1, Break: ['goon'], fails: 'CutWorkGoesOn' },
+  'broken-cut-settling': { ...one, Quits: 1, Break: ['settle'], fails: 'FinishedWorkIsSettled' },
+  'broken-failure-hidden': { ...one, Crashes: 1, Failures: 1, Break: ['failed'], fails: 'FailureStaysVisible' },
+  'broken-called-finished': { ...pair, Quits: 1, Break: ['stage'], fails: 'FinishedMeansDone' },
   'broken-unlock': { ...chain, Break: ['unlock'], SPECIFICATION: 'FairSpec', PROPERTY: 'EveryTaskEnds', fails: 'EveryTaskEnds' },
 }
 
 const text = value => Array.isArray(value) ? `{${value.map(item => JSON.stringify(item)).join(', ')}}`
   : typeof value === 'string' ? JSON.stringify(value) : String(value).toUpperCase()
 
-function config({ fails, SPECIFICATION, PROPERTY, rules = PROPERTY ? [] : fails ? [fails] : kept, ...constants }) {
+function config({ fails, SPECIFICATION, PROPERTY, rules = PROPERTY ? [] : fails ? [fails] : every, ...constants }) {
   for (const name of Object.keys(constants)) if (!base.includes(`\n  ${name} = `)) throw new Error('No constant ' + name)
   const lines = base.split('\n').filter(line => !line.startsWith('INVARIANT ')).map(line => {
     const name = /^  (\w+) = /.exec(line)?.[1]

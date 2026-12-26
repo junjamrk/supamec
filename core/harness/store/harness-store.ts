@@ -420,6 +420,16 @@ export class HarnessStore {
     return this.transcriptsAndEvents.getEvent(seq)
   }
 
+  /** How the last turn of a session ended. `end` is null while it runs, and after a crash cut it off. */
+  lastTurn(session: HarnessSession): { started: boolean; end: HarnessEvent | null } {
+    const last = (kinds: readonly string[]) => kinds
+      .map(kind => this.latestSessionEvent(session.runId, session.sessionId, kind))
+      .reduce((a, b) => (b && (!a || b.seq > a.seq) ? b : a), null)
+    const start = last(['runtime.launched', 'loop.launched', 'loop.resumed'])
+    const end = last(['runtime.completed', 'runtime.interrupted', 'runtime.aborted', 'runtime.error', 'runtime.failed', 'loop.finished'])
+    return { started: start !== null, end: end && (!start || end.seq > start.seq) ? end : null }
+  }
+
   listEvents(
     runId: string,
     opts: { sessionId?: string; afterSeq?: number; kind?: string; limit?: number } = {},
@@ -608,11 +618,15 @@ export class HarnessStore {
             continue
           }
 
-          if (canResume(sess)) {
+          const told = sess.abortIntent
+          if (told !== 'kill' && told !== 'stop_run' && canResume(sess)) {
+            const helper = sess.kind !== 'chief' && sess.kind !== 'coordinator' && sess.role !== 'chief_coordinator'
+            const failed = helper && sess.state === 'blocked' && sess.blockedReason !== null
+            if (helper && !failed && this.wasCutOff(sess)) this.orchestration.queueContinuation(sess, now)
             this.updateSession(
               sess.sessionId,
               {
-                state: 'waiting',
+                state: failed ? 'blocked' : 'waiting',
                 bootEpoch: opts.currentBootEpoch,
                 pid: null,
                 pgid: null,
@@ -629,6 +643,7 @@ export class HarnessStore {
               payload: {
                 previousBootEpoch: sess.bootEpoch,
                 currentBootEpoch: opts.currentBootEpoch,
+                state: failed ? 'blocked' : 'waiting',
                 nativeSessionId: sess.nativeSessionId,
                 replayedSideEffects: false,
               },
@@ -686,6 +701,15 @@ export class HarnessStore {
         replayedSideEffects: 0,
       }
     })
+  }
+
+  /** It worked on a task when Core died. One the owner had just interrupted waits, unless a pause did that. */
+  private wasCutOff(session: HarnessSession): boolean {
+    if (!this.listTasks(session.runId, { status: 'claimed' }).some(task => task.claimedBySessionId === session.sessionId)) return false
+    if (this.orchestration.hasPendingLaunch(session.sessionId)) return false
+    if (session.abortIntent === 'interrupt' && !this.orchestration.isPaused(session.runId)) return false
+    const { started, end } = this.lastTurn(session)
+    return end === null && (started || session.state === 'running')
   }
 
   // ---- Fork Transcript Cloning & Outbound Freeze ----

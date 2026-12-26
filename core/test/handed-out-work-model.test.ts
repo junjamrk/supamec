@@ -12,8 +12,6 @@ import { until } from './default-install.ts'
 import { repository, ScriptedAgent } from './scripted-agent.ts'
 
 // The model in formal/handed-out-work, played against the real engine and database. Only the agent's program is scripted.
-// A test marked `expectFailure` is a finding of that model. Once its defect is fixed the test reports a failure:
-// remove the mark, and the finding from formal/handed-out-work/README.md.
 
 /** Something the agent's program does only when the test lets it, for the helper whose id or prompt contains the given text. */
 function gate() {
@@ -103,7 +101,7 @@ test('a program that comes up after Stop is closed again', async t => {
   assert.deepEqual([agent.started.length, helper(id)!.state], [1, 'stopped'])
 })
 
-test('pause-starting: nothing works in a paused run', { expectFailure: /works in a paused run/ }, async t => {
+test('pause-starting: nothing works in a paused run', async t => {
   const { engine, runId, starting, handOut, helper } = await desk(t)
   const go = starting.hold('first job')
   const spawned = handOut(runId, [{ taskId: 'a', title: 'first job' }])
@@ -117,7 +115,7 @@ test('pause-starting: nothing works in a paused run', { expectFailure: /works in
   assert.notEqual(helper(id)!.state, 'running', 'The helper works in a paused run')
 })
 
-test('pause-finished: a helper that finished during Pause is not started again', { expectFailure: /started again/ }, async t => {
+test('pause-finished: a helper that finished during Pause is not started again', async t => {
   const { engine, runId, agent, closing, handOut, prompts, working } = await desk(t, 2)
   await handOut(runId, [{ taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }])
   // Pause goes through them in this order.
@@ -134,7 +132,7 @@ test('pause-finished: a helper that finished during Pause is not started again',
   assert.equal(prompts(b).length, 1, `The finished helper was started again with: ${prompts(b)[1]}`)
 })
 
-test('message-replaces: a message to a queued helper does not replace its task', { expectFailure: /without its task/ }, async t => {
+test('message-replaces: a message to a queued helper does not replace its task', async t => {
   const { runId, agent, handOut, task, prompts, working, tell } = await desk(t)
   const { sessions } = await handOut(runId, [{ taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }])
   const [a, b] = sessions.map(s => s.sessionId) as [string, string]
@@ -146,7 +144,7 @@ test('message-replaces: a message to a queued helper does not replace its task',
   assert.match(prompts(b).join('\n'), /second job/u, 'The task is done by a helper that was started without its task')
 })
 
-test('message-early: a queued helper that gets a message runs its task once', { expectFailure: /after it was marked done/ }, async t => {
+test('message-early: a queued helper that gets a message runs its task once', async t => {
   const { engine, runId, dir, agent, handOut, task, prompts, working, tell } = await desk(t)
   // The check leaves a file behind, so the host runs it again before it settles the task.
   const repo = repository(dir, { Makefile: 'test:\n\tdate >> report.txt\n\tsleep 1\n' })
@@ -164,7 +162,7 @@ test('message-early: a queued helper that gets a message runs its task once', { 
   assert.equal(prompts(b).length, 1, 'The helper was given its task after it was marked done')
 })
 
-test('message-lost: two messages to a queued helper both arrive', { expectFailure: /first message is gone/ }, async t => {
+test('message-lost: two messages to a queued helper both arrive', async t => {
   const { engine, runId, agent, handOut, prompts, working, tell } = await desk(t)
   const { sessions } = await handOut(runId, [{ taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }])
   const [a, b] = sessions.map(s => s.sessionId) as [string, string]
@@ -177,7 +175,7 @@ test('message-lost: two messages to a queued helper both arrive', { expectFailur
   assert.match(prompts(b).join('\n'), /date format/u, 'The first message is gone, although it counts as delivered')
 })
 
-test('write-lost: what the owner writes to a starting helper arrives', { expectFailure: /never got it/ }, async t => {
+test('write-lost: what the owner writes to a starting helper arrives', async t => {
   const { engine, runId, starting, steered, handOut, prompts } = await desk(t)
   const go = starting.hold('first job')
   const spawned = handOut(runId, [{ taskId: 'a', title: 'first job' }])
@@ -190,7 +188,7 @@ test('write-lost: what the owner writes to a starting helper arrives', { expectF
   assert.ok(refused || [...steered, ...prompts(id)].some(text => text.includes('date format')), 'The message was accepted and the program never got it')
 })
 
-test('failed-start: a helper that did not start still has its task when the owner writes to it', { expectFailure: /without its task/ }, async t => {
+test('failed-start: a helper that did not start still has its task when the owner writes to it', async t => {
   const { engine, runId, agent, refuse, handOut, helper, prompts, working } = await desk(t)
   const { sessions } = await handOut(runId, [{ taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }])
   const [a, b] = sessions.map(s => s.sessionId) as [string, string]
@@ -202,23 +200,24 @@ test('failed-start: a helper that did not start still has its task when the owne
   assert.match(prompts(b).join('\n'), /second job/u, 'The helper was started without its task')
 })
 
-test('dependent: a task starts when the one before it is done, also if its helper got a message', { expectFailure: /nobody will start it/ }, async t => {
+test('dependent: a task starts when the one before it is done, also if its helper got a message', async t => {
   const { engine, runId, agent, handOut, task, working, tell, prompts } = await desk(t, 2)
   const { sessions } = await handOut(runId, [{ taskId: 'a', title: 'first job' }, { taskId: 'c', title: 'next job', dependsOn: ['a'] }])
   const [a, c] = sessions.map(s => s.sessionId) as [string, string]
   await tell(a, c, 'mind the date format')
-  await working(c)
+  assert.deepEqual(prompts(c), [], 'The message waits for the task it is about')
   agent.finish(a, 'done')
   await until(() => task('a')!.status === 'done', 'the first task')
+  await working(c)
   agent.finish(c, 'noted')
   await engine.waitForSessionIdle(c)
   engine.resumeQueuedLaunches()
   await sleep(100)
   assert.equal(task('a')!.status, 'done')
-  assert.ok(prompts(c).some(prompt => prompt.includes('next job')), `The next task is ${task('c')!.status} and nobody will start it`)
+  assert.ok(prompts(c).some(prompt => prompt.includes('next job') && prompt.includes('date format')), `The next task is ${task('c')!.status} and nobody will start it`)
 })
 
-test('batch-undone: a batch is not thrown away because its first task is done early', { expectFailure: /thrown away/ }, async t => {
+test('batch-undone: a batch is not thrown away because its first task is done early', async t => {
   const { engine, runId, agent, starting, handOut, task, helper } = await desk(t, 2)
   const idle = (await handOut(runId, [{ taskId: 'earlier', title: 'earlier job' }])).sessions[0]!.sessionId
   agent.finish(idle, 'done')
@@ -235,7 +234,7 @@ test('batch-undone: a batch is not thrown away because its first task is done ea
   assert.equal(await batch, 'handed out', `The batch was thrown away, with the task that was done: ${JSON.stringify(task('a'))}`)
 })
 
-test('cut-work: work a crash cut off goes on or is shown as stopped', { expectFailure: /nobody works on it/ }, async t => {
+test('cut-work: work a crash cut off goes on or is shown as stopped', async t => {
   const { runId, handOut, working, crash } = await desk(t)
   const id = (await handOut(runId, [{ taskId: 'a', title: 'first job' }])).sessions[0]!.sessionId
   await working(id)
@@ -244,7 +243,7 @@ test('cut-work: work a crash cut off goes on or is shown as stopped', { expectFa
   assert.ok(accountedFor(after, 'a', id), `The task is ${after.task('a')!.status}, its helper ${after.helper(id)!.state}, and nobody works on it`)
 })
 
-test('cut-settling: a task whose turn is over when Core closes is settled later', { expectFailure: /nobody settles it/ }, async t => {
+test('cut-settling: a task whose turn is over when Core closes is settled later', async t => {
   const { runId, agent, closing, handOut, helper, working, restart } = await desk(t)
   const id = (await handOut(runId, [{ taskId: 'a', title: 'first job' }])).sessions[0]!.sessionId
   await working(id)
@@ -256,7 +255,7 @@ test('cut-settling: a task whose turn is over when Core closes is settled later'
   assert.ok(accountedFor(after, 'a', id), `The task is ${after.task('a')!.status}, its helper has answered, and nobody settles it`)
 })
 
-test('failure-hidden: a helper that failed is still shown as failed after a restart', { expectFailure: /failure is no longer shown/ }, async t => {
+test('failure-hidden: a helper that failed is still shown as failed after a restart', async t => {
   const { runId, agent, handOut, helper, working, restart } = await desk(t)
   const id = (await handOut(runId, [{ taskId: 'a', title: 'first job' }])).sessions[0]!.sessionId
   await working(id)
@@ -268,7 +267,7 @@ test('failure-hidden: a helper that failed is still shown as failed after a rest
   assert.ok(accountedFor(after, 'a', id), `The failure is no longer shown: the helper is ${after.helper(id)!.state}`)
 })
 
-test('half-batch: a batch cut off by a crash leaves no task without a helper', { expectFailure: /has no helper/ }, async t => {
+test('half-batch: a batch cut off by a crash leaves no task without a helper', async t => {
   const { runId, starting, handOut, task, crash } = await desk(t)
   const go = starting.hold('first job')
   t.after(go)
@@ -280,7 +279,7 @@ test('half-batch: a batch cut off by a crash leaves no task without a helper', {
   assert.ok(second.status !== 'open' || after.engine.store.listSessions({ runId }).length === 2, 'The second task is open and has no helper')
 })
 
-test('revived: a helper stopped during Pause stays stopped', { expectFailure: /works again/ }, async t => {
+test('revived: a helper stopped during Pause stays stopped', async t => {
   const { engine, runId, closing, handOut, helper, prompts, working } = await desk(t)
   const id = (await handOut(runId, [{ taskId: 'a', title: 'first job' }])).sessions[0]!.sessionId
   await working(id)
@@ -296,7 +295,7 @@ test('revived: a helper stopped during Pause stays stopped', { expectFailure: /w
   assert.deepEqual([helper(id)!.state, prompts(id).length], ['stopped', 1], 'The stopped helper works again')
 })
 
-test('called-finished: a run with a task that was stopped does not read "completed"', { expectFailure: /reads completed/ }, async t => {
+test('called-finished: a run with a task that was stopped does not read "completed"', async t => {
   const { runId, agent, handOut, task, working, restart } = await desk(t, 2)
   const { sessions } = await handOut(runId, [{ taskId: 'a', title: 'first job' }, { taskId: 'b', title: 'second job' }])
   await working(sessions[1]!.sessionId)
