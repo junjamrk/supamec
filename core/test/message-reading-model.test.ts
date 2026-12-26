@@ -363,11 +363,16 @@ test('sign-in: the same account keeps its pending live work under the new grant'
   assert.equal(core.entry(queued.id)!.status, 'queued')
   core.connector.me = async () => ({ owner: core.conversation.me, grantVersion: 'renewed' })
   Object.assign(core.reader, { decide })
+  const confirm = core.connector.confirmMessages
+  core.connector.confirmMessages = async () => new Set()
   const after = await core.crash(release)
+  const item = (id: string) => after.store.rawDb.prepare("SELECT * FROM reading_items WHERE event=? AND version='renewed'").get(id)
+  await after.eventually(() => item(queued.id)?.judge_wait === 'permission', 'a permission check under the new grant')
+  assert.equal(after.replies(queued.id).length, 0)
+  core.connector.confirmMessages = confirm
   for (const row of [waiting, queued]) {
-    const item = () => after.store.rawDb.prepare("SELECT * FROM reading_items WHERE event=? AND version='renewed'").get(row.id)
-    await after.eventually(() => item()?.judged_at, 'the new grant to read the message')
-    assert.equal(item()!.lane, 'live')
+    await after.eventually(() => item(row.id)?.judged_at, 'the new grant to read the message')
+    assert.equal(item(row.id)!.lane, 'live')
   }
   await after.eventually(() => after.replies(queued.id).length, 'a reply to the newest message')
   assert.equal(after.replies(queued.id).length, 1)
