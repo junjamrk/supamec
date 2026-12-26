@@ -79,7 +79,6 @@ export function createChiefStreamState() {
     selfCheckAttempt: 0,
     toolCalls: [], // { callId, name, inputPreview, status: 'running'|'done'|'failed', durationMs, startedAtMs }
     verificationBadge: null,
-    slowSourceLabel: null,
     verifiedEvidenceRefs: [],
     appPreviews: [], // { appId, sessionId, title, tabs, summary, updatedAt }
     focus: null, // ChiefSurfaceFocus: { kind, targetId, title, activeTabId, stateSummary, editAppRequested }
@@ -105,7 +104,6 @@ export function resetChiefStreamOnScopeChange(state) {
   state.question = ''
   state.answerText = ''
   state.verificationBadge = null
-  state.slowSourceLabel = null
   state.verifiedEvidenceRefs = []
 }
 
@@ -129,7 +127,6 @@ export async function streamChiefAsk(core, state, { question, chiefFocus, scope 
   state.selfCheckAttempt = 0
   state.toolCalls = []
   state.verificationBadge = null
-  state.slowSourceLabel = null
   state.verifiedEvidenceRefs = []
   onUpdate?.()
 
@@ -248,7 +245,6 @@ export async function streamChiefAsk(core, state, { question, chiefFocus, scope 
       state.answerText = finalResult.answer
     }
     state.verificationBadge = finalResult.verificationBadge ?? null
-    state.slowSourceLabel = finalResult.slowSourceLabel ?? null
     if (Array.isArray(finalResult.verifiedEvidenceRefs)) {
       state.verifiedEvidenceRefs = finalResult.verifiedEvidenceRefs
     }
@@ -324,16 +320,11 @@ export function renderHostFactsBadgesHtml(msg, esc) {
   const badges = []
   if (msg.verificationBadge === 'verifier_independent') {
     badges.push(`<span class="badge badge-green" data-host-facts="verified">✓ ${esc(t('chief_stream_host_verified'))}</span>`)
-  } else if (msg.verificationBadge === 'slow_tail_converged') {
-    badges.push(`<span class="badge badge-neutral" data-host-facts="converged">${esc(t('chief_stream_slow_converged'))}</span>`)
   } else if (msg.verificationBadge) {
     badges.push(`<span class="badge badge-warn">${esc(msg.verificationBadge)}</span>`)
   }
   if (Array.isArray(msg.verifiedEvidenceRefs) && msg.verifiedEvidenceRefs.length > 0) {
     badges.push(`<span class="badge badge-green mono" title="${esc(msg.verifiedEvidenceRefs.join(', '))}">${esc(t('chief_stream_evidence_count', { n: msg.verifiedEvidenceRefs.length }))}</span>`)
-  }
-  if (msg.slowSourceLabel) {
-    badges.push(`<span class="text-xs muted">${esc(msg.slowSourceLabel)}</span>`)
   }
   return badges.length ? `<div class="row-wrap" style="gap:6px;margin-top:6px">${badges.join('')}</div>` : ''
 }

@@ -107,10 +107,6 @@ export class FunnelStore {
     this.rankFor = rankFor
   }
 
-  private hasTable(tableName: string): boolean {
-    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName))
-  }
-
   // ---- Observe shadow / audit log ----
   recordObserve(entry: Omit<ObserveEntry, 'id' | 'feedback'> & { id?: string }): ObserveEntry {
     const id = entry.id ?? stableId('obs', [entry.owner, entry.stream, entry.anchor, entry.kind, entry.summary, entry.promptVersion])
@@ -265,32 +261,6 @@ export class FunnelStore {
     return this.loops.markCandidateDoneByEntity(owner, entityKey, at)
   }
 
-  applyCandidateFeedback(owner: string, id: string, action: ObserveFeedback, at: number): { candidate: FunnelCandidate, mute?: QuickMute } | null {
-    return withStoreSavepoint(this.db, () => {
-      const record = this.loops.candidateRecord(owner, id)
-      if (!record) return null
-      const existing = this.mapCandidateLoop(record)
-      const nextState: FunnelCandidate['state'] = action === 'promote' ? 'promoted' : action === 'dismiss' ? 'dismissed' : 'muted'
-      const nextTier: Exclude<FunnelTier, 'L0'> = action === 'promote' ? 'L2' : existing.tier
-      this.loops.setCandidateFeedback(owner, record.loopId, nextState, nextTier, at)
-      if (existing.anchor) {
-        this.db.prepare('UPDATE observe_decisions SET feedback = ? WHERE owner = ? AND anchor = ?').run(action, owner, existing.anchor)
-      }
-      let mute: QuickMute | undefined
-      if (action === 'mute_stream') mute = this.addMute(owner, 'stream', existing.stream, `静音会话 ${existing.stream}`, at)
-      else if (action === 'mute_sender' && existing.sender) mute = this.addMute(owner, 'sender', existing.sender, `静音发送者 ${existing.sender}`, at)
-      else if (action === 'mute_template' && existing.template) mute = this.addMute(owner, 'template', existing.template, `静音卡片模板 ${existing.template}`, at)
-      if (this.hasTable('learning_signals')) {
-        const signalId = stableId('sig', [owner, 'funnel_feedback', id, action, at])
-        this.db.prepare(`
-          INSERT OR REPLACE INTO learning_signals(signal_id, owner, kind, scope_key, brain, sensitivity, payload_json, processed_by_dream_id, created_at)
-          VALUES (?, ?, 'funnel_feedback', ?, 'work', 'normal', ?, NULL, ?)
-        `).run(signalId, owner, existing.stream, JSON.stringify({ candidateId: id, action, tier: nextTier, state: nextState, sourceKind: existing.sourceKind, sender: existing.sender, template: existing.template }), new Date(at).toISOString())
-      }
-      return { candidate: this.getCandidate(owner, id)!, ...(mute ? { mute } : {}) }
-    })
-  }
-
   private mapCandidateLoop(r: UnifiedLoopRecord): FunnelCandidate {
     const meta = r.metadata ?? {}
     let state: FunnelCandidate['state'] = 'open'
@@ -312,6 +282,11 @@ export class FunnelStore {
     }
   }
 
+  getMute(owner: string, id: string): QuickMute | null {
+    const r = this.db.prepare('SELECT * FROM quick_mutes WHERE owner=? AND id=?').get(owner, id)
+    return r ? this.mapMute(r) : null
+  }
+
   // ---- Lightweight quick mutes ----
   addMute(owner: string, kind: 'stream' | 'sender' | 'template', target: string, label: string, at: number): QuickMute {
     const id = stableId('mute', [owner, kind, target])
@@ -321,17 +296,6 @@ export class FunnelStore {
       ON CONFLICT(owner, kind, target) DO UPDATE SET active=1, label=excluded.label, created_at=excluded.created_at, undone_at=NULL
     `).run(id, owner, kind, target, label.trim() || target, at)
     return this.getMute(owner, id)!
-  }
-
-  undoMute(owner: string, id: string, at: number): QuickMute | null {
-    const res = this.db.prepare('UPDATE quick_mutes SET active=0, undone_at=? WHERE owner=? AND id=?').run(at, owner, id)
-    if (!res.changes) return null
-    return this.getMute(owner, id)
-  }
-
-  getMute(owner: string, id: string): QuickMute | null {
-    const r = this.db.prepare('SELECT * FROM quick_mutes WHERE owner=? AND id=?').get(owner, id)
-    return r ? this.mapMute(r) : null
   }
 
   listMutes(owner: string, activeOnly = true): QuickMute[] {

@@ -606,15 +606,6 @@ export class AgentSpecSyncService {
     return { synced, conflicts, errors }
   }
 
-  setWorkspaceDir(workspaceDir: string | null): AgentSpecSyncReport {
-    const wasWatching = this.watchManager.isWatching
-    if (wasWatching) this.close()
-    this.workspaceAgentsDir = workspaceDir ? workspaceAgentsDirFor(workspaceDir) : null
-    const report = this.syncAll()
-    if (wasWatching) this.startWatch()
-    return report
-  }
-
   /** Starts pure `fs.watch` + debounce synchronization (including deferred creation of workspace `.mec/agents`). */
   startWatch(): void {
     if (this.watchManager.isWatching) return

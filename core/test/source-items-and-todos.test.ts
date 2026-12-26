@@ -4,6 +4,7 @@ import { InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { SourceRunner } from '../connectors/source-runner.ts'
 import { VirtualClock } from '../clock.ts'
 import { sessionMessages, sessionStreams } from '../sessions/streams.ts'
+import { backfillLegacyLedgersToMatters } from '../storage/migrations/099-unified-matters-reviewer.ts'
 import { Store } from '../storage/store.ts'
 import { MailReadConnector } from '../../packs/office-sources/mail.ts'
 import { GitHubReadConnector } from '../../packs/github/connector.ts'
@@ -14,7 +15,7 @@ const iso = (ms: number) => new Date(ms).toISOString()
 
 /** The same runner, bridge and ledger the engine builds in core/bootstrap/connectors.ts. */
 async function read(store: Store, name: string, connector: GitHubReadConnector | MailReadConnector, clock: VirtualClock) {
-  const runtime = new InboxSourceRuntime({ db: store.rawDb, owner: OWNER, loopLedger: store.openLoops, nowMs: () => clock.now().getTime() })
+  const runtime = new InboxSourceRuntime({ db: store.rawDb, owner: OWNER, nowMs: () => clock.now().getTime() })
   runtime.registry.ensureBuiltinRegistered(OWNER, connector.declaration, { nowMs: clock.now().getTime() })
   runtime.registry.recordHistoryConsent(OWNER, connector.declaration.id, 'approved', undefined, clock.now().getTime())
   const runner = new SourceRunner(name, connector, clock, store, () => {}, undefined, undefined, undefined, undefined, { owner: OWNER, inboxRuntime: runtime, expectedGrant: await connector.me() })
@@ -87,18 +88,19 @@ describe('a source item becomes a to-do only when the source says the owner must
     await runner.stop(); store.close()
   })
 
-  it('leaves the existing obligation card alone instead of adding a second to-do', async () => {
+  it('keeps the to-do an upgrade carried over instead of adding a second one', async () => {
     const store = new Store(':memory:'), clock = new VirtualClock(NOW)
     const entityKey = 'ref:github/repo/entity/acme%2Fapp%23pr%3A7'
     store.openLoops.upsertLoop({
       owner: OWNER, loopId: 'v2_ob:o1', dedupeKey: 'v2_ob:o1', kind: 'obligation', direction: 'i_owe', state: 'pending_me',
       title: 'Review requested', entityKey, sourceRef: entityKey, originSource: 'obligations', originId: 'o1', nowMs: NOW,
     })
+    backfillLegacyLedgersToMatters(store.rawDb, NOW)
     const { runtime, runner } = await read(store, 'github', github(clock, [
       { event: 'review_requested', id: 2, actor: { login: 'bob' }, created_at: iso(NOW - 7_200_000), requested_reviewer: { login: 'me' } },
     ]), clock)
     assert.equal(store.rawDb.prepare("SELECT COUNT(*) AS n FROM source_items WHERE source_id = 'github.user'").get()?.n, 1)
-    assert.deepEqual(runtime.matterLedger.listMatters(OWNER).filter(m => m.sourceIds.includes('github.user')), [])
+    assert.deepEqual(runtime.matterLedger.listMatters(OWNER).map(m => [m.matterId, m.status]), [['v2_ob:o1', 'pending_owner']])
     await runner.stop(); store.close()
   })
 })

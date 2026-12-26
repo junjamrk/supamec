@@ -63,8 +63,8 @@ describe('forgetting something', () => {
     assert.match(before.given, /周四下午不排上线/u)
     assert.match(JSON.stringify(before.results[0]), /周四下午不排上线/u)
     // A page an upkeep run wrote may repeat the fact in its own words around it.
-    await send(core, 'PUT', '/api/memory/pages/work/projects/release', {
-      title: '发布', compiledTruth: '- 发布由周启明负责\n- 约定：周四下午不排上线', trust_tag: 'agent_dreamed',
+    await core.daemon.dualBrain()!.writePage({
+      brain: 'work', slug: 'projects/release', title: '发布', compiledTruth: '- 发布由周启明负责\n- 约定：周四下午不排上线', trustTag: 'agent_dreamed',
     })
 
     await send(core, 'POST', `/api/memory/${id}/undo`, {})

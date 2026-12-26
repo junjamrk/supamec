@@ -3,9 +3,11 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import { isLocalOnlyStream } from '../../connectors/local-only.ts'
 import type { Store } from '../../storage/store.ts'
 import { segmentForCjkFts } from '../cjk-fts.ts'
 import { ClaimsStore, type LearningSignalRecord } from '../claims-store.ts'
+import { matterStreams, openMatters } from '../fixed-context-data.ts'
 import { detectL4OrSecretLeak } from '../memfs.ts'
 import type { BrainKind, SensitivityLevel } from '../trust.ts'
 import type { NightlyScope } from '../nightly-scope.ts'
@@ -447,26 +449,28 @@ export function collectReflectorInputs(opts: {
     }
   }
 
-  // 3. Obligations (pending_me / waiting_other)
+  // 3. Open matters
   const obligations: ReflectorInputBundle['obligations'] = []
   if (db) {
     try {
-      const ledger = opts.store.ledger(new Date(0).toISOString())
-      for (const ob of [...ledger.pending_me, ...ledger.waiting_other].slice(0, 25)) {
-        if (opts.scope && !ob.streams.every(opts.scope.reference)) continue
-        if (!isPrivate && (detectL4OrSecretLeak(ob.conclusion).leaked ||
-            ob.streams.some(stream => opts.streamSensitivity?.(stream) === 'l4'))) continue
+      for (const matter of openMatters(opts.store, opts.owner, Date.now())) {
+        const streams = matterStreams(opts.store, opts.owner, matter)
+        if (opts.scope && ![...streams, ...matter.counterpartRefs].every(opts.scope.reference)) continue
+        if (!isPrivate && (detectL4OrSecretLeak(matter.title).leaked || streams.some(stream => opts.streamSensitivity?.(stream) === 'l4') ||
+            // A declared source names its own conversations, so only its own switch says that it stays on this Mac.
+            [...streams, ...matter.sessionIds, ...matter.sourceIds].some(key => isLocalOnlyStream(db, opts.owner, key)))) continue
         obligations.push({
-          id: ob.id,
-          state: ob.state,
-          category: ob.category,
-          conclusion: ob.conclusion.slice(0, 240),
-          ...(ob.dueAt ? { dueAt: ob.dueAt } : {}),
-          entityKey: ob.entityKey,
+          id: matter.matterId,
+          state: matter.status,
+          category: matter.category,
+          conclusion: matter.title.slice(0, 240),
+          ...(matter.dueAtMs ? { dueAt: new Date(matter.dueAtMs).toISOString() } : {}),
+          entityKey: String(matter.entityRefs[0] ?? `matter:${matter.matterId}`),
         })
+        if (obligations.length === 25) break
       }
     } catch {
-      // ignore if obligations unavailable
+      // ignore if matters are unavailable
     }
   }
 

@@ -1,14 +1,8 @@
 import { z } from 'zod'
-import { initiativeSchema, outboundStates } from '../domain.ts'
-import { autoUndoRecheckSchema, outboundIntentRecordSchema, policyDialSchema, resolvedDialsSchema } from '../outbound/http.contract.ts'
+import { initiativeSchema } from '../domain.ts'
+import { autoUndoRecheckSchema, policyDialSchema, resolvedDialsSchema } from '../outbound/http.contract.ts'
 import { autonomyAudiences, autonomyLevels } from '../policy/autonomy.ts'
 import { defineRoute } from './contract.ts'
-
-export const intentRejectionRequest = z.object({
-  reason: z.string().optional().describe('Defaults to rejected_explicit, or cancelled_by_owner when cancelling.'),
-})
-
-export const intentRejectionSchema = z.object({ intent: outboundIntentRecordSchema, state: z.enum(outboundStates) })
 
 export const policyDialPatchRequest = z.object({
   scopeKey: z.string().optional().catch(undefined).describe('Defaults to owner.'),
@@ -18,18 +12,6 @@ export const policyDialPatchRequest = z.object({
 })
 
 const dialState = { resolved: resolvedDialsSchema, dials: z.array(policyDialSchema) }
-
-export const rejectIntent = defineRoute({
-  method: 'POST', path: '/api/intents/{intentKey}/reject', summary: 'Rejects an outbound draft. The body is optional.',
-  body: intentRejectionRequest,
-  response: intentRejectionSchema,
-})
-
-export const cancelIntent = defineRoute({
-  method: 'POST', path: '/api/intents/{intentKey}/cancel', summary: 'Cancels an outbound intent before it is sent. The body is optional.',
-  body: intentRejectionRequest,
-  response: intentRejectionSchema,
-})
 
 export const patchPolicyDial = defineRoute({
   method: 'PATCH', path: '/api/policy/dials', summary: 'Sets a policy dial on a scope, or removes it when the value is null.',

@@ -57,7 +57,7 @@ describe('the nightly upkeep run', () => {
 
   it('only proposes changes to a page the owner wrote', async (t) => {
     const brain = await upkeep(t, () => ['Launches need no review.'])
-    await brain.api('/api/memory/pages/work/projects/launch', { method: 'PUT', body: { title: 'Launch', compiledTruth: 'The launch needs a second reviewer.' } })
+    await brain.daemon.dualBrain()!.writePage({ brain: 'work', slug: 'projects/launch', title: 'Launch', compiledTruth: 'The launch needs a second reviewer.', trustTag: 'owner_verified' })
     await brain.night('Morning.')
     const { page } = await brain.api('/api/memory/pages/work/projects/launch')
     const [written, proposed] = page.compiledTruth.split('<!-- proposals -->')

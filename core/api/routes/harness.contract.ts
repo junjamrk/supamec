@@ -3,7 +3,7 @@ import { programStatusSchema } from '../../runtime/programs.ts'
 import { z } from 'zod'
 import { defineRoute, sseEvents } from '../contract.ts'
 import {
-  harnessAddAgentRequest, harnessApprovalResolveRequest, harnessBoardPostRequest, harnessCreateRunRequest, harnessStopRunRequest,
+  harnessAddAgentRequest, harnessApprovalResolveRequest, harnessCreateRunRequest, harnessStopRunRequest,
   verificationReceiptSchema,
 } from '../schemas.ts'
 import { agentSpecSchema, sandboxTierSchema, workspacePermissionSchema } from '../../harness/agent-spec.ts'
@@ -14,11 +14,10 @@ import {
 
 export { agentSpecSchema, harnessEventSchema, harnessSessionSchema }
 
-export const harnessVerificationBadgeSchema = z.enum(['verifier_independent', 'slow_tail_converged'])
+export const harnessVerificationBadgeSchema = z.enum(['verifier_independent'])
 
 const verificationAnnotations = {
   verificationBadge: harnessVerificationBadgeSchema.optional(),
-  slowSourceLabel: z.string().optional(),
 }
 
 export const harnessRunSchema = storedHarnessRunSchema.extend({
@@ -88,9 +87,6 @@ export type HarnessEventFrame = { [K in HarnessEventKind]: { type: K, data: Harn
 const recordedEvents = Object.fromEntries(HARNESS_EVENT_KINDS.map(kind => [kind, harnessEventSchema])) as
   Record<HarnessEventKind, typeof harnessEventSchema>
 const recordedOrLiveEvent = z.union([harnessEventSchema, canonicalSseEventSchema])
-
-/** Request fields the handlers have always ignored when they are malformed. */
-export const lenient = <T extends z.ZodTypeAny>(schema: T) => schema.optional().catch(undefined)
 
 const runtimeCapabilities = z.object({
   supportsHotModelSwitch: z.boolean(),
@@ -210,18 +206,6 @@ export const streamHarnessRunEvents = defineRoute({
   }),
 })
 
-export const listHarnessBoardMessages = defineRoute({
-  method: 'GET', path: '/api/harness/runs/{runId}/board', summary: 'Board messages of a run.',
-  query: z.object({ limit: z.coerce.number().int().optional().describe('Clamped to 1...500; defaults to 200.') }),
-  response: z.object({ messages: z.array(harnessBoardMessageSchema) }),
-})
-
-export const postHarnessBoardMessage = defineRoute({
-  method: 'POST', path: '/api/harness/runs/{runId}/board', summary: 'Posts a message to the run board.',
-  body: harnessBoardPostRequest,
-  response: z.object({ message: harnessBoardMessageSchema }),
-})
-
 export const spawnHarnessAgent = defineRoute({
   method: 'POST', path: '/api/harness/runs/{runId}/agents', summary: 'Spawns an agent session in the run from a spec or a runtime.',
   body: harnessAddAgentRequest,
@@ -257,68 +241,4 @@ export const stopHarnessRun = defineRoute({
     stopped_sessions: z.array(harnessSessionSchema),
     outbox_frozen: z.boolean(),
   }),
-})
-
-export const listHarnessTasks = defineRoute({
-  method: 'GET', path: '/api/harness/runs/{runId}/tasks', summary: 'Shared tasks of a run.',
-  response: z.object({ tasks: z.array(harnessTaskSchema) }),
-})
-
-export const createHarnessTask = defineRoute({
-  method: 'POST', path: '/api/harness/runs/{runId}/tasks', summary: 'Adds a shared task to the run.', status: 201,
-  body: z.object({
-    title: z.string().trim().min(1),
-    taskId: lenient(z.string()),
-    description: lenient(z.string()),
-    requiredRole: lenient(z.string()),
-    dependsOn: lenient(z.array(z.coerce.string())),
-    requiresVerification: z.preprocess(v => (v == null ? undefined : Boolean(v)), z.boolean().optional()),
-    requires_verification: z.preprocess(v => (v == null ? undefined : Boolean(v)), z.boolean().optional()),
-  }),
-  response: z.object({ task: harnessTaskSchema }),
-})
-
-const updateHarnessTaskBody = z.object({
-  expectedVersion: z.preprocess(v => (v == null ? undefined : Number(v)), z.number().int().min(1).optional())
-    .describe('Defaults to the current version.'),
-  status: lenient(z.string()).describe('A task status: open, claimed, ready_for_verification, done, blocked or cancelled.'),
-  resultSummary: z.preprocess(v => (v == null ? v : String(v)), z.string().nullable().optional()),
-  claimedBySessionId: z.preprocess(v => (v == null ? v : String(v)), z.string().nullable().optional()),
-  requiresVerification: z.preprocess(v => (v === undefined ? v : Boolean(v)), z.boolean().optional()),
-  verificationReceipt: verificationReceiptSchema.nullable().optional(),
-  verification_receipt: verificationReceiptSchema.nullable().optional(),
-})
-const updatedHarnessTask = z.object({ task: harnessTaskSchema.nullable() })
-
-export const updateHarnessTask = defineRoute({
-  method: 'PATCH', path: '/api/harness/tasks/{taskId}', summary: 'Updates a shared task with optimistic concurrency on its version.',
-  body: updateHarnessTaskBody,
-  response: updatedHarnessTask,
-})
-
-export const updateHarnessTaskViaPost = defineRoute({
-  method: 'POST', path: '/api/harness/tasks/{taskId}', summary: 'Same as the PATCH form, for clients that cannot send PATCH.',
-  body: updateHarnessTaskBody,
-  response: updatedHarnessTask,
-})
-
-export const verifyHarnessTask = defineRoute({
-  method: 'POST', path: '/api/harness/tasks/{taskId}/verify',
-  summary: 'Records a verifier decision on a task. verifierSessionId (or the session token\'s session), decision and evidence are required.',
-  body: z.object({
-    verifierSessionId: lenient(z.string().trim()),
-    verifier_session_id: lenient(z.string().trim()),
-    decision: lenient(z.enum(['approve', 'reject'])),
-    evidence: lenient(z.string()),
-    verifierRole: lenient(z.string()),
-    verifier_role: lenient(z.string()),
-    evidenceRefs: lenient(z.array(z.coerce.string())),
-    evidence_refs: lenient(z.array(z.coerce.string())),
-    groundingScore: lenient(z.number()),
-    grounding_score: lenient(z.number()),
-    rejectionReason: lenient(z.string()),
-    rejection_reason: lenient(z.string()),
-    expectedVersion: lenient(z.number()),
-  }),
-  response: z.object({ task: harnessTaskSchema.nullable(), ...verificationAnnotations }),
 })

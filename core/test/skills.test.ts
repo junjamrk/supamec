@@ -31,8 +31,8 @@ async function nightAfterRuns(t: TestContext, kinds: Record<string, string[]>) {
 it('a learned skill is gone once the owner rolls it back', async t => {
   const { brain, learned } = await nightAfterRuns(t, { 'raise-limit': [] })
   assert.deepEqual(learned(), ['raise-limit'])
-  const { generations } = await brain.api('/api/learning')
-  await brain.api(`/api/learning/generations/${generations[0].generationId}/rollback`, { body: {} })
+  const { items } = await brain.api('/api/learning/feed') as { items: { id: string, source: string, canUndo: boolean }[] }
+  await brain.api(`/api/learning/feed/${items.find(item => item.source === 'generation' && item.canUndo)!.id}/undo`, { body: {} })
   assert.deepEqual(learned(), [])
 })
 

@@ -2,18 +2,6 @@
 import Foundation
 
 extension CoreAPI {
-  /// A single private inbox receipt.
-  /// `GET /api/notifications/{notificationId}`
-  public static func getNotification(notificationId: String) -> CoreRequest<PersonalReceiptResponse> {
-    CoreRequest(method: .get, path: ["api", "notifications", notificationId])
-  }
-
-  /// A page of private inbox receipts the owner may still see.
-  /// `GET /api/notifications`
-  public static func listNotifications(limit: Int? = nil, after: String? = nil) -> CoreRequest<PersonalInboxResponse> {
-    CoreRequest(method: .get, path: ["api", "notifications"], query: CoreAPI.query(["limit": limit, "after": after]))
-  }
-
   /// Hints that the private inbox changed. Re-read the inbox to see what changed.
   /// `GET /api/notifications/events`
   public static func streamNotificationEvents() -> CoreStreamRequest<InboxEvent> {

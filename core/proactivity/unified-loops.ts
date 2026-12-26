@@ -4,10 +4,7 @@ import type { PackKVStore } from '../pack-ports.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {
   STALE_SOURCE_REFUSAL_MS,
-  stableCardIdForStream,
   LoopRecords,
-  type EntityLinkRecord,
-  type OpenLoopRecord,
   type UnifiedLoopRecord,
 } from './loop-ledger/records.ts'
 
@@ -17,8 +14,7 @@ import type { DeferredAgencyCardStatus } from './loop-ledger/deferred-cards.ts'
 import { SituationLoops } from './loop-ledger/situations.ts'
 import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
-import { NOT_RESPONSIBILITY_SQL } from '../storage/migrations/064-responsibility-loops.ts'
-import type { ActiveLoopCard,
+import type {
   SourceFreshnessReport, SourceFreshnessStatus, ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
 export * from './loop-ledger/records.ts'
 export * from './loop-ledger/thread-classification.ts'
@@ -299,27 +295,6 @@ export class UnifiedLoopLedger extends LoopRecords {
     })
   }
 
-  setCandidateFeedback(owner: string, id: string, nextState: 'promoted' | 'dismissed' | 'muted', nextTier: Exclude<FunnelTier, 'L0'>, at: number): void {
-    const sqlState = nextState === 'promoted' ? 'pending_me' : 'ignored'
-    this.withTx(() => {
-      const row = this.db.prepare('SELECT loop_id, origin_id, entity_key FROM open_loops WHERE owner = ? AND loop_id = ?')
-        .get(owner, id) as { loop_id: string; origin_id?: string | null; entity_key?: string | null } | undefined
-      this.db.prepare(`
-        UPDATE open_loops SET state = ?, unified_state = ?, tier = ?, closed_at = ?, updated_at = ?, metadata_json = json_set(metadata_json, '$.candidateState', ?)
-        WHERE owner = ? AND loop_id = ?
-      `).run(sqlState, nextState === 'promoted' ? 'detected' : 'ignored', nextTier, sqlState === 'ignored' ? at : null, at, nextState, owner, id)
-      // Major #13 (M5): Dismissing/muting a legacy candidate also ignores its authoritative unified matter & cancels timers.
-      if (sqlState === 'ignored') {
-        this.cascadeResolveUnifiedMatters(
-          owner,
-          [id, ...(row?.origin_id ? [String(row.origin_id)] : [])],
-          at,
-          { status: 'ignored', reason: 'owner_dismissed' },
-        )
-      }
-    })
-  }
-
   candidateRecord(owner: string, id: string): UnifiedLoopRecord | null {
     const raw = this.db.prepare(`SELECT * FROM open_loops WHERE owner=? AND
       (loop_id IN (?,?) OR dedupe_key=?) AND (kind IN ('candidate','ambient_triage') OR origin_source='funnel_candidates')
@@ -420,54 +395,6 @@ export class UnifiedLoopLedger extends LoopRecords {
       .all(owner ?? null, owner ?? null).map(r => this.mapUnifiedLoop(r))
   }
 
-  static obligationsForMessage(db: DatabaseSync, event: string, stream: string): string[] {
-    const hasOpenLoops = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='open_loops'").get(),
-    )
-    if (!hasOpenLoops) return []
-    const hasEntityLinks = Boolean(
-      db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='entity_links'").get(),
-    )
-    const entityLinkMatchSql = hasEntityLinks
-      ? 'OR EXISTS(SELECT 1 FROM entity_links WHERE loop_id = open_loops.loop_id AND entity_key = ?)'
-      : ''
-    const params: string[] = hasEntityLinks
-      ? [event, event, event, stream, stream]
-      : [event, event, stream, stream]
-    return db.prepare(`
-      SELECT COALESCE(origin_id, loop_id) AS id
-      FROM open_loops
-      WHERE (origin_source = 'obligations' OR kind = 'obligation')
-        AND (
-          EXISTS(
-            SELECT 1
-            FROM json_each(CASE WHEN json_type(metadata_json, '$.obligation.evidence') = 'array' THEN json_extract(metadata_json, '$.obligation.evidence') ELSE '[]' END)
-            WHERE json_extract(value, '$.ref') = ? AND json_extract(value, '$.kind') = 'event'
-          )
-          OR source_ref = ?
-          ${entityLinkMatchSql}
-        )
-        AND (
-          stream = ?
-          OR EXISTS(
-            SELECT 1
-            FROM json_each(CASE WHEN json_type(metadata_json, '$.obligation.streams') = 'array' THEN json_extract(metadata_json, '$.obligation.streams') ELSE '[]' END)
-            WHERE value = ?
-          )
-        )
-      ORDER BY id
-    `).all(...params).map(row => String(row.id))
-  }
-
-  obligationRecords(): UnifiedLoopRecord[] {
-    return this.db.prepare(`
-      SELECT * FROM open_loops
-      WHERE (origin_source = 'obligations' OR kind = 'obligation')
-        AND state IN ('done', 'pending_me', 'waiting_other')
-      ORDER BY COALESCE(origin_id, loop_id) ASC
-    `).all().map(r => this.mapUnifiedLoop(r))
-  }
-
   applyThreadMessage(input: ThreadMessageInput): ThreadTransitionResult {
     const classification = input.answered === undefined ? 'waiting' : input.answered ? 'answered' : 'not_answered'
     const now = input.msgTs
@@ -499,29 +426,6 @@ export class UnifiedLoopLedger extends LoopRecords {
       result.affectedLoops.push(this.getLoop(loop.loopId)!)
       return result
     })
-  }
-
-  listActiveCards(owner: string, opts: { stream?: string } = {}): ActiveLoopCard[] {
-    const rows = this.db.prepare(`SELECT * FROM open_loops WHERE owner = ? AND state IN ('pending_me', 'waiting_other', 'snoozed') AND (? IS NULL OR stream = ?)
-      AND ${NOT_RESPONSIBILITY_SQL} ORDER BY updated_at DESC, opened_at ASC`)
-      .all(owner, opts.stream ?? null, opts.stream ?? null).map((r) => this.mapLoop(r))
-    const byCardKey = new Map<string, OpenLoopRecord[]>()
-    for (const r of rows) {
-      const k = r.stableCardId ?? (r.stream ? stableCardIdForStream(owner, r.stream) : r.loopId)
-      const list = byCardKey.get(k); if (list) list.push(r); else byCardKey.set(k, [r])
-    }
-    const cards: ActiveLoopCard[] = []
-    for (const [stableCardId, loops] of byCardKey.entries()) {
-      const primary = loops.find((l) => l.supersededById === null && l.state === 'pending_me') ?? loops.find((l) => l.supersededById === null) ?? loops[0]!
-      const linkMap = new Map<string, EntityLinkRecord>()
-      for (const l of loops) for (const edge of this.listEntityLinks(l.loopId)) if (!linkMap.has(edge.entityKey)) linkMap.set(edge.entityKey, edge)
-      cards.push({
-        stableCardId, owner, stream: primary.stream, primaryLoop: primary, foldedLoops: loops.filter((l) => l.loopId !== primary.loopId),
-        evidenceLinks: [...linkMap.values()], state: primary.state, direction: primary.direction, title: primary.title,
-        triggerMsgTs: primary.triggerMsgTs, waitStartedAt: primary.openedAt, updatedAt: Math.max(...loops.map((l) => l.updatedAt)),
-      })
-    }
-    return cards
   }
 
   evaluateSourceFreshness(input: { activeSources?: ReadonlyArray<{ source: string; lastSyncedAtMs: number | null }>; nowMs?: number; thresholdMs?: number } = {}): SourceFreshnessReport {

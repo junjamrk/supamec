@@ -4,7 +4,7 @@ import * as deliveries from '../../sessions/delivery.ts'
 import { sessionDirectory } from '../../sessions/providers.ts'
 import { ApiError, readJson, respond, type ApiRouteContext } from '../context.ts'
 import { reply } from '../contract.ts'
-import { decideDelivery, listDeliveries, prepareDelivery } from './sessions.contract.ts'
+import { decideDelivery, prepareDelivery } from './sessions.contract.ts'
 
 export async function handleSessionDeliveries(ctx: ApiRouteContext, id: string) {
   const { deps, auth, owner, path, req, res } = ctx
@@ -17,9 +17,7 @@ export async function handleSessionDeliveries(ctx: ApiRouteContext, id: string) 
   if (!item || (item.seed.kind !== 'person' && item.seed.kind !== 'group')) throw new ApiError(404, 'Unknown conversation')
   const entry = { record: item.record, seed: item.seed }
   try {
-    if (path.length === 5 && req.method === 'GET') {
-      reply(res, listDeliveries, { items: deliveries.deliveryHistory(gate, entry, service) })
-    } else if (path.length === 5 && req.method === 'POST') {
+    if (path.length === 5 && req.method === 'POST') {
       const parsed = prepareDelivery.spec.body.safeParse(body)
       if (!parsed.success) throw new ApiError(400, 'Invalid delivery')
       const { text, requestId, ...review } = parsed.data

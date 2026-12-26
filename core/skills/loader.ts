@@ -82,10 +82,6 @@ export class SkillLoader implements SkillLoaderPort {
     }
   }
 
-  setWorkspaceDir(workspaceDir?: string | null): SkillSummary[] {
-    return this.configure({ ...this.options, workspaceDir: workspaceDir ?? undefined })
-  }
-
   /** Replace the set of trusted, locally installed pack skills. */
   setPackSkills(packSkills: readonly PackSkill[]): SkillSummary[] {
     return this.configure({ ...this.options, packSkills: [...packSkills] })

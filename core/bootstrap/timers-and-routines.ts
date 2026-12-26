@@ -297,7 +297,6 @@ export function startEngineBackgroundTimers(params: {
       db: store.rawDb,
       owner: ownerForKnowledge,
       vault: options.security?.vault,
-      loopLedger: store.openLoops,
       clock: options.clock,
       ...runtimeConfigPatch,
     }),

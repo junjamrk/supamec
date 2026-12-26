@@ -33,7 +33,6 @@ struct LedgerItem: Decodable, Identifiable, Equatable {
   var streams: [String]? = nil
   var sourceNames: [String:String]? = nil
   var waitingFor: String? = nil
-  var calendarReservationAccount: String? = nil
   var dueAt: String? = nil
   var direction: String? = nil
   struct Progress: Decodable, Equatable { let kind, event: String }

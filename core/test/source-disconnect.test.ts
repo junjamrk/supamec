@@ -34,7 +34,7 @@ async function disconnected(t: TestContext) {
   assert.equal(await pages(), true)
   assert.ok(traces(store.rawDb, word).includes('events'))
   await api(`/api/sources/${conversation.adapter.id}/disconnect`, { body: {} })
-  return { api, pages, left: () => traces(store.rawDb, word) }
+  return { pages, left: () => traces(store.rawDb, word) }
 }
 
 it('after the owner disconnects a source, no page shows what it delivered', async t => {
@@ -45,8 +45,7 @@ it('after the owner disconnects a source, no page shows what it delivered', asyn
 })
 
 it('after the owner disconnects a source, its messages are gone from the database', async t => {
-  const { api, left } = await disconnected(t)
-  assert.ok(!JSON.stringify(await api('/api/observe')).includes(word), '/api/observe still holds a message')
+  const { left } = await disconnected(t)
   assert.deepEqual(left(), [], 'the database still holds a message')
 })
 

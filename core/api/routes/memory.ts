@@ -4,7 +4,7 @@ import { editClaimControl, isMemorySystemPaused } from '../../knowledge/memory-c
 import { isSafeProfileField } from '../../knowledge/owner-profile.ts'
 import { sessionMemory } from '../../sessions/memory.ts'
 import { reply } from '../contract.ts'
-import type { ClaimPredicate, ClaimStatus, KbClaimRecord } from '../../knowledge/claims-store.ts'
+import type { ClaimStatus, KbClaimRecord } from '../../knowledge/claims-store.ts'
 import { formatDreamBriefSummary, type DreamPageConsolidation } from '../../knowledge/dream.ts'
 import type { BrainKind, TrustTag } from '../../knowledge/trust.ts'
 import { DocumentConversionError } from '../../knowledge/ingest/document.ts'
@@ -21,8 +21,8 @@ import {
   type ApiRouteContext,
 } from '../context.ts'
 import {
-  deleteMemoryPage, getDreamDiff, getKbDreamDiff, getMemoryPage, getMemoryStatus, keepDream, keepKbDream, listMemory,
-  listMemoryClaims, putMemoryPage, reconcileMemoryClaim, revertDream, revertKbDream, runDream, searchMemory, setMemoryPaused,
+  deleteMemoryPage, getMemoryPage, getMemoryStatus, listMemory,
+  runDream, searchMemory, setMemoryPaused,
   undoMemory, writeMemory,
 } from './memory.contract.ts'
 import { handleProposalsAndLearningsRoutes } from './proposals.ts'
@@ -78,117 +78,10 @@ const speakingStylePutSchema = z.object({
   append: z.boolean().optional(),
 }).strict()
 
-interface DreamRoutes {
-  readonly diff: typeof getDreamDiff | typeof getKbDreamDiff
-  readonly keep: typeof keepDream | typeof keepKbDream
-  readonly revert: typeof revertDream | typeof revertKbDream
-}
-const memoryDreamRoutes: DreamRoutes = { diff: getDreamDiff, keep: keepDream, revert: revertDream }
-const kbDreamRoutes: DreamRoutes = { diff: getKbDreamDiff, keep: keepKbDream, revert: revertKbDream }
-
-async function handleDreamRoute(ctx: ApiRouteContext, dreamSubPath: readonly string[], routes: DreamRoutes): Promise<boolean> {
-  const { req, res, deps, auth, owner, nowMs } = ctx
-  if (dreamSubPath.length === 2 && dreamSubPath[1] === 'diff') {
-    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-    if (req.method !== 'GET') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    if (!deps.dreamEngine) {
-      respond(res, 503, { error: 'DreamEngine is not configured on this host' })
-      return true
-    }
-    try {
-      const diffRes = deps.dreamEngine.getDreamDiff(owner, dreamSubPath[0]!)
-      reply(res, routes.diff, {
-        dream_id: diffRes.dreamId,
-        brain: diffRes.brain,
-        status: diffRes.status,
-        pages_updated: diffRes.pagesUpdated,
-        base_sha: diffRes.baseSha,
-        head_sha: diffRes.headSha,
-        diff_summary: diffRes.diffSummary,
-        diff: diffRes.diff,
-        files_changed: diffRes.filesChanged,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (msg.includes('not found')) {
-        respond(res, 404, { error: msg })
-      } else {
-        throw err
-      }
-    }
-    return true
-  }
-  if (dreamSubPath.length === 2 && dreamSubPath[1] === 'keep') {
-    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    const dreamId = dreamSubPath[0]!
-    const run = deps.store.knowledgeJournal.getDreamRun(owner, dreamId)
-    if (!run) { respond(res, 404, { error: `Dream run not found: ${dreamId}` }); return true }
-    try {
-      deps.store.packKv?.set(owner, 'kb', `dream_decision:${dreamId}`, {
-        decision: 'keep',
-        status: run.status,
-        updatedAt: nowMs,
-      }, nowMs)
-    } catch {
-      // dream decision persistence optional
-    }
-    reply(res, routes.keep, { dream_id: dreamId, decision: 'keep', status: run.status })
-    return true
-  }
-  if (dreamSubPath.length === 2 && dreamSubPath[1] === 'revert') {
-    if (req.method !== 'POST') { respond(res, 405, { error: 'Method not allowed' }); return true }
-    if (!deps.dreamEngine) {
-      respond(res, 503, { error: 'DreamEngine is not configured on this host' })
-      return true
-    }
-    const prov = resolveRequestProvenance(req, auth)
-    if (prov.untrusted) {
-      respond(res, 403, { error: 'Untrusted provenance cannot revert dream consolidation', invariant: 'I6' })
-      return true
-    }
-    const parsed = routes.revert.spec.body.safeParse(await readJsonOptional(req))
-    if (!parsed.success) throw new ApiError(400, 'Invalid dream revert payload')
-    try {
-      const revertRes = await deps.dreamEngine.revertDreamRun(owner, dreamSubPath[0]!, {
-        reason: parsed.data.reason,
-        nowMs,
-      })
-      reply(res, routes.revert, {
-        dream_id: revertRes.run.dreamId,
-        status: revertRes.run.status,
-        regression_sample_path: revertRes.regressionSamplePath,
-        revert_commit_sha: revertRes.revertCommitSha,
-        dream_run: revertRes.run,
-      })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (msg.includes('not found')) {
-        respond(res, 404, { error: msg })
-      } else if (msg.includes('no commit to revert')) {
-        respond(res, 409, { error: msg })
-      } else {
-        throw err
-      }
-    }
-    return true
-  }
-  return false
-}
-
 export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext): Promise<boolean> {
   if (await handleProposalsAndLearningsRoutes(resource, ctx)) return true
 
-  const { req, res, path, url, deps, auth, owner, now, nowMs } = ctx
-
-  if (resource === 'kb') {
-    if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required', code: 'owner_token_required' }); return true }
-    if (path[3] === 'dream' && path[4] && await handleDreamRoute(ctx, path.slice(4), kbDreamRoutes)) {
-      return true
-    }
-    respond(res, 404, { error: 'Not found' })
-    return true
-  }
+  const { req, res, path, url, deps, auth, owner, nowMs } = ctx
 
   if (resource === 'memory') {
     const access = auth.sessionClaims && sessionMemory(deps.store.harness, auth.sessionClaims)
@@ -318,99 +211,6 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       respond(res, 503, { error: 'MemoryRouter is not configured on this host' })
       return true
     }
-    if (path.length === 4 && path[3] === 'claims') {
-      const claimsStore = deps.memoryRouter?.claims
-      if (!claimsStore) {
-        respond(res, 503, { error: 'MemoryRouter / ClaimsStore is not configured on this host' })
-        return true
-      }
-      if (req.method === 'GET') {
-        const prov = resolveRequestProvenance(req, auth)
-        const brainParam = url.searchParams.get('brain')
-        const brains: BrainKind[] = brainParam === 'private'
-          ? (prov.untrusted ? [] : ['private'])
-          : brainParam === 'work'
-            ? ['work']
-            : (prov.untrusted ? ['work'] : ['work', 'private'])
-        const items = brains.length > 0
-          ? claimsStore.queryActiveClaims({
-              owner,
-              brains,
-              maxSensitivity: prov.untrusted ? 'normal' : prov.maxSensitivity,
-              isExternalCaller: prov.untrusted,
-              limit: 100,
-            })
-          : []
-        reply(res, listMemoryClaims, { items: items.map(toWireClaim) })
-        return true
-      }
-      if (req.method === 'POST') {
-        const prov = resolveRequestProvenance(req, auth)
-        if (prov.untrusted) {
-          respond(res, 403, { error: 'Untrusted caller cannot mutate KB claims directly', invariant: 'I6' })
-          return true
-        }
-        if (isMemorySystemPaused(deps.store, owner).paused) {
-          respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
-          return true
-        }
-        const parsed = reconcileMemoryClaim.spec.body.safeParse(await readJson(req))
-        if (!parsed.success) throw new ApiError(400, 'Invalid claim payload')
-        const d = parsed.data
-        if (d.action === 'retract') {
-          const claimId = d.claim_id ?? d.claimId
-          if (!claimId) throw new ApiError(400, 'claimId is required for retract')
-          const retracted = claimsStore.retractClaim(owner, claimId, {
-            atIso: now.toISOString(),
-          })
-          if (!retracted) { respond(res, 404, { error: 'Claim not found' }); return true }
-          await deps.memoryRouter?.pages.publish(owner)
-          reply(res, reconcileMemoryClaim, { claim: toWireClaim(retracted) })
-          return true
-        }
-        const subjectId = d.subject_id ?? d.subjectId
-        const predicate = d.predicate as ClaimPredicate | undefined
-        if (!subjectId || !predicate) {
-          throw new ApiError(400, 'subjectId and predicate are required to reconcile claim')
-        }
-        const resolvedTrust = d.trust_tag ?? d.trustTag ?? 'owner_verified'
-        const recRes = claimsStore.reconcileClaim({
-          owner,
-          brain: d.brain,
-          subjectId,
-          predicate,
-          qualifier: d.qualifier,
-          value: d.value ?? '',
-          effect: d.effect,
-          trustTag: resolvedTrust,
-          sensitivity: d.sensitivity,
-          occurredAt: now.toISOString(),
-          recordedAt: now.toISOString(),
-          sourceRef: d.source_ref ?? d.sourceRef ?? 'owner:http',
-        })
-        const valueText = typeof d.value === 'string' ? d.value : (d.value !== undefined ? JSON.stringify(d.value) : '')
-        if (resolvedTrust === 'owner_verified' && valueText.trim()) {
-          await (deps.perceptionBridge ?? deps.store.context.services.perceptionBridge)?.registerOwnerVerified({
-            owner,
-            brain: d.brain,
-            kind: 'claim',
-            subjectId,
-            predicate: predicate as import('../../perception/types.ts').ClaimPredicate,
-            ...(d.qualifier ? { topicKey: d.qualifier } : {}),
-            value: valueText,
-            sourceRef: d.source_ref ?? d.sourceRef ?? 'owner:http',
-            nowMs,
-          }).catch(() => {})
-        }
-        reply(res, reconcileMemoryClaim, {
-          ...recRes,
-          claim: recRes.claim ? toWireClaim(recRes.claim) : null,
-        })
-        return true
-      }
-      respond(res, 405, { error: 'Method not allowed' })
-      return true
-    }
     if (path.length >= 5 && path[3] === 'pages') {
       if (!activeDualBrain) {
         respond(res, 503, { error: 'DualBrainKB is not configured on this host' })
@@ -443,46 +243,6 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
       }
       if (prov.untrusted) {
         respond(res, 403, { error: 'Untrusted caller cannot write or delete KB pages directly', invariant: 'I6' })
-        return true
-      }
-      if (req.method === 'PUT') {
-        if (isMemorySystemPaused(deps.store, owner).paused) {
-          respond(res, 409, { error: 'Memory is paused by owner', code: 'memory_paused' })
-          return true
-        }
-        const parsed = putMemoryPage.spec.body.safeParse(await readJson(req))
-        if (!parsed.success) throw new ApiError(400, 'Invalid KB page payload')
-        const d = parsed.data
-        const resolvedPageTrust = d.trust_tag ?? d.trustTag ?? 'owner_verified'
-        const written = await activeDualBrain.writePage({
-          brain,
-          slug,
-          title: d.title,
-          compiledTruth: d.compiled_truth ?? d.compiledTruth,
-          timelineEntry: d.timeline_entry ?? d.timelineEntry,
-          appendTimeline: d.append_timeline ?? d.appendTimeline,
-          wikilinks: d.wikilinks,
-          sensitivity: d.sensitivity,
-          trustTag: resolvedPageTrust,
-          sourceRef: d.source_ref ?? d.sourceRef ?? `${brain}:${slug}`,
-          caller: 'owner',
-          commitMessage: d.commit_message ?? d.commitMessage,
-          nowMs,
-        })
-        const truthText = (d.compiled_truth ?? d.compiledTruth ?? d.title ?? '').trim()
-        if (resolvedPageTrust === 'owner_verified' && truthText) {
-          await (deps.perceptionBridge ?? deps.store.context.services.perceptionBridge)?.registerOwnerVerified({
-            owner,
-            brain,
-            kind: 'memory',
-            subjectId: `${brain}:${slug}`,
-            topicKey: 'page_truth',
-            value: truthText.slice(0, 500),
-            sourceRef: d.source_ref ?? d.sourceRef ?? `${brain}:${slug}`,
-            nowMs,
-          }).catch(() => {})
-        }
-        reply(res, putMemoryPage, { page: { ...written, trustTag: toWireTrustTag(written.trustTag) } })
         return true
       }
       if (req.method === 'DELETE') {
@@ -597,9 +357,6 @@ export async function handleMemoryRoutes(resource: string, ctx: ApiRouteContext)
         }
         throw error
       }
-      return true
-    }
-    if (path.length === 6 && path[3] === 'dream' && path[4] && await handleDreamRoute(ctx, path.slice(4), memoryDreamRoutes)) {
       return true
     }
     if (path.length === 5 && path[3] === 'claims' && path[4] && req.method === 'PATCH') {

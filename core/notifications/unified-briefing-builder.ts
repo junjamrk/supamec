@@ -115,8 +115,6 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
       headSha: d.headSha,
       pagesUpdated: d.pagesUpdated,
       diffSummary: scrubBriefingText(d.diffSummary),
-      diffRef: `/api/kb/dream/${encodeURIComponent(d.dreamId)}/diff`,
-      revertRef: `/api/kb/dream/${encodeURIComponent(d.dreamId)}/revert`,
       createdAt: d.createdAt,
     }))
 
@@ -232,10 +230,6 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
           diffSummary:
             latestDream?.diffSummary
             ?? `${learning_proposals.length} 条待确认学习/权限提议`,
-          diffRef: latestDream?.diffRef ?? null,
-          revertRef: latestDream?.revertRef ?? null,
-          keepAction: latestDream ? `/api/kb/dream/${encodeURIComponent(latestDream.dreamId)}/keep` : null,
-          undoAction: latestDream?.revertRef ?? null,
           pendingProposals: learning_proposals.length,
         }
       : null
@@ -267,7 +261,7 @@ export function buildUnifiedBriefing<T extends Obligation & { project?: string }
       ? [`折叠合并通知 ${coalesced_attention.totalCount} 条（覆盖 ${coalesced_attention.byScope.length} 个主题）`]
       : []),
     ...(kb_dream_runs.length > 0
-      ? [`知识梦境演进 ${kb_dream_runs.length} 次（最新：${kb_dream_runs[0]!.status} / ${kb_dream_runs[0]!.diffRef}）`]
+      ? [`知识梦境演进 ${kb_dream_runs.length} 次（最新：${kb_dream_runs[0]!.status}）`]
       : []),
     ...(learning_proposals.length > 0
       ? [`学习/权限提议 ${learning_proposals.length} 条待确认`]

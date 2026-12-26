@@ -316,8 +316,6 @@ public final class PolicyAndVaultStore: ObservableObject {
     }
   }
 
-  // MARK: - White-Box Policy Simulator (POST /api/policy/simulate)
-
   private func seedDemoPolicyState() {
     connectors = [
       SuperConnector(

@@ -35,14 +35,13 @@ for (const file of readdirSync(released).filter(name => name.endsWith('.gz')).so
     assert.deepEqual(['contract', 'invoice', 'visa', 'slides'].map(state), ['pending_me', 'waiting_other', 'snoozed', 'done'])
     assert.equal(cards.find(card => card.id === 'contract')?.dueAt, '2027-01-09T02:00:00.000Z')
 
-    const facts = (await get('/api/memory/claims')).items as { subjectId: string; value: string; brain: string; sensitivity: string }[]
+    const facts = (await get('/api/memory/inspect')).claims as { subjectId: string; value: string; brain: string; sensitivity: string }[]
     assert.deepEqual(facts.map(fact => [fact.subjectId, fact.value, fact.brain, fact.sensitivity]).sort(),
       [['ada', 'Ada leads procurement', 'work', 'normal'], ['salary', 'The salary is 100', 'private', 'l4']])
     const writer = (await get('/api/harness/specs')).specs.find((spec: { specId: string }) => spec.specId === 'my-writer')
     assert.deepEqual([writer?.name, writer?.systemPrompt], ['My writer', 'Write short.'])
     const routine = (await get('/api/routines')).items.find((row: { routineId: string }) => row.routineId === 'my-routine')
     assert.deepEqual([routine?.title, routine?.scheduleExpr, routine?.state], ['Friday summary', '0 17 * * 5', 'paused'])
-    assert.deepEqual((await get('/api/mutes')).items.map((mute: { label: string }) => mute.label), ['Noisy room'])
     const { dials } = await get('/api/policy/dials') as { dials: { scopeKey: string; field: string; value: unknown }[] }
     assert.deepEqual(dials.filter(dial => dial.field === 'autonomyLevel').map(dial => [dial.scopeKey, dial.value]), [['contact:ref:slack/acme/participant/ada', 'observe']])
 
@@ -54,6 +53,7 @@ for (const file of readdirSync(released).filter(name => name.endsWith('.gz')).so
     if (date >= '2026-12-21') assert.deepEqual(row("SELECT status FROM matters WHERE title='Ada sends the report'"), { status: 'waiting_other' })
     assert.deepEqual(row("SELECT state, json_extract(data, '$.op.text') AS text FROM personal_outbound_intents"), { state: 'draft', text: 'Here is the contract.' })
     assert.deepEqual(row(`SELECT p.display_name, i.verified_source FROM kb_people_v2 p JOIN kb_person_identities i USING(person_id)`), { display_name: 'Ada', verified_source: 'owner_confirmed' })
+    assert.deepEqual(row('SELECT label, active FROM quick_mutes'), { label: 'Noisy room', active: 1 })
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
 
     // The database as it was, to go back to.

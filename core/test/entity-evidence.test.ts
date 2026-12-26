@@ -4,21 +4,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it } from 'node:test'
 import type { TestContext } from 'node:test'
-import { responseSchemas } from '../api/schemas.ts'
-import { Capabilities } from '../capabilities.ts'
+import { Capabilities, EntityLookupFailed } from '../capabilities.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef } from '../domain.ts'
 import type { Observation, ObservationError } from '../domain.ts'
-import { createEngine } from '../main.ts'
 import type { Capability, EntityLookupRoute } from '../ports.ts'
 import { Store } from '../storage/store.ts'
-import { loopbackClient } from './loopback.ts'
 
 const initial = '2032-02-04T00:00:00.000Z'
 const freshness = { maxAgeSec: 15, swrSec: 1, sieSec: 5 }
 const route: EntityLookupRoute = { platform: 'synthetic', tenant: 'account-a', nativeIdPrefix: 'issue/', entityType: 'issue', freshness }
 const ref = (nativeId: string, tenant = route.tenant, platform = route.platform) => formatRef({ platform, tenant, kind: 'entity', nativeId })
-const urlPath = (key: string) => '/api/entities/' + encodeURIComponent(key)
 
 function observation(entityKey: string, capability = 'cases', entityType = 'issue'): Observation {
   return { status: 'ok', entityKey, entityType, fields: { stage: 'open' }, observedAt: initial,
@@ -29,23 +25,20 @@ function adapter(name: string, routes: EntityLookupRoute[], get: Capability['get
     async discover() { assert.fail('Unexpected discovery') }, get }
 }
 async function setup(t: TestContext) {
-  const request = await loopbackClient(t)
   const dir = await mkdtemp(join(tmpdir(), 'entity-evidence-'))
   const dbPath = join(dir, 'state.sqlite'), clock = new VirtualClock(initial)
-  const engines: ReturnType<typeof createEngine>[] = []
+  const stops: (() => Promise<void>)[] = []
   t.after(async () => {
-    try { for (const engine of engines) await engine.stop() }
+    try { for (const stop of stops) await stop() }
     finally { await rm(dir, { recursive: true, force: true }) }
   })
-  async function start(capabilities: Capability[]) {
-    const engine = createEngine({ connectors: {}, capabilities, clock, dbPath, apiPort: 0 })
-    engines.push(engine)
-    const url = await engine.start()
-    const get = async (key: string, suffix = '') => {
-      const res = await request(url + urlPath(key) + suffix)
-      return { status: res.status, data: await res.json() }
-    }
-    return { get, stop: () => engine.stop() }
+  async function start(sources: Capability[]) {
+    const store = new Store(dbPath), capabilities = new Capabilities(sources, clock, store, () => {})
+    await capabilities.start()
+    let open = true
+    const stop = async () => { if (open) { open = false; await capabilities.stop(); store.close() } }
+    stops.push(stop)
+    return { get: (key: string) => capabilities.entity(key), observations: (key: string) => store.observations(key), stop }
   }
   return { start, clock }
 }
@@ -59,7 +52,7 @@ it('a fact that could not be read is reported as an error, never invented', asyn
     { kind: 'unavailable', message: 'synthetic outage' },
   ]
   let gets = 0
-  const { get } = await start([adapter('cases', [route], async key => {
+  const { get, observations } = await start([adapter('cases', [route], async key => {
     const failure = failures[gets++]!
     if (failure.kind === 'auth_missing_scope') throw failure
     if (failure.kind === 'unavailable') throw new Error(failure.message)
@@ -67,8 +60,8 @@ it('a fact that could not be read is reported as an error, never invented', asyn
   })])
   for (const [index, failure] of failures.entries()) {
     const key = ref('issue/' + index)
-    assert.deepEqual(await get(key), { status: [403, 404, 504, 503][index], data: { error: failure.kind } })
-    const entries = responseSchemas.observations.parse((await get(key, '/observations')).data).items
+    await assert.rejects(get(key), error => error instanceof EntityLookupFailed && error.reason.kind === failure.kind)
+    const entries = observations(key)
     assert.equal(entries.length, 1)
     const obs = entries[0]
     assert.ok(obs?.status === 'error')
@@ -85,20 +78,20 @@ it('after an account switch, facts of the old account are shown as expired and n
   const cases = adapter('cases', [route], async key => { read.push(key); return observation(key) })
   const aKey = ref('issue/one'), bKey = ref('issue/one', 'account-b')
   const accountA = await start([cases])
-  assert.equal((await accountA.get(aKey)).status, 200)
+  assert.ok(await accountA.get(aKey))
   cases.descriptor.enabled = false
-  assert.equal((await accountA.get(ref('issue/disabled-live'))).status, 404)
+  assert.equal(await accountA.get(ref('issue/disabled-live')), undefined)
   await accountA.stop()
   await clock.advanceBy(60_000)
   const accountB = await start([adapter('cases', [{ ...route, tenant: 'account-b' }], async key => { read.push(key); return observation(key) })])
-  const previous = responseSchemas.entity.parse((await accountB.get(aKey)).data)
+  const previous = (await accountB.get(aKey))!
   assert.deepEqual([previous.freshness, previous.last_confirmed_at, previous.usable], ['EXPIRED', initial, false])
-  assert.equal((await accountB.get(bKey)).status, 200)
+  assert.ok(await accountB.get(bKey))
   await accountB.stop()
   cases.descriptor.enabled = false
   const off = await start([cases])
-  assert.equal((await off.get(aKey)).status, 200)
-  assert.equal((await off.get(ref('issue/new'))).status, 404)
+  assert.ok(await off.get(aKey))
+  assert.equal(await off.get(ref('issue/new')), undefined)
   assert.deepEqual(read, [aKey, bKey])
 })
 
@@ -113,7 +106,7 @@ it('what a source knows about the owner\'s own items is not shared with callers 
   const capabilities = new Capabilities([], clock, store, event => events.push(event), [mine])
   t.after(() => capabilities.stop())
   await capabilities.start()
-  assert.deepEqual([capabilities.status(), capabilities.sharedObservations(key), events], [[], [], []])
+  assert.deepEqual([capabilities.status(), events], [[], []])
   assert.equal(await capabilities.entity(key), undefined)
   assert.deepEqual((await capabilities.entity(key, { authorized: true }))?.fields, { stage: 'open' })
 })

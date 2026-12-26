@@ -124,15 +124,8 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
       const cap = input.limit ?? 25
       const funnel = ctx.ledger
         ? ctx.ledger.readMaterialized(ctx.owner, now).funnel
-        : (() => {
-            const midnight = new Date(now)
-            midnight.setHours(0, 0, 0, 0)
-            const raw = ctx.store.ledger(midnight.toISOString())
-            const obs = [...raw.pending_me, ...raw.waiting_other, ...raw.done_today, ...raw.life]
-            const cands = ctx.store.funnel.listCandidates(ctx.owner)
-            const stats = ctx.store.funnel.observeStats(ctx.owner)
-            return buildFunnelView(obs, cands, now.getTime(), stats.sensitivityBlocked, ctx.store.context.packRegistry.allUrgentCategories())
-          })()
+        : buildFunnelView([], ctx.store.funnel.listCandidates(ctx.owner), now.getTime(),
+            ctx.store.funnel.observeStats(ctx.owner).sensitivityBlocked, ctx.store.context.packRegistry.allUrgentCategories())
 
       let sensitivityFiltered = 0
       const isFunnelEntryAllowed = (entry: (typeof funnel.L1)[number]): boolean => {

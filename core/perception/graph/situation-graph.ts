@@ -14,7 +14,6 @@ import type {
   SituationEdgeRecord,
   SituationRecord,
 } from '../types.ts'
-import { canonicalNodePair } from './situation-mappers.ts'
 import { SearchFtsIndex } from '../indexing/cjk-fts.ts'
 import type { PeopleIdentity } from '../../pack-ports.ts'
 import { artifactEpisodeId, chatEpisodeId, type ChatEvidence } from '../episode-ids.ts'
@@ -300,49 +299,6 @@ export class SituationGraph {
       sensitivity: event.sensitivity,
     }
     return this.prepareEpisodeAssimilation(ep, { rawChatEvents: [syntheticChat] })
-  }
-
-  /**
-   * 1-Click Unlink Feedback: records permanent anti-resurrection tombstone and invalidates active edges.
-   */
-  unlinkNodes(owner: string, nodeA: string, nodeB: string, nowMs = Date.now()): void {
-    const [a, b] = canonicalNodePair(nodeA, nodeB)
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO blocked_edge_tombstones(owner, node_a, node_b, reason, created_at)
-         VALUES (?, ?, ?, 'owner_unlinked', ?)`,
-      )
-      .run(owner, a, b, nowMs)
-    this.db
-      .prepare(
-        `UPDATE situation_edges
-         SET t_expired_at = ?, t_valid_to = COALESCE(t_valid_to, ?)
-         WHERE owner = ? AND ((src_node = ? AND dst_node = ?) OR (src_node = ? AND dst_node = ?))`,
-      )
-      .run(nowMs, nowMs, owner, nodeA, nodeB, nodeB, nodeA)
-
-    // If unlinking an episode from a situation, detach episode into its own clean situation
-    for (const [epCandidate, sitCandidate] of [
-      [nodeA, nodeB],
-      [nodeB, nodeA],
-    ] as const) {
-      if (epCandidate.startsWith('ep:') && sitCandidate.startsWith('sit:')) {
-        const epId = epCandidate.slice(3)
-        const sitId = sitCandidate.slice(4)
-        const epRow = this.db
-          .prepare('SELECT * FROM situation_episodes WHERE episode_id = ? AND situation_id = ? AND owner = ?')
-          .get(epId, sitId, owner) as Record<string, unknown> | undefined
-        if (epRow) {
-          const detachedEp = mapEpisodeRow(epRow)
-          const freshSit = this.createSituationFromEpisode(detachedEp, { split: true })
-          this.db
-            .prepare('UPDATE situation_episodes SET situation_id = ? WHERE episode_id = ?')
-            .run(freshSit.situationId, epId)
-          for (const event of detachedEp.eventRefs) this.frames.placeEvent(owner, event)
-        }
-      }
-    }
-    this.ppr.markDirty()
   }
 
   addEdge(input: {

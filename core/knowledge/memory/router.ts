@@ -750,6 +750,8 @@ export class MemoryRouter {
       sourceLastSyncedAt: input.sourceLastSyncedAt,
       owner: input.owner,
       scopeKey: input.appliesTo?.[0],
+      maxSensitivity: input.maxSensitivity,
+      mattersAttached: input.mattersAttached,
     })
     return {
       ...assembled,

@@ -5,20 +5,21 @@ import { it, type TestContext } from 'node:test'
 import type { Ref } from '../domain.ts'
 import { buildAutoScopedFacts } from '../reading/twin.ts'
 import { Store } from '../storage/store.ts'
-import { bootAcpDaemon, script, type StubStep } from './acp-daemon-fixture.ts'
+import { bootAcpDaemon, OWNER, script, type StubStep } from './acp-daemon-fixture.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 
 type Core = Awaited<ReturnType<typeof bootAcpDaemon>>
-const savePage = (core: Core, path: string, compiledTruth: string) => core.api('PUT', `/api/memory/pages/${path}`, { title: 'Page', compiledTruth })
+const savePage = (core: Pick<Core, 'daemon'>, brain: 'work' | 'private', slug: string, compiledTruth: string) =>
+  core.daemon.dualBrain()!.writePage({ brain, slug, title: 'Page', compiledTruth, trustTag: 'owner_verified' })
 
 it('an agent chief never sees the owner\'s private notes, by any tool or in its prompt, though the owner finds them', async (t) => {
   const core = await bootAcpDaemon(t)
-  assert.equal((await savePage(core, 'private/notes/pay', 'Compensation target: Zanzibar level.')).status, 200)
-  assert.equal((await savePage(core, 'work/notes/team', 'The compensation review is in June, says Okapi.')).status, 200)
+  await savePage(core, 'private', 'notes/pay', 'Compensation target: Zanzibar level.')
+  await savePage(core, 'work', 'notes/team', 'The compensation review is in June, says Okapi.')
   const saved = await core.api('POST', '/api/memory', { section: 'fact', project: 'personal', key: 'compensation_salary', value: 'Salary Quetzal' })
   assert.equal(saved.body.record?.brain, 'private', JSON.stringify(saved.body))
   for (const [scopeKey, ruleText] of [['private:household', 'Use our nickname Xylophone'], ['global', 'Call the launch Marmot']]) {
-    assert.ok((await core.api('POST', '/api/proposals/evolution/explicit', { scopeKey, sourceKind: 'preference', ruleText })).status < 300)
+    core.daemon.evolutionService()!.applyExplicitRule({ owner: OWNER, scopeKey: scopeKey!, sourceKind: 'preference', ruleText: ruleText! })
   }
   const owners = JSON.stringify((await core.api('GET', '/api/memory/search?q=compensation+salary+level')).body)
   assert.match(owners, /Zanzibar/u)
@@ -42,7 +43,7 @@ it('an agent chief never sees the owner\'s private notes, by any tool or in its 
 async function shownAtNight(t: TestContext, prepare: (brain: Awaited<ReturnType<typeof bootBrain>>) => unknown) {
   const brain = await bootBrain(t, () => ({ deltas: [] }))
   brain.connectReader()
-  await brain.api('/api/memory/pages/work/ops/updates', { method: 'PUT', body: { title: 'Page', compiledTruth: 'Status updates go out on Mondays.' } })
+  await savePage(brain, 'work', 'ops/updates', 'Status updates go out on Mondays.')
   await prepare(brain)
   await brain.runNightly()
   const shown = JSON.stringify(brain.calls)
@@ -70,11 +71,10 @@ it('the nightly run never shows an agent in the cloud what the owner wrote priva
 it('a key cannot be saved in the brain agents read', async (t) => {
   const core = await bootAcpDaemon(t)
   const key = 'sk-proj-abcdefghijklmnopqrstuvwxyz123456'
-  const refused = await savePage(core, 'work/notes/deploy', `Use the token ${key} for production.`)
-  assert.ok(refused.status >= 400, JSON.stringify(refused.body))
+  await assert.rejects(savePage(core, 'work', 'notes/deploy', `Use the token ${key} for production.`))
   const found = await core.api('GET', '/api/memory/search?q=token+production')
   assert.doesNotMatch(JSON.stringify(found.body.sections), /sk-proj/u)
-  assert.equal((await savePage(core, 'work/notes/deploy', 'Use the token from the keychain for production.')).status, 200)
+  await savePage(core, 'work', 'notes/deploy', 'Use the token from the keychain for production.')
 })
 
 it('a link placed among the pages does not let the brain read a file outside it', async (t) => {

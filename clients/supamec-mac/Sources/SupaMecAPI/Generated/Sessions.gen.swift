@@ -57,30 +57,6 @@ extension DecideSessionActionBody {
   }
 }
 
-public struct DispatchSessionBody: Codable, Hashable, Sendable {
-  public var prompt: String
-  public var requestId: String?
-  public var assistantId: String?
-  public var background: Bool?
-
-  public init(prompt: String, requestId: String? = nil, assistantId: String? = nil, background: Bool? = nil) {
-    self.prompt = prompt
-    self.requestId = requestId
-    self.assistantId = assistantId
-    self.background = background
-  }
-}
-
-public struct DispatchSessionResponse: Codable, Hashable, Sendable {
-  public var runId: String
-  public var sessionId: String
-
-  public init(runId: String, sessionId: String) {
-    self.runId = runId
-    self.sessionId = sessionId
-  }
-}
-
 public struct GetSessionActionsResponse: Codable, Hashable, Sendable {
   public var items: [Item]
 
@@ -153,98 +129,6 @@ extension GetSessionActionsResponse.Item {
   }
 }
 
-public struct GetSessionSurfaceResponse: Codable, Hashable, Sendable {
-  public var resource: String
-  public var html: String
-  public var digest: String
-  public var actions: [Action]
-
-  public init(resource: String, html: String, digest: String, actions: [Action]) {
-    self.resource = resource
-    self.html = html
-    self.digest = digest
-    self.actions = actions
-  }
-}
-
-extension GetSessionSurfaceResponse {
-  public struct Action: Codable, Hashable, Sendable {
-    public var id: String
-    public var audience: String
-    public var defaultLevel: DefaultLevel
-    public var kind: Kind
-    public var delivery: Delivery
-
-    public init(id: String, defaultLevel: DefaultLevel, kind: Kind, delivery: Delivery) {
-      self.id = id
-      self.audience = "from-session"
-      self.defaultLevel = defaultLevel
-      self.kind = kind
-      self.delivery = delivery
-    }
-  }
-}
-
-extension GetSessionSurfaceResponse.Action {
-  public enum DefaultLevel: CoreStringEnum {
-    case observe
-    case draft
-    case ask
-    case autoUndo
-    case silentAuto
-    case undocumented(String)
-
-    public static let wireValues: [(DefaultLevel, String)] = [
-      (.observe, "observe"),
-      (.draft, "draft"),
-      (.ask, "ask"),
-      (.autoUndo, "auto_undo"),
-      (.silentAuto, "silent_auto"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension GetSessionSurfaceResponse.Action {
-  public enum Kind: CoreStringEnum {
-    case reply
-    case review
-    case order
-    case localWork
-    case undocumented(String)
-
-    public static let wireValues: [(Kind, String)] = [
-      (.reply, "reply"),
-      (.review, "review"),
-      (.order, "order"),
-      (.localWork, "local_work"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-extension GetSessionSurfaceResponse.Action {
-  public enum Delivery: CoreStringEnum {
-    case source
-    case simulation
-    case undocumented(String)
-
-    public static let wireValues: [(Delivery, String)] = [
-      (.source, "source"),
-      (.simulation, "simulation"),
-    ]
-    public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
-  }
-}
-
-public struct ListDeliveriesResponse: Codable, Hashable, Sendable {
-  public var items: [SessionDelivery]
-
-  public init(items: [SessionDelivery]) {
-    self.items = items
-  }
-}
-
 public struct ListSessionsResponse: Codable, Hashable, Sendable {
   public var sessions: [SessionRecord]
 
@@ -288,42 +172,6 @@ extension PrepareDeliveryBody {
     public init(id: String, actionVersion: String) {
       self.id = id
       self.actionVersion = actionVersion
-    }
-  }
-}
-
-public struct ProposeSessionActionBody: Codable, Hashable, Sendable {
-  public var action: String
-  public var input: [String: InputValue]
-  public var digest: String
-  public var requestId: String
-
-  public init(action: String, input: [String: InputValue], digest: String, requestId: String) {
-    self.action = action
-    self.input = input
-    self.digest = digest
-    self.requestId = requestId
-  }
-}
-
-extension ProposeSessionActionBody {
-  public indirect enum InputValue: Codable, Hashable, Sendable {
-    case string(String)
-    case double(Double)
-    case bool(Bool)
-
-    public init(from decoder: Decoder) throws {
-      if let value = try? String(from: decoder) { self = .string(value); return }
-      if let value = try? Double(from: decoder) { self = .double(value); return }
-      self = .bool(try Bool(from: decoder))
-    }
-
-    public func encode(to encoder: Encoder) throws {
-      switch self {
-      case .string(let value): try value.encode(to: encoder)
-      case .double(let value): try value.encode(to: encoder)
-      case .bool(let value): try value.encode(to: encoder)
-      }
     }
   }
 }
@@ -1366,10 +1214,9 @@ public struct SessionMessage: Codable, Hashable, Sendable {
   public var parts: [Part]?
   public var reference: String?
   public var verificationBadge: String?
-  public var slowSourceLabel: String?
   public var appPreview: AppPreview?
 
-  public init(id: String, stream: String, author: String, name: String, text: String, isSelf: Bool, at: Int, parts: [Part]? = nil, reference: String? = nil, verificationBadge: String? = nil, slowSourceLabel: String? = nil, appPreview: AppPreview? = nil) {
+  public init(id: String, stream: String, author: String, name: String, text: String, isSelf: Bool, at: Int, parts: [Part]? = nil, reference: String? = nil, verificationBadge: String? = nil, appPreview: AppPreview? = nil) {
     self.id = id
     self.stream = stream
     self.author = author
@@ -1380,7 +1227,6 @@ public struct SessionMessage: Codable, Hashable, Sendable {
     self.parts = parts
     self.reference = reference
     self.verificationBadge = verificationBadge
-    self.slowSourceLabel = slowSourceLabel
     self.appPreview = appPreview
   }
 }
