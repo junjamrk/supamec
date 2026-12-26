@@ -1,4 +1,4 @@
-import { isSourceIntent } from '../outbound/intent-policy.ts'
+import { isChatDelivery } from '../outbound/gate-helpers.ts'
 import { UNCONFIRMED_SEND_MS, type OutboundIntentRecord } from '../outbound/intent-types.ts'
 import type { AutomationResult } from '../proactivity/automation-results.ts'
 import type { Store } from '../storage/store.ts'
@@ -9,7 +9,8 @@ import { sessionChanges } from './streams.ts'
 /** Messages in the owner's name that may or may not have arrived. Once the owner's own words show up later in the
  * conversation, whether this message or another, there is nothing left to tell. */
 export function unconfirmedSends(store: Store, seed: StreamSeed, unknown: readonly OutboundIntentRecord[], now: number) {
-  const open = unknown.filter(row => isSourceIntent(row) && seed.streams.includes(row.target) &&
+  const open = unknown.filter(row => seed.streams.includes(row.target) && (row.op.kind === 'send' || row.op.kind === 'reply') &&
+    isChatDelivery({ store: store.outbound }, row) &&
     row.submittedAt !== null && now - row.submittedAt <= UNCONFIRMED_SEND_MS)
   if (!open.length) return []
   const spoken = Math.max(0, ...sessionChanges(store, seed).filter(ownerSpoke).map(({ message }) => message.at))
