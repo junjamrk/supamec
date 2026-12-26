@@ -294,7 +294,7 @@ export function startEngineBackgroundTimers(params: {
     onError: (err: unknown) => config?.onError?.(err),
   }
   const inboxRuntime = resolveInboxSourceRuntime(
-    store.context.services as unknown as Record<string, unknown>,
+    store.context.services,
     () => new InboxSourceRuntime({
       db: store.rawDb,
       owner: ownerForKnowledge,

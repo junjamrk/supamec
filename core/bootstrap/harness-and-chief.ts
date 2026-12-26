@@ -39,8 +39,23 @@ import { SessionPreferences } from '../sessions/state.ts'
 import type { ReadingContext } from '../reading/models.ts'
 import { agentReadCeiling, sessionReadCeiling } from '../reading/read-ceiling.ts'
 import type { UnifiedToolPlane } from '../tools/registry.ts'
-import { wirePlan9RuntimeServices } from './plan9-services.ts'
+import { createAgentReviewer } from '../outbound/agent-reviewer.ts'
+import { defaultWarmAcpPool } from '../runtime/warm-acp-pool.ts'
+import { wireInstalledApps } from './apps.ts'
+import { registerInboxTools } from './inbox-arrivals.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
+
+const CHIEF_FREE_TOOLS = [
+  'list_matters',
+  'list_clue_frames',
+  // Both only save a proposal. The owner approves the source itself, whenever they get to it.
+  'propose_source_declaration', 'source_register_mcp',
+] as const
+
+// A build changes nothing outside its own folder, and the owner approves what the finished app may do.
+const APP_BUILD_TOOLS = ['create_app', 'modify_app', 'preview_app'] as const
+// Actions of installed apps. The app action gate decides about each call and asks the owner there.
+const APP_ACTION_TOOLS = 'app_*'
 
 export function wireHarnessAndChief(params: {
   resolveStreamSession: (owner: string, stream: string) => string | undefined
@@ -73,7 +88,7 @@ export function wireHarnessAndChief(params: {
   chief: ChiefAgent | undefined
   harnessTools: HarnessToolset
   learning: LearningService
-  disposePlan9Services: () => Promise<void>
+  closeRuntimeServices: () => Promise<void>
 } {
   const {
     options,
@@ -470,37 +485,45 @@ export function wireHarnessAndChief(params: {
   })
   refs.harnessTools = harnessTools
 
-  const existingRules = new Map(
-    policyGate.listToolRules(ownerForKnowledge, 'tool').map(r => [r.targetPattern, r.effect]),
-  )
+  const defaults = new Map(toolPlane.policyDefaults().map(({ tool, defaultPolicy }) => [tool, defaultPolicy]))
+  if (options.computerFactory && refs.computer && 'observeTool' in refs.computer && typeof refs.computer.observeTool === 'function') {
+    const obsTool = refs.computer.observeTool()
+    if (!toolPlane.has(obsTool.name)) toolPlane.register(obsTool)
+  }
+  for (const tool of [...CHIEF_FREE_TOOLS, ...APP_BUILD_TOOLS, APP_ACTION_TOOLS]) {
+    if (!defaults.has(tool)) defaults.set(tool, 'always_allow')
+  }
   const seedNow = options.clock.now().getTime()
-  for (const entry of toolPlane.policyDefaults()) {
-    const prev = existingRules.get(entry.tool)
-    if (prev !== undefined) continue
+  const existingRules = new Set(policyGate.listToolRules(ownerForKnowledge, 'tool').map(r => r.targetPattern))
+  for (const [tool, effect] of defaults) {
+    if (existingRules.has(tool)) continue
     policyGate.upsertToolRule({
-      ruleId: `tr_seed_tool_${entry.tool}`,
+      ruleId: `tr_seed_tool_${tool}`,
       owner: ownerForKnowledge,
       scopeLevel: 'tool',
-      targetPattern: entry.tool,
-      effect: entry.defaultPolicy,
+      targetPattern: tool,
+      effect,
       priority: -10,
       nowMs: seedNow,
     })
   }
 
-  const disposePlan9Services = wirePlan9RuntimeServices({
-    options,
-    config,
-    store,
-    ownerForKnowledge,
-    packRegistry,
-    policyGate,
-    toolPlane,
-    outboundGate,
-    runtimeRegistry,
-    perceptionBridge,
-    refs,
+  const inboxRuntime = registerInboxTools({ store, options, config, owner: ownerForKnowledge, policyGate, toolPlane })
+  if (outboundGate) {
+    outboundGate.setIndependentReviewer(createAgentReviewer(store.context.services.judge, () => options.clock.now().getTime()), true)
+  }
+  const directoryAppRuntime = wireInstalledApps({
+    options, config, store, ownerForKnowledge, toolPlane, outboundGate, runtimeRegistry, perceptionBridge, refs, inboxRuntime,
   })
-
-  return { harness, chief, harnessTools, learning, disposePlan9Services }
+  const closeRuntimeServices = async () => {
+    await packRegistry.closeDynamicPacks().catch(() => undefined)
+    await directoryAppRuntime?.close().catch(() => undefined)
+    await inboxRuntime.stop().catch(() => undefined)
+    await defaultWarmAcpPool.disposeOwner(ownerForKnowledge).catch(() => undefined)
+    const services = store.context.services
+    delete services.directoryAppRuntime
+    delete services.appCodingAgentRunner
+    delete services.inboxSourceRuntime
+  }
+  return { harness, chief, harnessTools, learning, closeRuntimeServices }
 }

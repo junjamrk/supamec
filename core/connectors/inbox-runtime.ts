@@ -309,7 +309,7 @@ export class InboxSourceRuntime {
  * `vault` or callback configuration onto the existing instance (#5).
  */
 export function resolveInboxSourceRuntime(
-  servicesBag: Record<string, unknown>,
+  servicesBag: { inboxSourceRuntime?: InboxSourceRuntime },
   factory: () => InboxSourceRuntime,
   configurePatch?: InboxSourceRuntimeConfigurePatch,
 ): InboxSourceRuntime {

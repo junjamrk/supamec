@@ -143,7 +143,7 @@ function buildSourceServices(ctx: ApiRouteContext) {
   const db = ctx.deps.store.rawDb
   const nowMs = () => ctx.deps.clock.now().getTime()
   const runtime = resolveInboxSourceRuntime(
-    ctx.deps.store.context.services as unknown as Record<string, unknown>,
+    ctx.deps.store.context.services,
     () => new InboxSourceRuntime({
       db,
       owner: ctx.owner,
