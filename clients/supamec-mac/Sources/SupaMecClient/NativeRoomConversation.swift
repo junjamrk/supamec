@@ -178,6 +178,7 @@ struct NativeRoomConversation: View {
       room.load()
     }
     ForEach(detail.messages, id: \.id) { bubble($0) }
+    ForEach(detail.results.compactMap(\.unconfirmedSend), id: \.id) { NativeUnconfirmedSendCard(room: room, send: $0) }
     ForEach(readingNotices, id: \.self) { note($0) }
     let card = detail.delivery
     if let card, card.state == .draft, let undo = card.undo {

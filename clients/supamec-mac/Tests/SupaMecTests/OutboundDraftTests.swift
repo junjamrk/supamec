@@ -332,3 +332,34 @@ private struct ReplyFixture {
   #expect(posts.allSatisfy { $0.bodyJSON?["version"] as? Int == 2 })
   #expect(posts[0].bodyJSON?["continuousMs"] as? Int == 1800 && posts[1].bodyJSON?["continuousMs"] == nil)
 }
+
+@MainActor
+@Test func aMessageThatMayHaveBeenSentIsSettledInTheOwnersWords() async throws {
+  let port = 29411
+  let fixture = ReplyFixture(group: false)
+  let resolve = "/api/intents/k1/resolve"
+  let intent: [String: Any] = [
+    "owner": "fixture", "idempotencyKey": "k2", "project": "session/room", "sourceRef": "s", "draftRevision": 1, "resendIndex": 1,
+    "target": fixture.stream, "targetKind": "dm", "op": ["kind": "send", "text": "The blue one."], "knowledgeRevisions": [],
+    "audience": [fixture.peerA], "grantVersion": "source:fixture", "provenance": [], "redLines": [], "audienceWarnings": [],
+    "state": "draft", "createdAt": 1, "approvedAt": NSNull(), "submittedAt": NSNull(), "resolvedAt": NSNull(), "updatedAt": 1,
+  ]
+  let answers: [(UnconfirmedSendChoice, Int, [String: Any], SettledSend)] = [
+    (.sent, 200, ["action": "mark_sent", "intent": intent], SettledSend(key: "send_settled_sent")),
+    (.drop, 200, ["action": "abandon", "intent": intent], SettledSend(key: "send_settled_dropped")),
+    (.again, 200, ["action": "mark_sent", "intent": intent], SettledSend(key: "send_settled_arrived")),
+    (.again, 409, ["error": "x", "code": "conflict"], SettledSend(key: "send_refused_source", refused: true)),
+    (.drop, 409, ["error": "x", "code": "invalid_state"], SettledSend(key: "send_refused_settled", refused: true)),
+    // The conversation shows no draft to send, so the words go to the message box and the hidden draft is dropped.
+    (.again, 200, ["action": "resend", "intent": intent], SettledSend(key: "send_settled_box", putBack: "The blue one.")),
+  ]
+  let send = UnconfirmedSend(id: "k1", text: "The blue one. 〔AI分身〕", accepted: false)
+  for (choice, status, body, expected) in answers {
+    let context = try await fixture.open(port: port) { path in path == resolve ? (status, body) : (404, [:]) }
+    defer { context.reader.closeSessionWorkspace() }
+    #expect(await context.client.settle(send, choice, in: "room") == expected)
+    #expect(sessionText(expected.key) != expected.key)
+    #expect(MockCore.calls(port: port).filter { $0.method == "POST" }.map(\.path)
+      == [resolve] + (expected.putBack == nil ? [] : ["/api/sessions/room/deliveries/k2/decision"]))
+  }
+}

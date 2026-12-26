@@ -8,6 +8,7 @@ import { buildPersonPageUrl, deleteSingleOwnerMemory, executeCascadingForget } f
 import { readOutboundControlState, setLiveOutboundMode } from './public/outbound-mode-ui.js'
 import { resolveLiveOutboundFlag } from './public/workspace-ui.js'
 import { createChiefAppCards } from './public/chief-app-cards.js'
+import { settleSend } from './public/session-delivery.js'
 
 const esc = s => String(s ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
 
@@ -269,4 +270,38 @@ test('an action with an unknown outcome names the request and asks what happened
   const html = actionCardHtml(esc, row)
   for (const part of ['POST api.bank.com/transfers', 'no answer came back', 'data-settle="happened"', 'data-settle="did_not_happen"']) assert(html.includes(part), part)
   assert(!html.includes('data-approve') && !html.includes('data-reject'))
+})
+
+test('a message that may have been sent: the owner reads what happened, and one sent again waits for them to check it', async () => {
+  const room = { id: 'work:person:a', sessionLevel: 2 }
+  const send = { id: 'k1', text: 'The blue one. 〔AI分身〕', accepted: false }
+  const draft = { idempotencyKey: 'k2', draftRevision: 1, op: { kind: 'send', text: 'The blue one.' } }
+  const settle = async (choice, answer, latest = {}, session = room) => {
+    const calls = []
+    const outcome = await settleSend({
+      apiGet: async () => latest,
+      apiPost: async (path, body) => {
+        calls.push([path, body])
+        if (path.endsWith('/resolve') && answer.refuse) throw Object.assign(new Error('x'), { body: { code: answer.refuse } })
+        return answer
+      },
+    }, session, send, choice)
+    return { ...outcome, calls }
+  }
+  const sent = await settle('sent', { action: 'mark_sent' })
+  assert.deepEqual([sent.key, sent.calls], ['send_settled_sent', [['/core/intents/k1/resolve', { action: 'mark_sent' }]]])
+  assert.equal((await settle('drop', { action: 'abandon' })).key, 'send_settled_dropped')
+  assert.equal((await settle('again', { action: 'mark_sent' })).key, 'send_settled_arrived')
+  assert.equal((await settle('again', { refuse: 'conflict' })).key, 'send_refused_source')
+  assert.equal((await settle('drop', { refuse: 'invalid_state' })).key, 'send_refused_settled')
+  assert.deepEqual((await settle('again', {}, {}, { ...room, sessionLevel: 0 })).calls, [])
+
+  const again = { action: 'resend', intent: draft }
+  const messages = [{ id: 'm1' }, { id: 'm2' }]
+  const card = await settle('again', again, { delivery: { id: 'k2', messageId: 'm2' }, messages })
+  assert.deepEqual([card.key, card.putBack, card.calls.length], ['send_settled_card', undefined, 1])
+  // Core would refuse this draft: it answers a message that is no longer the last one.
+  const old = await settle('again', again, { delivery: { id: 'k2', messageId: 'm1' }, messages })
+  assert.deepEqual([old.key, old.putBack], ['send_settled_box', 'The blue one.'])
+  assert.deepEqual(old.calls[1], ['/core/sessions/work%3Aperson%3Aa/deliveries/k2/decision', { decision: 'reject', version: 1 }])
 })
