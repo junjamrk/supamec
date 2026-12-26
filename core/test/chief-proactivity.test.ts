@@ -7,7 +7,6 @@ import { ChiefAgent } from '../chief/agent.ts'
 import { createChiefTools, registerChiefToolsInRegistry, toModelToolSpecs } from '../chief/tools.ts'
 import { UnifiedToolPlane } from '../tools/registry.ts'
 import { UnifiedLoopLedger as OpenLoopsEngine } from '../proactivity/unified-loops.ts'
-import { READ_ONLY_PRE_RESEARCH_TOOLS } from '../proactivity/deferred-agency.ts'
 import { VirtualClock } from '../clock.ts'
 import { formatRef, type Change } from '../domain.ts'
 import type { ChatModelPort, ChatTurnRequest } from '../ports.ts'
@@ -504,10 +503,9 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   assert.equal(coalesced.totalCount, 2)
   assert.deepEqual(coalesced.entries.map(entry => entry.ref).sort(), ['m_mtg', `m_q_${activeBudget}`])
 
-  // Deferred Agency: Level 4 dispatches read-only helper and keeps <=1 active card per conversation, autoSent=false
+  // Deferred Agency keeps <=1 active card per conversation and never sends it.
   const coordinator = new DeferredAgencyCoordinator(store)
-  let helperSawReadOnly = false
-  const card1 = await coordinator.process({
+  const card1 = coordinator.process({
     owner,
     conversationKey: dm,
     stream: dm,
@@ -517,16 +515,10 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     sourceRef: msg('da_1'),
     preDraftText: '已核对指标，建议放行',
     nowMs,
-    runReadOnlyHelper: ({ readOnly, allowedTools }) => {
-      helperSawReadOnly = readOnly && !allowedTools.includes('create_draft')
-      return { evidence: ['kb:release-checklist', 'metric:error-rate-0.01%'] }
-    },
   })
-  assert.equal(helperSawReadOnly, true)
   assert.equal(card1?.autoSent, false)
-  assert.equal(card1?.preResearchDispatched, true)
 
-  const card2 = await coordinator.process({
+  const card2 = coordinator.process({
     owner,
     conversationKey: dm,
     stream: dm,
@@ -535,10 +527,9 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
     initiativeLevel: 4,
     sourceRef: msg('da_2'),
     nowMs: nowMs + 1_000,
-    runReadOnlyHelper: () => ({ evidence: ['ci:green'] }),
   })
   assert.equal(card2?.cardId, card1?.cardId)
-  assert.ok(card2?.evidence.includes('ci:green'))
+  assert.ok(card2?.evidence.includes(msg('da_2')))
 
   // anti-ping-pong matches both 〔AI分身〕 and 〔AI分身〕 / 〔AI分身 · h2〕
   assert.equal(hasAiAvatarMarker('收到，已确认 〔AI分身〕'), true)
@@ -563,10 +554,6 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   const store = new Store(join(dir, 'state.sqlite'))
   t.after(() => store.close())
   const clock = new VirtualClock('2026-12-07T10:00:00.000Z')
-
-  // 1. READ_ONLY_PRE_RESEARCH_TOOLS includes repo_search & file_read; DeferredAgency enforces maxSensitivity
-  assert.ok(READ_ONLY_PRE_RESEARCH_TOOLS.includes('repo_search'))
-  assert.ok(READ_ONLY_PRE_RESEARCH_TOOLS.includes('file_read'))
 
   // A negative reading does not clear the matching request or advance its timer.
   const loops = new OpenLoopsEngine(store.rawDb, { nowMs: () => clock.now().getTime() })

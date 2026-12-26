@@ -94,14 +94,12 @@ export interface AgentSpecElevationGrant {
   readonly reason?: string
 }
 
-type InitiativeListener = (owner: string) => void
 
 export class UnifiedPolicyGate implements PolicyGatePort {
   private readonly db: DatabaseSync
   private readonly protectedPaths: readonly string[]
   private readonly nowMs: () => number
   private readonly modelTier?: (model?: string) => AutonomyCaps['modelTier']
-  private readonly initiativeListeners = new Set<InitiativeListener>()
   private readonly pendingSpecElevations = new Map<string, AgentSpecElevationGrant[]>()
   private onLearningSignal?: (signal: {
     signalId: string; owner: string; kind: LearningSignalKind; scopeKey: string | null
@@ -230,11 +228,6 @@ export class UnifiedPolicyGate implements PolicyGatePort {
     })
   }
 
-  onInitiativeChange(listener: InitiativeListener): () => void {
-    this.initiativeListeners.add(listener)
-    return () => { this.initiativeListeners.delete(listener) }
-  }
-
   setDial(owner: string, scopeKey: ScopeKey, field: string, value: unknown, at?: number): PolicyDialRecord {
     const normalizedOwner = requireNonEmptyPolicyStr(owner, 'owner')
     const normalizedScope = requireNonEmptyPolicyStr(scopeKey, 'scopeKey')
@@ -259,17 +252,11 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       const row = this.db.prepare('SELECT owner, scope_key, field, value_json, revision, updated_at FROM policy_dials WHERE owner = ? AND scope_key = ? AND field = ?').get(normalizedOwner, normalizedScope, normalizedField)!
       return { owner: String(row.owner), scopeKey: String(row.scope_key), field: String(row.field), value: JSON.parse(String(row.value_json)), revision: Number(row.revision), updatedAt: Number(row.updated_at) }
     })
-    if (normalizedField === 'initiative') {
-      for (const notify of this.initiativeListeners) notify(normalizedOwner)
-    }
     return record
   }
 
   resetDial(owner: string, scopeKey: ScopeKey, field: string): boolean {
     const res = this.db.prepare('DELETE FROM policy_dials WHERE owner = ? AND scope_key = ? AND field = ?').run(requireNonEmptyPolicyStr(owner, 'owner'), requireNonEmptyPolicyStr(scopeKey, 'scopeKey'), requireNonEmptyPolicyStr(field, 'field'))
-    if (res.changes && field.trim() === 'initiative') {
-      for (const notify of this.initiativeListeners) notify(owner.trim())
-    }
     return Number(res.changes) > 0
   }
 

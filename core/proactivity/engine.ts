@@ -27,10 +27,7 @@ import {
 } from './attention.ts'
 import {
   DeferredAgencyCoordinator,
-  READ_ONLY_PRE_RESEARCH_TOOLS,
   stableCardId,
-  type BoundedResearchResult,
-  type BoundedResearchWorkerContext,
   type DeferredAgencyCard,
   type RunDeferredAgencyInput,
 } from './deferred-agency.ts'
@@ -39,9 +36,6 @@ import { ensureRoutinesAndAttentionSchema } from './routines.ts'
 export {
   DeferredAgencyCoordinator,
   isDeepCodingApp,
-  READ_ONLY_PRE_RESEARCH_TOOLS,
-  type BoundedResearchResult,
-  type BoundedResearchWorkerContext,
   type DeferredAgencyCard,
   type RunDeferredAgencyInput,
 }
@@ -63,7 +57,7 @@ export function ensureProactivitySchema(db: DatabaseSync): void {
  * - 1: passive ledger / drawer only
  * - 2: notify + pre-draft (never auto-sends)
  * - 3: requires owner approval via OutboundGate WAL
- * - 4: Deferred Agency — read-only pre-research helper + pre-draft attached to <=1 active card per conversation (never auto-sends without gate approval)
+ * - 4: Deferred Agency — pre-draft attached to <=1 active card per conversation (never auto-sends without gate approval)
  */
 export type AutonomyLevel = 0 | 1 | 2 | 3 | 4
 export type ProactiveTriggerKind = 'event' | 'sla_time' | 'sor_drift' | 'routine'
@@ -155,7 +149,6 @@ export type ProactiveDecision =
   | {
       action: 'deferred_agency'
       level: 4
-      preResearchDispatched: boolean
       preDraftAttached: boolean
       cardId: string
       activeCardCount: number
@@ -230,7 +223,7 @@ export async function judgeProactiveTrigger(store: Store, input: JudgedInput, po
 /**
  * Evaluates whether a proactive trigger should notify, coalesce, defer to digest,
  * stay in drawer, require owner approval (Level 3), or execute Deferred Agency (Level 4:
- * read-only pre-research + pre-draft attached to <=1 active card per conversation, NEVER auto-sending without gate approval).
+ * pre-draft attached to <=1 active card per conversation, NEVER auto-sending without gate approval).
  */
 export function evaluateProactiveTrigger(
   store: Store,
@@ -324,7 +317,7 @@ export function evaluateProactiveTrigger(
 
   if (requested >= 4) {
     // Level 4 Deferred Agency: NEVER auto-sends without OutboundGate approval.
-    // Collapses onto <= 1 active card per conversation and prepares read-only research + pre-draft.
+    // Collapses onto <= 1 active card per conversation with the pre-draft attached.
     const conversationKey = input.conversationKey ?? input.groupKey
     const cardId = stableCardId(input.owner, conversationKey)
     if (gateDials && gateDials.initiative.value === 0) {
@@ -333,12 +326,11 @@ export function evaluateProactiveTrigger(
     return {
       action: 'deferred_agency',
       level: 4,
-      preResearchDispatched: true,
       preDraftAttached: Boolean(input.preDraftText),
       cardId,
       activeCardCount: 1,
       autoSent: false,
-      reason: 'Deferred Agency (Level 4)：已派发只读预研并收敛至单会话单卡（<=1），等待 Gate 审批后方可外发',
+      reason: 'Deferred Agency (Level 4)：收敛至单会话单卡（<=1），等待 Gate 审批后方可外发',
       ...(input.preDraftText ? { preDraft: input.preDraftText } : {}),
       ...(attentionDecision ? { attention: attentionDecision } : {}),
     }
