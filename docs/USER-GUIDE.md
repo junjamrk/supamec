@@ -13,19 +13,11 @@ npm run app:build
 
 ## 配置模型
 
-SupaMec 不内置模型网关，摘要、分诊和对话都使用你配置的提供方。最简单的方式是在启动 Core 的环境里设置 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY` 或 `OPENROUTER_API_KEY` 之一，再在状态目录的 `providers.json`（默认 `~/.mec/providers.json`）中写明模型：
+打开「设置 → 智能体与模型」，选择已登录的智能体程序，或展开「用 API 密钥」，选服务商并连接。密钥保存在这台 Mac 的钥匙串里。本机回环地址上的服务可以不填密钥。连接时的试答和「发送测试消息」可能消耗少量额度。
 
-```json
-{
-  "version": 1,
-  "activeProviderId": "openai",
-  "activeModel": "<模型 ID>"
-}
-```
+在「谁来做哪件事」中，分别选择由谁回答你、在后台读新消息、对照判断结果。首次用密钥连接时，如果还没设置过后台阅读，Mec 也会用这条连接阅读。你可以选择「不指定」关闭后台阅读。订阅账号需要你明确允许才能用于后台阅读。标为「仅本机处理」的内容只能交给可在本机处理的智能体。
 
-其他兼容 OpenAI 或 Anthropic 接口的服务写在 `customProviders` 中，字段包括 `id`、`kind`（`openai`、`openai-compatible` 或 `anthropic`）、`baseUrl`、`envKey` 或 `authCommand`、`models`。也可以用 `roleBindings` 为 `chief`、`triage`、`coding` 等角色分别指定模型和备选。修改后调用 `POST /api/models/providers/reload` 或重启 Core 生效。
-
-标为 L4 的私密内容只发给数据不离开本机的提供方。回环地址上的服务（例如 `ollama`，即 `http://127.0.0.1:11434`）默认满足要求；远程提供方需要你在配置中写 `"firstParty": true` 才能处理这类内容，否则请求会被拒绝。
+要换密钥或调整模型列表，在连接卡上点「管理」。模型每行一个，首行为默认模型。地址不变时，密钥留空会保留原密钥。更换地址会移除原密钥和原有用途，保存后请重新指定用途。
 
 ## 处理一条提醒
 
