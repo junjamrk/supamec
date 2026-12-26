@@ -121,6 +121,14 @@ public struct ListSourcesResponse: Codable, Hashable, Sendable {
   }
 }
 
+public struct RemoveSourceResponse: Codable, Hashable, Sendable {
+  public var ok: Bool
+
+  public init(ok: Bool) {
+    self.ok = ok
+  }
+}
+
 public struct SourceChange: Codable, Hashable, Sendable {
   public var source: SourceListing
   public var result: ConnectorSetupResult?

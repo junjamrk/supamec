@@ -132,3 +132,42 @@ struct NativeProposedSourceSheet: View {
     }
   }
 }
+
+/// Asks once before a declared source goes, with everything it delivered.
+@MainActor
+struct NativeRemoveSourceSheet: View {
+  let scope: NativeMarketScope
+  let source: RegisteredDeclarativeSource
+  let close: () -> Void
+
+  @State private var busy = false
+  @State private var error: String?
+
+  var body: some View {
+    NativeMarketSheet(title: sessionText("settings_remove") + " · " + source.name, busy: busy, close: close) {
+      Text(verbatim: source.name).font(.headline)
+      NativeMarketFailure(message: sessionText("source_remove_note"))
+    } footer: {
+      if let error { NativeMarketFailure(message: error) }
+      if busy { Text(sessionText("source_removing")).foregroundStyle(.secondary) }
+      Button(sessionText("source_confirm_remove"), role: .destructive) { Task { await remove() } }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("settings.removeSource.confirm")
+    }
+  }
+
+  private func remove() async {
+    guard !busy else { return }
+    busy = true
+    error = nil
+    defer { busy = false }
+    do {
+      try scope.check(writing: true)
+      _ = try await scope.client.send(CoreAPI.removeSource(sourceId: source.id), timeout: 60)
+      await scope.context.refresh()
+      close()
+    } catch {
+      self.error = scope.failure(error, "source_remove_failed")
+    }
+  }
+}

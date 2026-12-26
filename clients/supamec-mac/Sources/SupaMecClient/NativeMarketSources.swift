@@ -37,6 +37,8 @@ struct RegisteredDeclarativeSource: Identifiable, Equatable {
   let localOnly: Bool
   let enabled: Bool
   let hasOAuth2: Bool
+  /// Came with the product. It can be switched off, not removed.
+  let builtin: Bool
 }
 
 @MainActor
@@ -88,6 +90,7 @@ struct NativeMarketSources: View {
   @State private var registeredSources: [RegisteredDeclarativeSource] = []
   @State private var proposals: [ProposedSource] = []
   @State private var approving: ProposedSource?
+  @State private var removing: RegisteredDeclarativeSource?
   /// Sources whose recent history the owner already agreed to.
   @State private var historyAnswered: Set<String> = []
   @State private var oauthSourceIDs: Set<String> = []
@@ -185,6 +188,9 @@ struct NativeMarketSources: View {
     .sheet(item: $approving, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { proposal in
       NativeProposedSourceSheet(scope: scope, source: proposal) { approving = nil }
     }
+    .sheet(item: $removing, onDismiss: { Task { await reload(); await loadDeclarationsAndReading() } }) { source in
+      NativeRemoveSourceSheet(scope: scope, source: source) { removing = nil }
+    }
     .sheet(item: $oauthConsentTarget) { target in
       NativeSourceOAuthConsentSheet(
         scope: scope,
@@ -268,7 +274,8 @@ struct NativeMarketSources: View {
           nextRegistered.append(RegisteredDeclarativeSource(
             id: id, name: raw["name"]?.stringValue ?? id, platform: raw["platform"]?.stringValue ?? "custom",
             transport: raw["transport"]?.stringValue ?? "declarative", riskNote: note,
-            trusted: tr, localOnly: lo, enabled: en, hasOAuth2: hasOAuth
+            trusted: tr, localOnly: lo, enabled: en, hasOAuth2: hasOAuth,
+            builtin: raw["origin"]?.stringValue == "builtin"
           ))
         }
       }
@@ -332,6 +339,11 @@ struct NativeMarketSources: View {
         patchSourcePolicy(decl.id, enabled: flags.enabled, trusted: flags.trusted, localOnly: !flags.localOnly)
       }
       .help(sessionText("source_local_only_note"))
+      if !decl.builtin {
+        Button(sessionText("settings_remove"), role: .destructive) { removing = decl }
+          .accessibilityLabel(sessionText("settings_remove") + " · " + decl.name)
+          .accessibilityIdentifier("settings.source.remove." + decl.id)
+      }
     }
     .accessibilityIdentifier("settings.registeredSource." + decl.id)
   }
