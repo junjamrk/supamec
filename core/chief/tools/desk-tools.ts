@@ -309,7 +309,7 @@ export function createDeskChiefTools(): readonly McpShapeTool[] {
 
   const manageMemory: McpShapeTool<z.infer<typeof manageMemorySchema>> = {
     name: 'manage_memory',
-    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；其余写入只成为当前助手自己的笔记，只有它之后的运行读到，绝不改写本人记忆或规则。例外：主人在本轮告诉你某个人（或他自己）的事时，填 about、quote、key（简短话题，如「出差」）和 value（用主人的语言写事实，相对日期换成具体日期），它会记到那个人的页面，之后给那个人拟稿时用得上。',
+    description: '读取、写入或撤销本人长期记忆。安全边界：本人本地直接指示立即生效且可撤销；其余写入只成为当前助手自己的笔记，只有它之后的运行读到，绝不改写本人记忆或规则。例外：主人在本轮告诉你某个人（或他自己）的事，或要求以后一直照做的规矩时，填 about、quote、key（简短话题，如「出差」）和 value（用主人的语言写事实或规矩，相对日期换成具体日期），它会记到那个人的页面（规矩记到「关于你」），之后答话和拟稿时用得上。',
     inputSchema: manageMemorySchema,
     readOnly: false,
     async execute(input, ctx) {

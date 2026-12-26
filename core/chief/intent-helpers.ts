@@ -8,7 +8,7 @@ import {
   filterExplicitlyCitedTargets,
   type MemoryAttributionLedger,
 } from '../knowledge/memory/attribution.ts'
-import { learningSignalSchema, type LearningSignal } from '../knowledge/signals.ts'
+import { learningSignalSchema } from '../knowledge/signals.ts'
 import type { TrustTag } from '../knowledge/trust.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
@@ -204,25 +204,6 @@ export function emitChiefPostTurnSignals(params: {
   const { question, rawAnswer, validatedAnswer, validationOutcome, violations, turnSensitivity, baseCtx, runId, sessionId, nowMs, emitSignal } = params
   const signalBrain = turnSensitivity === 'l4' ? 'private' : 'work'
   const signalSensitivity = turnSensitivity === 'l4' ? 'l4' : turnSensitivity === 'unknown' ? 'unknown' : 'normal'
-  const DIRECTIVE_CORRECTION_RE =
-    /^(?:[\s，,。.]*(?:请?记住|以后|下次|从现在起|\bremember\b|\bfrom now on\b))|(?:不要再|别再|\bnever again\b|\bdon't ever\b|\balways use\b)/iu
-  const directiveMatch = baseCtx.origin === 'owner_local' ? DIRECTIVE_CORRECTION_RE.exec(question) : null
-  if (directiveMatch) {
-    emitSignal({
-      kind: 'verbal_correction',
-      owner: baseCtx.owner,
-      scopeKey: sessionId,
-      brain: signalBrain,
-      sensitivity: signalSensitivity,
-      createdAt: new Date(nowMs).toISOString(),
-      payload: {
-        message: question.slice(0, 600),
-        target: 'general',
-        sessionId,
-        patternMatched: directiveMatch[0].trim(),
-      },
-    } satisfies Partial<LearningSignal>)
-  }
   if (validationOutcome === 'degraded' && violations.length > 0) {
     emitSignal({
       kind: 'verdict_violation',

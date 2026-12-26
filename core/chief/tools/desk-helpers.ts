@@ -159,10 +159,10 @@ export const manageMemorySchema = z.object({
   value: z.string().trim().min(1).max(2000).optional().describe('内容（write 必填）'),
   reason: z.string().trim().max(300).optional().describe('原因说明'),
   sourceRef: z.string().trim().max(256).optional().describe('来源证据 ref'),
-  about: z.string().trim().min(1).max(120).optional().describe('这件事说的是谁：主人本人填 owner，其他人填主人说的名字。主人在本轮说到某人的事时必填'),
+  about: z.string().trim().min(1).max(120).optional().describe('这件事说的是谁：主人本人的事和主人立的规矩填 owner，其他人填主人说的名字。主人在本轮说到某人的事或立规矩时必填'),
   quote: z.string().trim().min(1).max(500).optional().describe('主人本轮消息里说这件事的原话，逐字照抄（填了 about 时必填）'),
   until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).optional().describe('这件事最后有效的那天，YYYY-MM-DD；长期有效则不填'),
-  tellable: z.boolean().optional().describe('主人能否当面对这个人提起而不泄露看法、秘密或别人说的话；拿不准填 false'),
+  tellable: z.boolean().optional().describe('主人能否当面对这个人提起而不泄露看法、秘密或别人说的话；拿不准填 false；规矩填 true'),
   memoryId: z.string().trim().min(1).max(128).optional().describe('记忆 ID（undo 必填）'),
 }).strict()
 

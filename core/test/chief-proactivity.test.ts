@@ -557,7 +557,7 @@ it('upgrades AttentionEngine (kb_people_v2 VIP, quota, 7d calibration, suppressi
   assert.equal(h1Blocked.reason, 'ai_avatar_marker')
 })
 
-it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, embeds verbatim memory & subagents, emits semantic patternSlug + verbal_correction, continues from wakeup, and shares reading answers with open loops', async t => {
+it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, embeds verbatim memory & subagents, emits semantic patternSlug, continues from wakeup, and shares reading answers with open loops', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'm7-chief-proactivity-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const store = new Store(join(dir, 'state.sqlite'))
@@ -595,7 +595,7 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   const rawMemoryCtx = '<memory_ctx_abc>\n## Work Context\nLine 1\nLine 2\n</memory_ctx_abc>'
   const subagentsXml = '<available_subagents>\n  <subagent id="coder" role="coder"/>\n</available_subagents>'
 
-  // 4. ChiefAgent: ConversationalEvidenceContract preserves code/JSON + emits verbal_correction + semantic patternSlug + continueFromWakeup
+  // 4. ChiefAgent: ConversationalEvidenceContract preserves code/JSON + semantic patternSlug + continueFromWakeup
   const seenSignals: Array<{ kind: string; payload: Record<string, unknown> }> = []
   let capturedInstructions = ''
   let capturedContext = ''
@@ -685,9 +685,7 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
   assert.ok(!capturedInstructions.includes('LEGACY_DOUBLE_INJECT_VALUE'))
   assert.ok(askRes.answer.includes('```ts'))
   assert.ok(askRes.answer.includes('{"status":"ok"}'))
-  assert.equal(seenSignals.some(s => s.kind === 'verbal_correction'), false)
 
-  // Owner local turn emits verbal_correction
   await chief.ask(
     { question: '以后请记住不要再用旧接口，改用新接口', sensitivity: 'normal' },
     {
@@ -699,7 +697,6 @@ it('M7 Chief & Proactivity: ConversationalEvidenceContract preserves code/JSON, 
       workspaceRoot: dir,
     },
   )
-  assert.ok(seenSignals.some(s => s.kind === 'verbal_correction'))
   const traj = seenSignals.find(s => s.kind === 'harness_trajectory')
   assert.ok(traj)
   assert.ok(typeof traj.payload.patternSlug === 'string' && traj.payload.patternSlug.length > 0)

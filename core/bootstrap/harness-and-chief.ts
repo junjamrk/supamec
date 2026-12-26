@@ -15,7 +15,6 @@ import type { HookBus } from '../hooks/bus.ts'
 import { isFirstPartyDreamModel, type DreamConsolidator, type DreamEngine } from '../knowledge/dream.ts'
 import {
   distillSemanticStyleFromCorrectionAsync,
-  learnStyleFromCorrection,
   resumePendingStyle,
 } from '../knowledge/curator/style-learner.ts'
 import { learningCodingHooks } from '../learning/coding-hooks.ts'
@@ -282,24 +281,12 @@ export function wireHarnessAndChief(params: {
     createdAt?: string
   }) => {
     if (sig.owner !== ownerForKnowledge || memoryRouter.isPaused(sig.owner)) return
-    if (sig.kind === 'draft_edited' || sig.kind === 'verbal_correction') {
+    if (sig.kind === 'draft_edited') {
       const payload = sig.payload ?? {}
       const originalText = typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null)
       const editedText = typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null)
-      const correctionText = typeof payload.message === 'string' ? payload.message : null
       const signalNowMs = sig.createdAt ? Date.parse(sig.createdAt) || options.clock.now().getTime() : options.clock.now().getTime()
-      learnStyleFromCorrection({
-        owner: sig.owner,
-        kind: sig.kind,
-        scopeKey: sig.scopeKey ?? undefined,
-        originalText,
-        editedText,
-        correctionText,
-        memfs: dualBrain.memfs,
-        attributionLedger: memoryRouter.attribution,
-        nowMs: signalNowMs,
-      })
-      if (sig.kind === 'draft_edited' && originalText !== editedText) {
+      if (originalText !== editedText) {
         queueMicrotask(() => {
           void distillSemanticStyleFromCorrectionAsync({
             ...styleOptions(), owner: sig.owner, signalId: sig.signalId, kind: 'draft_edited',

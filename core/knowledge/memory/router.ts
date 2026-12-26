@@ -13,7 +13,6 @@ import { computeDocumentId, indexDocument, listDocuments, removeDocument, type D
 import { AnchorIndex } from '../anchors.ts'
 import { segmentForCjkFts } from '../cjk-fts.ts'
 import type { ClaimsStore } from '../claims-store.ts'
-import { learnStyleFromCorrection } from '../curator/style-learner.ts'
 import { DualBrainKB, type BrainCallerKind } from '../dual-brain.ts'
 import type { MemFS } from '../memfs.ts'
 import { PageIndex } from './page-index.ts'
@@ -109,33 +108,6 @@ export class MemoryRouter {
     const rawClaims = options.store.claims
     if (options.nowMs) rawClaims.useClock(this.nowMs)
     rawClaims.onChange(brain => this.markGraphDirty(brain))
-    rawClaims.setOnLearningSignal((sig) => {
-      if (sig.kind !== 'draft_edited' && sig.kind !== 'verbal_correction') return
-      if (isMemorySystemPaused(this.store, sig.owner).paused) return
-      const payload = (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>
-      const learned = learnStyleFromCorrection({
-        owner: sig.owner,
-        kind: sig.kind,
-        scopeKey: sig.scopeKey,
-        originalText: typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null),
-        editedText: typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null),
-        correctionText: typeof payload.message === 'string' ? payload.message : null,
-        memfs: this.memfs,
-        attributionLedger: this.attribution,
-        nowMs: Date.parse(sig.createdAt) || this.nowMs(),
-      })
-      if (learned.rulesAdded.length > 0) {
-        const sk = (sig.scopeKey ?? '').trim()
-        const scopeKind: 'session' | 'channel' | 'global' = sk.includes(':') ? 'session' : (sk ? 'channel' : 'global')
-        try {
-          upsertSpeakingStyle(this.db, {
-            owner: sig.owner, scopeKind, scopeId: sk || 'global', brain: sig.brain === 'private' ? 'private' : 'work',
-            styleText: learned.rulesAdded.join('\n'), rules: learned.rulesAdded, append: true,
-            nowMs: Date.parse(sig.createdAt) || this.nowMs(),
-          })
-        } catch { /* non-fatal speaking style persistence */ }
-      }
-    })
     this.claims = rawClaims
     this.pages = new PagePublisher({ store: this.store, claims: rawClaims, dualBrain: this.dualBrain, nowMs: this.nowMs })
     this.dualBrain.useClaims(rawClaims)
