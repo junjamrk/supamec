@@ -7,7 +7,7 @@ const REDUCED_MOTION = () =>
   Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
 
 /* SupaMec Runtime Dock & Session/Turn/PTY Controller */
-import { t } from './i18n.js'
+import { t, isEn } from './i18n.js'
 
 const SPRITE_META = {
   supamec: { cut: '/sprites/supamec-cut.png', apng: '/sprites/supamec-hover.png', sheet: '/sprites/supamec-sheet.png', frames: 16, fps: 12, pixel: false },
@@ -159,7 +159,7 @@ export function createRuntimeController(ctx) {
     draftByRuntime: {}, // runtimeId -> { cwd, prompt, active }
     turnDrafts: new Map(),
     expandedCheckpoint: null,
-    sessionTab: 'chat', // 'chat' | 'diff'
+    sessionTab: 'chat', // 'chat' | 'diff' | 'pty'
     commentingLine: null,
     strictHideOnResign: false,
     telemetryTimer: null,
@@ -920,16 +920,17 @@ export function createRuntimeController(ctx) {
   }
 
   function renderInlineBlockedCard(s, inDetail = false) {
+    const en = isEn()
     const turn = s.turns.find((t) => t.status === 'blocked' && t.permission && !t.permission.decision)
     const perm = turn?.permission
     const isChild = s.origin === 'agent'
-    const canAlwaysAllow = perm?.options.includes('always_allow_rule') && !isChild
+    const canAlwaysAllow = (perm?.options.includes('always_allow_rule') || perm?.options.includes('session')) && !isChild
     return `
       <div class="perm-card">
-        <div class="between row-wrap text-xs">
+        <div class="between row-wrap text-xs" style="padding:2px 4px 0">
           <div class="row" style="gap:6px;min-width:0">
-            <span class="badge badge-warn">${esc('blocked · ' + t('rtui_turn', { n: turn?.seq ?? s.turns.length }))}</span>
-            <span class="bold truncate">${esc(s.title)}</span>
+            <span class="badge badge-warn">${esc('Approval · ' + t('rtui_turn', { n: turn?.seq ?? s.turns.length }))}</span>
+            <span class="bold truncate" style="font-size:13.5px;letter-spacing:-0.008em">${esc(s.title)}</span>
             ${s.link === 'detached' ? `<span class="tag-det">${esc(t('rtui_disconnected_approval'))}</span>` : ''}
             ${isChild ? `<span class="badge badge-purple">${esc(t('rtui_helper'))}</span>` : ''}
           </div>
@@ -937,17 +938,18 @@ export function createRuntimeController(ctx) {
         </div>
         ${perm ? `
           <div class="perm-cmd mono">$ ${esc(perm.command || perm.tool)} <span class="perm-meta">· ${esc(perm.cwd)}${typeof perm.network === 'boolean' ? ` · ${esc(t(perm.network ? 'rtui_network' : 'rtui_no_network'))}` : ''}</span></div>
-          <div class="text-xs muted">${esc(perm.summary)}</div>
-          <div class="between row-wrap" style="gap:8px">
+          <div class="text-xs muted" style="padding:0 4px">${esc(perm.summary)}</div>
+          <div class="between row-wrap" style="gap:8px;padding:2px 4px 0">
             <div class="row-wrap" style="gap:6px">
-              <button data-perm-id="${esc(perm.id)}" data-perm-dec="once" class="btn-ink-sm" ${s.link === 'detached' ? 'disabled' : ''}>${esc(t('rtui_allow_once'))}</button>
+              <button data-perm-id="${esc(perm.id)}" data-perm-dec="once" class="btn-ink-sm" ${s.link === 'detached' ? 'disabled' : ''}>✓ ${esc(t('rtui_allow_once'))}</button>
               ${canAlwaysAllow
                 ? `<button data-perm-id="${esc(perm.id)}" data-perm-dec="always_allow_rule" class="btn-purple" ${s.link === 'detached' ? 'disabled' : ''} title="${esc(t('rtui_always_hint'))}">${esc(t('rtui_always'))}</button>`
                 : `<span class="text-xs muted">${esc(t('rtui_once_only'))}</span>`}
-              <button data-perm-id="${esc(perm.id)}" data-perm-dec="reject" class="btn-pill" style="height:28px;font-size:12px" ${s.link === 'detached' ? 'disabled' : ''}>${esc(t('rtui_reject'))}</button>
+              <button data-perm-id="${esc(perm.id)}" data-perm-dec="reject" class="btn-pill" style="height:28px;font-size:12px" ${s.link === 'detached' ? 'disabled' : ''}>✕ ${esc(t('rtui_reject'))}</button>
             </div>
+            <button type="button" data-open-pty-sess="${esc(s.id)}" class="btn-link muted mono">${esc(en ? 'Take over PTY >_' : '接管终端 >_')}</button>
           </div>
-          <div class="perm-foot text-xs muted">${esc(t(canAlwaysAllow ? 'rtui_policy' : 'rtui_policy_once'))}</div>
+          <div class="perm-foot text-xs muted" style="padding:6px 4px 2px">${esc(t(canAlwaysAllow ? 'rtui_policy' : 'rtui_policy_once'))}</div>
         ` : ''}
       </div>
     `
@@ -987,6 +989,12 @@ export function createRuntimeController(ctx) {
 
   function bindPermissionButtons(root) {
     if (!root) return
+    root.querySelectorAll('[data-open-pty-sess]').forEach((b) => {
+      b.onclick = (e) => {
+        e.stopPropagation()
+        openSessionStage(b.dataset.openPtySess, 'pty')
+      }
+    })
     root.querySelectorAll('[data-perm-id]').forEach((b) => {
       b.onclick = async (e) => {
         e.stopPropagation()
@@ -1054,6 +1062,7 @@ export function createRuntimeController(ctx) {
         <div class="pill-switch">
           <button data-stab="chat" class="${rui.sessionTab === 'chat' ? 'active' : ''}">${esc(t('rtui_chat'))}</button>
           <button data-stab="diff" class="${rui.sessionTab === 'diff' ? 'active' : ''}">${esc(t('rtui_diff'))}${diffStats ? ` (${esc(diffStats)})` : ''}</button>
+          <button data-stab="pty" class="${rui.sessionTab === 'pty' ? 'active' : ''} mono">PTY &gt;_</button>
         </div>
         ${stopBtnHtml()}
         ${privacyBtnHtml()}
@@ -1078,6 +1087,15 @@ export function createRuntimeController(ctx) {
         ${s.branch ? `<span class="badge badge-neutral mono ml-auto">${esc(s.branch)}</span>` : ''}
       </div>
     `
+
+    const en = isEn()
+    const ptyLines = s.ptyLines || [
+      `$ cd ${s.cwd || '~/workspace'}`,
+      `$ git status -sb`,
+      `## ${s.branch || 'main'}`,
+      ...(s.turns || []).flatMap((tr) => (tr.steps || []).map((st2) => `[turn #${tr.seq}] ${st2.ok ? '✓' : '•'} ${st2.text}`)),
+      ...(isBlk ? ['[seatbelt] awaiting interactive approval or manual command input…'] : ['[seatbelt] session ready for interactive shell input.']),
+    ]
 
     let bodyHtml = ''
     if (rui.sessionTab === 'chat') {
@@ -1189,6 +1207,27 @@ export function createRuntimeController(ctx) {
           </div>
         </div>
       `
+    } else if (rui.sessionTab === 'pty') {
+      bodyHtml = `
+        <div class="rt-stage-scroll" style="height:100%">
+          <div class="rt-stage-inner">
+            ${bannerUnattached}
+            ${checkpointCard(s.checkpoint)}
+            <div class="us-pty-box">
+              <div class="between text-xs" style="color:#94a3b8">
+                <span class="row" style="gap:7px"><span class="led-dot ${isBlk ? 'amber' : 'green'}"></span><strong style="color:#f8fafc">${esc(programTag(s))} · Interactive PTY</strong></span>
+                <span>${esc(s.sandbox || 'seatbelt')}</span>
+              </div>
+              <div class="us-pty-log" id="us-pty-log">${esc(ptyLines.join('\n'))}</div>
+              <form class="us-pty-cmd-row" id="us-pty-form">
+                <span style="color:#2dd4bf">$</span>
+                <input id="us-pty-input" type="text" placeholder="${esc(en ? 'Send raw shell / OTP input to PTY…' : '向 PTY 终端直接发送命令或验证码…')}" autocomplete="off" />
+                <button type="submit" class="btn-ink-sm" style="background:#f8fafc;color:#0f172a">${esc(en ? 'Send' : '发送')}</button>
+              </form>
+            </div>
+          </div>
+        </div>
+      `
     }
 
     $('stage-body').innerHTML = bodyHtml
@@ -1273,6 +1312,16 @@ export function createRuntimeController(ctx) {
         rui.sessionTab = 'chat'
         await sendTurn(t('rtui_apply_comment', { line: b.dataset.cline }) + b.dataset.sendComment)
       }
+    })
+    $('us-pty-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault()
+      const inp = $('us-pty-input')
+      const cmd = inp?.value.trim()
+      if (!cmd) return
+      inp.value = ''
+      await apiPost(`/desk/sessions/${encodeURIComponent(s.id)}/pty`, { input: cmd })
+      showMicroToast(isEn() ? 'Sent to PTY' : '已发送至终端')
+      await refresh()
     })
 
   }

@@ -47,10 +47,12 @@ function page(ctx, s, { header, hud, stream, inspector, chips, placeholder, acti
   const room = ctx.state?.room
   if (room && room.id === s.id && room.owner === s.owner) {
     const reply = room.privateReply
-    if (reply) stream += `<article class="mec-focus-card" data-private-reply>
-      <strong>${t('chief_whisper_reply')}</strong>
-      <div class="text-xs muted">${ctx.esc(reply.question)}</div>
-      <div class="sx-auto-text">${ctx.esc(reply.answer)}</div></article>`
+    if (reply) stream += `<article class="us-plan-card mec-focus-card" data-private-reply style="box-shadow:0 0 0 1.5px color-mix(in srgb,var(--pc-warn) 45%,transparent),var(--us-shadow-card)">
+      <div class="us-plan-head"><div class="row" style="gap:7px">${twin(ctx)}${ctx.badge('badge-warn', isEn() ? 'Private' : '仅你可见')}<strong>${t('chief_whisper_reply')}</strong></div></div>
+      <div class="us-plan-tray">
+        <div class="text-xs muted">${ctx.esc(reply.question)}</div>
+        <div class="sx-auto-text">${ctx.esc(reply.answer)}</div>
+      </div></article>`
     if (room.asking) stream += `<div role="status" class="text-xs muted" data-private-reply>${t('mac_assistant_wait')}</div>`
   }
   return {
@@ -67,7 +69,7 @@ function page(ctx, s, { header, hud, stream, inspector, chips, placeholder, acti
         return ctx.sessionAction(s, action, payload)
       }
       const choices = root.querySelectorAll('.mec-omnibar .mec-omni-chip')
-      const handlers = actions({ input, editor, draft, act, choices })
+      const handlers = actions({ input, editor, draft, act, choices, root })
       if (!handlers.submit && room) {
         input.value = room.whisper ?? ''
         input.addEventListener('input', () => { room.whisper = input.value })
@@ -200,7 +202,6 @@ function waitingRows(ctx, s) {
     .map(m => {
       const said = m.history?.[0]
       const when = ago(Date.parse(m.pendingSince ?? said?.occurredAt ?? '') || Date.now())
-      // The nudge asks the twin privately for a reminder draft, the action the "总结我错过了什么" chip already uses.
       const nudge = ctx.apiPost ? `<details class="sx-nudge" data-waiting-key="${ctx.esc(m.id)}"><summary class="text-xs bold">${t('conv_nudge')}</summary>
         <div class="floating-menu sx-nudge-menu"><button type="button" class="btn-link" data-conv="nudge" data-title="${ctx.esc(m.conclusion)}">${t('conv_nudge_draft')}</button></div></details>` : ''
       return `<div class="mec-fold-card"><div class="row"><span class="badge badge-neutral">${t('conv_waiting_badge')}</span><strong class="truncate">${ctx.text(m.conclusion)}</strong><span class="text-xs muted truncate">· ${ctx.esc(said?.reason ? t('conv_waiting_said', { when, what: said.reason }) : when)}</span></div>${nudge}</div>`
@@ -208,20 +209,29 @@ function waitingRows(ctx, s) {
 }
 
 function undoCard(ctx, undo) {
-  return `<article class="mec-focus-card sx-undo-card">
-    <div class="between"><div class="row">${twin(ctx)}${ctx.badge('badge-warn', t('conv_auto_badge'))}<strong>${t('conv_undo_window')}</strong></div><span class="mono text-xs">${ctx.text(undo.remaining)}</span></div>
-    ${undo.text ? `<div class="mec-draft-box m-pre">${ctx.text(undo.text)}</div>` : ''}
-    <div class="sx-undo-bar"><span></span></div>
-    <div class="text-xs muted">${t('conv_always_ask')}</div>
-    <div class="row-wrap">${button('btn-ink', 'undo', t('conv_undo'))}${button('btn-pill', 'first', t('conv_ask_first'))}</div>
+  return `<article class="us-plan-card mec-focus-card sx-undo-card" style="box-shadow:0 0 0 1.5px color-mix(in srgb,var(--pc-warn) 50%,transparent),var(--us-shadow-card)">
+    <div class="us-plan-head">
+      <div class="between">
+        <div class="row" style="gap:7px">${twin(ctx)}${ctx.badge('badge-warn', t('conv_auto_badge'))}<strong>${t('conv_undo_window')}</strong></div>
+        <span class="mono text-xs bold us-tabular" style="color:var(--pc-warn);font-size:13px">${ctx.text(undo.remaining)}</span>
+      </div>
+    </div>
+    <div class="us-plan-tray">
+      ${undo.text ? `<div class="mec-draft-box us-plan-draft m-pre">${ctx.text(undo.text)}</div>` : ''}
+      <div class="sx-undo-bar"><span></span></div>
+      <div class="text-xs muted">${t('conv_always_ask')}</div>
+    </div>
+    <div class="us-plan-actions">
+      <div class="row-wrap">${button('btn-ink-sm', 'undo', t('conv_undo'))}${button('btn-pill', 'first', t('conv_ask_first'))}</div>
+    </div>
   </article>`
 }
 
 function suggestionCard(ctx, suggestion, actions) {
-  return `<article class="mec-focus-card sx-suggest">
-    <div class="between"><div class="row">${twin(ctx)}${ctx.badge('badge-green', t('conv_suggest'))}<strong>${ctx.text(suggestion.title)}</strong></div></div>
-    ${suggestion.desc ? `<div class="text-xs muted">${ctx.text(suggestion.desc)}</div>` : ''}
-    ${actions}
+  return `<article class="us-plan-card mec-focus-card sx-suggest">
+    <div class="us-plan-head"><div class="between"><div class="row" style="gap:7px">${twin(ctx)}${ctx.badge('badge-green', t('conv_suggest'))}<strong>${ctx.text(suggestion.title)}</strong></div></div></div>
+    ${suggestion.desc ? `<div class="us-plan-tray"><div class="text-xs muted" style="line-height:1.55">${ctx.text(suggestion.desc)}</div></div>` : ''}
+    <div class="us-plan-actions">${actions}</div>
   </article>`
 }
 
@@ -230,15 +240,22 @@ function draftCard(ctx, s, assistant) {
   const { title, sources, text: content } = s.draft
   const editable = (s.delivery || s.episodeId) && ctx.apiPost
   const unavailable = !s.delivery && s.episodeId && !outboundRequest(ctx.ui.data.episodes?.find(ep => ep.id === s.episodeId), ctx.ui.data, s)
-  return `<article class="mec-focus-card">
-    <div class="between"><div class="row">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong>${text(title) || t('conv_draft')}</strong></div>${sources ? badge('badge-green', t('conv_sources', { n: sources })) : ''}</div>
-    <div class="mec-draft-box">
-      <div class="between"><span class="text-xs bold">${t('conv_to')} · ${text(s.name)}</span><span class="text-xs muted">${t('conv_edit_hint')}</span></div>
-      ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
+  return `<article class="us-plan-card mec-focus-card">
+    <div class="us-plan-head">
+      <div class="between" style="gap:8px;flex-wrap:wrap">
+        <div class="row" style="gap:7px">${twin(ctx)}${badge('badge-purple', t('conv_needs'))}<strong class="us-plan-title">${text(title) || t('conv_draft')}</strong></div>
+        ${sources ? badge('badge-green', t('conv_sources', { n: sources })) : ''}
+      </div>
     </div>
-    <div class="between">
+    <div class="mec-draft-box us-plan-tray">
+      <div class="between"><span class="text-xs bold" style="color:var(--pc-agent)">${t('conv_to')} · ${text(s.name)}</span><span class="text-xs muted">${t('conv_edit_hint')}</span></div>
+      <div class="us-plan-draft">
+        ${editable ? `<textarea data-conv-draft data-episode="${ctx.esc(s.delivery?.id ?? s.episodeId)}" class="sx-draft-text" aria-label="${t('conv_draft')}">${text(content)}</textarea>` : `<div>${text(content)}</div>`}
+      </div>
+    </div>
+    <div class="us-plan-actions">
       <div class="row-wrap">${assistant ? button('btn-purple', 'dispatch', ctx.esc(t('conv_dispatch', assistant))) : ''}${!s.delivery && (ctx.reviseDraft || !ctx.ws.sessionsAvailable) ? button('btn-pill', 'softer', t('conv_softer')) : ''}${s.delivery ? button('btn-pill', 'ignore', t('conv_ignore')) : button('btn-pill', 'source', t('conv_context'))}</div>
-      ${button('btn-ink', 'approve', t(unavailable ? 'desk_action_unavailable' : 'conv_send'), unavailable || outboundBlocked(ctx, s))}
+      ${button('btn-ink-sm', 'approve', t(unavailable ? 'desk_action_unavailable' : 'conv_send'), unavailable || outboundBlocked(ctx, s))}
     </div>
   </article>`
 }
@@ -254,14 +271,14 @@ function workStream(ctx, s, assistant) {
     // What arrived besides text (Core's messages[].parts), named in order; nothing is loaded.
     const kinds = (m.parts ?? []).filter(kind => PART_KINDS.includes(kind)).map(kind => t('conv_part_' + kind)).join(' · ')
     const body = text(m.text).replace(/\r?\n/g, '<br>')
-    return `<div class="sx-msg${mine ? ' me' : ''}"><div class="sx-msg-meta">${meta}</div><div class="sx-bubble">${body}${kinds ? `${body ? '<br>' : ''}<span class="text-xs muted" data-parts>${kinds}</span>` : ''}</div></div>`
+    return `<div class="sx-msg${mine ? ' me' : ''}"><div class="sx-msg-meta">${meta}</div><div class="sx-bubble" style="box-shadow:var(--us-shadow-hairline)">${body}${kinds ? `${body ? '<br>' : ''}<span class="text-xs muted" data-parts>${kinds}</span>` : ''}</div></div>`
   })
   if (s.undo) parts.push(undoCard(ctx, s.undo))
   if (!s.delivery && s.replyStatusKey) parts.push(note(t(s.replyStatusKey)))
   if (s.draft) parts.push(draftCard(ctx, s, assistant))
   parts.push(...waitingRows(ctx, s))
   if (s.suggestion) parts.push(suggestionCard(ctx, s.suggestion,
-    `<div class="row-wrap">${button('btn-ink', 'start', s.delivery ? t('conv_send') : t('conv_start'), s.delivery && outboundBlocked(ctx, s))}${button('btn-pill', 'ignore', t('conv_ignore'))}${button('btn-pill', 'mute30', t('conv_mute_30'))}</div>`))
+    `<div class="row-wrap">${button('btn-ink-sm', 'start', s.delivery ? t('conv_send') : t('conv_start'), s.delivery && outboundBlocked(ctx, s))}${button('btn-pill', 'ignore', t('conv_ignore'))}${button('btn-pill', 'mute30', t('conv_mute_30'))}</div>`))
   return detailStatus(s) + (parts.join('') || (s.loading || s.failed ? '' : note(t('conv_empty'))))
 }
 
@@ -288,7 +305,7 @@ export function conversationPage(ctx, s) {
     stream: workStream(ctx, s, assistant),
     inspector: workInspector(ctx, s),
     chips, placeholder,
-    actions({ input, editor, draft, act, choices }) {
+    actions({ input, editor, draft, act, choices, root }) {
       const key = s.draft && JSON.stringify([s.episodeId, s.draftVersion, s.delivery?.id, s.delivery?.version, draft()])
       if (!s.loading && !s.failed && key !== room.edit?.key) {
         room.edit = key && { key, text: draft(), instruction: '' }
@@ -314,6 +331,7 @@ export function conversationPage(ctx, s) {
           chip.setAttribute('aria-pressed', String(whisper))
           chip.textContent = t(whisper ? 'conv_exit_whisper' : 'conv_whisper')
         }
+        root.querySelector('.mec-omnibar')?.classList?.toggle?.('is-whisper', whisper)
       }
       input.addEventListener('input', () => {
         if (privateInput()) {
@@ -379,10 +397,10 @@ function reviewFeed(ctx, s) {
   const [first, ...rest] = reviews
   const assistant = assistantFor(ctx, s)
   const stream = first ? `
-    <article class="mec-focus-card">
-      <div class="between"><div class="row">${twin(ctx)}${first.number ? badge('badge-purple', `${t('conv_first')} ${text(first.number)}`) : ''}<strong>${text(first.title)}</strong></div></div>
-      <div class="text-xs muted">${[...first.meta, t('conv_pr_hint')].map(text).join(' · ')}</div>
-      <div class="row-wrap">${assistant ? button('btn-purple', 'dispatch', ctx.esc(t('conv_pre_review', assistant))) : ''}${button('btn-pill', 'source', t('conv_context'))}</div>
+    <article class="us-plan-card mec-focus-card">
+      <div class="us-plan-head"><div class="between"><div class="row" style="gap:7px">${twin(ctx)}${first.number ? badge('badge-purple', `${t('conv_first')} ${text(first.number)}`) : ''}<strong class="us-plan-title">${text(first.title)}</strong></div></div></div>
+      <div class="us-plan-tray"><div class="text-xs muted">${[...first.meta, t('conv_pr_hint')].map(text).join(' · ')}</div></div>
+      <div class="us-plan-actions"><div class="row-wrap">${assistant ? button('btn-purple', 'dispatch', ctx.esc(t('conv_pre_review', assistant))) : ''}${button('btn-pill', 'source', t('conv_context'))}</div></div>
     </article>
     ${rest.map((review, i) => `<div class="mec-fold-card" role="button" tabindex="0" data-conv="review" data-index="${i}">
       <div class="row">${review.number ? badge('badge-neutral', text(review.number)) : ''}<strong class="truncate">${text(review.title)}</strong><span class="text-xs muted truncate">· ${review.meta.map(text).join(' · ')}</span></div></div>`).join('')}`

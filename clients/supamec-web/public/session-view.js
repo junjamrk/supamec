@@ -17,6 +17,7 @@ const GLYPH = {
   brain: '<path d="M12 6.5V19M9.5 4A3 3 0 0 0 6.6 7.4 3.2 3.2 0 0 0 4.5 12a3.2 3.2 0 0 0 1.9 4.4A3 3 0 0 0 12 17.5M14.5 4a3 3 0 0 1 2.9 3.4A3.2 3.2 0 0 1 19.5 12a3.2 3.2 0 0 1-1.9 4.4A3 3 0 0 1 12 17.5M9.5 4A2.5 2.5 0 0 1 12 6.5 2.5 2.5 0 0 1 14.5 4"/>',
   clock: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>',
   gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/>',
+  panel: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>',
 }
 
 function escapeIconName(name) {
@@ -43,7 +44,7 @@ export const icon = (key, size) => svg(Object.hasOwn(GLYPH, key) ? GLYPH[key] : 
 export const levels = ['observe', 'draft', 'ask', 'auto_undo', 'silent_auto']
 export const levelLabel = level => t('level_' + levels[level])
 const scenarios = ['work', 'code', 'github', 'apps']
-const counts = count => count ? `<span class="count-pill sx-sec-count">${count}</span>` : ''
+const counts = count => count ? `<span class="us-quiet-count sx-sec-count">${count}</span>` : ''
 const title = id => t('scenario_' + id)
 const sectionOf = s => s.kind === 'app' ? 'apps' : s.kind === 'connection' ? 'github' : s.scenario
 const label = name => `<div class="side-section-label sx-label">${name}</div>`
@@ -64,7 +65,8 @@ export const item = ({ title, badge = '', desc = '', meta = '', actions = '' }) 
   </div>`
 
 export function frame(hud, stream, bar, inspector) {
-  return `<div class="sx-app ${inspector ? '' : 'single'}">
+  const hidden = Boolean(globalThis.__supamecInspectorHidden)
+  return `<div class="sx-app ${inspector ? (hidden ? 'inspector-hidden' : '') : 'single'}" data-sx-app>
     <div class="mec-core-stage sx-stage">
       <div class="mec-live-hud">${hud}</div>
       <div class="mec-stream-scroll"><div class="mec-stream-inner sx-rise">${stream}</div></div>
@@ -104,8 +106,20 @@ function marker(row) {
   if (row.muted) return ''
   if (row.attention === 'needs') return `<span class="count-pill">${Number(row.count) || 1}</span>`
   if (row.attention === 'undoable') return '<span class="sx-undo-ring"></span>'
-  if (row.attention === 'suggest') return '<span class="dot-purple"></span>'
+  if (row.attention === 'suggest') return '<span class="us-quiet-dot"></span>'
   if (row.attention === 'working') return '<span class="led-dot purple"></span>'
+  return ''
+}
+
+function platBadge(s) {
+  const src = String(localized(s.source) || s.sourceId || '').toLowerCase()
+  if (src.includes('飞书') || src.includes('feishu') || src.includes('lark')) return '<span class="us-plat-badge p-lark" title="Feishu">飞</span>'
+  if (src.includes('slack')) return '<span class="us-plat-badge p-slack" title="Slack">S</span>'
+  if (s.kind === 'connection' || src.includes('github') || src.includes('@')) return '<span class="us-plat-badge p-git" title="GitHub">G</span>'
+  if (src.includes('telegram')) return '<span class="us-plat-badge p-lark" title="Telegram">T</span>'
+  if (src.includes('微信') || src.includes('wechat') || src.includes('wecom')) return '<span class="us-plat-badge p-app" title="WeChat">微</span>'
+  if (src.includes('钉钉') || src.includes('dingtalk')) return '<span class="us-plat-badge p-lark" title="DingTalk">钉</span>'
+  if (s.kind === 'app' || src.includes('场景')) return '<span class="us-plat-badge p-app" title="App">✦</span>'
   return ''
 }
 
@@ -125,31 +139,34 @@ export function sessionLinks(ctx, label, links) {
 }
 
 export function sessionHeader({ text, avatar }, s, sub, right = '') {
+  const en = isEn()
+  const inspectorToggle = `<button type="button" class="btn-pill" data-us-inspector-toggle title="${en ? 'Toggle Context Inspector (⌘I)' : '展开或收起右侧上下文栏 (⌘I)'}">${icon('panel', 13)}<span>${en ? 'Inspector' : '上下文'}</span><kbd class="us-kbd">⌘I</kbd></button>`
   return `<div class="row">
-    ${avatar(s, 44)}
+    ${avatar(s, 40)}
     <div>
       <div class="row" style="gap:8px">
         <h1 class="stage-title">${text(s.name)}</h1>
         ${s.source ? `<span class="badge badge-neutral">${text(s.source)}</span>` : ''}
-        <span class="badge badge-purple">${title(sectionOf(s))}</span>
       </div>
       <div class="text-xs muted">${sub}</div>
     </div>
   </div>
-  <div class="row-wrap sx-head-right">${right}</div>`
+  <div class="row-wrap sx-head-right">${right}${inspectorToggle}</div>`
 }
 
 /** `assistantIcon(specId)` draws the CLI icon of the assistant working in a code session. */
 export function scenarioList(ctx, worktrees, assistantIcon) {
   const { ui, ws, state, esc, text, avatar } = ctx
+  const en = isEn()
+
   const row = s => {
     const active = ui.route === 'view:' + s.id
-    return `<button class="side-row sx-row ${active ? 'active' : ''}" data-sx-session="${esc(s.id)}">
+    return `<button class="side-row sx-row us-clean-row ${active ? 'active' : ''}" data-sx-session="${esc(s.id)}">
       ${active ? '<span class="side-bar"></span>' : ''}
-      ${avatar(s, 40)}
+      <span class="us-av-wrap">${avatar(s, 36)}${platBadge(s)}</span>
       <div class="side-body">
         <div class="between"><span class="side-title">${text(s.name)}</span>${marker(s)}</div>
-        <div class="side-sub ${s.attention === 'undoable' ? 'sx-auto' : ''}"><span class="sx-src">${text(s.source)}</span>${text(s.sub)}</div>
+        <div class="side-sub truncate ${s.attention === 'undoable' ? 'sx-auto' : ''}">${text(s.sub || s.source)}</div>
       </div>
     </button>`
   }
@@ -166,7 +183,7 @@ export function scenarioList(ctx, worktrees, assistantIcon) {
       ${active ? '<span class="side-bar"></span>' : ''}
       <span class="led-dot ${light}" style="flex-shrink:0;margin-top:5px"></span>
       <div class="side-body">
-        <div class="between" style="gap:4px"><span class="side-sess-title truncate">${text(s.name)}</span></div>
+        <div class="between" style="gap:4px"><span class="side-sess-title truncate">${text(s.name)}</span>${blocked ? '<span class="count-pill">1</span>' : ''}</div>
         <div class="side-sess-meta">
           ${assistantIcon(s.foregroundSpecId ?? latest?.specId)}
           <span class="mono truncate">${esc(s.remote ? 'remote' : 'local')}${branch ? ' · ' + esc(branch) : ''}</span>
@@ -175,19 +192,43 @@ export function scenarioList(ctx, worktrees, assistantIcon) {
       </div>
     </button>`
   }
+  const urgentSessions = ws.sessions.filter(s =>
+    !['superagent', 'assistant', 'brain', 'worktree'].includes(s.kind) &&
+    !s.muted &&
+    (s.attention === 'needs' || s.attention === 'undoable')
+  )
+  const urgentTrees = worktrees.filter(tItem => !tItem.muted && tItem.attention === 'needs')
+  const urgentItems = [...urgentSessions, ...urgentTrees]
+  const urgentIds = new Set(urgentItems.map(item => item.id))
+  const focusBlockHtml = urgentItems.length ? `<div class="us-focus-group">
+    <div class="us-focus-head">
+      <span>${en ? 'NEEDS ATTENTION' : '待你处理'}</span>
+      <span class="count-pill">${urgentItems.length}</span>
+    </div>
+    <div class="stack-sm" style="gap:3px">
+      ${urgentItems.map(s => s.kind === 'worktree' ? treeRow(s) : row(s)).join('')}
+    </div>
+  </div>` : ''
 
   const repo = s => s.repository ?? t('session_workspace')
-  const treeList = () => worktrees.length ? '<div class="sx-repositories">' + [...Map.groupBy(worktrees, repo)].map(([name, entries]) => `
+  const treeList = trees => trees.length ? '<div class="sx-repositories">' + [...Map.groupBy(trees, repo)].map(([name, entries]) => `
     <div class="sx-codebase">${icon('code', 13)}<span>${esc(name)}</span></div>
     <div class="sx-nest">${entries.map(treeRow).join('')}</div>`).join('') + '</div>' : ''
   const section = id => {
     const closed = state.collapsed.has(id)
-    const rows = ws.sessions.filter(s => sectionOf(s) === id && !['superagent', 'assistant', 'brain'].includes(s.kind))
-    const forKind = kind => rows.filter(s => s.kind === kind).map(row).join('')
+    const rows = ws.sessions.filter(s => sectionOf(s) === id && !['superagent', 'assistant', 'brain'].includes(s.kind) && !urgentIds.has(s.id))
+    const remainingTrees = worktrees.filter(tItem => !urgentIds.has(tItem.id))
+    const forKind = kind => {
+      const subset = rows.filter(s => s.kind === kind)
+      return subset.length ? subset.map(row).join('') : ''
+    }
     const counter = rows.reduce((n, s) => n + (!s.muted && s.attention === 'needs' ? (Number(s.count) || 1) : 0), 0)
-      + (id === 'code' ? worktrees.filter(s => s.status === 'blocked').length : 0)
-    const body = id === 'work' ? label(t('people')) + forKind('person') + label(t('groups')) + forKind('group')
-      : id === 'code' ? treeList() : rows.map(row).join('')
+      + (id === 'code' ? remainingTrees.filter(s => s.status === 'blocked').length : 0)
+    const peopleHtml = id === 'work' ? forKind('person') : ''
+    const groupsHtml = id === 'work' ? forKind('group') : ''
+    const body = id === 'work'
+      ? (peopleHtml ? label(t('people')) + peopleHtml : '') + (groupsHtml ? label(t('groups')) + groupsHtml : '')
+      : id === 'code' ? treeList(remainingTrees) : rows.map(row).join('')
     if (id === 'work' && !rows.length || !body) return ''
     return `<button class="sx-sec ${closed ? 'closed' : ''}" data-sx-collapse="${id}" aria-expanded="${!closed}">
       <span class="sx-chev">▾</span><span>${title(id)}</span>${counts(counter)}
@@ -198,14 +239,13 @@ export function scenarioList(ctx, worktrees, assistantIcon) {
   const active = ui.route === 'brain'
   const tidied = ws.brain.summary.tidied
   const brain = ws.sessions.find(s => s.kind === 'brain')
-  return `<button class="pinned-card mec-desk-secondary-card sx-brain-card ${active ? 'active' : ''}" data-sx-session="${esc(brain?.id ?? 'brain')}">
+  return `<button class="us-nav-row sx-brain-card ${active ? 'active' : ''}" data-sx-session="${esc(brain?.id ?? 'brain')}">
     ${active ? '<span class="side-bar"></span>' : ''}
-    <span class="icon-circle-purple">${icon('brain', 19)}</span>
-    <div class="side-body">
-      <div class="between"><span class="side-title">${t('brain_home')}</span><span class="text-xs bold" style="color:var(--pc-green)">${brain && !brain.muted && brain.attention !== 'quiet' ? marker(brain) : tidied ? t('brain_tidied', { n: Number(tidied) }) : ''}</span></div>
-      <div class="side-sub">${t('brain_home_about')}</div>
-    </div>
+    <span class="us-nav-ico">${icon('brain', 16)}</span>
+    <span class="us-nav-title">${t('brain_home')}</span>
+    <span class="us-nav-meta" style="color:var(--pc-green)">${brain && !brain.muted && brain.attention !== 'quiet' ? marker(brain) : tidied ? t('brain_tidied', { n: Number(tidied) }) : ''}</span>
   </button>
+  ${focusBlockHtml}
   <div class="sx-list">${scenarios.map(section).join('')}
     <button class="sx-add" data-sx-settings-open="market">${icon('plus', 14)} ${t('add_scenario')}</button>
   </div>`

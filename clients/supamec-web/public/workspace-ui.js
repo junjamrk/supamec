@@ -90,9 +90,9 @@ export function createWorkspace(host) {
   }
 
   function omnibar(chips, placeholder) {
-    return `<div class="mec-omnibar-wrap"><div class="mec-omnibar">
-      <div class="row-wrap">${chips.map(label => `<button class="mec-omni-chip">${label}</button>`).join('')}</div>
-      <div class="composer-row"><input type="text" placeholder="${esc(placeholder)}" /><button class="send-circle" aria-label="${t('session_send')}">↑</button></div>
+    return `<div class="mec-omnibar-wrap sx-omnibar-dock"><div class="mec-omnibar us-prompt-card comp-b">
+      ${chips.length ? `<div class="row-wrap us-comp-b-chips">${chips.map(label => `<button class="mec-omni-chip">${label}</button>`).join('')}</div>` : ''}
+      <div class="composer-row us-prompt-row"><input type="text" class="us-prompt-input" placeholder="${esc(placeholder)}" /><button class="send-circle us-send-btn" aria-label="${t('session_send')}">↑</button></div>
     </div></div>`
   }
 
@@ -421,8 +421,25 @@ export function createWorkspace(host) {
     host.error(t('conv_unavailable'))
   }
 
+  function toggleInspector() {
+    globalThis.__supamecInspectorHidden = !globalThis.__supamecInspectorHidden
+    const box = document.querySelector?.('[data-sx-app]')
+    if (box?.classList?.toggle) {
+      box.classList.toggle('inspector-hidden', Boolean(globalThis.__supamecInspectorHidden))
+      box.classList.toggle('inspector-forced', !globalThis.__supamecInspectorHidden)
+    }
+  }
+
   document.addEventListener('keydown', event => {
-    const el = event.target.closest('[data-sx-eager]')
+    const mod = event.metaKey || event.ctrlKey
+    if (mod && !event.shiftKey && !event.altKey && event.key?.toLowerCase?.() === 'i') {
+      if (document.querySelector?.('[data-sx-app] > .sx-inspector')) {
+        event.preventDefault()
+        toggleInspector()
+        return
+      }
+    }
+    const el = event.target?.closest?.('[data-sx-eager]')
     if (!el || event.target !== el) return
     const n = Number(el.getAttribute('aria-valuenow'))
     const buttons = el.querySelectorAll('[data-sx-level]')
@@ -437,7 +454,8 @@ export function createWorkspace(host) {
     const b = event.target.closest('button')
     if (!b || b.disabled) return
     const d = b.dataset
-    if (d.readingSession) openDepth(ctx, d.readingSession, settingsModal)
+    if ('usInspectorToggle' in d) toggleInspector()
+    else if (d.readingSession) openDepth(ctx, d.readingSession, settingsModal)
     else if (d.sxSession) openSession(d.sxSession)
     else if ('sxRetry' in d) { detail.clear(); renderPage() }
     else if (d.sxPatch === 'muted' || d.sxPatch === 'pinned') {

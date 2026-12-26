@@ -1,11 +1,11 @@
-import { describeReplay, learning, rollbackSkill } from './learning-ui.js'
+import { describeReplay, rollbackSkill, withdraw } from './learning-ui.js'
 import { t, isEn } from './i18n.js'
 
 const TABS = [
-  ['you', 'brain_you', aboutYou],
-  ['knowledge', 'brain_knowledge', knowledge],
-  ['skills', 'brain_skills', skills],
-  ['learning', 'brain_learning', learning],
+  ['you', 'brain_you', renderAboutYou],
+  ['knowledge', 'brain_knowledge', renderKnowledge],
+  ['skills', 'brain_skills', renderSkills],
+  ['learning', 'brain_learning', renderLearning],
 ]
 const SOURCES = [
   ['all', 'brain_source_all'],
@@ -20,6 +20,10 @@ const KNOWLEDGE = [
   ['projects', 'brain_projects', 'brain_projects_note'],
   ['materials', 'brain_materials', 'brain_materials_note'],
 ]
+const DREAMS = new Set(['nightly', 'idle', 'session_end', 'manual'])
+const LABEL = { applied: { skill: 'brain_new_skill', preference: 'learning_new_preference' }, candidate: { skill: 'learning_candidate_skill' } }
+const TONE = { applied: 'badge-green', candidate: 'badge-purple', proposed: 'badge-warn' }
+const UNDO = { dismiss: 'learning_dismiss', retract: 'brain_incorrect' }
 const MEMORY_LIMIT = 2000
 
 function empty() {
@@ -28,91 +32,320 @@ function empty() {
 
 const loadFailure = label => t('brain_load_failed', { section: t(label) })
 
-function aboutYou(ctx, { you = {}, failed = {} }, { memory, action, failure }) {
-  const { text, group, item, badge } = ctx
+function renderAboutYou(ctx, { you = {}, failed = {} }, { memory, action, failure }) {
+  const { text, group, badge, esc } = ctx
+  const en = isEn()
   const identity = you.identityId ? memory(you.identityId, 'edit', 'brain_edit_identity')
     : !failed.memory && ctx.ui.data.connection?.mode === 'local' && ctx.ui.data.can?.memory
       ? action('brain_edit_identity', button => editMemory(ctx, button, { text: '' })) : ''
   const preferenceError = failed.preferences ? failure('brain_preferences') : ''
   const learnedTitle = group(t('brain_learned'), t('brain_learned_note'))
-  const learned = preferenceError + (you.learned ?? []).map(row => item({
-    badge: badge('badge-green', text(row.kind)),
-    title: text(row.title),
-    meta: text(row.meta),
-    actions: row.preferenceId ? action('brain_incorrect', async () => {
-      await ctx.apiPost('/core/preferences/' + encodeURIComponent(row.preferenceId) + '/retract', {})
-      await ctx.refresh()
-    }) : memory(row.id, 'delete', 'brain_incorrect'),
-  })).join('')
+  const learnedCards = (you.learned ?? []).map(row => `
+    <article class="us-mem-card">
+      <div class="between" style="gap:6px">
+        ${badge('badge-green', text(row.kind))}
+        <div class="us-mem-actions">
+          ${row.preferenceId
+            ? action('brain_incorrect', async () => {
+                await ctx.apiPost('/core/preferences/' + encodeURIComponent(row.preferenceId) + '/retract', {})
+                await ctx.refresh()
+              })
+            : memory(row.id, 'delete', 'brain_incorrect')}
+        </div>
+      </div>
+      <div class="us-mem-title">${text(row.title)}</div>
+      ${row.meta ? `<div class="us-mem-meta">${text(row.meta)}</div>` : ''}
+    </article>`).join('')
+  const learned = preferenceError + learnedCards
   if (failed.memory) return failure('mec_chip_memory') + (learned ? learnedTitle + learned : '')
-  const told = (you.told ?? []).map(row => item({
-    badge: badge('badge-neutral', text(row.kind)),
-    title: text(row.title),
-    meta: text(row.meta),
-    actions: memory(row.id, 'edit', 'brain_edit') + memory(row.id, 'delete', 'brain_forget'),
-  })).join('')
+
+  const toldCards = (you.told ?? []).map(row => {
+    const isL4 = String(row.kind || '').includes('L4') || String(row.meta || '').includes('L4')
+    return `
+      <article class="us-mem-card ${isL4 ? 'is-l4' : ''}">
+        <div class="between" style="gap:6px">
+          <div class="row" style="gap:5px">
+            ${badge(isL4 ? 'badge-purple' : 'badge-neutral', text(row.kind))}
+            ${isL4 ? `<span class="us-l4-pill">${en ? 'Local Vault Only' : '本机加密隔离'}</span>` : ''}
+          </div>
+          <div class="us-mem-actions">
+            ${memory(row.id, 'edit', 'brain_edit')}
+            ${memory(row.id, 'delete', 'brain_forget')}
+          </div>
+        </div>
+        <div class="us-mem-title">${text(row.title)}</div>
+        ${row.meta ? `<div class="us-mem-meta">${esc(String(row.meta).replace(/^🔒\s*/, ''))}</div>` : ''}
+      </article>`
+  }).join('')
+
   // Core's outbound red lines (core/outbound/intent-policy.ts) are fixed code, not memory, so they render as one constant row.
-  const rule = item({ badge: badge('badge-warn', t('brain_rule')), title: t('settings_rule_title'), meta: t('brain_rule_meta') })
+  const rule = `
+    <article class="us-mem-card is-guard">
+      <div class="row" style="gap:8px">
+        ${badge('badge-warn', t('brain_rule'))}
+        <strong style="font-size:13px">${t('settings_rule_title')}</strong>
+      </div>
+      <div class="us-mem-meta">${t('brain_rule_meta')}</div>
+    </article>`
+
   return `
-    <article class="mec-focus-card">
-      <div class="between"><div class="row">${badge('badge-purple', t('brain_identity'))}<strong>${t('brain_who')}</strong></div>${identity}</div>
-      <div class="text-sm leading">${text(you.identity) || t('brain_empty')}</div>
-      <div class="text-xs muted">${t('brain_owner_only')}</div>
+    <article class="us-plan-card mec-focus-card">
+      <div class="us-plan-head">
+        <div class="between">
+          <div class="row" style="gap:8px">${badge('badge-purple', t('brain_identity'))}<strong class="us-plan-title">${t('brain_who')}</strong></div>
+          ${identity}
+        </div>
+      </div>
+      <div class="us-plan-tray">
+        <div class="text-sm leading">${text(you.identity) || t('brain_empty')}</div>
+        <div class="text-xs muted">${t('brain_owner_only')}</div>
+      </div>
     </article>
-    ${learnedTitle}
-    ${learned || empty()}
-    ${group(t('brain_told'))}
-    ${told}${rule}`
+    <div class="us-brain-two-col">
+      <section class="stack-sm">
+        ${learnedTitle}
+        ${learned || empty()}
+      </section>
+      <section class="stack-sm">
+        ${group(t('brain_told'))}
+        ${toldCards || empty()}
+      </section>
+    </div>
+    ${rule}`
 }
 
-function knowledge({ ws, group, item, badge, text, esc }, { knowledge = {} }) {
+function renderKnowledge(ctx, { knowledge = {} }, buttons) {
+  const { ws, group, badge, text, esc } = ctx
+  const en = isEn()
+  const local = ctx.ui.data.connection?.mode === 'local'
   const sessions = new Set((ws?.sessions ?? []).map(s => s.id))
-  return KNOWLEDGE.map(([key, label, note]) => {
-    const rows = (knowledge[key] ?? []).map(row => item({
-      title: text(row.title),
-      badge: row.scope ? badge('badge-neutral', text(row.scope)) : '',
-      desc: text(row.desc),
-      meta: text(row.meta),
-      actions: sessions.has(row.sessionId)
-        ? `<button class="btn-link" data-sx-session="${esc(row.sessionId)}">${t('brain_open_session')}</button>` : '',
-    })).join('')
-    return group(t(label), t(note)) + (rows || empty())
+
+  const peopleCards = (knowledge.people ?? []).map(p => {
+    const initial = Array.from(String(p.title || '?'))[0]
+    return `
+      <article class="us-contact-card">
+        <div class="row" style="gap:10px;min-width:0">
+          <span class="avatar-mono" style="width:38px;height:38px;background:#8f4736;font-size:15px">${esc(initial)}</span>
+          <div style="min-width:0;flex:1">
+            <div class="between" style="gap:6px">
+              <strong class="truncate" style="font-size:13.5px">${text(p.title)}</strong>
+              ${p.scope ? badge('badge-neutral', text(p.scope)) : ''}
+            </div>
+            ${p.meta ? `<div class="text-xs muted truncate" style="margin-top:2px">${text(p.meta)}</div>` : ''}
+          </div>
+        </div>
+        ${p.desc ? `<div class="text-xs leading" style="color:var(--pc-ink)">${text(p.desc)}</div>` : ''}
+        ${sessions.has(p.sessionId)
+          ? `<div class="row" style="justify-content:flex-end"><button type="button" class="btn-pill us-mem-btn" data-sx-session="${esc(p.sessionId)}">${t('brain_open_session')}</button></div>`
+          : ''}
+      </article>`
   }).join('')
+
+  const renderDocCards = rows => rows.map(doc => `
+    <article class="us-doc-card">
+      <div class="between" style="gap:10px;flex-wrap:wrap">
+        <div class="row" style="gap:8px;min-width:0">
+          <span class="us-doc-ico">MD</span>
+          <div style="min-width:0">
+            <div class="row" style="gap:6px">
+              <strong class="truncate" style="font-size:13.5px">${text(doc.title)}</strong>
+              ${doc.scope ? badge('badge-neutral', text(doc.scope)) : ''}
+            </div>
+            ${doc.meta ? `<div class="text-xs muted mono truncate">${text(doc.meta)}</div>` : ''}
+          </div>
+        </div>
+        <div class="row" style="gap:6px">
+          ${local && ctx.documents?.open ? buttons.action('brain_view', () => ctx.documents.open()) : ''}
+          ${sessions.has(doc.sessionId) ? `<button type="button" class="btn-link" style="font-size:12px" data-sx-session="${esc(doc.sessionId)}">${t('brain_open_session')}</button>` : ''}
+        </div>
+      </div>
+      ${doc.desc ? `<div class="us-chunk-preview text-xs">${text(doc.desc)}</div>` : ''}
+    </article>`).join('')
+
+  const projectCards = renderDocCards(knowledge.projects ?? [])
+  const materialCards = renderDocCards(knowledge.materials ?? [])
+
+  const intakeBar = `
+    <div class="us-intake-drop">
+      <div class="row" style="gap:10px">
+        <span class="us-doc-ico" style="background:var(--pc-purple);color:var(--pc-agent)">+</span>
+        <div>
+          <strong style="font-size:13px">${esc(en ? 'Import files, folders, or URLs into Brain' : '拖拽文件、代码目录或粘贴链接导入大脑知识库')}</strong>
+          <div class="text-xs muted">${esc(en ? 'Indexed locally in Markdown + SQLite FTS, scoped per session or shared globally' : '本机自动切片建索引，可按会话隔离或跨助手共享')}</div>
+        </div>
+      </div>
+      ${buttons.action('brain_import', local && ctx.documents?.open ? () => ctx.documents.open() : null, 'session_locked')}
+    </div>`
+
+  return intakeBar +
+    group(t('brain_people'), t('brain_people_note')) +
+    (peopleCards ? `<div class="us-brain-two-col">${peopleCards}</div>` : empty()) +
+    group(t('brain_projects'), t('brain_projects_note')) +
+    (projectCards ? `<div class="stack-sm">${projectCards}</div>` : empty()) +
+    group(t('brain_materials'), t('brain_materials_note')) +
+    (materialCards ? `<div class="stack-sm">${materialCards}</div>` : empty())
 }
 
 const proof = row => [describeReplay(row) || t('skill_verified'), row?.canUndo && t('brain_undoable')].filter(Boolean).join(' · ')
 
-function skills(ctx, brain, { action }) {
+function renderSkills(ctx, brain, { action }) {
   const { ws, state, item, badge, text, openInfo } = ctx
   const list = ws?.skills ?? []
   const selected = SOURCES.some(([id]) => id === state.skillSrc) ? state.skillSrc : 'all'
   const filters = SOURCES.map(([id, key]) => {
     const count = id === 'all' ? '' : `<i>${list.filter(s => s.src === id).length}</i>`
-    return `<button class="sx-chip ${id === selected ? 'on' : ''}" data-sx-skill-src="${id}">${t(key)}${count}</button>`
+    return `<button type="button" class="sx-chip ${id === selected ? 'on' : ''}" data-sx-skill-src="${id}">${t(key)}${count}</button>`
   }).join('')
   const folders = [...new Set(list.filter(s => s.src !== 'pack').map(s => text(s.where)).filter(Boolean))]
   const showFolders = () => openInfo(t('brain_folders'), `<p>${t('brain_locations')}</p>` +
     folders.map(path => `<div class="mono">${path}</div>`).join(''))
-  const rows = list.filter(s => selected === 'all' || s.src === selected).map(s => {
+
+  const cards = list.filter(s => selected === 'all' || s.src === selected).map(s => {
     const source = SOURCES.find(([id]) => id === s.src)
+    const lrn = brain.learning?.items?.find(row => row.generationId === s.revision)
     const details = {
       title: `<span class="mono">${text(s.name)}</span>`,
       badge: badge(source?.[2] ?? 'badge-neutral', source ? t(source[1]) : text(s.src)),
       desc: text(s.desc),
       meta: [s.who && t('brain_usage', { who: text(s.who) }), s.where && `<span class="mono">${text(s.where)}</span>`]
-        .filter(Boolean).join(' · ') + (s.source === 'learned' ? `<br>${proof(brain.learning?.items?.find(row => row.generationId === s.revision))}` : ''),
+        .filter(Boolean).join(' · ') + (s.source === 'learned' ? `<br>${proof(lrn)}` : ''),
     }
-    return item({
-      ...details,
-      actions: (s.share ? action('brain_share', null, 'brain_skill_readonly') : '') +
-        (s.src === 'learned' ? rollbackSkill(ctx, action, s) : '') +
-        action('brain_view', () => openInfo(t('brain_skills'), item(details))),
-    })
+    const replayTxt = lrn ? describeReplay(lrn) : ''
+    return `
+      <article class="us-skill-card">
+        <div class="between" style="gap:6px">
+          <strong class="mono truncate" style="font-size:13px">${text(s.name)}</strong>
+          ${details.badge}
+        </div>
+        <div class="text-xs leading" style="color:var(--pc-ink);flex:1">${text(s.desc)}</div>
+        ${replayTxt ? `<div class="text-xs bold" style="color:var(--pc-green)">✓ ${text(replayTxt)}</div>` : ''}
+        <div class="between text-xs muted" style="padding-top:6px;border-top:1px solid var(--us-edge);gap:8px;flex-wrap:wrap">
+          <span class="truncate">${text(s.who || s.where)}</span>
+          <div class="row" style="gap:5px">
+            ${s.share ? action('brain_share', null, 'brain_skill_readonly') : ''}
+            ${s.src === 'learned' ? rollbackSkill(ctx, action, s) : ''}
+            ${action('brain_view', () => openInfo(t('brain_skills'), item(details)))}
+          </div>
+        </div>
+      </article>`
   }).join('')
+
   return `
     <div class="mec-fold-card sx-note"><span>${t('brain_skills_note')}</span><span class="row-wrap">${action('brain_install', null, 'brain_skill_readonly')}${action('brain_folders', folders.length ? showFolders : null, 'brain_empty')}</span></div>
     <div class="sx-chips">${filters}</div>
-    ${rows || empty()}`
+    ${cards ? `<div class="us-brain-two-col">${cards}</div>` : empty()}`
+}
+
+const timeOf = at => new Date(at).toLocaleString(isEn() ? 'en-US' : 'zh-CN', {
+  month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+})
+const midnight = at => new Date(at).setHours(0, 0, 0, 0)
+function dayTime(at) {
+  const days = Math.round((midnight(Date.now()) - midnight(at)) / 86_400_000)
+  const time = new Date(at).toLocaleTimeString(isEn() ? 'en-US' : 'zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+  return days === 0 ? t('learning_today', { time }) : days === 1 ? t('learning_yesterday', { time }) : timeOf(at)
+}
+function decisionTitle(row) {
+  if (row.kind !== 'task') return
+  const change = /^reading\/(needs_owner|worth_knowing|commitment|urgency|same_matter|answered|should_speak)\/(measured|below|shadow|held|promoted|withdrawn)$/.exec(row.title)
+  return change ? t('intake_question_' + change[1]) + ' · ' + t('intake_gate_' + change[2]) : undefined
+}
+
+function renderLearning(ctx, { learning: feed }, { action }) {
+  const { text, item, badge, openInfo, group } = ctx
+  const rows = feed?.items ?? []
+  if (!rows.length) return empty()
+
+  const renderCard = row => {
+    const published = row.state === 'applied'
+    const kind = row.skillSlug || row.kind === 'skill' ? 'skill' : row.kind
+    const label = t(LABEL[row.state]?.[kind] ?? 'learning_kind_' + kind)
+    const title = row.kind === 'dream'
+      ? (DREAMS.has(row.title) ? t('learning_dream_' + row.title) : t('learning_dream', { n: row.pagesUpdated ?? 0 }))
+      : row.kind === 'task' ? t('learning_task') : row.title
+    const when = text(timeOf(row.at)) + ' · ' + t('learning_state_' + row.state)
+    const stateBadge = row.kind === 'dream' && published
+      ? badge('badge-neutral', text(dayTime(row.at)))
+      : badge(TONE[row.state] ?? 'badge-neutral', label)
+    const desc = row.state === 'candidate' ? t('learning_candidate_note') : ['preference', 'task'].includes(row.kind) ? '' : text(row.summary)
+    const details = {
+      title: kind === 'skill' ? `<span class="mono">${text(row.skillSlug || title)}</span>` : text(title),
+      badge: stateBadge,
+      desc,
+      meta: when,
+    }
+    const view = () => openInfo(label, item(details) +
+      (row.replay ? `<pre>${text(row.summary)}</pre>` : '') +
+      (row.diff ? `<pre>${text(row.diff)}</pre>` : '') +
+      (row.diffTruncated ? `<p>${t('learning_truncated')}</p>` : '') +
+      (row.scopeKey ? `<p class="mono">${text(row.scopeKey)}</p>` : '') +
+      (row.replay ? `<p>${t('learning_undo_pair')}</p>` : ''))
+    const see = published && kind === 'skill' ? action('brain_see_skill', () => {
+      ctx.state.skillSrc = 'learned'
+      ctx.brain('skills')
+    }) : ''
+    const proposed = row.state === 'proposed'
+    const changes = row.diff || proposed ? action(proposed ? 'brain_view_proposal' : 'brain_view_changes', view) : ''
+    const undo = row.canUndo ? action(UNDO[row.undo] ?? 'brain_undo', () => withdraw(ctx, row)) : ''
+
+    const sprt = row.replay?.sprt
+    const wins = sprt?.wins ?? 0
+    const losses = sprt?.losses ?? 0
+    const total = Math.max(1, wins + losses)
+    const winPct = Math.round((wins / total) * 100)
+    const scorecardHtml = sprt ? `
+      <div class="us-scorecard-bar">
+        <div class="between text-xs">
+          <span class="bold">${text(describeReplay(row))}</span>
+          <span class="mono bold us-tabular" style="color:var(--pc-green)">${wins}W / ${losses}L · ${winPct}%</span>
+        </div>
+        <div class="us-reading-track"><span class="us-reading-fill" style="width:${winPct}%"></span></div>
+      </div>` : ''
+
+    return `
+      <article class="us-eval-card">
+        <div class="between row-wrap" style="gap:8px">
+          <div class="row" style="gap:8px;min-width:0">
+            ${stateBadge}
+            <strong class="${kind === 'skill' ? 'mono' : ''} truncate" style="font-size:13.5px">${text(kind === 'skill' ? (row.skillSlug || title) : title)}</strong>
+          </div>
+          <div class="row" style="gap:6px">${see}${changes}${undo}</div>
+        </div>
+        ${desc ? `<div class="text-xs leading" style="color:var(--pc-ink)">${desc}</div>` : ''}
+        ${scorecardHtml}
+        ${row.diff ? `<pre class="us-diff-mini mono">${text(row.diff)}</pre>` : ''}
+      </article>`
+  }
+
+  const section = (label, state, note) => {
+    const subset = rows.filter(r => r.state === state)
+    return group(t(label), note && t(note)) + (subset.length ? `<div class="us-learn-timeline">${subset.map(renderCard).join('')}</div>` : empty())
+  }
+  const past = rows.filter(r => ['undone', 'inactive'].includes(r.state) && r.kind !== 'task')
+  const changes = rows.flatMap(row => {
+    const title = decisionTitle(row)
+    if (!title) return []
+    return [item({ title: text(title), desc: text(row.summary), meta: text(dayTime(row.at)) })]
+  })
+  const decisions = changes.length ? group(t('intake_activity')) + changes.join('') : ''
+  const count = rows.filter(r => r.kind === 'task').length - changes.length
+  const history = past.length || count ? `<details class="sx-history">
+    <summary>${t('learning_history', { n: past.length + count })}</summary>
+    <div class="us-learn-timeline">${past.map(renderCard).join('')}</div>${count ? `<p class="text-xs muted">${t('learning_evidence', { n: count })}</p>` : ''}
+  </details>` : ''
+  const more = feed?.cursor ? action('learning_more', async () => {
+    const page = await ctx.apiGet('/core/learning/feed?cursor=' + encodeURIComponent(feed.cursor))
+    if (ctx.ws.brain.learning !== feed || ctx.state.brainTab !== 'learning' || ctx.ui.route !== 'brain') return
+    const seen = new Set(rows.map(r => r.id))
+    feed.items.push(...page.items.filter(r => !seen.has(r.id)))
+    feed.cursor = page.nextCursor
+    ctx.brain('learning')
+  }) : ''
+
+  return section('brain_active', 'applied', 'brain_active_note') +
+    section('brain_verifying', 'candidate') +
+    section('brain_proposed', 'proposed') +
+    decisions + history + more
 }
 
 function inspector({ side, esc, text, assistantName }, { readers = [] }) {
@@ -179,7 +412,8 @@ async function writeMemory(ctx, body) {
 }
 
 function editMemory(ctx, button, sentence) {
-  const card = button.closest('.sx-item, .mec-focus-card')
+  const card = button.closest('.us-mem-card, .sx-item, .mec-focus-card')
+  if (!card) return
   const existing = card.querySelector('textarea')
   if (existing) return existing.focus()
   const editor = document.createElement('form')
@@ -187,7 +421,7 @@ function editMemory(ctx, button, sentence) {
   editor.innerHTML = `
     <textarea class="composer-textarea" aria-label="${ctx.esc(t('brain_edit_memory'))}" rows="3" required></textarea>
     <div class="row"><button class="btn-ink-sm" type="submit">${t('brain_save')}</button>
-      <button class="btn-link" type="button">${t('brain_cancel')}</button></div>`
+      <button class="btn-pill" type="button">${t('brain_cancel')}</button></div>`
   const input = editor.querySelector('textarea')
   input.value = sentence.text
   const save = editor.querySelector('[type="submit"]')
@@ -214,26 +448,26 @@ function editMemory(ctx, button, sentence) {
 
 function controls(ctx) {
   const handlers = []
-  function action(label, handler, reason) {
-    if (!handler) return `<button class="btn-link" disabled title="${ctx.esc(t(reason))}">${t(label)}</button>`
+  function action(label, handler, reason, cls = 'btn-pill us-mem-btn') {
+    if (!handler) return `<button type="button" class="${cls}" disabled title="${ctx.esc(t(reason))}">${t(label)}</button>`
     const index = handlers.length
     handlers.push(handler)
-    return `<button class="btn-link" data-sx-brain-action="${index}">${t(label)}</button>`
+    return `<button type="button" class="${cls}" data-sx-brain-action="${index}">${t(label)}</button>`
   }
   function failure(label) {
-    return `<div class="mec-fold-card sx-note" role="alert"><span>${loadFailure(label)}</span>${action('brain_retry', () => ctx.refresh())}</div>`
+    return `<div class="mec-fold-card sx-note" role="alert"><span>${loadFailure(label)}</span>${action('brain_retry', () => ctx.refresh(), '', 'btn-link')}</div>`
   }
   const records = new Map((ctx.ui.data?.me?.memorySentences ?? []).filter(s => s.id && s.record?.key).map(s => [s.id, s]))
-  function memory(id, operation, label) {
+  function memory(id, operation, label, cls = 'btn-pill us-mem-btn') {
     const sentence = records.get(id)
-    if (ctx.ui.data?.can?.memory === false) return action(label, null, 'brain_no_write')
-    if (!sentence) return action(label, null, 'brain_readonly')
-    if (operation === 'edit') return action(label, button => editMemory(ctx, button, sentence))
+    if (ctx.ui.data?.can?.memory === false) return action(label, null, 'brain_no_write', cls)
+    if (!sentence) return action(label, null, 'brain_readonly', cls)
+    if (operation === 'edit') return action(label, button => editMemory(ctx, button, sentence), '', cls)
     return action(label, async () => {
       if (window.confirm(`${t('brain_confirm_forget')}\n\n${sentence.text}`)) {
         await writeMemory(ctx, { action: 'delete', id })
       }
-    })
+    }, '', cls)
   }
   function bind(root) {
     root.querySelectorAll('[data-sx-brain-action]').forEach(button => {
@@ -318,7 +552,7 @@ export function brainPage(ctx) {
   const brain = ws?.brain ?? {}
   const [selected, label, render] = TABS.find(([id]) => id === state.brainTab) ?? TABS[0]
   const tabs = TABS.map(([id, key]) =>
-    `<button data-sx-brain-tab="${id}" class="${selected === id ? 'active' : ''}">${t(key)}</button>`).join('')
+    `<button type="button" data-sx-brain-tab="${id}" class="${selected === id ? 'active' : ''}">${t(key)}</button>`).join('')
   const name = text(brain.knowledge?.people?.[0]?.title)
   const bar = omnibar([
     t('brain_remember_chip'), name ? t('brain_question_chip', { name }) : t('brain_question'), t('brain_import'),
@@ -328,7 +562,7 @@ export function brainPage(ctx) {
   return {
     header: `
       <div class="row">
-        <span class="sx-glyph" style="width:44px;height:44px">${icon('brain', 22)}</span>
+        <span class="sx-glyph" style="width:42px;height:42px">${icon('brain', 20)}</span>
         <div>
           <div class="row" style="gap:8px"><h1 class="stage-title">${t('brain_title')}</h1>${badge('badge-purple', t('brain_owner'))}</div>
           <div class="text-xs muted">${t('brain_subtitle')}</div>

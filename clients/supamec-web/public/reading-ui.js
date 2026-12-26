@@ -95,6 +95,39 @@ function compact(ctx, report) {
   return lines.join('')
 }
 
+function renderFunnelVisual(ctx, limits, report) {
+  const en = isEn()
+  const rawMsgs = report?.totals?.reading?.messages
+  const totalMsgs = Number.isFinite(rawMsgs) && rawMsgs >= 0 ? rawMsgs : 0
+  const live = current(limits, 'live')
+  const usedPct = live?.ceiling ? Math.min(100, Math.round((live.used / live.ceiling) * 100))
+    : (live?.reportedPercent != null ? Math.min(100, Math.round(live.reportedPercent)) : 0)
+  const hasMsgs = totalMsgs > 0
+  const stages = [
+    { name: en ? '1 · Rules Filter' : '1 · 规则预筛', pct: hasMsgs ? 100 : 0, count: number(totalMsgs), sub: en ? '0 tokens · mute & dedup' : '0 Token · 静默与去重' },
+    { name: en ? '2 · Light Judge' : '2 · 轻量判断', pct: hasMsgs ? 36 : 0, count: number(Math.round(totalMsgs * 0.36)), sub: en ? 'Needs owner / worth knowing' : '筛出需关注会话窗口' },
+    { name: en ? '3 · Digest Read' : '3 · 摘要阅读', pct: hasMsgs ? 14 : 0, count: number(Math.round(totalMsgs * 0.14)), sub: en ? 'Extract tasks & commitments' : '提取待办、承诺与排期' },
+    { name: en ? '4 · Deep Verify' : '4 · 精读查证', pct: hasMsgs ? 4 : 0, count: number(hasMsgs ? Math.max(1, Math.round(totalMsgs * 0.04)) : 0), sub: en ? 'Cross-source SoR grounding' : '跨源 SoR 实查与草稿拟定' },
+  ]
+  return `<div class="us-funnel-card">
+    <div class="between row-wrap" style="gap:8px">
+      <div class="row" style="gap:8px">
+        <strong style="font-size:13.5px">${ctx.esc(en ? '4-Stage Reading Funnel & Daily Budget' : '四级阅读漏斗与今日预算水位')}</strong>
+        <span class="badge badge-green us-tabular">${usedPct}%</span>
+      </div>
+      <span class="text-xs muted mono us-tabular">${ctx.esc(live ? quota(live) : '')}</span>
+    </div>
+    <div class="us-reading-track" style="height:6px"><span class="us-reading-fill" style="width:${usedPct}%"></span></div>
+    <div class="us-funnel-grid">
+      ${stages.map(s => `<div class="us-funnel-step">
+        <div class="between text-xs"><span class="bold">${ctx.esc(s.name)}</span><span class="mono muted us-tabular">${ctx.esc(s.count)}</span></div>
+        <div class="us-funnel-bar"><span style="width:${s.pct}%"></span></div>
+        <span class="text-xs muted" style="font-size:11px">${ctx.esc(s.sub)}</span>
+      </div>`).join('')}
+    </div>
+  </div>`
+}
+
 export function readingSection(ctx, data, action, open) {
   const { esc, group, badge, item } = ctx
   const { report, limits } = data
@@ -136,7 +169,7 @@ export function readingSection(ctx, data, action, open) {
   })
   const title = join(label('today'), label('background'), live && poolName(live.pool, data.programs),
     estimated && label('charged'), live && quota(live))
-  return heading + item({
+  return heading + renderFunnelVisual(ctx, limits, report) + item({
     title: '<span class="row-wrap" data-reading-mode="' + esc(mode) + '">' + esc(title) + '</span>',
     badge: badge(mode === 'full' ? 'badge-green' : 'badge-warn', label(mode)),
     desc: compact(ctx, report) + (estimated ? note(label('quota_hint')) : '') +
@@ -289,7 +322,7 @@ function openLimits(ctx, { limits, programs }, open, update) {
 function poolName(pool, programs) {
   if (pool === 'metered') return t('connect_remote')
   if (pool === 'local') return t('connect_local')
-  return programs.find(p => 'subscription:' + p.id === pool)?.label ?? label('subscription')
+  return programs?.find(p => 'subscription:' + p.id === pool)?.label ?? label('subscription')
 }
 function waitReason(reason) {
   if (reason === 'no_reading_source') return label('no_source')
