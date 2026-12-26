@@ -31,11 +31,12 @@
 ### 拿到这一版并启动
 
 1. 先退出正在运行的 SupaMec。启动它的那个终端窗口会随之结束。
-2. 在终端执行：
+2. 在独立的仓库副本根目录执行以下命令。首次验证建议先按[本轮验证清单](VERIFICATION.md)使用独立数据目录。
 
 ```sh
-cd ~/Documents/supamec
-git merge --ff-only feat/plan-to-nine-finish
+git fetch origin
+git switch --detach origin/refactor/architecture-handoff
+npm ci
 npm run dev:desktop -- --observe-only
 ```
 

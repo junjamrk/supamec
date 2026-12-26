@@ -17,7 +17,7 @@
 
 ```sh
 git fetch origin
-git checkout refactor/architecture
+git switch --detach origin/refactor/architecture-handoff
 npm ci
 npm run dev:desktop -- --port 8877 --state-dir "$HOME/.mec-verify" --observe-only
 ```
@@ -184,7 +184,7 @@ npm run dev:desktop -- --port 8877 --state-dir "$HOME/.mec-verify" --observe-onl
 
 ## 10. 还不对的，不用验
 
-这些是已经知道、这一轮没有修的，完整列表和原因在交接文档里。
+这些是已经知道、这一轮没有修的，续做入口和验收条件见[交接文档](ARCHITECTURE-HANDOFF.md)。
 
 - 以你的名义发送：一条追问和一条待发的回复可能都发出去；来源以外的渠道可能丢结果；Mac 睡眠如果正好落在「认领」和调用来源之间，回复可能晚发。
 - 读消息：来源晚了一分钟以上才显示的消息仍会漏掉；重新登录来源后，没读的新消息会变成历史；一条到达处理失败五次后，要等重连，没有提示；在回复交出去的那一刻改会话的主动程度，这条回复会丢。
