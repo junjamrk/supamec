@@ -83,7 +83,7 @@ One step of the model is one stretch of code without an `await`, or one commit w
 
 | Step | Code |
 |---|---|
-| `ReaderStarts`, `ReaderSaves` | `core/sessions/inbound.ts` `handleInbound`; `core/outbound/gate.ts` `executeAutoSend`; `gate-drafts.ts` `buildAndSaveDraftFlow` |
+| `ReaderStarts`, `ReaderSaves` | `core/sessions/inbound.ts` `handleInbound`; `core/outbound/gate.ts` `executeAutoSend`; `gate-drafts.ts` `buildAndSaveDraftFlow`. A draft `handleInbound` takes back right after saving it, because what it was written from changed, is denied and never sends. The reader may then write another, which is a new row and a new slot here |
 | `PostSaved` | `core/bootstrap/execute-automation.ts` `reviewInChat` |
 | `ClockStarts` | `gate.ts` `startUndoTimers`, `sweepAutoUndo`, `tryExecuteAutoUndo` (one run per draft); the sweep's 15 seconds in `core/bootstrap/timers-and-routines.ts` |
 | `OrphanHandedBack` | `gate.ts` `sweepAutoUndo`, `silentRuns`; `undo.ts` `awaitsAutoSend` |

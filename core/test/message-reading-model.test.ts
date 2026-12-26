@@ -12,8 +12,7 @@ import { Store } from '../storage/store.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 
 // The model in formal/message-reading, played against the real Core. Only the source and the agent's answers are scripted.
-// A test marked `expectFailure` is a finding of that model. Once its defect is fixed the test reports a failure:
-// take the mark away then, and move its check in formal/message-reading/check.mjs from `finding-*` to `broken-*`.
+// Each named test is a defect the model found, now repaired. README.md there says how, and which check takes the repair out again.
 
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms))
 function gate() { let open = () => {}; const opened = new Promise<void>(done => { open = done }); return { open, opened } }
