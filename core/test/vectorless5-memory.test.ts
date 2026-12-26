@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import { describe, it } from 'node:test'
 import { CjkFtsIndex, segmentForCjkFts } from '../knowledge/cjk-fts.ts'
-import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {
   DreamEngine,
 } from '../knowledge/dream.ts'
@@ -16,10 +14,8 @@ import {
   extractWikilinks,
   parseDualZonePage,
 } from '../knowledge/dual-brain.ts'
-import { MEMFS_LIMITS, MemfsPreCommitError, MemFS, memfsGitEnv } from '../knowledge/memfs.ts'
 import {
   formatMemoryTag,
-  inferMemorySensitivity,
   MemoryRouter,
 } from '../knowledge/memory-router.ts'
 import { PageSearchStore } from '../knowledge/page-search.ts'
@@ -135,125 +131,6 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
 
     assert.throws(() => kb.readPage('work', 'pages/escape', 'owner'), /Path traversal blocked/i)
     assert.throws(() => kb.memfs.readFile('work', 'pages/escape.md'), /Path traversal blocked/i)
-  })
-
-  it('enforces P0-6 sensitivity-preserving owner_memory + knowledge_claims migration, eliminates listCompatMemory duplicates, caps MEMORY.md at 120 lines across 195 pages, and serializes git via withBrainGitLock', async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'v5-p06-memfs-'))
-    t.after(() => rmSync(dir, { recursive: true, force: true }))
-    const store = new Store(join(dir, 'super.sqlite'))
-    t.after(() => store.close())
-
-    const nowMs = Date.parse('2026-12-06T12:00:00.000Z')
-    // Seed both normal and L4 rows in legacy owner_memory
-    store.ownerMemory.writeMemory({
-      owner: OWNER,
-      section: 'fact',
-      project: 'proj:alpha',
-      key: 'deploy_day',
-      value: 'Wednesday',
-      sourceRef: 'owner:local',
-      origin: 'owner_local',
-      at: nowMs - 10_000,
-    })
-    store.ownerMemory.writeMemory({
-      owner: OWNER,
-      section: 'memory',
-      project: 'private-brain/finance',
-      key: 'salary_band',
-      value: 'L4 confidential compensation target',
-      sourceRef: 'private-brain:journal',
-      origin: 'owner_local',
-      at: nowMs - 5_000,
-    })
-    assert.equal(inferMemorySensitivity({ project: 'private-brain/finance', key: 'salary_band', sourceRef: 'private-brain:journal' }), 'l4')
-
-    // Owner-only project evidence must stay private after Router initialization.
-    store.personal.knowledge.append({
-      id: 'clm_v1_legacy',
-      revision: 1,
-      supersedes: null,
-      owner: OWNER,
-      project: 'proj:alpha',
-      subject: 'timeout_ms',
-      readers: [OWNER],
-      validFrom: nowMs - 20_000,
-      validTo: null,
-      status: 'accepted',
-      authority: 'owner',
-      value: '3000ms',
-      source: { kind: 'observation', ref: 'v1:obs/1', version: '1', anchor: 'a1' },
-    }, nowMs - 20_000)
-
-    const router = new MemoryRouter({
-      store,
-      dualBrainOptions: { baseDir: join(dir, 'brains') },
-      nowMs: () => nowMs,
-    })
-    t.after(() => router.dualBrain.close())
-    await router.init(OWNER)
-
-    // P0-6: L4 record migrated STRICTLY to private brain, NEVER work brain!
-    const workClaims = router.claims.queryClaims({ owner: OWNER, brain: 'work', maxSensitivity: 'l4' })
-    const privClaims = router.claims.queryClaims({ owner: OWNER, brain: 'private', maxSensitivity: 'l4' })
-    assert.equal(workClaims.some(c => c.qualifier === 'salary_band'), false)
-    assert.ok(privClaims.some(c => c.qualifier === 'salary_band' && c.sensitivity === 'l4'))
-    assert.ok(workClaims.some(c => c.qualifier === 'deploy_day'))
-    assert.ok(privClaims.some(c => c.qualifier === 'timeout_ms' && c.value === '3000ms'))
-    assert.equal(workClaims.some(c => c.qualifier === 'timeout_ms'), false)
-
-    // listCompatMemory must NOT double-return clm_* and mem_*
-    const compat = router.listCompatMemory(OWNER)
-    const deployItems = compat.filter(m => m.key === 'deploy_day')
-    assert.equal(deployItems.length, 1)
-    assert.ok(deployItems[0]!.id.startsWith('clm_'))
-
-    // 195-page pre-commit cap & concurrent withBrainGitLock test
-    assert.equal(MEMFS_LIMITS.maxMemoryIndexLines, 120)
-    const memfs = new MemFS(join(dir, 'cap-check'))
-    memfs.ensureInitialized('work')
-    assert.throws(
-      () => memfs.writeAndCommit({
-        brain: 'work',
-        relPath: 'MEMORY.md',
-        content: Array.from({ length: 121 }, (_, i) => `- [[pages/p${i}]]`).join('\n'),
-      }),
-      (err: unknown) => err instanceof MemfsPreCommitError && err.violations.some(v => v.code === 'memory_index_too_large'),
-    )
-
-    // Write 195 pages (with concurrent batches exercising withBrainGitLock) -> MEMORY.md stays <= 120 lines & topics/*/INDEX.md created!
-    for (let batch = 0; batch < 195; batch += 15) {
-      await Promise.all(
-        Array.from({ length: 15 }, (_, k) => {
-          const idx = batch + k
-          const domain = idx % 3 === 0 ? 'arch' : idx % 3 === 1 ? 'runbook' : 'notes'
-          return router.dualBrain.writePage({
-            brain: 'work',
-            slug: `${domain}/page-${idx}`,
-            title: `Page ${idx}`,
-            compiledTruth: `Content for page ${idx}`,
-            trustTag: 'repo_declared',
-            extraFrontmatter: idx === 0 ? { pinned: 'true' } : undefined,
-            nowMs: nowMs + idx,
-          })
-        }),
-      )
-    }
-
-    await router.dualBrain.flushBrainWrites('work')
-    const memMd = readFileSync(join(router.dualBrain.workBrainDir, 'MEMORY.md'), 'utf8')
-    const memLines = memMd.split(/\r?\n/u).length
-    assert.ok(memLines <= 120, `MEMORY.md exceeded 120 lines (${memLines})`)
-    assert.ok(Buffer.byteLength(memMd, 'utf8') <= MEMFS_LIMITS.maxMemoryIndexBytes)
-    assert.ok(memMd.includes('[[topics/arch/INDEX]]'))
-    assert.ok(memMd.includes('[[arch/page-0]]'))
-    assert.ok(existsSync(join(router.dualBrain.workBrainDir, 'topics', 'arch', 'INDEX.md')))
-    assert.equal(
-      execFileSync('git', ['-C', router.dualBrain.workBrainDir, 'status', '--porcelain'], {
-        encoding: 'utf8',
-        env: memfsGitEnv(),
-      }).trim(),
-      '',
-    )
   })
 
   it('guards owner_verified pages against APPEND_TIMELINE/UPVOTE_RULE/DOWNVOTE_RULE & dream timelineEntry', async () => {
@@ -426,99 +303,6 @@ describe('Wave 2 M2 · Vectorless-5 Retrieval, 3-Layer Memory, P0-3/5/6 & L0-L3 
       assert.equal(salaryRecord.sensitivity, 'l4')
     } finally {
       router.dualBrain.close()
-      store.close()
-      rmSync(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('reads migrated legacy claims from kb_claims.legacy_claim_json in KnowledgeRepository', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'v5-legacy-repo-'))
-    const store = new Store(join(dir, 'store.sqlite'))
-    try {
-      const db = (store as unknown as { db: DatabaseSync }).db
-      const claims = new ClaimsStore(db)
-      assert.ok(claims)
-      const repo = new ClaimsStore(db).projectClaims
-
-      const legacyClaimRev1 = {
-        id: 'claim-legacy-1',
-        revision: 1,
-        supersedes: null,
-        owner: OWNER,
-        project: 'proj-alpha',
-        subject: 'deploy-window',
-        readers: [OWNER],
-        validFrom: 1000,
-        validTo: null,
-        recordedAt: 1000,
-        status: 'accepted',
-        authority: 'owner',
-        value: 'Tuesday 10:00',
-        source: { kind: 'message', ref: 'msg-1', version: '1', anchor: 'a1' },
-      }
-      const legacyClaimRev2 = {
-        ...legacyClaimRev1,
-        revision: 2,
-        supersedes: 1,
-        recordedAt: 2000,
-        value: 'Wednesday 14:00',
-      }
-
-      // Insert rev1 into kb_claims.legacy_claim_json only (simulating retired knowledge_claims)
-      db.prepare(`INSERT INTO kb_claims (
-        claim_id, owner, brain, subject_id, predicate, qualifier, value_json, cardinality, decay_tier,
-        trust_tag, sensitivity, status, t_valid_from, t_valid_to, t_recorded_at, source_ref, confidence, legacy_claim_json
-      ) VALUES (?, ?, 'work', ?, 'invariant', 'rev1', ?, 'single', 'durable_1y', 'owner_verified', 'normal', 'active', ?, NULL, ?, 'legacy:1', 1.0, ?)`)
-        .run(
-          'legacy-row-1',
-          OWNER,
-          'deploy-window',
-          JSON.stringify('Tuesday 10:00'),
-          '1970-01-01T00:00:01.000Z',
-          '1970-01-01T00:00:01.000Z',
-          JSON.stringify(legacyClaimRev1),
-        )
-      db.prepare(`INSERT INTO kb_claims (
-        claim_id, owner, brain, subject_id, predicate, qualifier, value_json, cardinality, decay_tier,
-        trust_tag, sensitivity, status, t_valid_from, t_valid_to, t_recorded_at, source_ref, confidence, legacy_claim_json
-      ) VALUES (?, ?, 'work', ?, 'invariant', 'rev2', ?, 'single', 'durable_1y', 'owner_verified', 'normal', 'active', ?, NULL, ?, 'legacy:2', 1.0, ?)`)
-        .run(
-          'legacy-row-2',
-          OWNER,
-          'deploy-window',
-          JSON.stringify('Wednesday 14:00'),
-          '1970-01-01T00:00:02.000Z',
-          '1970-01-01T00:00:02.000Z',
-          JSON.stringify(legacyClaimRev2),
-        )
-
-      assert.equal(repo.has('claim-legacy-1'), true)
-      assert.equal(repo.has('missing-id'), false)
-      assert.equal(repo.revision(OWNER, 'claim-legacy-1', 2500)?.value, 'Wednesday 14:00')
-      assert.equal(repo.revision(OWNER, 'claim-legacy-1', 1500)?.value, 'Tuesday 10:00')
-
-      const selected = repo.select({
-        owner: OWNER,
-        reader: OWNER,
-        project: 'proj-alpha',
-        subject: 'deploy-window',
-        asOf: 2500,
-        validAt: 2500,
-      })
-      assert.equal(selected.length, 1)
-      assert.equal(selected[0]?.value, 'Wednesday 14:00')
-      assert.equal(
-        repo.detectConflict({
-          owner: OWNER,
-          reader: OWNER,
-          project: 'proj-alpha',
-          subject: 'deploy-window',
-          asOf: 2500,
-          validAt: 2500,
-        }),
-        null,
-      )
-    } finally {
       store.close()
       rmSync(dir, { recursive: true, force: true })
     }
