@@ -16,7 +16,6 @@ import {
   redLineCodeSchema,
 } from '../domain.ts'
 import type { IndependentReviewerPort } from '../harness/chief-spec.ts'
-import type { ScopedAutoAuthorityFact } from './reviewer.ts'
 import {
   type AutonomyLevel,
   isAutoLevel,
@@ -77,7 +76,7 @@ import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import { logOutcome } from './outcome-log.ts'
 import { undoStatusOf, awaitsAutoSend, pendingSessionSend, type UndoStatus } from './undo.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
-import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
+import { type ScopedAutoAuthorityFact, listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
 import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './settings.ts'
 import {
   runtimeDefaults,

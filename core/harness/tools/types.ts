@@ -16,11 +16,10 @@ import type {
   ToolSandboxRequirement,
   ToolSourceTag,
 } from '../../tools/registry.ts'
-import type { ToolReplayPolicy } from '../schema.ts'
+import type { ToolReplayPolicy, HarnessSession, SpawnSource } from '../schema.ts'
 import { delegationActor, refuseDispatch, refuseTextDelivery } from '../delegation-guard.ts'
 import { HarnessPolicyError, type RegisteredEngineTool } from '../types.ts'
 import { type HarnessFacade } from '../facade.ts'
-import type { HarnessSession, SpawnSource } from '../schema.ts'
 
 export interface HarnessToolContext {
   readonly runId: string

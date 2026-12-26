@@ -1,14 +1,18 @@
 import { createHash } from 'node:crypto'
 import type { ProvidersStoreSnapshot } from '../model/provider-settings.ts'
 import { DEFAULT_AGENT } from './agent-binding.ts'
-import { normalizeWorkspacePermission } from '../runtime/types.ts'
+import {
+  normalizeWorkspacePermission,
+  type WorkspacePermission,
+  type SandboxTier,
+  type RuntimeSensitivity,
+} from '../runtime/types.ts'
 import { immutableSet } from '../sdk/collections.ts'
 import type { RegisteredTool } from '../tools/registry.ts'
 import type { AgentSpec } from './agent-spec.ts'
 import type { HarnessSession } from './schema.ts'
 import type { HarnessStore } from './store/harness-store.ts'
 import type { IndependentReviewRequest, IndependentReviewVerdict } from '../outbound/reviewer.ts'
-import type { WorkspacePermission, SandboxTier, RuntimeSensitivity } from '../runtime/types.ts'
 import type { MatterStatus, MatterReadinessView } from '../personal/matters.ts'
 import type { Ref } from '../domain.ts'
 

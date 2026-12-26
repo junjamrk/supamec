@@ -1,6 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { UnifiedMatterLedger } from '../../personal/matters.ts'
-import type { MatterStatus } from '../../personal/matters.ts'
+import { UnifiedMatterLedger, type MatterStatus } from '../../personal/matters.ts'
 
 /** Commitments, voice to-dos and deferred cards keep a row of their own, with its own snooze and deadline alarm. */
 export function closeLoops(db: DatabaseSync, owner: string, matterId: string, now: number) {

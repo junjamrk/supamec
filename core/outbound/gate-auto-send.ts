@@ -1,5 +1,4 @@
 import type { Ref, OutboundOp } from '../domain.ts'
-import type { ScopedAutoAuthorityFact, IndependentReviewRequest } from './reviewer.ts'
 import {
   type ConversationTurnSample,
   evaluateAntiPingPong,
@@ -12,7 +11,6 @@ import {
   isAutoLevel,
   outboundAutonomyAction,
   outboundAutonomyAudience,
-  resolveAutonomy,
   stricterLevel,
   AUTO_UNDO_WINDOW_MS,
 } from '../policy/autonomy.ts'
@@ -26,6 +24,8 @@ import {
 import { randomUUID } from 'node:crypto'
 import { OwnerRulesStore } from '../policy/owner-rules.ts'
 import {
+  type ScopedAutoAuthorityFact,
+  type IndependentReviewRequest,
   OutOfBandActionReviewer,
   resolveAuthorizedScopedFacts,
   saveReviewAuditReceipt,

@@ -1,17 +1,15 @@
 import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type {
-  InitialHistoryScanBudget,
-  McpSourceMapping,
-  McpSourceSampleVerification,
-  NormalizedSourceItem,
-  SourceDeclaration,
-  SourceItemLifecycleStatus,
-} from './declarative-source-schema.ts'
 import type { SecretVault } from '../security/vault.ts'
 import { ensureUnifiedInboxTimersSourcesSchema } from '../storage/migrations/098-unified-inbox-timers-sources.ts'
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import {
+  type InitialHistoryScanBudget,
+  type McpSourceMapping,
+  type McpSourceSampleVerification,
+  type NormalizedSourceItem,
+  type SourceDeclaration,
+  type SourceItemLifecycleStatus,
   generateSetupForm,
   initialHistoryBudgetSchema,
   normalizeDeclaredItem,

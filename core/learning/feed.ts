@@ -1,6 +1,5 @@
 import { ABOUT_YOU_SLUG } from '../knowledge/about-you.ts'
-import type { DreamEngine } from '../knowledge/dream.ts'
-import { DreamConflictError } from '../knowledge/dream.ts'
+import { type DreamEngine, DreamConflictError } from '../knowledge/dream.ts'
 import { inferBrainFromBranch } from '../knowledge/dream-worktree.ts'
 import { toEvolutionRuleApiView } from '../knowledge/evolution/helpers.ts'
 import type { EvolutionService } from '../knowledge/evolution/service.ts'

@@ -2,9 +2,8 @@ import { createHash } from 'node:crypto'
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { join, posix, resolve } from 'node:path'
 import { z } from 'zod'
-import { autonomyLevelSchema } from '../policy/autonomy.ts'
+import { autonomyLevelSchema, type AutonomyLevel } from '../policy/autonomy.ts'
 import { immutableSet } from '../sdk/collections.ts'
-import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { SourceDeclaration } from '../connectors/declarative-source-schema.ts'
 
 export interface AppTabManifest { readonly id: string; readonly title: string; readonly entryPath: string; readonly icon?: string; readonly default?: boolean }

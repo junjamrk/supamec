@@ -1,9 +1,14 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { MatterEvidence, MatterRecord, MatterStatus } from './matters.ts'
 import { obligationSchema, type Obligation } from '../domain.ts'
 import type { PersonalAgent } from './agent.ts'
-import { isTerminalMatterStatus, type UpsertMatterInput } from './matters.ts'
-import { UnifiedMatterLedger } from './matters.ts'
+import {
+  type MatterEvidence,
+  type MatterRecord,
+  type MatterStatus,
+  isTerminalMatterStatus,
+  type UpsertMatterInput,
+  UnifiedMatterLedger,
+} from './matters.ts'
 
 export type ObligationMatter = Pick<UpsertMatterInput,
   'primarySessionId' | 'sessionIds' | 'sourceIds' | 'counterpartRefs' | 'entityRefs' | 'evidence' | 'urgency' | 'summary'> & {

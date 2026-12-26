@@ -1,5 +1,4 @@
-import { checkOwnerBudget } from './budget.ts'
-import type { BudgetLimits } from './budget.ts'
+import { checkOwnerBudget, type BudgetLimits } from './budget.ts'
 import { ConnectionError } from './connection-types.ts'
 import { ReadingLimits } from '../reading/limits.ts'
 import type { ReadingPolicy } from '../reading/policy.ts'

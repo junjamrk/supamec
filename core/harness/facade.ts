@@ -1,4 +1,3 @@
-import type { AgentSpecElevationCheck } from './facade/lifecycle.ts'
 import { randomUUID } from 'node:crypto'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import type { HookBus } from '../hooks/bus.ts'
@@ -12,6 +11,7 @@ import { TaskDagScheduler } from './dag-scheduler.ts'
 import { DEFAULT_AGENT, type AgentBinding } from './agent-binding.ts'
 import { createHarnessCoreState, registerBuiltinLcmToolsOnFacade, type DeltaBufferEntry } from './facade/core-builder.ts'
 import {
+  type AgentSpecElevationCheck,
   defineAgentSpecWithSync,
   runsOnThisMac,
   startRunWithRootSession,

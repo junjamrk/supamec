@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import type { AutoReviewRedline } from './reviewer.ts'
 import type { AgentJudge } from '../reading/agent-judge.ts'
 import { outboundReview, reviewQuestions } from '../reading/rubric.ts'
-import { OutOfBandActionReviewer } from './reviewer.ts'
+import { type AutoReviewRedline, OutOfBandActionReviewer } from './reviewer.ts'
 
 const redlineFor = {
   money: 'money_or_financial_order', commitment: 'new_commitment_or_promise', sensitive: 'sensitive_or_unshared_fact',

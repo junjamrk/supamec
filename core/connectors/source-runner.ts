@@ -1,5 +1,4 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { NormalizedSourceItem, SourceDeclaration, SourceItemLifecycleStatus } from './declarative-source-schema.ts'
 import { parseRef, type Change, type Ref, changeSchema, type Conversation } from '../domain.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import {
@@ -17,7 +16,12 @@ import { type ApiEvent, connectorStatus } from '../api/schemas.ts'
 import type { EventMailboxStore, IngestMailboxEventInput } from '../storage/event-mailbox.ts'
 import type { SensorBus } from './sensor-bus.ts'
 import type { Store } from '../storage/store.ts'
-import { ownerActionFor } from './declarative-source-schema.ts'
+import {
+  type NormalizedSourceItem,
+  type SourceDeclaration,
+  type SourceItemLifecycleStatus,
+  ownerActionFor,
+} from './declarative-source-schema.ts'
 import { DeclarativeSourceRegistry, normalizeItemStatus, type RegisteredDeclaredSource } from './declarative-source.ts'
 import type { InboxSourceRuntime } from './inbox-runtime.ts'
 import { SourceItemMatterBridge } from './matter-bridge.ts'

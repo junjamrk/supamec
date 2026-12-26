@@ -1,7 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { MatterRecord } from './matters.ts'
 import type { Obligation } from '../domain.ts'
-import { isSourceBackedMatterOrigin, UnifiedMatterLedger } from './matters.ts'
+import { type MatterRecord, isSourceBackedMatterOrigin, UnifiedMatterLedger } from './matters.ts'
 
 export type ProjectedMatterObligation = Obligation & {
   owner: string

@@ -1,14 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
-import type { EvidenceQuoteCitation } from '../reading/decision.ts'
 import type { IndependentReviewerPort } from '../harness/chief-spec.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import { detectL4OrSecretLeak } from '../knowledge/memfs-guards.ts'
 import { hasSensitiveText } from './intent-policy.ts'
-import { verifyEvidenceQuotes } from '../reading/decision.ts'
+import {
+  type EvidenceQuoteCitation,
+  verifyEvidenceQuotes,
+  type TypedDecisionAnswer,
+  type OwnerPlaintextRule,
+  type DecisionEvidenceItem,
+} from '../reading/decision.ts'
 import { sharedInConversation } from '../reading/shared-facts.ts'
 import { ensureUnifiedMattersReviewerSchema } from '../storage/migrations/099-unified-matters-reviewer.ts'
-import type { TypedDecisionAnswer, OwnerPlaintextRule, DecisionEvidenceItem } from '../reading/decision.ts'
 
 export interface TypedDecisionResult<QKey extends string = string> {
   readonly specId: string; readonly rubricVersion: string

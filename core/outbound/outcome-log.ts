@@ -1,6 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { DecisionAuditKind } from '../proactivity/scheduler/decision-log.ts'
-import { DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
+import { type DecisionAuditKind, DecisionLogStore } from '../proactivity/scheduler/decision-log.ts'
 import type { OutboundIntentRecord } from './intent-types.ts'
 
 /** What the owner did with something the agent wrote. Words the owner typed themselves are not a verdict on it. */

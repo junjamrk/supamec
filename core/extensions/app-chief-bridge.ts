@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { McpShapeTool } from '../chief/tools.ts'
-import type { AppActionManifest } from './directory-app-manifest.ts'
 import type { ChiefMcpToolSpec } from '../mcp/server/core-server.ts'
 import type { InboxEnqueueInput, InboxPort } from '../connectors/inbox-types.ts'
 import type { PerceptionBridge } from '../proactivity/perception-bridge.ts'
@@ -11,7 +10,7 @@ import type { AppInboxEmission } from './app-process-host.ts'
 import type { AppHostStorage } from './app-storage.ts'
 import { jsonSchemaToZod } from '../mcp/client-hub/security-and-schema.ts'
 import { classifyAction } from './app-action-policy.ts'
-import { canonicalAppToolName } from './directory-app-manifest.ts'
+import { type AppActionManifest, canonicalAppToolName } from './directory-app-manifest.ts'
 
 interface OwnerToolDispatchEntry {
   readonly owner: string

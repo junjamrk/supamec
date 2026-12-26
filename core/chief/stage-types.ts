@@ -11,9 +11,8 @@ import type { ChatTurnMessage, ChatTurnUsage, StreamChunk } from '../ports.ts'
 import type { UnifiedPolicyGate } from '../policy/gate.ts'
 import type { PerceptionStatsSnapshot } from '../proactivity/perception-bridge.ts'
 import type { ToolRegistry, GroundingReceipt as ContractGroundingReceipt } from '../tools/registry.ts'
-import type { ChiefHostFacts } from './host-facts.ts'
+import type { ChiefHostFacts, ChiefExecutionMode } from './host-facts.ts'
 import type { ChiefDispatch } from './dispatch.ts'
-import type { ChiefExecutionMode } from './host-facts.ts'
 import type { ChiefToolContext, SensitivityLevel } from './tools.ts'
 
 export interface ChiefLimits {

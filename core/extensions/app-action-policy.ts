@@ -1,7 +1,11 @@
-import type { AppActionManifest, AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import { stricterLevel, type AutonomyLevel } from '../policy/autonomy.ts'
 import type { InstalledDirectoryAppRecord } from './app-storage.ts'
-import { isDomainAllowed } from './directory-app-manifest.ts'
+import {
+  type AppActionManifest,
+  type AppPermissionManifest,
+  type DirectoryAppManifest,
+  isDomainAllowed,
+} from './directory-app-manifest.ts'
 
 export function parseFiniteNonNeg(val: unknown): number | null {
   if (typeof val === 'number') return Number.isFinite(val) && val >= 0 ? val : null

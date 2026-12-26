@@ -1,7 +1,11 @@
-import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import { describeActionGrowth } from './app-action-policy.ts'
 import type { AppHostStorage, AppPermissionRequestRecord, InstalledDirectoryAppRecord } from './app-storage.ts'
-import { diffPermissions, type PermissionGrowthDiff } from './directory-app-manifest.ts'
+import {
+  type AppPermissionManifest,
+  type DirectoryAppManifest,
+  diffPermissions,
+  type PermissionGrowthDiff,
+} from './directory-app-manifest.ts'
 
 /** What a new version would be allowed that the owner has not agreed to: permissions, and limits or autonomy of actions. */
 export function diffGrant(

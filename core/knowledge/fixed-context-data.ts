@@ -1,14 +1,14 @@
 import type { ChiefSurfaceFocus, FixedTurnContextEnvelope } from '../harness/chief-spec.ts'
-import type {
-  MatterLedgerPort,
-  MatterReadinessView,
-  MatterRecord,
-  MatterRelationKind,
-  MatterStatus,
-} from '../personal/matters.ts'
 import { isLocalOnlyStream } from '../connectors/local-only.ts'
 import type { Ref } from '../domain.ts'
-import { UnifiedMatterLedger } from '../personal/matters.ts'
+import {
+  type MatterLedgerPort,
+  type MatterReadinessView,
+  type MatterRecord,
+  type MatterRelationKind,
+  type MatterStatus,
+  UnifiedMatterLedger,
+} from '../personal/matters.ts'
 import type { Store } from '../storage/store.ts'
 import { readCounterpartyMarkdown, readShareableAboutYouMarkdown } from './about-you.ts'
 import type { DualBrainKB } from './dual-brain.ts'

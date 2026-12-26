@@ -4,9 +4,8 @@ import type { ChatLane } from '../derive/chat-cross-room.ts'
 import type { ChatLine } from '../derive/chat-intake-types.ts'
 import { candidateAt } from './rubric.ts'
 import type { Candidates, ReadingWork, WorkBatch } from './work.ts'
-import type { MatterRecord } from '../personal/matters.ts'
 import { ClueIndex } from '../perception/clues/clue-index.ts'
-import { UnifiedMatterLedger } from '../personal/matters.ts'
+import { type MatterRecord, UnifiedMatterLedger } from '../personal/matters.ts'
 
 import { artifactEvidence, readingEvidence } from './artifacts.ts'
 

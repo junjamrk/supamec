@@ -1,11 +1,9 @@
 import { createHash } from 'node:crypto'
-import type {
-  AppActionManifest,
-  AppPermissionManifest,
-  AppTabManifest,
-  DirectoryAppManifest,
-} from './directory-app-manifest.ts'
 import {
+  type AppActionManifest,
+  type AppPermissionManifest,
+  type AppTabManifest,
+  type DirectoryAppManifest,
   DEFAULT_DENY_PERMISSIONS,
   DIRECTORY_APP_MANIFEST_FILE,
   DIRECTORY_APP_PROTOCOL,

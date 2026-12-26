@@ -1,10 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
-import type { AppPermissionManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import type { AppProcessState, AppPublishAuditReport } from '../proactivity/scheduler/decision-log.ts'
 import type { ChiefMcpToolSpec } from '../mcp/server/core-server.ts'
-import type { InboxPort } from '../connectors/inbox-types.ts'
 import type { TypedDecisionResult } from '../outbound/reviewer.ts'
 import type { TypedDecisionSpec } from '../reading/decision.ts'
 import type { AutonomyLevel } from '../policy/autonomy.ts'
@@ -45,6 +43,8 @@ import {
 } from './app-storage.ts'
 import { bundleDirectoryAppTab, type BundledDirectoryAppTab } from './app-ui-bundler.ts'
 import {
+  type AppPermissionManifest,
+  type DirectoryAppManifest,
   DEFAULT_DENY_PERMISSIONS,
   diffPermissions,
   mergePermissions,

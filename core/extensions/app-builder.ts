@@ -4,7 +4,6 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFi
 import { tmpdir } from 'node:os'
 import { dirname, join, posix, resolve } from 'node:path'
 import { z } from 'zod'
-import type { AppPermissionManifest, AppTabManifest, DirectoryAppManifest } from './directory-app-manifest.ts'
 import type { AppPublishAuditReport } from '../proactivity/scheduler/decision-log.ts'
 import type { McpShapeTool } from '../chief/tools.ts'
 import { AppBuilds, type AppBuild, type AppCodingAgentRunner } from './app-builds.ts'
@@ -14,6 +13,9 @@ import { diffGrant, growthReason } from './app-grants.ts'
 import type { AppHostStorage, AppPermissionRequestRecord, InstalledDirectoryAppRecord } from './app-storage.ts'
 import { bundleDirectoryAppTab } from './app-ui-bundler.ts'
 import {
+  type AppPermissionManifest,
+  type AppTabManifest,
+  type DirectoryAppManifest,
   DEFAULT_DENY_PERMISSIONS,
   diffPermissions,
   validateAppDirectory,

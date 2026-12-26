@@ -3,8 +3,7 @@ import { cancelBlocked, resumeTasks } from '../reading/task-gate.ts'
 import type { Store } from '../storage/store.ts'
 import type { ChatWorker } from '../derive/chat-worker.ts'
 import { recordResponsibility } from './matter-obligations.ts'
-import { isTerminalMatterStatus } from './matters.ts'
-import { UnifiedMatterLedger } from './matters.ts'
+import { isTerminalMatterStatus, UnifiedMatterLedger } from './matters.ts'
 
 interface Closure {
   store: Store
