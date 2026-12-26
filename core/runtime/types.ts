@@ -137,4 +137,6 @@ export interface RuntimeStartInput {
   budget?: RuntimeBudgetPolicy
   /** Answers the agent's permission prompts; without it every prompt is rejected. */
   permissionBridge?: RuntimePermissionBridge
+  /** Asked when the program is ready, right before it gets the prompt. On false it is closed and `start` throws. */
+  mayBegin?: () => boolean
 }

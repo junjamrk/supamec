@@ -2,13 +2,7 @@ import { immutableSet } from '../sdk/collections.ts'
 import type { TaskDagScheduler } from './dag-scheduler.ts'
 import { findHelperSpec, listHelperSpecs } from './helper-spec.ts'
 import type { MailboxRunnerBridge, MailboxRouter } from './mailbox.ts'
-import {
-  enqueueSessionForConcurrency,
-  handleQueuedLaunchFailure,
-  isSessionQueued,
-  tryAcquireConcurrencySlot,
-} from './launch-queue.ts'
-import { isHarnessRunPaused } from './run-controls.ts'
+import { promiseLaunch } from './launch-queue.ts'
 import { emitTrajectoryLearningSignal } from './runner/shared.ts'
 import { extractCanonicalRuntimeId, isExternalCliRuntime, type HarnessSession, type SharedTask } from './schema.ts'
 import type { SessionSpawner } from './spawner.ts'
@@ -291,7 +285,6 @@ export function wakeUnlockedDagTasks(params: {
 
   const run = core.store.getRun(runId)
   if (!run || run.state === 'stopped' || run.outboxFrozen) return
-  const runPaused = isHarnessRunPaused(core, runId)
   const reservations = core.store.orchestration.listDispatches({ runId, owner: run.owner, activeOnly: true })
     .filter(dispatch => dispatch.status === 'pending')
   const reservedSessions = new Set(reservations.map(dispatch => dispatch.sessionId))
@@ -322,44 +315,25 @@ export function wakeUnlockedDagTasks(params: {
 
     const reservation = reservations.find(dispatch => dispatch.taskId === unlocked.taskId)
     const target = runSessions.find((s) => {
-      if (s.state !== 'waiting' || core.executions.has(s.sessionId) || core.launchingSessions.has(s.sessionId) || isSessionQueued(core, s.sessionId)) return false
+      if (s.state !== 'waiting' || core.executions.has(s.sessionId) || core.launchingSessions.has(s.sessionId)) return false
       if (reservation) return s.sessionId === reservation.sessionId
+      if (core.launchQueue.pending(s.sessionId)) return false
       if (s.agentSpecId && !specs.some(spec => spec.specId === s.agentSpecId)) return false
       return s.role === unlocked.requiredRole && s.kind !== 'chief' && s.sessionId !== sourceSessionId && !reservedSessions.has(s.sessionId)
     })
-    if (target && runner && canExecute(target)) {
+    // Installed programs register after boot, so a helper that was given the task may still have to wait for its own.
+    if (target && runner && (canExecute(target) || (reservation && isExternalCliRuntime(target.runtimeId)))) {
       const claimed = dagScheduler.claimTask({
         runId, taskId: unlocked.taskId, sessionId: target.sessionId, expectedVersion: unlocked.version,
       })
       if (claimed.claimed) {
-        const deferred = core.launchQueue.takeDeferred(target.sessionId)
+        const deferred = core.launchQueue.pending(target.sessionId)
         const basePrompt = buildTaskPrompt(unlocked)
-        const launchReq = deferred
-          ? { ...deferred, prompt: deferred.prompt ? `${deferred.prompt}\n\n${basePrompt}` : basePrompt, assignedTaskId: unlocked.taskId }
-          : { prompt: basePrompt, assignedTaskId: unlocked.taskId }
-        const slotAcquired = !runPaused && tryAcquireConcurrencySlot(core, target.sessionId)
-        if (!slotAcquired) {
-          enqueueSessionForConcurrency(core, {
-            runId, sessionId: target.sessionId, op: 'launch', launch: launchReq,
-            reason: runPaused ? 'run_paused' : 'queued_for_concurrency',
-          })
-        } else {
-          core.store.orchestration.markDispatched(runId, unlocked.taskId, target.sessionId, nowMs)
-          queueMicrotask(() => {
-            if (core.closed) { core.launchingSessions.delete(target.sessionId); return }
-            const latest = core.store.getTask(unlocked.taskId)
-            if (latest?.status !== 'claimed' || latest.claimedBySessionId !== target.sessionId) {
-              core.launchingSessions.delete(target.sessionId)
-              return
-            }
-            core.launchingSessions.delete(target.sessionId)
-            void runner.launchSession(target.sessionId, launchReq).catch((err) => {
-              handleQueuedLaunchFailure(core, {
-                runId, sessionId: target.sessionId, op: 'launch', launch: launchReq, enqueuedAt: nowMs, reason: 'unlocked_task_launch',
-              }, err)
-            })
-          })
-        }
+        core.launchQueue.remove(target.sessionId)
+        promiseLaunch(core, {
+          runId, sessionId: target.sessionId, messages: deferred?.messages ?? [],
+          launch: { ...deferred?.launch, prompt: [deferred?.launch.prompt, basePrompt].filter(Boolean).join('\n\n'), assignedTaskId: unlocked.taskId },
+        })
         continue
       }
     }
@@ -384,7 +358,7 @@ export function wakeUnlockedDagTasks(params: {
                   runId, taskId: unlocked.taskId, sessionId: spawnedSession.sessionId, expectedVersion: unlocked.version,
                 })
                 if (claimed.claimed) {
-                  await runner.launchSession(spawnedSession.sessionId, { prompt, assignedTaskId: unlocked.taskId })
+                  promiseLaunch(core, { runId, sessionId: spawnedSession.sessionId, launch: { prompt, assignedTaskId: unlocked.taskId } })
                 }
               }
             } catch { /* Best-effort auto-spawn */ }

@@ -157,10 +157,7 @@ export class HarnessFacade implements HarnessEngineLike {
       }
     }
     this.core.onSessionSlotFreed = () => {
-      drainConcurrencyQueue(this.core, (item) =>
-        item.op === 'resume'
-          ? this.runner.resumeSession(item.sessionId, item.launch.prompt ? { prompt: item.launch.prompt } : {})
-          : this.runner.launchSession(item.sessionId, item.launch))
+      drainConcurrencyQueue(this.core, sessionId => this.runner.startQueued(sessionId))
     }
 
     registerBuiltinLcmToolsOnFacade(
@@ -194,12 +191,7 @@ export class HarnessFacade implements HarnessEngineLike {
   }
 
   resumeRun(runId: string): Promise<RunCockpitView> {
-    return resumeHarnessRun({
-      core: this.core,
-      launchSession: (sid, inp) => this.launchSession(sid, inp),
-      resumeSession: (sid, inp) => this.resumeSession(sid, inp),
-      runId,
-    })
+    return resumeHarnessRun({ core: this.core, runId })
   }
 
   setRunBudgetCeiling(runId: string, budgetCeilingUsd: number | null): Promise<RunCockpitView> {

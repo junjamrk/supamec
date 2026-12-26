@@ -9,7 +9,8 @@ import {
 } from '../harness/schema.ts'
 import { isChiefSpec } from '../harness/chief-spec.ts'
 import { grantedSkills, SKILL_READING_TOOLS } from '../harness/skill-access.ts'
-import { HarnessPolicyError, type HarnessCoreState } from '../harness/types.ts'
+import { launchRefused } from '../harness/launch-queue.ts'
+import type { HarnessCoreState } from '../harness/types.ts'
 import { createCoreExtendedMcpTools } from '../mcp/server/extended-tools.ts'
 import {
   normalizeWorkspacePermission,
@@ -179,6 +180,7 @@ export async function tryAcquireWarmAcpTurn(opts: {
   readonly prepareWorkspace: () => Promise<string | undefined>
   readonly beginCheckpoint: () => Promise<unknown>
   readonly completeCheckpoint: (cp: unknown) => Promise<void>
+  readonly refusal: () => 'stopped' | 'held' | null
 }): Promise<{
   handle: RuntimeSessionHandle
   postStartRun: HarnessRun
@@ -213,6 +215,7 @@ export async function tryAcquireWarmAcpTurn(opts: {
     if (opts.permission !== 'read_only' && opts.session.workspaceMode !== 'remote') {
       checkpoint = await opts.beginCheckpoint()
     }
+    if (opts.refusal()) throw new Error('stopped, paused or interrupted before the turn')
     await warm.adapter.continueTurn(warm.handle, {
       prompt: opts.prompt,
       timeoutMs: opts.timeoutMs,
@@ -231,13 +234,9 @@ export async function tryAcquireWarmAcpTurn(opts: {
     if (checkpoint) await opts.completeCheckpoint(checkpoint)
     return null
   }
-  opts.core.launchingSessions.delete(opts.session.sessionId)
-  const postStartRun = opts.core.store.getRun(opts.session.runId)
-  const postStartSession = opts.core.store.getSession(opts.session.sessionId)
-  if (
-    postStartRun && postStartRun.state !== 'stopped' && !postStartRun.outboxFrozen
-    && postStartSession && postStartSession.state !== 'stopped'
-  ) {
+  const refusal = opts.refusal()
+  if (!refusal) {
+    const postStartRun = opts.core.store.getRun(opts.session.runId)!
     const prevMeta = warm.handle.warmMeta
     warm.handle.warmMeta = {
       adapter: warm.adapter,
@@ -264,18 +263,14 @@ export async function tryAcquireWarmAcpTurn(opts: {
     }
   }
   warm.revokeToken()
-  await warm.adapter.abort(warm.handle, 'Session or run stopped during warm turn').catch(err => {
+  await warm.adapter.abort(warm.handle, 'Stopped, paused or interrupted during warm turn').catch(err => {
     process.stderr.write(`[supamec][warm-acp-bridge] Abort stopped warm session failed: ${err instanceof Error ? err.message : String(err)}\n`)
   })
   await warm.adapter.dispose(warm.handle).catch(err => {
     process.stderr.write(`[supamec][warm-acp-bridge] Dispose stopped warm session failed: ${err instanceof Error ? err.message : String(err)}\n`)
   })
-  if (checkpoint) await opts.completeCheckpoint(checkpoint)
-  throw new HarnessPolicyError(
-    'invalid_state',
-    'I5',
-    `Cannot launch session '${opts.session.sessionId}': session or run was stopped during startup`,
-  )
+  if (checkpoint && !opts.core.closed) await opts.completeCheckpoint(checkpoint)
+  throw launchRefused(opts.session.sessionId, refusal)
 }
 
 export async function releaseOrParkAcpHandle(opts: {

@@ -575,8 +575,10 @@ export function defaultWorktreePreparer(input: WorktreePreparationInput): Worktr
 export interface QueuedSessionLaunch {
   runId: string
   sessionId: string
-  op?: 'launch' | 'resume'
+  op: 'launch' | 'resume'
   launch: LaunchSessionInput
+  /** What was said to the helper since. Its program gets this after `launch.prompt`. */
+  messages: readonly string[]
   enqueuedAt: number
   reason: string
 }

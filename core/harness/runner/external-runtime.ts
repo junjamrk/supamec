@@ -22,7 +22,8 @@ import {
   withPriorTurns,
 } from '../../runtime/warm-acp-bridge.ts'
 import { isWarmCapableAdapter } from '../../runtime/warm-acp-pool.ts'
-import { HarnessPolicyError, type HarnessCoreState } from '../types.ts'
+import { launchRefused } from '../launch-queue.ts'
+import type { HarnessCoreState } from '../types.ts'
 import { worktreeHead } from '../host-checks.ts'
 import { spentTokens } from '../run-controls.ts'
 import { recordAgentTurnEvidence, type TurnEvidenceSummary } from './acp-evidence-chain.ts'
@@ -44,6 +45,8 @@ export async function startExternalAdapterHandle(
     effectiveModel: string
     timeoutMs?: number
     skipCanaryProbe?: boolean
+    /** Asked right before the prompt is sent and again once the program is up. */
+    refusal: () => 'stopped' | 'held' | null
   },
 ): Promise<{
   handle: RuntimeSessionHandle
@@ -56,7 +59,6 @@ export async function startExternalAdapterHandle(
   const { session, run, spec, adapter, prompt, systemPrompt, effectiveModel } = opts
   assertAgentWorkspace(core, session.cwd)
   if (session.worktreePath) assertAgentWorkspace(core, session.worktreePath)
-  core.launchingSessions.add(session.sessionId)
   const isAcp = isAcpAdapterId(adapter.id)
   const permission = normalizeWorkspacePermission(session.desiredPermission ?? spec?.workspacePermission)
     ?? (session.sandboxTier === 'seatbelt_ro' ? 'read_only' : 'ask')
@@ -107,6 +109,7 @@ export async function startExternalAdapterHandle(
       },
       beginCheckpoint: () => core.store.workspaceCheckpoints.begin(session.sessionId, worktreePath ?? session.cwd, core.nowMs()),
       completeCheckpoint: (cp) => core.store.workspaceCheckpoints.complete(cp as TurnCheckpoint),
+      refusal: opts.refusal,
     })
     if (warm) {
       return {
@@ -213,29 +216,23 @@ export async function startExternalAdapterHandle(
       ...(Object.keys(envAllowlist).length > 0 ? { envAllowlist } : {}),
       ...(mcpMount ? { mcpServers: mcpMount.mcpServers } : {}),
       permissionBridge,
+      mayBegin: () => opts.refusal() === null,
       skipCanary: opts.skipCanaryProbe ?? !core.runCanaryProbeOnSpawn,
       ...(specTimeoutMs !== undefined ? { timeoutMs: specTimeoutMs } : {}),
     })
   } catch (error) {
+    const refusal = opts.refusal()
     revokeToken()
-    if (checkpoint) await core.store.workspaceCheckpoints.complete(checkpoint)
+    if (checkpoint && !core.closed) await core.store.workspaceCheckpoints.complete(checkpoint)
+    if (refusal) throw launchRefused(session.sessionId, refusal)
     throw error
-  } finally {
-    core.launchingSessions.delete(session.sessionId)
   }
 
-  const postStartRun = core.store.getRun(session.runId)
-  const postStartSession = core.store.getSession(session.sessionId)
-  if (
-    !postStartRun ||
-    postStartRun.state === 'stopped' ||
-    postStartRun.outboxFrozen ||
-    !postStartSession ||
-    postStartSession.state === 'stopped'
-  ) {
+  const refusal = opts.refusal()
+  if (refusal) {
     revokeToken()
     try {
-      await adapter.abort(handle, 'Session or run stopped during launch')
+      await adapter.abort(handle, 'Stopped, paused or interrupted during launch')
     } catch (err) {
       process.stderr.write(`[supamec][external-runtime] Abort on cancelled launch failed: ${err instanceof Error ? err.message : String(err)}\n`)
     }
@@ -244,13 +241,10 @@ export async function startExternalAdapterHandle(
     } catch (err) {
       process.stderr.write(`[supamec][external-runtime] Dispose on cancelled launch failed: ${err instanceof Error ? err.message : String(err)}\n`)
     }
-    if (checkpoint) await core.store.workspaceCheckpoints.complete(checkpoint)
-    throw new HarnessPolicyError(
-      'invalid_state',
-      'I5',
-      `Cannot launch session '${session.sessionId}': session or run was stopped during startup`,
-    )
+    if (checkpoint && !core.closed) await core.store.workspaceCheckpoints.complete(checkpoint)
+    throw launchRefused(session.sessionId, refusal)
   }
+  const postStartRun = core.store.getRun(session.runId)!
 
   const credentialFingerprint = isWarmCapableAdapter(adapter) ? adapter.credentialFingerprint?.() : undefined
   handle.warmMeta = {
