@@ -1,10 +1,9 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, lstatSync, realpathSync } from 'node:fs'
-import { homedir, tmpdir, userInfo } from 'node:os'
+import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { z } from 'zod'
-import type { MasterKeychain } from '../security/vault.ts'
 
 /** Test-only capability supplied by the demo's parent. Never serialize in settings. */
 export interface TemporaryKeychain {
@@ -201,13 +200,11 @@ function runSecurityCli(
 export class ProviderKeychain {
   readonly #stateDir: string
   readonly #temporary: TemporaryKeychain | undefined
-  readonly #tool: 'helper' | 'system'
   readonly #testProcess = testProcess()
 
-  constructor(stateDir: string, temporary?: TemporaryKeychain, tool: 'helper' | 'system' = 'helper') {
+  constructor(stateDir: string, temporary?: TemporaryKeychain) {
     this.#stateDir = stateDir
     this.#temporary = temporary && { ...temporary }
-    this.#tool = tool
   }
 
   put(account: string, secret: string): void {
@@ -234,7 +231,7 @@ export class ProviderKeychain {
     try {
       const scope = createHash('sha256').update(realpathSync(this.#stateDir)).digest('hex')
       const temporary = this.#temporary && testTarget(this.#temporary)
-      const binary = this.#tool === 'system' ? undefined : tryHelperPath()
+      const binary = tryHelperPath()
       if (!binary) {
         return runSecurityCli(this.#stateDir, scope, parsed.data, operation, temporary)
       }
@@ -270,18 +267,4 @@ export class ProviderKeychain {
       unavailable()
     }
   }
-}
-
-const VAULT_ACCOUNT = createHash('sha256').update('vault-master-key').digest('hex')
-
-/**
- * Where the vault's master key is kept on a Mac. Always through the system's own tool: macOS ties an item to the program
- * that stored it, so a helper from the next build of an app without a developer signature could no longer read the key,
- * and every secret in the vault would be lost.
- */
-export function vaultKeychain(stateDir: string, temporary?: TemporaryKeychain): MasterKeychain | undefined {
-  // Under a borrowed home folder there is no keychain of its own, and macOS might offer to create one or use the owner's.
-  if (process.platform !== 'darwin' || (!temporary && resolve(homedir()) !== resolve(userInfo().homedir))) return undefined
-  const keychain = new ProviderKeychain(stateDir, temporary, 'system')
-  return { get: () => keychain.get(VAULT_ACCOUNT), put: key => keychain.put(VAULT_ACCOUNT, key) }
 }

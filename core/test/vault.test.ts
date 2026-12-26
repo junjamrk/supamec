@@ -2,15 +2,15 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { McpClientHub } from '../mcp/client-hub.ts'
-import { ProviderKeychain, vaultKeychain } from '../model/provider-keychain.ts'
-import { createSecretVault, InMemoryTestVault, type MasterKeychain } from '../security/vault.ts'
+import { ProviderKeychain } from '../model/provider-keychain.ts'
+import { createSecretVault, InMemoryTestVault } from '../security/vault.ts'
 import { noLoopback, noSandbox } from './runner-limits.ts'
 
 const KEY = 'sk-the-owners-real-key-0123456789'
@@ -21,49 +21,16 @@ function folder(t: TestContext) {
   return dir
 }
 
-/** A keychain of its own, in a HOME of its own, so the owner's keychain is out of reach. */
-function temporaryKeychain(dir: string) {
-  const target = { path: join(dir, 'test.keychain-db'), password: randomBytes(24).toString('hex') }
-  execFileSync('/usr/bin/security', ['create-keychain', '-p', target.password, target.path], { env: { HOME: dir, PATH: '/usr/bin:/bin' } })
-  return target
-}
+/** The vault as Core opens it at start. */
+const open = (dir: string) => createSecretVault({ fallbackFilePath: join(dir, 'vault.enc.json'), platform: 'darwin', env: {} })
 
-/** The vault as Core opens it at start on a Mac. Without a keychain, as every start before the key moved there. */
-const open = (dir: string, masterKeychain?: MasterKeychain) =>
-  createSecretVault({ fallbackFilePath: join(dir, 'vault.enc.json'), platform: 'darwin', env: {}, masterKeychain })
-const keyFile = (dir: string) => existsSync(join(dir, 'vault.master.key'))
-
-it('a saved key survives the move of the master key to the keychain, and the files left on disk cannot reveal it', { skip: process.platform !== 'darwin' && 'macOS only' }, t => {
+it('a saved key survives a restart, and the vault file alone does not reveal it', t => {
   const dir = folder(t)
   open(dir).setSecret('model', KEY)
-  const keychain = vaultKeychain(dir, temporaryKeychain(dir))
-  assert.equal(open(dir, keychain).getSecret('model'), KEY)
-  assert.equal(keyFile(dir), false, 'the master key is no longer beside the vault')
-  assert.equal(open(dir, keychain).getSecret('model'), KEY, 'after a restart')
+  assert.equal(open(dir).getSecret('model'), KEY)
   assert.ok(!readFileSync(join(dir, 'vault.enc.json'), 'utf8').includes(KEY))
+  renameSync(join(dir, 'vault.master.key'), join(dir, 'elsewhere'))
   assert.throws(() => open(dir).getSecret('model'), /master key/iu)
-})
-
-it('a move of the master key that is cut off or refused loses nothing, and the next start finishes it', t => {
-  const fail = () => { throw new Error('unavailable') }
-  const cutOff: Record<string, (kept: { key?: string }) => MasterKeychain> = {
-    'no keychain': () => ({ get: fail, put: fail }),
-    'before the copy': kept => ({ get: () => kept.key, put: fail }),
-    'after the copy': kept => ({ get: () => kept.key, put: key => { kept.key = key; fail() } }),
-    'damaged copy': kept => ({ get: () => kept.key, put: key => { kept.key = key.replace(/^./u, first => first === '0' ? '1' : '0') } }),
-  }
-  for (const [when, broken] of Object.entries(cutOff)) {
-    const dir = folder(t), kept: { key?: string } = {}
-    const working: MasterKeychain = { get: () => kept.key, put: key => { kept.key = key } }
-    open(dir).setSecret('model', KEY)
-    assert.equal(open(dir, broken(kept)).getSecret('model'), KEY, when)
-    assert.ok(keyFile(dir), when)
-    assert.equal(open(dir, working).getSecret('model'), KEY, when)
-    assert.ok(!keyFile(dir), when)
-    // Moved, and then a start without the keychain: no new key may take the place of the one that opens the vault.
-    assert.throws(() => open(dir, cutOff['no keychain']!(kept)).setSecret('model', 'other'), /keychain/u)
-    assert.equal(open(dir, working).getSecret('model'), KEY, when)
-  }
 })
 
 it('a vault or master key that other accounts can read is refused', t => {
@@ -79,7 +46,10 @@ it('a vault or master key that other accounts can read is refused', t => {
 
 it('a provider key comes back from the keychain exactly as pasted, and is gone once removed', { skip: process.platform !== 'darwin' && 'macOS only' }, t => {
   const dir = folder(t)
-  const keychain = new ProviderKeychain(dir, temporaryKeychain(dir))
+  const target = { path: join(dir, 'test.keychain-db'), password: randomBytes(24).toString('hex') }
+  // Its own HOME, so the owner's keychain settings are out of reach.
+  execFileSync('/usr/bin/security', ['create-keychain', '-p', target.password, target.path], { env: { HOME: dir, PATH: '/usr/bin:/bin' } })
+  const keychain = new ProviderKeychain(dir, target)
   const account = 'a'.repeat(64)
   for (const key of [KEY, '0xdeadbeef', 'sk-"quote"\\slash$1', 'sk-中文-🔑']) {
     keychain.put(account, key)

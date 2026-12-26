@@ -245,16 +245,14 @@ export class LinuxSecretToolVault implements SecretVault {
   }
 }
 
-/** Holds the vault's master key outside the state folder. Both calls throw when the keychain cannot be used. */
-export interface MasterKeychain { get(): string | undefined; put(key: string): void }
-
 export interface HeadlessFileVaultOptions {
   filePath: string
   keyFilePath?: string
   allowKeyFile?: boolean
   masterKey?: string | Buffer
   passphrase?: string
-  keychain?: MasterKeychain
+  keyring?: SecretVault
+  keyringSecretName?: string
   env?: NodeJS.ProcessEnv
 }
 
@@ -340,9 +338,8 @@ export class HeadlessFileVault implements SecretVault {
   private readonly allowKeyFile: boolean
   private readonly explicitMasterKey: Buffer | null
   private readonly explicitPassphrase: string | null
-  private keychain: MasterKeychain | null
-  private keychainKey: Buffer | null = null
-  private keychainRetryAt = 0
+  private readonly keyring: SecretVault | null
+  private readonly keyringSecretName: string
   private readonly env: NodeJS.ProcessEnv
 
   constructor(opts: HeadlessFileVaultOptions) {
@@ -364,7 +361,8 @@ export class HeadlessFileVault implements SecretVault {
     } else {
       this.explicitPassphrase = null
     }
-    this.keychain = opts.keychain ?? null
+    this.keyring = opts.keyring ?? null
+    this.keyringSecretName = opts.keyringSecretName?.trim() || 'aiu/vault-master-key'
   }
 
   private resolvePassphrase(): string | null {
@@ -399,53 +397,6 @@ export class HeadlessFileVault implements SecretVault {
     return generated
   }
 
-  /** The key from the keychain, or from the file while the keychain cannot be used and the key has not moved there. */
-  private resolveKeychainKey(keychain: MasterKeychain, createIfMissing: boolean): Buffer {
-    if (this.keychainKey) return this.keychainKey
-    if (Date.now() >= this.keychainRetryAt) {
-      try {
-        return this.keychainKey = this.settleKeychainKey(keychain)
-      } catch {
-        if (existsSync(this.keyFilePath) || !existsSync(this.filePath)) {
-          this.keychain = null
-          return this.resolveKeyFile(createIfMissing)
-        }
-        // Each attempt may take seconds or make macOS ask to unlock the keychain, so not on every read.
-        this.keychainRetryAt = Date.now() + 60_000
-      }
-    }
-    throw new Error('The vault master key is in the macOS keychain, which cannot be read now')
-  }
-
-  /**
-   * Brings the key to the keychain from wherever the last start left it. The key file goes only after the copy was read
-   * back and is the key that opens the vault, so stopping at any point leaves a file that works, and the next start finishes the move.
-   */
-  private settleKeychainKey(keychain: MasterKeychain): Buffer {
-    const read = () => {
-      const text = keychain.get()
-      return text !== undefined && /^[0-9a-f]{64}$/u.test(text) ? Buffer.from(text, 'hex') : null
-    }
-    const held = read()
-    const hasFile = existsSync(this.keyFilePath), hasVault = existsSync(this.filePath)
-    if (held && (!hasFile || (hasVault && this.opensVault(held)))) {
-      if (hasFile) unlinkSync(this.keyFilePath)
-      return held
-    }
-    if (!hasFile && hasVault) throw new Error('The vault master key is missing')
-    const key = hasFile ? this.resolveKeyFile(false) : randomBytes(32)
-    if (hasVault && !this.opensVault(key)) throw new Error('The vault master key file does not open the vault')
-    keychain.put(key.toString('hex'))
-    const copy = read()
-    if (!copy?.equals(key)) throw new Error('The keychain did not keep the vault master key')
-    if (hasFile) unlinkSync(this.keyFilePath)
-    return copy
-  }
-
-  private opensVault(key: Buffer): boolean {
-    try { return Boolean(this.decrypt(this.parseEnvelope(), key)) } catch { return false }
-  }
-
   private resolveKey(
     createIfMissing: boolean,
     existingSalt?: Buffer,
@@ -463,7 +414,22 @@ export class HeadlessFileVault implements SecretVault {
       const key = scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 })
       return { key, kdf: 'scrypt', salt }
     }
-    if (this.keychain) return { key: this.resolveKeychainKey(this.keychain, createIfMissing) }
+    if (this.keyring) {
+      const existing = this.keyring.getSecret(this.keyringSecretName)
+      if (existing) {
+        const buf = Buffer.from(existing.trim(), 'hex')
+        if (buf.length !== 32) {
+          throw new Error('Invalid master key stored in OS keyring')
+        }
+        return { key: buf }
+      }
+      if (createIfMissing) {
+        const generated = randomBytes(32)
+        this.keyring.setSecret(this.keyringSecretName, generated.toString('hex'))
+        return { key: generated }
+      }
+      throw new Error('Missing vault master key in OS keyring')
+    }
     if (this.allowKeyFile) {
       return { key: this.resolveKeyFile(createIfMissing) }
     }
@@ -472,7 +438,10 @@ export class HeadlessFileVault implements SecretVault {
     )
   }
 
-  private parseEnvelope(): EncryptedVaultEnvelope {
+  private readEnvelope(): { map: Record<string, string>; salt?: Buffer } {
+    if (!existsSync(this.filePath)) {
+      return { map: {} }
+    }
     assertStrictPrivatePermissions(this.filePath, 'Encrypted vault')
     const raw = readFileSync(this.filePath, 'utf8')
     const parsed = JSON.parse(raw) as Partial<EncryptedVaultEnvelope>
@@ -484,21 +453,9 @@ export class HeadlessFileVault implements SecretVault {
       || typeof parsed.tag !== 'string'
       || typeof parsed.ciphertext !== 'string'
     ) throw new Error(`Invalid encrypted vault format at ${this.filePath}`)
-    return parsed as EncryptedVaultEnvelope
-  }
-
-  private readEnvelope(): { map: Record<string, string>; salt?: Buffer } {
-    if (!existsSync(this.filePath)) {
-      return { map: {} }
-    }
-    const parsed = this.parseEnvelope()
     const salt = typeof parsed.salt === 'string' && parsed.salt.length > 0 ? Buffer.from(parsed.salt, 'base64') : undefined
     if (parsed.kdf === 'scrypt' && (!salt || salt.length < 8)) throw new Error(`Missing scrypt salt in encrypted vault at ${this.filePath}`)
     const { key } = this.resolveKey(false, salt)
-    return { map: this.decrypt(parsed, key), salt }
-  }
-
-  private decrypt(parsed: EncryptedVaultEnvelope, key: Buffer): Record<string, string> {
     const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(parsed.iv, 'base64'))
     decipher.setAuthTag(Buffer.from(parsed.tag, 'base64'))
     const plaintext = Buffer.concat([decipher.update(Buffer.from(parsed.ciphertext, 'base64')), decipher.final()]).toString('utf8')
@@ -506,7 +463,7 @@ export class HeadlessFileVault implements SecretVault {
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error(`Corrupted encrypted vault payload at ${this.filePath}`)
     const out: Record<string, string> = {}
     for (const [k, v] of Object.entries(data as Record<string, unknown>)) if (typeof v === 'string') out[k] = v
-    return out
+    return { map: out, salt }
   }
 
   private readMap(): Record<string, string> {
@@ -688,8 +645,6 @@ export interface CreateSecretVaultOptions {
   fallbackKeyFilePath?: string
   masterKey?: string | Buffer
   passphrase?: string
-  /** Used on a Mac by the default backend. */
-  masterKeychain?: MasterKeychain
   platform?: NodeJS.Platform
   env?: NodeJS.ProcessEnv
 }
@@ -702,13 +657,13 @@ export function createSecretVault(opts: CreateSecretVaultOptions = {}): SecretVa
   }
   const fallbackFilePath = resolve(opts.fallbackFilePath ?? resolveMecPaths({ env }).vaultEncPath)
   const defaultKeyFilePath = opts.fallbackKeyFilePath ?? join(dirname(fallbackFilePath), 'vault.master.key')
-  const fileVault = (keychain?: MasterKeychain) => new HeadlessFileVault({
+  const fileVault = (keyring?: SecretVault) => new HeadlessFileVault({
     filePath: fallbackFilePath,
     keyFilePath: defaultKeyFilePath,
     allowKeyFile: true,
     masterKey: opts.masterKey,
     passphrase: opts.passphrase,
-    keychain,
+    keyring,
     env,
   })
   if (backend === 'file') {
@@ -735,7 +690,7 @@ export function createSecretVault(opts: CreateSecretVaultOptions = {}): SecretVa
   }
 
   const platform = opts.platform ?? process.platform
-  const encryptedStore = fileVault(platform === 'darwin' ? opts.masterKeychain : undefined)
+  const encryptedStore = fileVault()
   if (injectedJson) {
     return new SwiftHostInjectedVault(injectedJson, encryptedStore)
   }

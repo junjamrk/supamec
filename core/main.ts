@@ -52,7 +52,7 @@ import { createEngine as createEngineRuntime } from './bootstrap/runtime.ts'
 import type { EngineOptions } from './bootstrap/types.ts'
 import { hasConfiguredProviderToken } from './model/credentials.ts'
 import { ProviderAccess } from './model/provider-access.ts'
-import { ProviderKeychain, vaultKeychain } from './model/provider-keychain.ts'
+import { ProviderKeychain } from './model/provider-keychain.ts'
 import { initialChiefModel } from './harness/chief-spec.ts'
 import { createModelRouter, loadProvidersStore, LOGICAL_MODEL_ROLES, type LogicalRole, type ModelRouter } from './model/router.ts'
 import type { OutboundConnector } from './outbound/gate.ts'
@@ -185,7 +185,6 @@ export function createSuperAgentDaemon(options: BootCoreOptions = {}) {
   const isTestEnv = !options.liveCliMode && (process.env.NODE_TEST_CONTEXT !== undefined || Boolean(options.config?.stateDir || options.config?.dbPath || assembled))
   const vault = createSecretVault({
     fallbackFilePath: paths.vaultEncPath,
-    masterKeychain: vaultKeychain(stateDir, options.temporaryKeychain),
     backend: isTestEnv && !readMecEnv(process.env, 'MEC_VAULT_PASSPHRASE')?.trim() ? 'memory' : isTestEnv ? 'file' : 'auto',
   })
   // Core only stores its own token. The api-token file stays: launchers and
