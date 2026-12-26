@@ -201,6 +201,7 @@ export class ProgramDirectory {
   private readers = new Map<string, ProgramReader>()
   private agents = new Map<string, NonNullable<Discovered['agent']>>()
   private available?: SearchPath['available']
+  private closed = false
   private pending?: Promise<readonly ProgramStatus[]>
   private readonly installs = new Map<string, Promise<void>>()
   private readonly failures = new Map<string, { reason: InstallFailure; at: number }>()
@@ -257,7 +258,13 @@ export class ProgramDirectory {
     return agent && this.available?.(agent.command) ? agent : undefined
   }
 
+  /** An install may finish on disk after shutdown. Only the next Core may register it. */
+  close(): void {
+    this.closed = true
+  }
+
   refresh(): Promise<readonly ProgramStatus[]> {
+    if (this.closed) return Promise.resolve(this.statuses)
     this.pending ??= this.scan().finally(() => { this.pending = undefined })
     return this.pending
   }
@@ -307,6 +314,7 @@ export class ProgramDirectory {
     options?: InstallProgramOptions & { fetchFn?: typeof fetch },
   ): Promise<readonly ProgramStatus[]> {
     const { stateDir, isolated } = this.options
+    if (this.closed) throw Error('智能体目录已关闭')
     if (!stateDir) throw Error('没有安装目录')
     if (isolated || process.env.MEC_NETWORK_DISABLED === '1') throw new InstallError('install_offline', '离线模式无法从 ACP 注册表安装')
     const key = `registry:${agent.id}`
@@ -327,11 +335,13 @@ export class ProgramDirectory {
 
   private async installOnce(id: Installable, options?: InstallProgramOptions) {
     const { stateDir, isolated } = this.options
+    if (this.closed) throw Error('智能体目录已关闭')
     if (!stateDir) throw Error('没有安装目录')
     const alreadyComplete = (status?: ProgramStatus) =>
       ['ready', 'signed_out'].includes(status?.state ?? '') && (id === 'antigravity' || Boolean(this.keyAgentExecutable(id, id)))
     if (alreadyComplete(this.statuses.find(s => s.id === id)) &&
       alreadyComplete((await this.refresh()).find(s => s.id === id))) return
+    if (this.closed) return
     const scope: InstallScope = this.needsBridge.has(id) ? 'bridge' : 'program'
     await (this.options.installer ?? installProgram)(
       stateDir,
@@ -342,6 +352,7 @@ export class ProgramDirectory {
     )
     await this.pending
     const installed = (await this.refresh()).find(s => s.id === id)
+    if (this.closed) return
     if (!installed?.version || !['ready', 'signed_out', ...(scope === 'bridge' ? ['unknown'] : [])].includes(installed.state)) throw new InstallError('install_not_detected', '没有探测到程序')
     if (id !== 'antigravity' && (!this.keyReader(id) || !this.keyAgentExecutable(id, id))) {
       throw new InstallError('install_not_detected', '程序适配器未安装完整')
@@ -373,7 +384,9 @@ export class ProgramDirectory {
     ]
     const mergedOverrides = { ...installedRegistry.commands, ...(this.options.overrides ?? {}) }
     const path = await searchPath({ ...this.options, overrides: mergedOverrides })
+    if (this.closed) return this.statuses
     const results = await Promise.all(mergedTable.map(entry => discover(entry, path, builtinIds.has(entry.id))))
+    if (this.closed) return this.statuses
     const statuses = results.map(({ status }) => programStatusSchema.parse(status))
       .sort((a, b) => Number(a.state === 'not_installed') - Number(b.state === 'not_installed'))
     const agents: AcpAgentConfig[] = []

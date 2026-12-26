@@ -83,6 +83,7 @@ export class RuntimeServices {
     this.twinDirectory = undefined
     this.readingDraft = undefined
     this.connections = undefined
+    this.programs?.close()
     this.programs = undefined
     this.programAssistants = undefined
     this.usage = undefined

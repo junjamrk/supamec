@@ -31,7 +31,11 @@ function machine(t: TestContext, install: (id: string, scope: InstallScope | und
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'first-run-')))
   const previous = { HOME: process.env.HOME, MEC_STATE_DIR: process.env.MEC_STATE_DIR, PATH: process.env.PATH }
   const store = new Store(':memory:')
-  t.after(() => { store.close(); Object.assign(process.env, previous); rmSync(root, { recursive: true, force: true }) })
+  const shutdown = () => {
+    store.context.services.clear()
+    if (store.rawDb.isOpen) store.close()
+  }
+  t.after(() => { shutdown(); Object.assign(process.env, previous); rmSync(root, { recursive: true, force: true }) })
   const state = join(root, 'state')
   for (const name of ['home', 'state', 'bin']) mkdirSync(join(root, name))
   Object.assign(process.env, { HOME: join(root, 'home'), MEC_STATE_DIR: state, PATH: join(root, 'bin') })
@@ -62,15 +66,20 @@ function machine(t: TestContext, install: (id: string, scope: InstallScope | und
   const connections = new ProviderConnections({ store, owner, stateDir: state, access, now: () => 1 })
   store.context.services.connections = connections
   const see = (id: string) => assistants.view().find(row => row.id === id)!
-  return { programs, connections, see }
+  return { programs, connections, see, shutdown }
 }
 
 const claude = { purpose: 'thinking', selected: { kind: 'program', id: 'claude-code', model: '' } } as const
 
 it('a detected agent gets its bridge without being asked, and says so while it waits', mac, async t => {
   const release = Promise.withResolvers<void>()
+  const other = Promise.withResolvers<void>()
   const asked: string[] = []
-  const { programs, connections, see } = machine(t, async (id, scope, place) => { asked.push(`${id}:${scope}`); await release.promise; place() })
+  const { programs, connections, see, shutdown } = machine(t, async (id, scope, place) => {
+    asked.push(`${id}:${scope}`)
+    await (id === 'codex' ? other : release).promise
+    place()
+  })
   await programs.refresh()
   assert.deepEqual(asked.sort(), ['claude-code:bridge', 'codex:bridge'], 'only the small package, and only for agents that are there')
   assert.equal(see('claude-code').preparing, true)
@@ -84,6 +93,12 @@ it('a detected agent gets its bridge without being asked, and says so while it w
   assert.equal(see('claude-code').preparing, undefined)
   assert.equal(connections.state().thinking?.id, 'claude-code')
   assert.equal(asked.length, 2, 'nothing was downloaded twice')
+
+  // The other bridge can finish on disk after the owner has quit.
+  const late = programs.install('codex')
+  shutdown()
+  other.resolve()
+  await late
 })
 
 it('a bridge is prepared before the owner signs in', mac, async t => {
