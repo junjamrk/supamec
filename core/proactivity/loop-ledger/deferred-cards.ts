@@ -14,7 +14,6 @@ export interface StoredDeferredAgencyCard {
   evidence: string[]
   researchSummary: string | null
   draftText: string | null
-  preResearchDispatched: boolean
   status: DeferredAgencyCardStatus
   expiresAt: number | null
   metadata: Record<string, unknown>
@@ -34,7 +33,6 @@ export interface DeferredAgencyCardUpsertInput {
   evidence?: string[]
   researchSummary?: string | null
   draftText?: string | null
-  preResearchDispatched?: boolean
   status?: DeferredAgencyCardStatus
   expiresAt?: number | null
   metadata?: Record<string, unknown>
@@ -55,7 +53,6 @@ function mapDeferredCardLoop(r: UnifiedLoopRecord): StoredDeferredAgencyCard {
     evidence: Array.isArray(meta.evidence) ? meta.evidence.map(String) : [],
     researchSummary: typeof pre.researchSummary === 'string' ? pre.researchSummary : r.summary,
     draftText: typeof pre.draftText === 'string' ? pre.draftText : null,
-    preResearchDispatched: Boolean(meta.preResearchDispatched ?? pre.preResearchDispatched),
     status, expiresAt: r.slaDueAt ?? r.dueAt, metadata: extra, createdAt: r.openedAt, updatedAt: r.updatedAt,
   }
 }
@@ -79,8 +76,8 @@ export function createDeferredCardsHandle(loops: UnifiedLoopLedger) {
         conversationKey: input.conversationKey, entityKey: `conv:${input.conversationKey}`,
         tier: initLevel >= 2 ? 'L2' : 'L3', confidence: 'high', urgency: 'today',
         originSource: 'deferred_agency_cards', originId: input.cardId, openedAt: input.createdAt ?? now, nowMs: now,
-        preDraft: { draftText: input.draftText ?? null, researchSummary: input.researchSummary ?? null, initiativeLevel: initLevel, preResearchDispatched: Boolean(input.preResearchDispatched) },
-        metadata: { deferredStatus: status, conversationId: input.conversationId ?? null, initiativeLevel: initLevel, evidence: input.evidence ?? [], preResearchDispatched: Boolean(input.preResearchDispatched), extra: input.metadata ?? {} },
+        preDraft: { draftText: input.draftText ?? null, researchSummary: input.researchSummary ?? null, initiativeLevel: initLevel },
+        metadata: { deferredStatus: status, conversationId: input.conversationId ?? null, initiativeLevel: initLevel, evidence: input.evidence ?? [], extra: input.metadata ?? {} },
       }))
     },
     getById: (cardId: string): StoredDeferredAgencyCard | null => {

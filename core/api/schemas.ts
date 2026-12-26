@@ -75,7 +75,7 @@ export const apiEventSchema = sseEvents({
   cancelled_oob: z.object({
     owner: z.string(), stream: z.string(),
     clearedLoopIds: z.array(z.string()),
-    abortedPreResearchCount: z.number().int().nonnegative(), timestampMs: z.number(),
+    timestampMs: z.number(),
   }),
 })
 export type ApiEvent = z.infer<typeof apiEventSchema>

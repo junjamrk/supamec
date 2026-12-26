@@ -5,8 +5,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
 import { HarnessFacade } from '../harness/facade.ts'
-import { UnifiedPolicyGate } from '../policy/gate.ts'
-import { DeferredAgencyCoordinator } from '../proactivity/deferred-agency.ts'
 import { DelegationCoordinator } from '../proactivity/delegation-coordinator.ts'
 import { Store } from '../storage/store.ts'
 import { bootAcpDaemon, OWNER, script } from './acp-daemon-fixture.ts'
@@ -81,32 +79,6 @@ it('an assistant cannot make one that may do more than itself', async t => {
     assert.throws(() => harness.defineAgent({ ...nested, ...more }), /owner AgentSpec/u, JSON.stringify(more))
   }
   assert.deepEqual(harness.defineAgent({ ...nested, tools: undefined }).tools, ['file_read'])
-})
-
-it('looking something up ahead of a reply stops when the owner answers or takes the permission back, and is not done twice', async t => {
-  const store = new Store(':memory:'), gate = new UnifiedPolicyGate(store.rawDb), stream = 'inbox'
-  const agency = new DeferredAgencyCoordinator(store, { delegation: {
-    allows: (owner, room) => gate.resolveDials(owner, ['contact:' + room, room]).initiative.value >= 3,
-    subscribe: listener => gate.onInitiativeChange(listener),
-  } })
-  t.after(() => { agency.dispose(); store.close() })
-  let working: AbortSignal | undefined
-  const lookUp = (sourceRef: string, more: object = {}) => agency.process({ owner: 'o', conversationKey: stream, stream, title: 'Look it up', initiativeLevel: 3, sourceRef,
-    runReadOnlyHelper: ({ signal }) => { working = signal; return new Promise(() => {}) }, ...more })
-  gate.setDial('o', 'contact:' + stream, 'initiative', 3)
-  const first = lookUp('m1')
-  gate.setDial('o', 'contact:' + stream, 'initiative', 2)
-  assert.deepEqual([working?.aborted, await first], [true, null])
-  let calls = 0
-  await lookUp('m2', { conversationKey: 'other', runReadOnlyHelper: () => { calls += 1; return { evidence: [] } } })
-  assert.equal(calls, 0, 'not without the permission')
-
-  gate.setDial('o', 'contact:' + stream, 'initiative', 3)
-  const second = lookUp('m3')
-  agency.cancelForConversation('o', stream)
-  assert.deepEqual([working?.aborted, await second], [true, null])
-  assert.equal(await lookUp('m3', { runReadOnlyHelper: () => { calls += 1; return { evidence: [] } } }), null)
-  assert.equal(calls, 0)
 })
 
 it('scheduled work that could not start is tried again by a later Core, once, unless it was cancelled', async t => {

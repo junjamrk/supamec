@@ -21,7 +21,6 @@ import { createAppBuildAnnouncer } from './app-build-announcer.ts'
 import { createAppAlertReader } from './app-alerts.ts'
 import { createAppNoticeDelivery } from './app-notices.ts'
 import { createHostCodingAgentRunner } from './app-coding-runner.ts'
-import { triageModelPort } from './reading.ts'
 import { retireOldApps } from './retired-apps.ts'
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 
@@ -116,7 +115,7 @@ export function wirePlan9RuntimeServices(params: {
   const stateDir = options.paths?.stateDir
     ?? (options.dbPath !== ':memory:' ? dirname(options.dbPath) : undefined)
   if (stateDir) {
-    const modelPort = triageModelPort(options, config)
+    const modelPort = config?.triageModel
     directoryAppRuntime = getOrCreateDirectoryAppRuntime({
       storeKey: store,
       owner: ownerForKnowledge,

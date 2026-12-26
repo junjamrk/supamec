@@ -286,17 +286,17 @@ export class PerceptionBridge {
     messageId?: string
     text?: string
     nowMs?: number
-  }): Promise<{ clearedLoopIds: string[]; abortedPreResearchCount: number; elapsedMs: number }> {
+  }): Promise<{ clearedLoopIds: string[]; elapsedMs: number }> {
     const t0 = Date.now()
     const owner = input.owner ?? this.owner
     const now = input.nowMs ?? input.msgTs ?? this.clockMs()
     const convId = input.conversationId ?? input.stream
-    const deferredCancel = this.deferredAgency?.cancelOnOwnerReplyWithDetails({
+    this.deferredAgency?.cancelOnOwnerReply({
       owner,
       conversationId: convId,
       stream: input.stream,
       nowMs: now,
-    }) ?? { cancelled: false, abortedCount: 0, cancelledCardIds: [] }
+    })
 
     // Sending or seeing a reply cancels work in progress. It does not prove that the request was answered.
     if (input.text?.trim()) {
@@ -336,10 +336,9 @@ export class PerceptionBridge {
       owner,
       stream: input.stream,
       clearedLoopIds: cleared,
-      abortedPreResearchCount: deferredCancel.abortedCount,
       timestampMs: now,
     })
-    return { clearedLoopIds: cleared, abortedPreResearchCount: deferredCancel.abortedCount, elapsedMs: Date.now() - t0 }
+    return { clearedLoopIds: cleared, elapsedMs: Date.now() - t0 }
   }
 
   async recordPresence(input: BridgePresenceInput): Promise<{ workflowState: WorkflowStateKind; triggeredBoundary: ReleaseBoundaryKind | null }> {

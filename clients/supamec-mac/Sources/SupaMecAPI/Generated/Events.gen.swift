@@ -84,14 +84,12 @@ extension ApiEvent {
     public var owner: String
     public var stream: String
     public var clearedLoopIds: [String]
-    public var abortedPreResearchCount: Int
     public var timestampMs: Double
 
-    public init(owner: String, stream: String, clearedLoopIds: [String], abortedPreResearchCount: Int, timestampMs: Double) {
+    public init(owner: String, stream: String, clearedLoopIds: [String], timestampMs: Double) {
       self.owner = owner
       self.stream = stream
       self.clearedLoopIds = clearedLoopIds
-      self.abortedPreResearchCount = abortedPreResearchCount
       self.timestampMs = timestampMs
     }
   }

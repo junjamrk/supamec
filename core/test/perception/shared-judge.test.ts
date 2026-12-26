@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { VirtualClock } from '../../clock.ts'
-import { chatOutput } from '../../derive/chat-intake-types.ts'
 import { ChatWorker } from '../../derive/chat-worker.ts'
 import { formatRef, type Change, type Ref } from '../../domain.ts'
 import { HttpModel } from '../../model/structured.ts'
 import type { ModelPort, UserSessionConnector } from '../../ports.ts'
-import { PerceptionJudge } from '../../perception/judge.ts'
 import { AmbientEngagement } from '../../proactivity/ambient-engagement.ts'
 import { Store } from '../../storage/store.ts'
 
@@ -86,29 +84,6 @@ for (const order of ['chat-first','ambient-first','concurrent'] as const) {
     assert.equal(calls,1)
   })
 }
-
-test('partial batches reuse durable judgments only within their own grant and lane', async t => {
-  const store = new Store(':memory:')
-  t.after(() => store.close())
-  const requests: string[][] = []
-  const model: ModelPort = { model:'fixture', async generate(req) {
-    requests.push(JSON.parse(req.context))
-    return req.output.parse({items:[],ambient:{engage:false,reason:'quiet',triggerEventId:null}})
-  } }
-  const evaluate = (judge:PerceptionJudge,lane:string,version:string,ids:string[]) =>
-    judge.evaluate(lane,version,ids,model,missing=>({purpose:'draft',promptVersion:'fixture',sensitivity:'normal',
-      instructions:'',schemaName:'fixture',output:chatOutput,context:JSON.stringify(missing)}))
-  const judge = new PerceptionJudge(store.rawDb)
-  await Promise.all([evaluate(judge,'alice','v1',['one','two']),evaluate(judge,'alice','v1',['two','three'])])
-  assert.deepEqual(requests,[['one','two'],['three']])
-  const reopened = new PerceptionJudge(store.rawDb)
-  const reused = await evaluate(reopened,'alice','v1',['three','one'])
-  assert.equal(reused.ambient?.reason,'quiet')
-  assert.equal(requests.length,2)
-  await evaluate(reopened,'alice','v2',['two'])
-  await evaluate(reopened,'bob','v1',['two'])
-  assert.equal(requests.length,4)
-})
 
 test('a reply to a verified forward waits for the stricter source grant and resumes once', async t => {
   const store = new Store(':memory:')

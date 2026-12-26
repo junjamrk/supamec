@@ -9,7 +9,6 @@ import { SessionPreferences } from '../sessions/state.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
-import { PerceptionJudge } from '../perception/judge.ts'
 import { ReadingWork } from '../reading/work.ts'
 import { AgentJudge } from '../reading/agent-judge.ts'
 import { decodeChat } from '../reading/codecs.ts'
@@ -95,8 +94,8 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
 
   /** `queuedMs` is how long the message waited in the reading queue before the twin read it.
    * `releasedMs` ties the reply to a predecessor that finished that long ago, `followUp` makes it a clock-driven nudge. */
-  async function arm(prepared?: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean
-    sleptMs?: number; historyLane?: boolean }) {
+  async function arm(prepared: { queuedMs: number; replyRisk?: string; releasedMs?: number; followUp?: boolean
+    sleptMs?: number; historyLane?: boolean } = { queuedMs: 0, replyRisk: 'clear' }) {
     for (const [author, body] of [[member, '苏晴好'], [peer, '我是苏晴']] as const) {
       await clock.advanceBy(1000)
       archive(add(author, body))
@@ -109,24 +108,21 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     const row = add(peer, '说明书是哪一版？')
     archive(row)
     // `sleptMs` 是这条消息发出后、本机第一次轮询到它之前的那段时间。
-    if (prepared?.sleptMs) await clock.advanceBy(prepared.sleptMs)
+    if (prepared.sleptMs) await clock.advanceBy(prepared.sleptMs)
     const receivedAt = now()
     const lane = { key: 'lane-1', client: { archiveAccess: 'private' }, scope: { owner, project: 'demo', connector: 'slack',
       sessionOwner: member, stream: dm, aliases: [], sensitivity: 'unknown', session: record.id, direct: true, timeZone: 'UTC' } }
-    if (prepared?.followUp) store.context.services.readingLane = () => lane as never
+    if (prepared.followUp) store.context.services.readingLane = () => lane as never
     // 催办的那一条在阅读队列里有行。前件办结是不是补读来的，由 taskPermit 判在票据上。
-    if (prepared?.followUp) {
+    if (prepared.followUp) {
       new ReadingWork(store.rawDb).put(lane as never, 'fixture', row.id, '', row.occurredAt, receivedAt, true, true, 'direct')
     }
-    if (prepared) await clock.advanceBy(prepared.queuedMs)
+    await clock.advanceBy(prepared.queuedMs)
     route.confirmHead = confirmHead
     const key = await handleInbound({
       ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
-      judge: new PerceptionJudge(store.rawDb), verify: async () => true, changed() {},
-      model: { model: 'fixed', async generate() {
-        return { items: [], ambient: { engage: true, attention: 'needs', triggerEventId: row.id, reason: 'r', replyText: reply } }
-      } },
-    } as never, prepared && {
+      verify: async () => true, changed() {},
+    } as never, {
       owner, connector: 'slack', member, stream: dm, version: 'fixture', event: row.id, rev: undefined, receivedAt,
       replyText: reply, model: 'fixture-a', needsOwner: true, current: () => true, stillAllowed: () => true,
       replyRisk: prepared.replyRisk,
@@ -142,7 +138,7 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
   /** The owner answers in their own words, and `verdict` is what the agent makes of it next to the draft. */
   async function answer(body: string, verdict: 'same' | 'different' | undefined) {
     const asked: DecisionRequest[] = []
-    store.context.services.judge = new AgentJudge({ fallback: () => undefined, models: () => ({
+    store.context.services.judge = new AgentJudge({ models: () => ({
       describe: () => ({ available: true }),
       async decide(request: DecisionRequest) {
         asked.push(request)
@@ -154,7 +150,7 @@ function conversation(t: { after(fn: () => void): void }, reply: string) {
     const row = add(member, body)
     archive(row)
     await handleInbound({ ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
-      judge: new PerceptionJudge(store.rawDb), verify: async () => true, changed() {} } as never)
+      verify: async () => true, changed() {} } as never)
     await new Promise(resolve => setImmediate(resolve))
     return asked
   }

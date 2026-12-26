@@ -476,6 +476,8 @@ export function wireAgentSpecSync(params: {
   if (config?.chief) {
     seedChiefSpec(store.harness, ownerForKnowledge, options.initialChiefModel ?? config.chief.model.model, options.clock.now().getTime())
   }
+  // The helper that looked things up ahead of a reply is gone. An older install still holds its spec.
+  if (store.harness.getAgentSpec('pre-research-worker')) specSync.deleteSpec('pre-research-worker')
   const report = specSync.syncAll()
   if (options.runtime?.watchAgentSpecs) {
     specSync.startWatch()

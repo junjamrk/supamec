@@ -11,6 +11,7 @@ import { VirtualClock } from '../clock.ts'
 import { CoreContext } from '../context.ts'
 import type { SourceAdapter } from '../connectors/source-adapter.ts'
 import { createEngine } from '../main.ts'
+import type { Ref } from '../domain.ts'
 import type { ModelPort, ModelRequest } from '../ports.ts'
 import type { DecisionRequest } from '../reading/decision.ts'
 import type { DecisionResult, ReadingModels } from '../reading/models.ts'
@@ -26,8 +27,6 @@ type Item = { id: string; evidence?: unknown }
 export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts: {
   /** What the reader concludes about a message, where it differs from "nothing to do". */
   answers?: (id: string) => Record<string, unknown>
-  /** The reply a judged inbound message gets. Its sender is then waiting for the owner. */
-  reply?: string
   alerts?: boolean
   /** What the owner's own agent concludes about an item of a declared source. */
   judge?: (evidence: string) => Partial<Judgment>
@@ -43,10 +42,6 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
     async generate<T>(req: ModelRequest<T>): Promise<T> {
       const items = (JSON.parse(req.context) as { items?: Item[] }).items ?? []
       asked.push({ sensitivity: req.sensitivity, stage: req.usageContext?.stage, ids: items.map(i => i.id) })
-      if (req.schemaName === 'inbound_draft') {
-        const [message] = (JSON.parse(req.context) as { messages: Array<{ eventId: string }> }).messages
-        return req.output.parse({ items: [], ambient: { engage: !!opts.reply, reason: 'direct', triggerEventId: message!.eventId, replyText: opts.reply ?? null, attention: 'needs' } })
-      }
       if (req.usageContext?.stage === 'deep') return req.output.parse({ summary: 's', quote: 'q', dueAt: null, replyText: null })
       return req.output.parse({ items: items.map(({ id }) => ({ id, answers: {
         needs_owner: false, worth_knowing: false, commitment: false, urgency: 'normal',
@@ -121,6 +116,13 @@ export async function sourceEngine(t: TestContext, adapter: SourceAdapter, opts:
         const result = await client.callTool({ name, arguments: args })
         return JSON.parse((result.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>
       } finally { await client.close() }
+    },
+    /** The reader's agent has read a message and proposes a reply. This source cannot send, so its sender is then waiting for the owner. */
+    async propose(message: string, replyText: string) {
+      const row = db.prepare('SELECT source, member, version, event, stream FROM reading_items WHERE event LIKE ?').get('%' + message)!
+      await context.services.readingDraft!({ owner, connector: String(row.source), member: row.member as Ref, stream: row.stream as Ref,
+        version: String(row.version), event: row.event as Ref, rev: undefined, receivedAt: clock.now().getTime(), replyText, replyRisk: 'clear',
+        model: 'mock-reader', needsOwner: true })
     },
     /** What both clients do: connect, then send the owner's one answer about recent history. */
     async connect(id: string, history: 'approved' | 'declined') {

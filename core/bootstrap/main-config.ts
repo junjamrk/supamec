@@ -311,21 +311,6 @@ export function createSensitivityPolicy(
   }
 }
 
-export function wrapGracefulTriageModel(
-  base: ModelPort,
-  hasToken: () => boolean,
-): ModelPort {
-  return {
-    model: base.model,
-    async generate<T>(request: ModelRequest<T>): Promise<T> {
-      if (!hasToken()) {
-        throw new ModelFailure('transport')
-      }
-      return base.generate(request)
-    },
-  }
-}
-
 export function wrapGracefulChiefModel(
   base: ChatModelPort,
   hasToken: () => boolean,

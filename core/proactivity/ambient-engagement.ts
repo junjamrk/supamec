@@ -1,4 +1,3 @@
-import type { ObservationGrant } from '../perception/judge.ts'
 import { migrateJudgeReceipts } from '../storage/migrations/050-judge.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { ensureAmbientEngagementSchema as ensureAmbientEngagementSchemaMigration } from '../storage/migrations/index.ts'
@@ -141,6 +140,8 @@ export function resolveGroupAddressing(input: GroupAddressingInput): GroupAddres
   return { tier: 5, matched: false, broadcast: false }
 }
 
+export interface ObservationGrant { connector: string; member: string; version: string }
+
 export interface ObservedAmbientMessage {
   grant?: ObservationGrant
   owner: string
@@ -222,8 +223,8 @@ export interface AmbientEngagementOptions {
 /**
  * Decides whether and when the agent joins a group conversation: listening policy, quiescence
  * batching, anti-ping-pong, evidence requirements and the reply loop. It never calls a model itself;
- * the verdict comes through `judge`, which is wired to the single PerceptionJudge (the one judgment
- * shared with chat triage), so there is exactly one judge in the perception pipeline.
+ * the verdict comes through `judge`, which is wired to the judgment
+ * chat triage already made, so a message is judged once.
  */
 export class AmbientEngagement {
   private readonly db: DatabaseSync

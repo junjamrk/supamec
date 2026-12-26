@@ -1,6 +1,4 @@
 import { wireAmbientReading } from './ambient-reading.ts'
-import { streamSessionId } from '../sessions/memory.ts'
-import { isScopedPage } from '../knowledge/scope.ts'
 import { announceCard, triageUnknownCards } from './card-announcements.ts'
 import { notifyReadOnlyRequest } from './alert-outbox.ts'
 import { stageReadingDraft } from '../reading/draft.ts'
@@ -8,7 +6,6 @@ import { handleInbound } from '../sessions/inbound.ts'
 import { isAutomationOutcome } from '../proactivity/automation-plan.ts'
 import type { SourceFrame } from '../perception/pipeline.ts'
 import { projectSourceChange } from '../perception/source-events.ts'
-import { PerceptionJudge } from '../perception/judge.ts'
 import type { ScenarioPackRegistry } from '../pack-ports.ts'
 import type { CardRouter } from '../derive/card-router.ts'
 import { participantRefSchema, plainText, streamSchema, type Change, type Ref } from '../domain.ts'
@@ -25,14 +22,7 @@ import type { AmbientEngagement, AmbientBatchEvaluationResult } from '../proacti
 import { ProactiveArbitrator } from '../proactivity/arbitrator.ts'
 import { AttentionEngine } from '../proactivity/attention.ts'
 import { DelegationCoordinator } from '../proactivity/delegation-coordinator.ts'
-import {
-  DEFAULT_PRE_RESEARCH_BUDGET_TOKENS,
-  DEFAULT_PRE_RESEARCH_MAX_CONCURRENCY,
-  DEFAULT_PRE_RESEARCH_MIN_BATTERY_PERCENT,
-  DEFAULT_PRE_RESEARCH_TIMEOUT_MS,
-  READ_ONLY_PRE_RESEARCH_TOOLS,
-  type DeferredAgencyLevel,
-} from '../proactivity/deferred-agency.ts'
+import type { DeferredAgencyLevel } from '../proactivity/deferred-agency.ts'
 import { DeferredAgencyCoordinator, isDeepCodingApp, isWithinQuietHours, judgeProactiveTrigger, type ProactivityPolicy } from '../proactivity/engine.ts'
 import { UnifiedLoopLedger } from '../proactivity/unified-loops.ts'
 import { PerceptionBridge } from '../proactivity/perception-bridge.ts'
@@ -44,20 +34,7 @@ import { createRoutineExecutor, startEngineBackgroundTimers, type RoutineTrigger
 import type { EngineOptions, MutableBootRefs, PersonalWorkerOptions } from './types.ts'
 import { hostTimeZone } from '../clock.ts'
 
-function sanitizeStylePlaybookSnippet(raw: string | null | undefined): string {
-  if (!raw) return ''
-  const strippedFrontmatter = raw.replace(/^---[\s\S]*?---\s*/u, '')
-  const clean = strippedFrontmatter
-    .replace(/<private_memory[^>]*>[\s\S]*?<\/private_memory>/giu, '')
-    .replace(/<private[^>]*>[\s\S]*?<\/private>/giu, '')
-    .replace(/^\s*\[private\].*$/gmu, '')
-    .replace(/^\s*#\s+.*$/gmu, '')
-    .trim()
-  return clean.slice(0, 240)
-}
-
 export interface ProactivityBundle {
-  perceptionJudge: PerceptionJudge
   openLoops: UnifiedLoopLedger
   deferredAgency: DeferredAgencyCoordinator
   routineScheduler: RoutineScheduler
@@ -130,28 +107,7 @@ export function wireProactivitySubsystems(params: {
     nextBriefingAt: (owner, at) => nextBriefingAt(routineScheduler, owner, at),
   })
 
-  const deferredAgency = new DeferredAgencyCoordinator(store, {
-    delegation: {
-      allows: (owner, stream) => policyGate.resolveDials(owner, [`contact:${stream}`, stream]).initiative.value >= 3,
-      subscribe: listener => policyGate.onInitiativeChange(listener),
-    },
-    maxConcurrentPreResearch: DEFAULT_PRE_RESEARCH_MAX_CONCURRENCY,
-    defaultBudgetTokens: DEFAULT_PRE_RESEARCH_BUDGET_TOKENS,
-    defaultTimeoutMs: DEFAULT_PRE_RESEARCH_TIMEOUT_MS,
-    minBatteryPercentUnplugged: DEFAULT_PRE_RESEARCH_MIN_BATTERY_PERCENT,
-    shouldSkipPreResearch: () => {
-      const presence = attentionEngine.getLatestPresenceSnapshot(ownerForKnowledge)
-      if (
-        presence
-        && presence.charging === false
-        && presence.batteryPercent !== null
-        && presence.batteryPercent < DEFAULT_PRE_RESEARCH_MIN_BATTERY_PERCENT
-      ) {
-        return { skip: true, reason: `battery_${presence.batteryPercent}pct_unplugged` }
-      }
-      return { skip: false }
-    },
-  })
+  const deferredAgency = new DeferredAgencyCoordinator(store)
   deferredAgency.hydratePendingCards(ownerForKnowledge, options.clock.now().getTime())
 
   const perceptionBridge = new PerceptionBridge({
@@ -187,8 +143,6 @@ export function wireProactivitySubsystems(params: {
     nowMs: () => options.clock.now().getTime(),
     loops: store.openLoops,
   })
-  const perceptionJudge = new PerceptionJudge(store.rawDb, () => options.clock.now().getTime())
-  const ambientModel = config?.chatIntake ? config.chatIntake.model : config?.triageModel
   const { ambientEngagement, latestAmbientReplies } = wireAmbientReading({ store, ownerForKnowledge, refs, config, clock: options.clock })
 
   const briefingService = new UnifiedBriefingService({
@@ -280,162 +234,18 @@ export function wireProactivitySubsystems(params: {
     if (initiativeLevel < 2) return
     const streamSens = config?.chief?.streamSensitivity?.(input.stream as Ref) ?? 'normal'
     if (streamSens === 'l4') return
-    const safeMaxSensitivity: 'normal' | 'unknown' = streamSens === 'unknown' ? 'unknown' : 'normal'
-    void deferredAgency.process({
+    const card = deferredAgency.process({
       owner: ownerForKnowledge,
       conversationKey: input.conversationKey ?? input.stream,
       stream: input.stream,
       project: config?.chief?.defaultProject,
       title: input.title,
       initiativeLevel,
-      maxSensitivity: safeMaxSensitivity,
       sourceRef: input.sourceRef,
-      budgetTokens: DEFAULT_PRE_RESEARCH_BUDGET_TOKENS,
-      timeoutMs: DEFAULT_PRE_RESEARCH_TIMEOUT_MS,
       ...(input.preDraftText ? { preDraftText: input.preDraftText } : {}),
       nowMs: input.atMs,
-      ...(initiativeLevel >= 3
-        ? {
-            runReadOnlyHelper: async (ctx) => {
-              const harnessRef = refs.harness
-              if (config?.chief?.model && harnessRef) {
-                const helperMaxTurns = Math.min(4, ctx.maxSteps)
-                const helperTimeoutMs = Math.min(DEFAULT_PRE_RESEARCH_TIMEOUT_MS, ctx.timeoutMs)
-                const helperBudgetTokens = Math.min(DEFAULT_PRE_RESEARCH_BUDGET_TOKENS, ctx.budgetTokens)
-                const activeWorkspaceCwd = store.context.services.workspaceSensor?.getLatest(ctx.owner)?.activeRepoPath
-                  ?? store.context.services.workspaceManager?.getActiveWorkspaceRoot()
-                  ?? options.runtime?.workspaceDir
-                const { run } = harnessRef.startRun({
-                  owner: ctx.owner,
-                  title: `Pre-research: ${input.title.slice(0, 80)}`,
-                  goal: input.title,
-                  originStream: input.stream,
-                  originRef: input.sourceRef,
-                  maxDepth: 1,
-                  maxChildren: 1,
-                  budgetTokens: helperBudgetTokens,
-                })
-                let helperSid: string | undefined
-                const abortHelperRun = () => {
-                  if (helperSid) {
-                    void harnessRef.killSession(helperSid, {
-                      reason: 'owner_replied',
-                      cascadeChildren: true,
-                    }).catch(() => {})
-                  }
-                  void harnessRef.stopRun(run.runId, 'Pre-research helper aborted').catch(() => {})
-                }
-                ctx.signal.addEventListener('abort', abortHelperRun, { once: true })
-                try {
-                  if (!harnessRef.store.getAgentSpec('pre-research-worker')) {
-                    harnessRef.defineAgent({
-                      specId: 'pre-research-worker',
-                      owner: ctx.owner,
-                      name: 'Pre-Research Worker',
-                      role: 'helper',
-                      runtimeId: 'internal',
-                      sandboxTier: 'seatbelt_ro',
-                      memoryScope: 'work',
-                      maxSensitivity: 'normal',
-                      tools: [...READ_ONLY_PRE_RESEARCH_TOOLS],
-                      systemPrompt: 'Read-only background pre-research worker. Gather verifiable evidence without modifying state.',
-                    })
-                  }
-                  const rawWorkPlaybook = memoryRouter.isPaused(ownerForKnowledge) ? null : dualBrain?.memfs.readFile('work', 'system/style-playbook.md') ?? null
-                  const stylePlaybook = sanitizeStylePlaybookSnippet(rawWorkPlaybook)
-                  const spawned = await harnessRef.spawn({
-                    runId: run.runId,
-                    mode: 'single',
-                    source: 'system',
-                    agentSpecId: 'pre-research-worker',
-                    runtimeId: 'internal',
-                    role: 'helper',
-                    sandboxTier: 'seatbelt_ro',
-                    readOnly: true,
-                    budgetTokens: helperBudgetTokens,
-                    ...(activeWorkspaceCwd ? { cwd: activeWorkspaceCwd } : {}),
-                    maxSensitivity: ctx.maxSensitivity === 'l4' ? 'normal' : ctx.maxSensitivity,
-                    ...(stylePlaybook ? { stylePlaybook } : {}),
-                    prompt: [
-                      `Perform read-only background pre-research for conversation "${input.stream}": ${input.title}.`,
-                      'Use only read-only tools (search_events, get_thread, query_kb, list_obligations, get_entity_status, read_skill, repo_search, file_read).',
-                      'Never send external messages. Summarize key evidence with explicit citations and propose a brief reply draft.',
-                    ].join('\n'),
-                    maxTurns: helperMaxTurns,
-                    timeoutMs: helperTimeoutMs,
-                    autoStart: true,
-                    postResultToBoard: true,
-                  } as Parameters<typeof harnessRef.spawn>[0])
-                  helperSid = spawned.sessions[0]?.sessionId
-                  if (ctx.signal.aborted) {
-                    abortHelperRun()
-                    return { evidence: [input.sourceRef] }
-                  }
-                  if (helperSid) {
-                    await harnessRef.waitForSessionIdle(helperSid, helperTimeoutMs)
-                  }
-                  if (ctx.signal.aborted) {
-                    abortHelperRun()
-                    return { evidence: [input.sourceRef] }
-                  }
-                  const boardMessages = harnessRef.store.readBoardMessages(run.runId, { limit: 10 })
-                  const latestSummary = boardMessages
-                    .map(m => m.body.trim())
-                    .filter(Boolean)
-                    .pop()
-                  const discoveredRefs = latestSummary
-                    ? [...latestSummary.matchAll(/\b(?:ref:[^\s)\],]+|(?:work|private):[a-z0-9/_-]+|kb:\/\/[^\s)\],]+)/giu)].map(m => m[0])
-                    : []
-                  const evidence = [...new Set([input.sourceRef, ...discoveredRefs])]
-                  const synthesizedReply = input.preDraftText?.trim()
-                    || (latestSummary
-                      ? (stylePlaybook && !latestSummary.includes(stylePlaybook)
-                          ? `${latestSummary.slice(0, 480)}\n\n[Style Playbook]\n${stylePlaybook}`
-                          : latestSummary.slice(0, 480))
-                      : undefined)
-                  return {
-                    evidence,
-                    ...(latestSummary ? { summary: latestSummary } : {}),
-                    ...(synthesizedReply ? { draftSuggestion: synthesizedReply } : {}),
-                  }
-                } finally {
-                  ctx.signal.removeEventListener('abort', abortHelperRun)
-                  void harnessRef.stopRun(run.runId, 'Pre-research helper finished').catch(() => {})
-                }
-              }
-              const retrieved = await memoryRouter.retrieve({
-                owner: ctx.owner,
-                focus: { sessionId: streamSessionId(store, ctx.owner, input.stream) },
-                query: input.title,
-                caller: 'external',
-                maxSensitivity: 'normal',
-                brains: ['work'],
-                limit: 3,
-              }).catch(() => null)
-              const evidence = (retrieved?.claims ?? [])
-                .map(h => h.claim.sourceRef || h.claim.claimId)
-                .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0)
-              for (const section of retrieved?.sections ?? []) {
-                if (isScopedPage(section.slug) && section.sourceRef) evidence.push(section.sourceRef)
-              }
-              const firstClaim = retrieved?.claims[0]?.claim
-              const summary = firstClaim
-                ? (typeof firstClaim.value === 'string' ? firstClaim.value : firstClaim.valueJson)
-                : undefined
-              const fallbackDraft = input.preDraftText?.trim() || (summary ? summary.slice(0, 480) : undefined)
-              return {
-                evidence,
-                ...(summary ? { summary } : {}),
-                ...(fallbackDraft ? { draftSuggestion: fallbackDraft } : {}),
-              }
-            },
-          }
-        : {}),
-    }).then((card) => {
-      if (card && card.status !== 'cancelled') {
-        perceptionBridge.onReleaseBoundary('agent_completed')
-      }
-    }).catch(err => config?.onError?.(err))
+    })
+    if (card) perceptionBridge.onReleaseBoundary('agent_completed')
   }
   refs.maybeRunDeferredAgency = maybeRunDeferredAgency
 
@@ -522,7 +332,7 @@ export function wireProactivitySubsystems(params: {
     if (!connector || connector.projectPerception || !gate || !service?.managesInbound(source, member, connector)) return
     const scope = refs.chats?.scope(source, member, row.stream)
     return {
-      store, policyGate, sourceService: service, gate, judge: perceptionJudge, model: ambientModel,
+      store, policyGate, sourceService: service, gate,
       owner: ownerForKnowledge, source, member, row, version: grantVersion, at, clock: options.clock,
       sensitivity: scope?.sensitivity ?? config?.chief?.streamSensitivity?.(row.stream) ?? 'unknown',
       changed: () => refs.api?.inboxEvents.changed(ownerForKnowledge),
@@ -721,7 +531,6 @@ export function wireProactivitySubsystems(params: {
   }
 
   return {
-    perceptionJudge,
     openLoops,
     deferredAgency,
     routineScheduler,
