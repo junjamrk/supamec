@@ -29,7 +29,7 @@ node --test core/test/arch-invariants.test.ts
 npm run core:test
 ```
 
-单个文件可用 `node --test core/test/engine.test.ts` 运行。Core 和 Mac 一起改动时，再执行 `npm run app:swift-build` 和 `npm run app:test`。完整 Core 测试包含回环 HTTP、Unix socket 和平台沙箱测试，需要本机允许这些操作。
+单个文件可用 `node --test core/test/source-delivery.test.ts` 运行。Core 和 Mac 一起改动时，再执行 `npm run app:swift-build` 和 `npm run app:test`。完整 Core 测试包含回环 HTTP、Unix socket 和平台沙箱测试，需要本机允许这些操作。
 
 有待执行的 SQLite 迁移时，Core 先备份文件数据库。用仓库夹具验证迁移前后原表行数、外键完整性及重复迁移的结果，执行下列命令。要验证另一个数据库，可在命令后附上已授权的只读副本路径。脚本在临时目录内执行迁移。
 
