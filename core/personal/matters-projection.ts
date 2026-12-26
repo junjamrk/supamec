@@ -1,24 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite'
-import type { Obligation } from '../domain.ts'
 import type { MatterRecord } from '../contracts/plan-to-nine.ts'
-import { UnifiedMatterLedger } from './matters.ts'
+import type { Obligation } from '../domain.ts'
+import { isSourceBackedMatterOrigin, UnifiedMatterLedger } from './matters.ts'
 
 export type ProjectedMatterObligation = Obligation & {
   owner: string
   project: string
   sourceTitle: { zh: string; en: string }
-}
-
-/**
- * Centralized Blocker #6 check: identifies source-backed matter origins whose visibility MUST
- * be gated by live source verification (never leaked through raw unified-matter projections
- * in PersonalLedger, Desk, or cross-app candidate retrieval!).
- */
-export function isSourceBackedMatterOrigin(origin: string | null | undefined): boolean {
-  return origin === 'chat'
-    || origin === 'chat_signals'
-    || origin === 'responsibility_loops'
-    || origin === 'responsibility'
 }
 
 export function getMatterLegacyOrigin(db: DatabaseSync, owner: string, matterId: string): string | null {

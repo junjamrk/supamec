@@ -14,7 +14,7 @@ Last confirmed against **`062999c8`**. Include uncommitted changes when comparin
 ```sh
 git diff 062999c8 -- \
   core/{reading/{task-gate,detail,work},derive/{chat-worker,chat-reading},storage/task-lines}.ts \
-  core/personal/{matters,matters-closure,owner-closure}.ts core/proactivity/scheduler/timers.ts \
+  core/personal/{matters,owner-closure}.ts core/proactivity/scheduler/timers.ts \
   core/sessions/{inbound,authority,reply-context,state,reading-notices,unconfirmed-sends,providers}.ts \
   core/outbound/{intents,gate,gate-flows,gate-helpers,router}.ts core/{ports,pack-ports}.ts \
   core/connectors/source-delivery.ts core/bootstrap/{timers-and-routines,connectors}.ts \

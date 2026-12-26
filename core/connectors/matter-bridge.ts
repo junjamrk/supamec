@@ -6,7 +6,7 @@ import type {
   NormalizedSourceItem,
 } from '../contracts/plan-to-nine.ts'
 import type { UnifiedMatterLedger } from '../personal/matters.ts'
-import { isTerminalMatterStatus } from '../personal/matters-types.ts'
+import { isTerminalMatterStatus } from '../personal/matters.ts'
 import type { TimerService } from '../proactivity/scheduler/timers.ts'
 import type { DeclarativeSourceRegistry, HistoryConsentStatus, PersistedSourceItem } from './declarative-source.ts'
 import { ownerActionFor } from './declarative-source-schema.ts'

@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { InboxTimerKind } from '../../contracts/plan-to-nine.ts'
-import { isTerminalMatterStatus } from '../../personal/matters-types.ts'
+import { isTerminalMatterStatus } from '../../personal/matters.ts'
 import { isAutoLevel } from '../../policy/autonomy.ts'
 import { SessionPreferences } from '../../sessions/state.ts'
 import { DEADLINE_ALERT_MS } from '../attention-math.ts'

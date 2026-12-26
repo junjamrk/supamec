@@ -20,7 +20,7 @@ The checker uses the pinned TLC and Java from [tools.sh](../tools.sh). Its four 
 | Model | Production step |
 |---|---|
 | `ParentChanges`, `ConflictChanges` | `core/personal/matters.ts` applies a source update or a closure. `core/storage/task-lines.ts` changes a wait or conflict. A source can reopen without waking the reader in that transaction. |
-| `CloseTarget` | `resolveMatter` and `core/personal/matters-closure.ts` close the target, cancel scheduled timers, skip queued entries and withdraw unsent drafts together. A submitted intent stays claimed. |
+| `CloseTarget` | `resolveMatter` and `cancelAttachedToMatter` in `core/personal/matters.ts` close the target, cancel scheduled timers, skip queued entries and withdraw unsent drafts together. A submitted intent stays claimed. |
 | `ReadStarts`, `ReadParent`, `ReadTarget` | `taskPermit` in `core/reading/task-gate.ts` samples a proof, awaits each predecessor and the target, then checks the proof again. The parent step represents the last required predecessor read. |
 | `DraftSaved`, `PointerSaved` | `core/reading/detail.ts` awaits the agent and publication. `core/sessions/inbound.ts` saves through the gate. Linking the reading item is a later write. The model combines linking with finishing the stage. A restart before finishing can rediscover the saved draft without creating a second one. |
 | `Withdraw`, `Release`, `Retire` | `cancelBlocked` discards one stale intent and restores its reading item under the same savepoint. `resumeTasks` rechecks blocked items, clears a finished wait or retires a closed target. Called on progress, edits and the 15-second tick through `core/derive/chat-worker.ts`. |

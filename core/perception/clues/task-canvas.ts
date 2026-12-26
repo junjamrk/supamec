@@ -20,7 +20,8 @@ import { meetingFacts } from './task-facts.ts'
 import { ClueIndex } from './clue-index.ts'
 import { ClueFrames } from './clue-frames.ts'
 import { UnifiedMatterLedger } from '../../personal/matters.ts'
-import { getMatterLegacyOrigin, isSourceBackedMatterOrigin } from '../../personal/matters-projection.ts'
+import { getMatterLegacyOrigin } from '../../personal/matters-projection.ts'
+import { isSourceBackedMatterOrigin } from '../../personal/matters.ts'
 
 export type CardInput = Obligation & {
   project: string
