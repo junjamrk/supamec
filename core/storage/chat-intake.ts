@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import { availableMessageSQL } from './message-context.ts'
+import type { SourceReceipt } from '../contracts/plan-to-nine.ts'
 import type { Ref } from '../domain.ts'
 import type { ChatSignal } from '../derive/chat-intake.ts'
 
@@ -10,6 +11,11 @@ const classifiableSQL=`e.kind='message.created' AND json_extract(e.data,'$.autho
   AND EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b JOIN json_each(b.value,'$.spans') span
     WHERE json_extract(b.value,'$.type')='text' AND trim(coalesce(json_extract(span.value,'$.text'),json_extract(span.value,'$.label'),''))!='')
   AND NOT EXISTS(SELECT 1 FROM json_each(e.data,'$.content.blocks') b WHERE json_extract(b.value,'$.type')='card')`
+/** Messages that arrived live and that nobody has taken from the inbox. `failed`: taking them went wrong every time. */
+export const liveArrivalsSQL=`SELECT status,payload_json->>'$.receipt.connector' AS connector,payload_json->>'$.receipt.member' AS member,
+  payload_json->>'$.receipt.version' AS version,payload_json->>'$.receipt.event' AS event,
+  payload_json->>'$.receipt.stream' AS stream,payload_json->'$.receipt' AS receipt,received_at_ms AS received
+  FROM inbox_entries WHERE owner=? AND status IN ('queued','leased','failed') AND payload_json->>'$.receipt.live'=1`
 export type SavedChatSignal={signal:ChatSignal,root:Ref,proofs:Ref[]}
 export interface ChatBatching { idleMs: number; size: number }
 
@@ -30,6 +36,19 @@ export class ChatQueue {
   put(scope:string,version:string,event:Ref,received:number,occurred:string,pos:number) {
     this.db.prepare('INSERT OR IGNORE INTO chat_work(scope,version,event,received,occurred,pos) VALUES(?,?,?,?,?,?)')
       .run(scope,version,event,received,occurred,pos)
+  }
+  /** What arrived live in this conversation and has no place in the reading queue yet. */
+  liveArrivals(owner:string,connector:string,member:Ref,version:string,stream:Ref,scope:string) {
+    return this.db.prepare(`SELECT receipt,received FROM (${liveArrivalsSQL}) a WHERE connector=? AND member=? AND version=? AND stream=?
+      AND NOT EXISTS (SELECT 1 FROM reading_items i WHERE i.scope=? AND i.version=a.version AND i.event=a.event)`)
+      .all(owner,connector,member,version,stream,scope)
+      .map(row=>({receipt:JSON.parse(String(row.receipt)) as SourceReceipt,received:Number(row.received)}))
+  }
+  /** Whether Core stored this message as arriving live: it is in the live lane, or still in the inbox on its way there. */
+  arrivedLive(owner:string,connector:string,member:Ref,version:string,event:Ref) {
+    return !!this.db.prepare(`SELECT 1 FROM reading_items WHERE owner=? AND event=? AND source=? AND member=? AND version=? AND lane='live'
+      UNION ALL SELECT 1 FROM (${liveArrivalsSQL}) WHERE event=? AND connector=? AND member=? AND version=? LIMIT 1`)
+      .get(owner,event,connector,member,version,owner,event,connector,member,version)
   }
   /** A batch is due once `size` messages wait, or `idleMs` after the last one. */
   next(scope:string,version:string,now:number,{idleMs,size}:ChatBatching) {

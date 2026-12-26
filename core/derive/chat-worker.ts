@@ -168,6 +168,7 @@ export class ChatWorker {
     this.store.transaction(()=>{
       if(!l.client.projectPerception)this.store.chats.seed(l.key,version,source,owner,stream,now,0)
       seedArtifacts(this.store,l,version,now)
+      this.takeLiveArrivals(l,version)
       this.work.register(l,version)
       if(restored)this.work.wake(l.scope.owner,['permission','privacy','no_reading_source'],l.scope.session??l.scope.stream)
       // 一次失败的调用不能让这条消息永远停在这里。来源每次挂上时重排一轮，且只重排一轮。
@@ -178,6 +179,14 @@ export class ChatWorker {
       if(l.scope.reminders)for(const saved of this.store.chats.roots(l.key,version))this.enroll(l,version,saved,false)
     })
     this.arm()
+  }
+  /** What arrived live stays live: it gets its place before the rest of the archive is registered as history. */
+  private takeLiveArrivals(l:Lane,version:string) {
+    const {owner,connector,sessionOwner,stream}=l.scope
+    for(const {receipt,received} of this.store.chats.liveArrivals(owner,connector,sessionOwner,version,stream,l.key)){
+      // The inbox still holds it, tries it again and counts the failures.
+      try{this.consider(receipt,received)}catch{continue}
+    }
   }
   private enroll(l:Lane,version:string,saved:SavedChatSignal,changed:boolean) {
     const {signal,root}=saved
@@ -766,8 +775,9 @@ export class ChatWorker {
   }
 
   private arm() {
-    if(this.stopped || (this.slots.live.running && this.slots.history.running))return
+    if(this.stopped)return
     const now=this.clock.now().getTime()
+    if(this.slots.live.running && this.slots.history.running)return
     const jobs=this.lanes.flatMap(l=>{
       const version=this.versions.get(l.key)
       return !version || this.refused.has(l.key) ? [] :

@@ -202,16 +202,20 @@ export class SourceRunner {
     if (!this.hookBus) return
     void this.hookBus.emit('onEventIngested', { source: this.name, stream: change.stream, change, receivedAt: receivedAtMs }).catch(() => {})
   }
-  private ingest(row: Change, canonical: Ref, live: boolean, at: string, suppressWake = false,
-    revision?: { reported: true } | { readingLive: boolean }): { inserted: boolean; shouldWake: boolean } {
+  /** The lane of a message is decided here, once. An edit keeps the lane of what it replaces. */
+  private ingest(row: Change, canonical: Ref, arrivedLive: boolean, at: string,
+    { suppressWake = false, pushed = false, reported = false } = {}): { inserted: boolean; shouldWake: boolean } {
     const owner = this.sessionOwner
+    const target = withdrawal(row, this.store.context.sourceHooks)
+    const live = arrivedLive || row.kind === 'message.edited' && !!target && !!owner && !!this.grantVersion &&
+      this.store.chats.arrivedLive(this.effectiveOwner(), this.name, owner, this.grantVersion, target)
     const alreadyInMailbox = this.isAlreadyHandledInMailbox(row.id)
     let firstReceipt = false
     const inserted = this.store.ingest(
       this.name,
       row,
       canonical,
-      live,
+      pushed,
       at,
       owner,
       this.cursorSource,
@@ -246,15 +250,13 @@ export class SourceRunner {
         trusted: this.trustedSource, localOnly: this.localOnlySource, live, receivedAtMs: Date.parse(at),
       })
     }
-    const target = withdrawal(row, this.store.context.sourceHooks)
     if (shouldWake && owner && this.grantVersion && target) {
-      this.privateEvents?.withdrawn(this.name, owner, canonical, this.grantVersion, target, row.id,
-        revision && 'readingLive' in revision ? revision.readingLive : live)
+      this.privateEvents?.withdrawn(this.name, owner, canonical, this.grantVersion, target, row.id, live)
     }
     // Sent again under the same id with new text: handled like any edit the source reports itself.
-    const edit = inserted || (revision && 'reported' in revision) ? undefined : this.store.archive.resentEdit(row, at)
-    // A synthetic edit inherits the reading lane but must never advance the wire cursor.
-    if (edit) return this.ingest(edit, canonical, false, at, suppressWake, { readingLive: live })
+    const edit = inserted || reported ? undefined : this.store.archive.resentEdit(row, at)
+    // A synthetic edit must never advance the wire cursor.
+    if (edit) return this.ingest(edit, canonical, live, at, { suppressWake })
     return { inserted, shouldWake }
   }
   get isPrivate() { return this.connector.archiveAccess === 'private' }
@@ -343,7 +345,7 @@ export class SourceRunner {
     if (duplicates.has(row.id)) return
     const at = this.clock.now().toISOString()
     const canonicalChange = { ...row, stream }
-    const { shouldWake } = this.store.transaction(() => this.ingest(row, stream, true, at, false))
+    const { shouldWake } = this.store.transaction(() => this.ingest(row, stream, true, at, { pushed: true }))
     if (shouldWake) {
       const receivedAtMs = Date.parse(at)
       this.sensorBus?.enqueueInbound(stream, canonicalChange, this.name)
@@ -529,8 +531,7 @@ export class SourceRunner {
           const canonicalRow = { ...row, stream }
           if (!duplicateOfficialIds.has(row.id)) {
             const reported = row.kind === 'message.created' && revised.has(JSON.stringify([row.stream, row.author, row.id]))
-            const { shouldWake } = this.ingest(row, stream, !!forward && this.isPollMode && Date.parse(row.occurredAt) >= this.pollWatermark,
-              at, baselineOnly, reported ? { reported: true } : undefined)
+            const { shouldWake } = this.ingest(row, stream, !!forward && this.isPollMode && Date.parse(row.occurredAt) >= this.pollWatermark, at, { suppressWake: baselineOnly, reported })
             if (baselineOnly) {
               baselineEntries.push({
                 owner: this.effectiveOwner(),

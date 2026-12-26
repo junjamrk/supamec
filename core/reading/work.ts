@@ -4,7 +4,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import type { Ref } from '../domain.ts'
 import type { ChatLane } from '../derive/chat-cross-room.ts'
-import type { ChatBatching } from '../storage/chat-intake.ts'
+import { liveArrivalsSQL, type ChatBatching } from '../storage/chat-intake.ts'
 import type { Finding } from './window.ts'
 import type { UnavailableReason } from './models.ts'
 import { candidateKeys, judgment, rubricVersion, type Judgment } from './rubric.ts'
@@ -56,14 +56,18 @@ export class ReadingWork {
       AND event IN (SELECT value FROM json_each(?)) LIMIT 1`).get(owner, source, member, stream, JSON.stringify(ids))
   }
 
+  /** Every stored message gets its row. One that arrived live and is still in the inbox gets it from `put`, when it is taken from there. */
   register(l: ChatLane, version: string) {
     const s = l.scope
     this.db.prepare(`INSERT OR IGNORE INTO reading_items
       (owner,scope,version,event,source,member,stream,session,revision,rubric,occurred,received,lane)
       SELECT ?,w.scope,w.version,w.event,?,?,?,?,COALESCE(CAST(json_extract(e.data,'$.rev') AS TEXT),''),?,
-        w.occurred,w.received,'history' FROM chat_work w JOIN events e ON e.id=w.event
-      WHERE w.scope=? AND w.version=? AND w.done=0`)
-      .run(s.owner, s.connector, s.sessionOwner, s.stream, s.session ?? s.stream, rubricVersion, l.key, version)
+        w.occurred,w.received,CASE WHEN a.status='failed' THEN 'live' ELSE 'history' END
+      FROM chat_work w JOIN events e ON e.id=w.event
+      LEFT JOIN (${liveArrivalsSQL}) a ON a.event=w.event AND a.connector=? AND a.member=? AND a.version=w.version
+      WHERE w.scope=? AND w.version=? AND w.done=0 AND (a.status IS NULL OR a.status='failed')`)
+      .run(s.owner, s.connector, s.sessionOwner, s.stream, s.session ?? s.stream, rubricVersion,
+        s.owner, s.connector, s.sessionOwner, l.key, version)
     this.db.prepare(`UPDATE reading_items SET session=? WHERE scope=? AND version=? AND session<>?`)
       .run(s.session ?? s.stream, l.key, version, s.session ?? s.stream)
     // The initial poll may deliver changes before this lane is mounted.

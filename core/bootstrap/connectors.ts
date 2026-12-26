@@ -603,7 +603,9 @@ export function createSourcesAndWorkspaceWatcher(params: {
     options, config, ownerForKnowledge, runtimeConnectors, store, publish,
     chats, sensorBus, hookBus, routineScheduler, processInboundChange, triggerRoutineExecution,
   } = params
-  const inboxRuntime = bindInboxArrivals({ options, config, owner: ownerForKnowledge, store, runtimeConnectors, chats })
+  const mounting = new Set<string>()
+  const inboxRuntime = bindInboxArrivals({ options, config, owner: ownerForKnowledge, store, runtimeConnectors, chats,
+    mounting: name => mounting.has(name) })
   const unifiedInbox = inboxRuntime.inbox
 
   // The archive receipt and queue entry share SourceRunner's input/cursor transaction.
@@ -651,6 +653,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
   }
   const createRunner = (name: string, connector: UserSessionConnector, grant?: SourceRunnerOptions['expectedGrant']) => {
     let waiting = grant ? new Set<Ref>() : undefined
+    if (grant) mounting.add(name)
     // Chat triage scopes a conversation by its installed source, which counts as installed once mounted.
     const registeredEarly: [member: Ref, stream: Ref, version: string][] = []
     const deferLive = (stream: Ref) => {
@@ -695,6 +698,7 @@ export function createSourcesAndWorkspaceWatcher(params: {
         if (!waiting || !grant) return
         const streams = waiting
         waiting = undefined
+        mounting.delete(name)
         for (const [member, stream, version] of registeredEarly.splice(0)) chats?.registered(name, member, stream, version)
         chats?.ready(name, grant.owner, grant.grantVersion)
         for (const stream of streams) resume(grant.owner, stream, grant.grantVersion)

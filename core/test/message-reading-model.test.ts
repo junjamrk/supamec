@@ -164,7 +164,7 @@ test('a message missed while Core was off is read, also when Core dies again dur
   await third.eventually(() => third.reading(missed.id)?.judged_at, 'the missed message')
 })
 
-test('first-scan: a message that arrives during the first scan after a start is read as live', { expectFailure: /read as history/ }, async t => {
+test('first-scan: a message that arrives during the first scan after a start is read as live', async t => {
   const core = await desk(t)
   await core.connect()
   await core.passes(5)
@@ -180,7 +180,7 @@ test('first-scan: a message that arrives during the first scan after a start is 
   assert.equal(after.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('restart: a live message is still live when Core dies before the inbox worker takes it', { expectFailure: /read as history/ }, async t => {
+test('restart: a live message is still live when Core dies before the inbox worker takes it', async t => {
   const core = await desk(t)
   await core.connect()
   const release = core.holdWorker()
@@ -193,7 +193,7 @@ test('restart: a live message is still live when Core dies before the inbox work
   assert.equal(after.reading(row.id)!.lane, 'live', 'It was read as history')
 })
 
-test('reconnect: a live message is still live when the source reconnects before the inbox worker takes it', { expectFailure: /read as history/ }, async t => {
+test('reconnect: a live message is still live when the source reconnects before the inbox worker takes it', async t => {
   const core = await desk(t)
   await core.connect()
   const release = core.holdWorker()
@@ -247,7 +247,7 @@ test('lost: a message a polled source shows late is stored, or the missing time 
   assert.ok(!missing.length, 'never fetched: ' + missing.join(', '))
 })
 
-test('edited: a live message sent again with other text stays live', { expectFailure: /read as history/ }, async t => {
+test('edited: a live message sent again with other text stays live', async t => {
   const core = await desk(t)
   await core.connect()
   const row = await core.writes('Where is the checklist?')

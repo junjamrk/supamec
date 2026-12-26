@@ -361,11 +361,11 @@ export class UnifiedInbox implements InboxPort {
         const requeue = this.db.prepare(`
           UPDATE inbox_entries
           SET status = 'queued', lease_id = NULL, lease_expires_at_ms = NULL,
-              received_at_ms = ?, eligible_at_ms = ?, updated_at_ms = ?
+              eligible_at_ms = ?, updated_at_ms = ?
           WHERE inbox_id = ? AND lease_id = ? AND status = 'leased'
         `)
         for (const id of input.mergeToNextWindowIds) {
-          affectedRows += Number(requeue.run(input.completedAtMs, nextEligibleAt, input.completedAtMs, id, input.leaseId).changes ?? 0)
+          affectedRows += Number(requeue.run(nextEligibleAt, input.completedAtMs, id, input.leaseId).changes ?? 0)
         }
       }
       if (input.failedEntries?.length) {
