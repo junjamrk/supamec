@@ -48,6 +48,18 @@ function settingsAllow(deps: Authority, owner: string, { record }: Conversation,
   return stricterLevel(level, intent.autonomy) === intent.autonomy
 }
 
+// A direct answer takes precedence over a timer. Once either claims the conversation head,
+// only an explicit owner approval or a new message can lead to another send.
+function competingReply(store: Store, intent: OutboundIntentRecord) {
+  const reply = intent.sourceReply
+  if (!reply) return false
+  return !!store.rawDb.prepare(`SELECT 1 FROM personal_outbound_intents
+    WHERE owner=? AND project=? AND idempotency_key<>? AND data->>'$.sourceReply.head'=?
+      AND (state IN ('submitted','confirmed','unknown')
+        OR (? AND state IN ('draft','approved') AND data->>'$.sourceReply.followUp' IS NULL))
+    LIMIT 1`).get(intent.owner, intent.project, intent.idempotencyKey, reply.head, Number(!!reply.followUp))
+}
+
 /** `settings` checks only what a settings change decides; it reads no source, so a settings request never waits on one. */
 export async function sessionAllowed(
   deps: Authority, owner: string, intent: OutboundIntentRecord, mode: SessionCheck,
@@ -89,7 +101,7 @@ export async function sessionAllowed(
   const allowed = () => {
     if (ready && !ready.current() || items && !pending?.()) return false
     const prefs = new SessionPreferences(deps.store.rawDb).list(owner).get(entry.record.id)
-    if (mode === 'auto' && (quickMuted(deps, owner, intent) || !groupRosterFresh())) return false
+    if (mode === 'auto' && (quickMuted(deps, owner, intent) || !groupRosterFresh() || competingReply(deps.store, intent))) return false
     return (prefs?.level ?? null) === entry.record.level && (mode !== 'auto' || !!prefs && !prefs.muted && prefs.autonomyAt <= intent.createdAt) &&
       currentReply(deps.store, sources, entry, intent)
   }

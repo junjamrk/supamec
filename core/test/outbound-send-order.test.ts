@@ -10,6 +10,9 @@ import { OutboundGate } from '../outbound/gate.ts'
 import type { OutboundIntentRecord } from '../outbound/intents.ts'
 import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
+import { UnifiedMatterLedger } from '../personal/matters.ts'
+import { TimerService } from '../proactivity/scheduler/timers.ts'
+import type { FollowUp } from '../reading/follow-up.ts'
 import { AUTO_UNDO_WINDOW_MS, type AutonomyLevel } from '../policy/autonomy.ts'
 import { UNATTENDED_EXPIRATION_MS } from '../policy/gate-rules.ts'
 import { conversation, sessionAllowed } from '../sessions/authority.ts'
@@ -116,12 +119,21 @@ function lab(t: TestContext) {
       store, gate, connect, session, stop,
       setLevel: async (level: AutonomyLevel) => new SessionPreferences(store.rawDb).apply(await session(), { level }, now()),
       archive: (row: Change) => { assert.ok(store.transaction(() => store.ingest('slack', row, dm, true, row.occurredAt, member))) },
-      read: (row: Change) => handleInbound({
+      followUp: async () => {
+        const sessionId = (await session()).id
+        const matterId = 'delivery'
+        new UnifiedMatterLedger(store.rawDb).upsertMatter({ owner, matterId, title: 'Delivery', primarySessionId: sessionId, nowMs: now() })
+        const { timerId } = new TimerService(store.rawDb).schedule({ owner, kind: 'follow_up', matterId, sessionId, dueAtMs: now(), nowMs: now() })
+        store.context.services.readingLane = () => ({ scope: { session: sessionId, connector: 'slack', sessionOwner: member, stream: dm } } as never)
+        const row = history[1]!
+        return [row, { kind: 'reminder', scope: 'dm', version: 'fixture', event: row.id, matterId, timerId }] as const
+      },
+      read: (row: Change, followUp?: FollowUp) => handleInbound({
         ...deps, owner, source: 'slack', member, row, at: now(), version: 'fixture', sensitivity: 'normal',
         verify: async () => true, changed() {},
       } as never, {
         owner, connector: 'slack', member, stream: dm, version: 'fixture', event: row.id, rev: undefined, receivedAt: now(),
-        replyText: 'The blue one.', replyRisk: 'clear', model: 'fixture', needsOwner: true, current: () => true, stillAllowed: () => true,
+        followUp, replyText: followUp ? 'Did it arrive?' : 'The blue one.', replyRisk: 'clear', model: 'fixture', needsOwner: true, current: () => true, stillAllowed: () => true,
       } as never),
       /** What a scheduled task leaves for the owner to post, as `reviewInChat` in bootstrap/execute-automation.ts does. */
       schedule: async () => {
@@ -177,6 +189,41 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 
 describe('the send flow keeps the order the model checks', () => {
   type Core = ReturnType<ReturnType<typeof lab>['boot']>
+  it('a matter timer and an incoming question never send two answers to the same conversation head', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    const question = await room.asked(core, 'auto_undo')
+    const reminder = await core.followUp()
+    const [reply, follow] = await Promise.all([core.read(question), core.read(...reminder)])
+    assert.ok(reply)
+    assert.ok(follow)
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await Promise.all([follow, reply].map(key => core.gate.tryExecuteAutoUndo(owner, key)))
+    assert.equal(room.source.arrived.length, 1)
+    assert.match(room.source.arrived[0]!, /The blue one/)
+  })
+
+  it('a claimed reminder holds the answer for its owner until the conversation moves on', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    const question = await room.asked(core, 'auto_undo')
+    await core.read(...await core.followUp())
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await core.gate.sweepAutoUndo(owner)
+    assert.match(room.source.arrived[0]!, /Did it arrive/)
+    await core.read(question)
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await core.gate.sweepAutoUndo(owner)
+    assert.equal(room.source.arrived.length, 1)
+    assert.equal(core.onTheOwnersList(), 1)
+    const newer = room.says(peer, 'Is it green or blue?')
+    core.archive(newer)
+    await core.read(newer)
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    await core.gate.sweepAutoUndo(owner)
+    assert.equal(room.source.arrived.length, 2)
+  })
+
   const acts: Record<string, (core: Core, room: ReturnType<typeof lab>) => unknown> = {
     'cancels it': core => core.gate.rejectDraft(owner, core.draft().idempotencyKey),
     'stops all sending and resumes': core => { core.gate.setStop(owner, true); core.gate.setStop(owner, false) },
