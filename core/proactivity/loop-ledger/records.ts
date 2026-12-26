@@ -23,8 +23,6 @@ export type UnifiedLoopKind =
   | 'deferred_card'
   | 'ambient_triage'
   | 'routine'
-export const STALE_SOURCE_REFUSAL_MS = 24 * 60 * 60 * 1000
-
 const VALID_TRANSITIONS: Record<UnifiedLoopState, ReadonlySet<UnifiedLoopState>> = {
   detected: immutableSet<UnifiedLoopState>(['pre_researching', 'pending_me', 'waiting_other', 'answered_unverified', 'done', 'snoozed', 'ignored']),
   pre_researching: immutableSet<UnifiedLoopState>(['pending_me', 'waiting_other', 'answered_unverified', 'done', 'snoozed', 'ignored']),

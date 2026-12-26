@@ -92,8 +92,6 @@ export function judgeEvidence(evidence: readonly OutcomeEvidence[]): Verdict {
   return { state: 'unverified', tier: 'unverified', evidence: all }
 }
 
-/** Only machine-verified success may close a loop for good or count toward rule promotion. */
-export const canClose = (v: Verdict) => v.state === 'verified'
 export const canTrainRule = (v: Verdict) => v.state === 'verified' || v.state === 'failed'
 export const canAdjustPreference = (v: Verdict) => v.tier === 'machine' || v.tier === 'behavior'
 

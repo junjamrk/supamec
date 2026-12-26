@@ -3,7 +3,6 @@ import type { MatterEvidence } from '../contracts/plan-to-nine.ts'
 import type { PackKVStore } from '../pack-ports.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {
-  STALE_SOURCE_REFUSAL_MS,
   LoopRecords,
   type UnifiedLoopRecord,
 } from './loop-ledger/records.ts'
@@ -14,8 +13,7 @@ import type { DeferredAgencyCardStatus } from './loop-ledger/deferred-cards.ts'
 import { SituationLoops } from './loop-ledger/situations.ts'
 import { ResponsibilityLoops } from './loop-ledger/responsibilities.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
-import type {
-  SourceFreshnessReport, SourceFreshnessStatus, ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
+import type { ThreadMessageInput, ThreadTransitionResult } from './loop-ledger/thread-classification.ts'
 export * from './loop-ledger/records.ts'
 export * from './loop-ledger/thread-classification.ts'
 
@@ -426,26 +424,5 @@ export class UnifiedLoopLedger extends LoopRecords {
       result.affectedLoops.push(this.getLoop(loop.loopId)!)
       return result
     })
-  }
-
-  evaluateSourceFreshness(input: { activeSources?: ReadonlyArray<{ source: string; lastSyncedAtMs: number | null }>; nowMs?: number; thresholdMs?: number } = {}): SourceFreshnessReport {
-    const now = input.nowMs ?? this.nowMs()
-    const thresholdMs = input.thresholdMs ?? STALE_SOURCE_REFUSAL_MS
-    const checkedSources: SourceFreshnessStatus[] = []
-    if (input.activeSources && input.activeSources.length > 0) {
-      for (const s of input.activeSources) {
-        const ageMs = s.lastSyncedAtMs == null ? null : Math.max(0, now - s.lastSyncedAtMs)
-        checkedSources.push({ source: s.source, lastSyncedAtMs: s.lastSyncedAtMs, ageMs, stale: s.lastSyncedAtMs == null || ageMs === null || ageMs > thresholdMs })
-      }
-    } else if (this.hasTable('cursors')) {
-      for (const r of this.db.prepare('SELECT connector, MAX(source_updated_at) AS latest FROM cursors GROUP BY connector').all() as Array<{ connector?: string; latest?: string }>) {
-        const ms = r.latest ? Date.parse(String(r.latest)) : Number.NaN
-        const lastSyncedAtMs = Number.isFinite(ms) ? ms : null
-        const ageMs = lastSyncedAtMs == null ? null : Math.max(0, now - lastSyncedAtMs)
-        checkedSources.push({ source: String(r.connector ?? 'unknown'), lastSyncedAtMs, ageMs, stale: lastSyncedAtMs == null || ageMs === null || ageMs > thresholdMs })
-      }
-    }
-    const stale = checkedSources.some((s) => s.stale)
-    return { partial: stale, stale, refusedAutoClose: stale, thresholdMs, staleSources: checkedSources.filter((s) => s.stale), checkedSources }
   }
 }
