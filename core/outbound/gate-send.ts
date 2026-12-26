@@ -9,6 +9,7 @@ import type { ChannelWriter } from '../pack-ports.ts'
 import { writeResultSchema, type WriteResult } from '../ports.ts'
 import type { OutboundRuntimeDefaults } from './settings.ts'
 import {
+  feedbackScope,
   isSourceIntent,
   evaluateRedLines,
   extractOpText,
@@ -388,43 +389,20 @@ export async function isKnowledgeStale(
   return false
 }
 
-export function feedbackScope(intent: OutboundIntentRecord): string {
-  return intent.sourceReply ? intent.target : intent.contextScopeKey ?? intent.contactRef ?? intent.target
-}
-
-export function recordApproveSignals(
+function recordApproveSignals(
   ctx: GateContext,
   owner: string,
   existing: OutboundIntentRecord,
-  currentText: string,
   wasEdited: boolean,
-  original: string | undefined,
   approval: ApprovalInput,
   disclosureRedacted: boolean,
   approvedAt: number,
 ): void {
   const scopeKey = feedbackScope(existing)
   if (ctx.policyGate && !isMemoryPausedInDb(ctx.store.rawDb, owner)) {
-    if (wasEdited) {
-      ctx.policyGate.recordLearningSignal({
-        owner,
-        kind: 'draft_edited',
-        scopeKey,
-        payload: {
-          idempotencyKey: existing.idempotencyKey,
-          originalLength: original?.trim().length,
-          editedLength: currentText.trim().length,
-          originalLines: original?.trim().split(/\r?\n/u).length,
-          editedLines: currentText.trim().split(/\r?\n/u).length,
-        },
-        nowMs: approvedAt,
-      })
-    }
-    if (
-      disclosureRedacted
-      || approval.disclosureCorrected === true
+    const disclosureCorrection = disclosureRedacted || approval.disclosureCorrected === true
       || (wasEdited && existing.redLines.some(r => r.code === 'sensitive_disclosure'))
-    ) {
+    if (disclosureCorrection) {
       ctx.policyGate.recordLearningSignal({
         owner,
         kind: 'disclosure_corrected',
@@ -432,16 +410,16 @@ export function recordApproveSignals(
         payload: { idempotencyKey: existing.idempotencyKey, redacted: disclosureRedacted },
         nowMs: approvedAt,
       })
+      return
     }
-    if (!wasEdited) {
-      ctx.policyGate.recordLearningSignal({
-        owner,
-        kind: 'draft_approved_unmodified',
-        scopeKey,
-        payload: { idempotencyKey: existing.idempotencyKey },
-        nowMs: approvedAt,
-      })
-    }
+    // Keep only a reference. Revoking the source also revokes access to both drafts.
+    ctx.policyGate.recordLearningSignal({
+      owner,
+      kind: wasEdited ? 'draft_edited' : 'draft_approved_unmodified',
+      scopeKey,
+      payload: { idempotencyKey: existing.idempotencyKey },
+      nowMs: approvedAt,
+    })
   }
 }
 
@@ -699,13 +677,11 @@ export async function runApproveAndSubmitFlow(
 
   if (!chat || outcome.state !== 'confirmed' || outcome.revertedReason === 'matter_resolved') return outcome
   try {
-    const replaces = existing.sourceReply?.replaces
-    if (existing.sourceRef.startsWith('["session",') && !replaces) return outcome
-    const prior = replaces && ctx.store.getIntent(owner, replaces.id)
-    const original = prior ? extractOpText(prior.op) : existing.originalBody
-    const edited = approval.edited === true || existing.draftRevision > 1 || (original !== undefined && currentText !== original)
+    if (existing.sourceRef.startsWith('["session",') && !existing.sourceReply?.replaces) return outcome
+    const { originalText, editedText } = ctx.store.draftComparison(outcome)
+    const edited = originalText === undefined ? approval.edited === true || existing.draftRevision > 1 : originalText !== editedText
     logOutcome(ctx.store.rawDb, edited ? 'edit' : 'adoption', outcome, approvedAt)
-    recordApproveSignals(ctx, owner, existing, currentText, edited, original, approval, disclosureRedacted, approvedAt)
+    recordApproveSignals(ctx, owner, existing, edited, approval, disclosureRedacted, approvedAt)
   } catch {
     console.error('Could not record feedback for a confirmed message')
   }

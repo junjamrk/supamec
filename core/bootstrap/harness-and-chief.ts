@@ -253,7 +253,7 @@ export function wireHarnessAndChief(params: {
   })
 
   const readingAccess = (owner: string, scope: string, key?: string): ReadingContext | undefined => {
-    if (owner !== ownerForKnowledge) return
+    if (owner !== ownerForKnowledge || memoryRouter.isPaused(owner)) return
     const intent = key ? store.outbound.getIntent(owner, key) : undefined
     if (key && !intent) return
     const target = streamSchema.safeParse(intent?.target ?? scope)
@@ -274,45 +274,20 @@ export function wireHarnessAndChief(params: {
   })
   store.context.services.onReadingResume.add(async () => { if (!memoryRouter.isPaused(ownerForKnowledge)) await resumePendingStyle(ownerForKnowledge, styleOptions()) })
 
-  const handleStyleLearningSignal = (sig: {
-    signalId: string
-    owner: string
-    kind: string
-    scopeKey?: string | null
-    payload?: Record<string, unknown>
-    createdAt?: string
-  }) => {
-    if (sig.owner !== ownerForKnowledge || memoryRouter.isPaused(sig.owner)) return
-    if (sig.kind === 'draft_edited') {
-      const payload = sig.payload ?? {}
-      const originalText = typeof payload.originalText === 'string' ? payload.originalText : (typeof payload.originalBody === 'string' ? payload.originalBody : null)
-      const editedText = typeof payload.editedText === 'string' ? payload.editedText : (typeof payload.editedBody === 'string' ? payload.editedBody : null)
-      const signalNowMs = sig.createdAt ? Date.parse(sig.createdAt) || options.clock.now().getTime() : options.clock.now().getTime()
-      if (originalText !== editedText) {
-        queueMicrotask(() => {
-          void distillSemanticStyleFromCorrectionAsync({
-            ...styleOptions(), owner: sig.owner, signalId: sig.signalId, kind: 'draft_edited',
-            scopeKey: sig.scopeKey, originalText, editedText, nowMs: signalNowMs,
-          }).catch(err => config?.onError?.(err))
-        })
-      }
-    }
+  const handleStyleLearningSignal = (sig: { signalId: string; owner: string; kind: string }) => {
+    if (sig.kind !== 'draft_edited' || sig.owner !== ownerForKnowledge || memoryRouter.isPaused(sig.owner)) return
+    queueMicrotask(() => {
+      void distillSemanticStyleFromCorrectionAsync({
+        ...styleOptions(), owner: sig.owner, signalId: sig.signalId, kind: 'draft_edited',
+      }).catch(err => config?.onError?.(err))
+    })
   }
 
-  policyGate.setOnLearningSignal((sig) => {
+  policyGate.setOnLearningSignal(sig => {
     handleStyleLearningSignal(sig)
     scheduleL0Dream()
   })
-  memoryRouter.claims.setOnLearningSignal((sig) => {
-    handleStyleLearningSignal({
-      signalId: sig.signalId,
-      owner: sig.owner,
-      kind: sig.kind,
-      scopeKey: sig.scopeKey,
-      payload: (sig.payload && typeof sig.payload === 'object' ? sig.payload : {}) as Record<string, unknown>,
-      createdAt: sig.createdAt,
-    })
-  })
+  memoryRouter.claims.setOnLearningSignal(handleStyleLearningSignal)
 
   const chief = config?.chief
     ? new ChiefAgent(

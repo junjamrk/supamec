@@ -33,17 +33,8 @@ export function conversationStyle(store: Store, dualBrain: DualBrainKB, owner: s
   const playbook = raw ? parseDualZonePage(raw, { slug: 'system/style-playbook', brain: 'work' }).compiledTruth : ''
   const own = (line: string) => { const scope = lineScope(line); return scope !== undefined && conversation.scopes.includes(scope) }
   const playbookLines = playbook.split('\n').filter(line => line.trim() && !line.startsWith('#'))
-  const edits = store.rawDb.prepare(`SELECT payload_json FROM learning_signals
-    WHERE owner = ? AND kind = 'draft_edited' AND scope_key IN (SELECT value FROM json_each(?))
-    ORDER BY created_at DESC, rowid DESC LIMIT 3`).all(owner, JSON.stringify(conversation.scopes))
-  const observations = edits.flatMap(row => {
-    const { originalLength, editedLength, originalLines, editedLines } = JSON.parse(String(row.payload_json))
-    if (![originalLength, editedLength, originalLines, editedLines].every(n => Number.isSafeInteger(n) && n > 0)) return []
-    if (originalLength === editedLength && originalLines === editedLines) return []
-    return [`Previous owner edit here: ${originalLength} to ${editedLength} characters, ${originalLines} to ${editedLines} lines.`]
-  })
   const lines = [
-    ...pick('session', conversation.scopes), ...playbookLines.filter(own), ...observations,
+    ...pick('session', conversation.scopes), ...playbookLines.filter(own),
     ...pick('channel', conversation.channels), ...pick('global'),
     ...playbookLines.filter(line => lineScope(line) === undefined),
   ]

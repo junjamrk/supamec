@@ -58,6 +58,7 @@ import {
 import { showAiLabel } from '../sessions/state.ts'
 import { capPlanByAutonomy } from './autonomy-cap.ts'
 import {
+  feedbackScope,
   isSourceIntent,
   evaluateRedLines,
   extractOpText,
@@ -87,7 +88,6 @@ import {
   askOutcome,
   settleOpenSend,
   buildScopeChain,
-  feedbackScope,
   runApproveAndSubmitFlow,
   recoverOnStartupFlow,
 } from './gate-send.ts'

@@ -309,6 +309,10 @@ function matchable(text: string): string {
   return text.normalize('NFKC').replace(/\p{Cf}/gu, '')
 }
 
+export function feedbackScope(intent: OutboundIntentRecord): string {
+  return intent.sourceReply ? intent.target : intent.contextScopeKey ?? intent.contactRef ?? intent.target
+}
+
 export function extractOpText(op: OutboundOp | undefined): string {
   if (!op) return ''
   if (op.kind === 'action') return op.summary

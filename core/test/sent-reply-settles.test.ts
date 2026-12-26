@@ -81,11 +81,12 @@ describe('a reply sent through the product', () => {
 
 for (const edited of [false, true]) {
   it(edited ? 'edited send counts once and carries the edit only into this conversation' : 'unchanged approval counts once as adopted', async t => {
+    const style = { edited: '在共享目录。', principle: '先用一句话直接回答问题。' }
     const { store, owner, record, delivery, api, session, delivered, conversation, eventually, calls, reading, daemon } =
-      await answered(t, { reply: '发布清单在共享目录的发布子目录里，打开以后就可以找到。' })
+      await answered(t, { style, reply: '发布清单在共享目录的发布子目录里，打开以后就可以找到。' })
     const path = '/api/sessions/' + encodeURIComponent(record.id) + '/deliveries'
     const draft = edited ? await api(path, { body: {
-      requestId: 'review-edit', text: '在共享目录。', replyRevision: (await session()).replyRevision,
+      requestId: 'review-edit', text: style.edited, replyRevision: (await session()).replyRevision,
     } }) : delivery
     const send = () => api(path + '/' + encodeURIComponent(draft.id) + '/decision', {
       body: { decision: 'approve', version: draft.version, acknowledgedRedLines: true },
@@ -93,16 +94,18 @@ for (const edited of [false, true]) {
     const receipt = await send()
     assert.equal(receipt.state, 'confirmed')
     await send()
-    assert.deepEqual(delivered, [edited ? '在共享目录。' : delivery.text])
+    assert.deepEqual(delivered, [edited ? style.edited : delivery.text])
     const report = new DecisionLogStore(store.rawDb).buildWeeklyReport(owner, 0, Number.MAX_SAFE_INTEGER)
     assert.deepEqual([report.editedCount, report.adoptedCount], edited ? [1, 0] : [0, 1])
     if (!edited) return
+    const stream = store.outbound.getIntent(owner, draft.id)!.target
+    await eventually(() => conversationStyle(store, daemon.dualBrain()!, owner, { scopes: [stream], channels: [] }).includes(style.principle), 'learn the reusable style of this edit')
     const next = conversation.say('peer', '下个版本什么时候发布？')
     await eventually(() => !!reading(next)?.deep_at, 'another reply')
     const evidence = calls().findLast(call => call.evidence?.text === '下个版本什么时候发布？')?.evidence as { twin?: { aboutYou?: { style?: string } } }
-    assert.match(evidence?.twin?.aboutYou?.style ?? '', /to 6 characters/u)
+    assert.ok(evidence?.twin?.aboutYou?.style?.includes(style.principle))
     assert.doesNotMatch(evidence?.twin?.aboutYou?.style ?? '', /共享目录/u)
     const other = conversationStyle(store, daemon.dualBrain()!, owner, { scopes: ['other-room'], channels: [] })
-    assert.doesNotMatch(other, /to 6 characters/u)
+    assert.ok(!other.includes(style.principle))
   })
 }

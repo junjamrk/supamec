@@ -13,6 +13,7 @@ export interface Script {
   quote?: string
   /** Cites the message correctly once the question says the earlier line was not found. */
   corrects?: boolean
+  style?: { edited: string; principle: string }
   reply?: string | null
   risk?: string
   /** Whether the drafted reply leaves nothing owed. */
@@ -36,7 +37,8 @@ let output
 if (request.items) output = { items: request.items.map(item => {
   const line = JSON.parse(item.evidence)
   const own = !!line.ownerSpeaking
-  const labels = { needs_owner: !own, should_speak: !own, worth_knowing: false, commitment: false, answered: false,
+  const reusable_style = !!script.style && line.original === script.reply && line.edited === script.style.edited
+  const labels = { reusable_style, needs_owner: !own, should_speak: !own, worth_knowing: false, commitment: false, answered: false,
     urgency: 'normal', same_matter: 'none', progress: 'unrelated', relation: 'none', ...script.labels?.[line.text] }
   const answers = {}, quotes = {}
   for (const [key, question] of Object.entries(request.questions)) {
@@ -47,6 +49,7 @@ if (request.items) output = { items: request.items.map(item => {
   }
   return { id: item.id, answers, quotes }
 }) }
+else if (script.style && request.evidence?.edited === script.style.edited) output = { principles: [script.style.principle] }
 else if (request.evidence?.text) {
   const drafting = instruction.includes('propose')
   output = { summary: request.evidence.text.slice(0, 40), quote: cite(request.evidence.text), dueAt: null,

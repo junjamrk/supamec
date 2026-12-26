@@ -24,6 +24,7 @@ import {
   bindingOf,
   bindingsMatch,
   extractOpText,
+  feedbackScope,
   normalizeBinding,
   sameOutcome,
   VALID_STATES,
@@ -554,6 +555,16 @@ export class OutboundStore {
 
   getIntent(owner: string, key: string): OutboundIntentRecord | null {
     return this.readIntent(requireText(owner, 'owner'), requireText(key, 'idempotencyKey'))
+  }
+
+  /** Client edits replace a reviewed card. In-place edits retain the first body on the same intent. */
+  draftComparison(sent: OutboundIntentRecord) {
+    const replaces = sent.sourceReply?.replaces
+    const prior = replaces && this.getIntent(sent.owner, replaces.id)
+    const originalText = !replaces ? sent.originalBody
+      : prior && prior.target === sent.target && prior.draftRevision === replaces.version
+        ? extractOpText(prior.op) : undefined
+    return { originalText, editedText: extractOpText(sent.op), scopeKey: feedbackScope(sent) }
   }
 
   listIntents(owner: string, filter: IntentFilter = {}): OutboundIntentRecord[] {
