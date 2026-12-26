@@ -282,20 +282,11 @@ export class FunnelStore {
     }
   }
 
-  getMute(owner: string, id: string): QuickMute | null {
-    const r = this.db.prepare('SELECT * FROM quick_mutes WHERE owner=? AND id=?').get(owner, id)
-    return r ? this.mapMute(r) : null
-  }
-
-  // ---- Lightweight quick mutes ----
-  addMute(owner: string, kind: 'stream' | 'sender' | 'template', target: string, label: string, at: number): QuickMute {
-    const id = stableId('mute', [owner, kind, target])
-    this.db.prepare(`
-      INSERT INTO quick_mutes(id, owner, kind, target, label, active, created_at, undone_at)
-      VALUES (?,?,?,?,?,1,?,NULL)
-      ON CONFLICT(owner, kind, target) DO UPDATE SET active=1, label=excluded.label, created_at=excluded.created_at, undone_at=NULL
-    `).run(id, owner, kind, target, label.trim() || target, at)
-    return this.getMute(owner, id)!
+  /** Quick mutes come from earlier releases and nothing makes new ones. Unmuting the conversation lifts them. */
+  liftMutes(owner: string, { streams, authors }: { streams: readonly string[]; authors: readonly string[] }, at: number): void {
+    this.db.prepare(`UPDATE quick_mutes SET active=0, undone_at=? WHERE owner=? AND active=1 AND (
+      kind='stream' AND target IN (SELECT value FROM json_each(?)) OR kind='sender' AND target IN (SELECT value FROM json_each(?)))`)
+      .run(at, owner, JSON.stringify(streams), JSON.stringify(authors))
   }
 
   listMutes(owner: string, activeOnly = true): QuickMute[] {

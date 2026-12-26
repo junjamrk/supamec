@@ -347,11 +347,14 @@ describe('overdue and backlogged automatic replies', () => {
 })
 
 describe('quick mutes stop a pending automatic reply', () => {
+  /** Only earlier releases made these. */
+  const quickMute = ({ store, now }: ReturnType<typeof conversation>, kind: string, target: string) =>
+    store.rawDb.prepare("INSERT INTO quick_mutes VALUES ('mute', ?, ?, ?, ?, 1, ?, NULL)").run(owner, kind, target, kind, now())
   for (const [label, target] of [['sender', peer], ['stream', dm]] as const) {
     it(`refuses the pending send after the owner quick-mutes the ${label}`, async t => {
       const lab = conversation(t, '蓝色版本。')
       const { key } = await lab.arm()
-      lab.store.funnel.addMute(owner, label, target, label, lab.now())
+      quickMute(lab, label, target)
       await lab.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
       const held = await lab.gate.tryExecuteAutoUndo(owner, key)
       assert.deepEqual([held.executed, held.intent.autonomy], [false, 'ask'])
@@ -362,7 +365,7 @@ describe('quick mutes stop a pending automatic reply', () => {
   it('holds the pending send as soon as the settings recheck runs', async t => {
     const lab = conversation(t, '蓝色版本。')
     const { key } = await lab.arm()
-    lab.store.funnel.addMute(owner, 'sender', peer, 'sender', lab.now())
+    quickMute(lab, 'sender', peer)
     const recheck = await lab.gate.recheckAutoUndo(owner)
     assert.deepEqual([recheck.held, recheck.failed], [[key], []])
     assert.equal(lab.gate.getIntent(owner, key)?.autonomy, 'ask')

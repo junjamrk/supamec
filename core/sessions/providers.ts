@@ -28,6 +28,7 @@ function streamAttention(deps: Dependencies, owner: string, obligations: readonl
   const rows = sessionStreams(deps.store, owner, deps.sourceService)
   const submitted = obligations.length && submittedObligations(deps.store, owner)
   const preferences = state.list(owner)
+  const quickMutes = new Set(deps.store.funnel.listMutes(owner).map(mute => mute.kind + ':' + mute.target))
   const cards = Map.groupBy(pendingCards(deps.store, owner), item => item.card.sessionId)
   const unknown = Map.groupBy(deps.store.outbound.listIntents(owner, { state: 'unknown' }), row => row.project)
   const byStream = Map.groupBy(obligations.flatMap(item => item.streams.map(stream => ({ stream, item }))), r => String(r.stream))
@@ -36,7 +37,9 @@ function streamAttention(deps: Dependencies, owner: string, obligations: readonl
   let extra = 0
   const streams = rows.map(seed => {
     const id = sessionId(seed)
-    const muted = preferences.get(id)?.muted
+    const quickMuted = seed.streams.some(stream => quickMutes.has('stream:' + stream)) ||
+      seed.kind === 'person' && seed.authors.some(author => quickMutes.has('sender:' + author))
+    const muted = quickMuted || preferences.get(id)?.muted
     const items = seed.streams.flatMap(stream => byStream.get(stream)?.map(row => row.item) ?? [])
     const linked = [...new Map(items.map(item => [item.id, item])).values()]
     const needs = linked.filter(item => item.state === 'pending_me')
@@ -63,7 +66,7 @@ function streamAttention(deps: Dependencies, owner: string, obligations: readonl
     signals.needs += unconfirmed
     if (!muted) extra += unconfirmed
     return {
-      ...seed, canDeliver: canDeliver(deps.sourceService, seed), signals: muted ? {} : signals,
+      ...seed, ...(quickMuted && { quickMuted }), canDeliver: canDeliver(deps.sourceService, seed), signals: muted ? {} : signals,
       ...(pendingObligations.length && { pendingObligations }),
       ...(obligationReplies.length && { obligationReplies }),
       ...(linked.length > 0 && { episodeIds: linked.map(item => item.id), entityKeys: linked.map(item => item.entityKey) }),
