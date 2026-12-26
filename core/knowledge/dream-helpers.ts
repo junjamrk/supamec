@@ -238,7 +238,7 @@ export function isDreamConsolidationAllowed(
 
 export function collectDreamInputs(opts: Parameters<typeof collectReflectorInputs>[0]) {
   const bundle = collectReflectorInputs(opts)
-  const shared = (entry: unknown) => !referencesScopedPage(JSON.stringify(entry))
+  const shared = (entry: unknown) => !referencesScopedPage(JSON.stringify(entry)) && !opts.scope.forgotten(entry)
   return {
     ...bundle,
     recentEvents: bundle.recentEvents.filter(shared),
@@ -255,6 +255,7 @@ export async function dreamEvidence(options: {
   dualBrain: DualBrainKB
   owner: string
   scope?: NightlyScope
+  nowMs?: number
   streamSensitivity?: (stream: Ref) => SensitivityLevel
 }, brain: BrainKind) {
   const isPrivate = brain === 'private'
@@ -264,7 +265,7 @@ export async function dreamEvidence(options: {
     claims,
     owner: options.owner,
     brain,
-    scope: options.scope ?? nightlyScope(options.store, options.owner, brain, options.streamSensitivity),
+    scope: options.scope ?? nightlyScope(options.store, options.owner, brain, options.streamSensitivity, options.nowMs),
     streamSensitivity: stream => {
       const ref = refSchema.safeParse(stream)
       return ref.success ? options.streamSensitivity?.(ref.data) ?? 'unknown' : 'unknown'
@@ -296,6 +297,7 @@ export function createLlmDreamConsolidator(options: {
   dualBrain: DualBrainKB
   owner: string
   streamSensitivity?: (stream: Ref) => SensitivityLevel
+  nowMs?: number
   maxPages?: number
   timeoutMs?: number
   skipWhenEmpty?: boolean

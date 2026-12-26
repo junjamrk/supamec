@@ -30,8 +30,7 @@ async function upkeep(t: TestContext, notes: (evidence: string) => string[]) {
 }
 
 describe('the nightly upkeep run', () => {
-  // Forgetting leaves a block that imports respect and the nightly notes do not.
-  it('does not bring back what the owner forgot, though the conversation still says it', { expectFailure: /the forgotten fact is back/ }, async (t) => {
+  it('does not bring back what the owner forgot, though the conversation still says it', async (t) => {
     const lines = ['The codename is Bluebird.', 'The launch is in March.']
     const brain = await upkeep(t, evidence => lines.filter(line => evidence.includes(line)))
     await brain.night(...lines)

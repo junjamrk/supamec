@@ -106,6 +106,10 @@ export async function runDreamInWorktree(
     const scheduled = layer === 'L2_nightly' && input.modelPort !== null && !input.consolidate &&
       !input.consolidations && !input.deltas && (host.nightlyReading ||
         (input.modelPort && db?.prepare("SELECT 1 FROM sqlite_schema WHERE name='reading_maintenance'").get()))
+    const lastForget = () => db?.prepare('SELECT max(rowid) AS id FROM memory_forget_tombstones WHERE owner=?').get(input.owner)?.id ?? null
+    const forgetAtStart = lastForget()
+    /** Why this run may no longer change memory. What it proposes was read before the owner decided otherwise. */
+    const withdrawn = () => lastForget() !== forgetAtStart ? 'forgotten_meanwhile' : undefined
     const nightly = scheduled ? await prepareNightly(host, brain, input, now) : undefined
     const modelPort = nightly ? nightly.model : input.modelPort
     const effectiveEvalRunner = input.evalRunner ?? host.defaultEvalRunner
@@ -118,7 +122,7 @@ export async function runDreamInWorktree(
             store: host.store,
             dualBrain: host.dualBrain,
             owner: input.owner,
-            streamSensitivity: host.nightlyReading?.streamSensitivity,
+            streamSensitivity: host.nightlyReading?.streamSensitivity, nowMs: now,
             maxPages: layer === 'L1_session_end' ? 3 : 5,
           })
         : undefined)
@@ -338,7 +342,7 @@ export async function runDreamInWorktree(
         && claims
       ) {
         const { bundle } = nightly?.evidence ?? await dreamEvidence({
-          store: host.store, dualBrain: host.dualBrain, owner: input.owner, streamSensitivity: host.nightlyReading?.streamSensitivity,
+          store: host.store, dualBrain: host.dualBrain, owner: input.owner, streamSensitivity: host.nightlyReading?.streamSensitivity, nowMs: now,
         }, brain)
         const detDeltas = reflectSignalsDeterministically(bundle, {
           maxDeltas: layer === 'L1_session_end' ? 3 : 8,
@@ -368,7 +372,7 @@ export async function runDreamInWorktree(
         try {
           // Keep the same authorized records across normalization, candidate building and replay.
           const recorded = claims.queryLearningSignals({ owner: input.owner, brain, kind: 'harness_trajectory', limit: 500 })
-          const scope = nightly?.scope ?? nightlyScope(host.store, input.owner, brain, host.nightlyReading?.streamSensitivity)
+          const scope = nightly?.scope ?? nightlyScope(host.store, input.owner, brain, host.nightlyReading?.streamSensitivity, now)
           const trajectories = recorded.filter(scope.signal)
           const progress = nightly && maintenanceReceipt(host.store, input.owner, 'skills:' + brain)
           const runs = maintenanceKey(trajectories.map(signal => signal.signalId))
@@ -636,6 +640,13 @@ export async function runDreamInWorktree(
           ...(weeklySummary ? { weeklySummary } : {}),
           ...(shadowGate ? { shadowGate } : {}),
         }
+      }
+
+      const reason = withdrawn()
+      if (reason) {
+        cleanupWorktree()
+        inserted = host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, { status: 'failed', diffSummary: reason })!
+        return { skipped: true, layer, run: inserted }
       }
 
       const finish = (sha: string) => db && candidates.length
