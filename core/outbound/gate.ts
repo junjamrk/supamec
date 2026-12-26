@@ -3,8 +3,8 @@ import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
 import { ShadowAutonomyCalibrator } from '../policy/shadow-calibration.ts'
 import { listReviewAuditReceipts, type StoredReviewAuditReceipt } from './reviewer.ts'
 import type { OutboundRuntimeConfigRecord, UpdateOutboundRuntimeConfigInput } from './intents.ts'
-import { analyzeDraftEditDiff, isPublicSafeStyleRule, learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
-import { classifyDraftEditAttribution, recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance, type AppliedRuleProvenance, type AppliedRuleSnapshot } from '../knowledge/evolution/causal-attribution.ts'
+import { learnStyleFromCorrection } from '../knowledge/curator/style-learner.ts'
+import { recordReceiptVerifiedRuleFeedback, resolveDraftRuleProvenance, type AppliedRuleProvenance, type AppliedRuleSnapshot } from '../knowledge/evolution/causal-attribution.ts'
 import { MemoryAttributionLedger } from '../knowledge/memory/attribution.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import { UnifiedPolicyGate } from '../policy/gate.ts'
@@ -40,7 +40,6 @@ import {
   type ContextRevProvider,
   type CreateDraftInput,
   type CreateDraftResult,
-  type DraftEditIntakeSignal,
   type DraftInitiator,
   type ExecuteAutoUndoResult,
   type ExecuteAutoSendResult,
@@ -71,7 +70,6 @@ export {
   type ContextRevProvider,
   type CreateDraftInput,
   type CreateDraftResult,
-  type DraftEditIntakeSignal,
   type DraftInitiator,
   type ExecuteAutoUndoResult,
   type ExecuteAutoSendResult,
@@ -88,7 +86,6 @@ export {
 }
 
 export type CreateDraftWithRulesInput = CreateDraftInput & { appliedRules?: readonly AppliedRuleSnapshot[] }
-const MAX_DRAFT_EDIT_INTAKE_LOG = 200
 
 export class OutboundGate {
   private readonly ctx: GateContext
@@ -101,8 +98,6 @@ export class OutboundGate {
   private readonly sourceAsks = new Map<string, { at: number; wait: number }>()
   private readonly attributionLedger?: MemoryAttributionLedger
   private depsEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
-  private readonly onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
-  private readonly draftEditIntakeLog: DraftEditIntakeSignal[] = []
 
   constructor(deps: OutboundGateDeps) {
     const ttl = deps.approvalTtlMs ?? RECOVERY_APPROVAL_TTL_MS
@@ -113,7 +108,6 @@ export class OutboundGate {
     this.attributionLedger = deps.attributionLedger
       ?? (hasMemoryAttributionsTable(deps.store.rawDb) ? new MemoryAttributionLedger(deps.store.rawDb, nowMs) : undefined)
     this.depsEvolutionService = deps.evolutionService
-    this.onDraftEditIntake = deps.onDraftEditIntake
     const echoRegistry = deps.echoRegistry ?? (deps.store.hasV2Schema() ? new OutboundEchoRegistry(deps.store.rawDb) : undefined)
     const policyGate = deps.policyGate ?? (deps.store.hasV3Schema() ? new UnifiedPolicyGate(deps.store.rawDb, { nowMs }) : undefined)
     this.ctx = {
@@ -448,76 +442,25 @@ export class OutboundGate {
     const previousText = previous ? extractOpText(previous.op) : ''
     const editedText = extractOpText(updated.op)
     if (previousText.trim().length > 0 && editedText.trim().length > 0 && previousText !== editedText) {
-      const diff = analyzeDraftEditDiff(previousText, editedText)
-      const publicSafeRules = diff.summaryRules.filter(isPublicSafeStyleRule)
-      const citedSources = collectCitedSources(updated)
-      const scopeKey = updated.contextScopeKey ?? updated.contactRef ?? updated.target
-      const evo = this.depsEvolutionService
-      const attribution = classifyDraftEditAttribution({
-        beforeText: previousText,
-        afterText: editedText,
-        // Later revisions and passive room matches were never generated from the rule.
-        appliedRules: previous?.draftRevision === 1 ? previous.appliedRules?.filter(rule => {
-          if (rule.provenance !== 'explicit_generation') return false
-          const current = evo?.store.getRule(owner, rule.ruleId)
-          return current && current.status !== 'tombstoned' && current.ruleText === rule.ruleText
-            && (current.scopeKey === scopeKey || current.scopeKey === 'global')
-        }) : [],
-      })
-      const appliedRuleIds = attribution.violatedRules.map(r => r.ruleId)
       const ledger = this.attributionLedger
         ?? (hasMemoryAttributionsTable(this.ctx.store.rawDb) ? new MemoryAttributionLedger(this.ctx.store.rawDb, this.ctx.nowMs) : undefined)
-      const styleResult = learnStyleFromCorrection({
-      history: this.ctx.styleLearningHistory,
+      learnStyleFromCorrection({
+        history: this.ctx.styleLearningHistory,
         owner,
         kind: 'draft_edited',
-        scopeKey,
+        scopeKey: updated.contextScopeKey ?? updated.contactRef ?? updated.target,
         originalText: previousText,
         editedText,
         memfs: this.ctx.styleMemfs,
         playbookPath: this.ctx.stylePlaybookPath,
         attributionLedger: ledger,
-        citedSources,
+        citedSources: collectCitedSources(updated),
         conversationId: updated.target,
         nowMs: at,
       })
-      const intakeSignal: DraftEditIntakeSignal & { appliedRuleIds?: string[] } = {
-        owner,
-        idempotencyKey: updated.idempotencyKey,
-        scopeKey,
-        originalText: previousText,
-        editedText,
-        diff,
-        publicSafeRules,
-        styleResult,
-        citedSources,
-        ...(appliedRuleIds.length > 0 ? { appliedRuleIds } : {}),
-        at,
-      }
-      if (this.draftEditIntakeLog.length >= MAX_DRAFT_EDIT_INTAKE_LOG) {
-        this.draftEditIntakeLog.shift()
-      }
-      this.draftEditIntakeLog.push(intakeSignal)
-      if (evo) {
-        try {
-          evo.enqueueDraftEdited(intakeSignal)
-        } catch {
-          // Async evolution intake must never block draft editing
-        }
-      }
-      try {
-        this.onDraftEditIntake?.(intakeSignal)
-      } catch {
-        // Intake callback failures must never block draft editing
-      }
       logOutcome(this.ctx.store.rawDb, 'edit', updated, at)
     }
     return updated
-  }
-
-  getDraftEditIntakeSignals(owner?: string): DraftEditIntakeSignal[] {
-    if (!owner) return [...this.draftEditIntakeLog]
-    return this.draftEditIntakeLog.filter(s => s.owner === owner)
   }
 
   discardDraft(owner: string, key: string, reason: string): OutboundIntentRecord {

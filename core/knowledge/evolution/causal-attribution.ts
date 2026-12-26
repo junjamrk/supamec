@@ -2,7 +2,7 @@ import { matchesDecision } from './decision-rule.ts'
 import {
   validateProposedRuleQuality,
   type ProposedRuleQualityVerdict,
-} from '../curator/contrastive-compiler.ts'
+} from '../curator/rule-quality.ts'
 import type { AppliedRuleProvenance, AppliedRuleSnapshot } from '../../outbound/intent-types.ts'
 import type { EvolutionService } from './service.ts'
 

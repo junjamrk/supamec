@@ -3,7 +3,7 @@ import { validateConversationalResponse } from '../contract/conversational.ts'
 import type { ChatModelPort } from '../ports.ts'
 import type { GroundingReceipt } from '../tools/registry.ts'
 import type { ClaimsStore, LearningSignalRecord } from './claims-store.ts'
-import { validateProposedRuleQuality } from './curator/contrastive-compiler.ts'
+import { validateProposedRuleQuality } from './curator/rule-quality.ts'
 import { normalizeTrajectoryPatternSlug } from './curator/pattern-slug.ts'
 import { PRIVILEGE_ESCALATION_RE, SKILL_CANDIDATE_MIN_RUNS } from './curator/schemas.ts'
 import {

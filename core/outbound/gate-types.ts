@@ -3,10 +3,8 @@ import type { IndependentReviewerPort, ScopedAutoAuthorityFact } from '../contra
 import type { AutonomyLevel } from '../policy/autonomy.ts'
 import type { HookBus } from '../hooks/bus.ts'
 import type { DraftRepository } from '../intents/drafts.ts'
-import type { ContrastiveStyleLearningResult, DraftEditDiffAnalysis } from '../knowledge/curator/style-learner.ts'
 import type { MemFS } from '../knowledge/memfs.ts'
-import type { MemoryAttributionLedger, MemoryAttributionSourceKind } from '../knowledge/memory/attribution.ts'
-import type { BrainKind } from '../knowledge/trust.ts'
+import type { MemoryAttributionLedger } from '../knowledge/memory/attribution.ts'
 import type { ChannelWriterPreview, OutboundDriftWarning } from '../pack-ports.ts'
 import type { ScopeKey, UnifiedPolicyGate } from '../policy/gate.ts'
 import type { Clock, UserSessionConnector } from '../ports.ts'
@@ -77,7 +75,6 @@ export interface OutboundGateDeps {
   stylePlaybookPath?: string
   attributionLedger?: MemoryAttributionLedger
   evolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
-  onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
   autoSendConnector?: OutboundConnector
   /** D4: Clean-context independent out-of-band reviewer invoked before any `auto_undo`/`silent_auto` dispatch. */
   independentReviewer?: IndependentReviewerPort
@@ -88,19 +85,6 @@ export interface OutboundGateDeps {
   /** Observe until the owner turns sending on via `/api/outbound/mode`; that choice is saved. */
   observeByDefault?: boolean
   sleep?: (ms: number) => Promise<void>
-}
-
-export interface DraftEditIntakeSignal {
-  readonly owner: string
-  readonly idempotencyKey: string
-  readonly scopeKey: string
-  readonly originalText: string
-  readonly editedText: string
-  readonly diff: DraftEditDiffAnalysis
-  readonly publicSafeRules: string[]
-  readonly styleResult?: ContrastiveStyleLearningResult
-  readonly citedSources: Array<{ brain?: BrainKind; sourceKind: MemoryAttributionSourceKind; sourceId: string }>
-  readonly at: number
 }
 
 export type CreateDraftResult = OutboundIntentRecord & {

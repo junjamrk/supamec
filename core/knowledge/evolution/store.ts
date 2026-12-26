@@ -210,11 +210,11 @@ export class EvolutionStore {
       this.logEvent({ ruleId: existing.ruleId, owner: input.owner, eventKind: 'observed', scopeKey, fromStatus: existing.status, toStatus: existing.status, detail: { signalKind: input.signalKind ?? 'implicit', occurrenceCount: nextOcc }, nowMs: now })
       return { outcome: 'updated', rule: this.getRule(input.owner, existing.ruleId)! }
     }
-    const requiredOccurrences = (input.sourceKind === 'disclosure_rule' || input.isSensitiveRedaction) ? PROBATION_MIN_OCCURRENCES_SENSITIVE : PROBATION_MIN_OCCURRENCES_DEFAULT
+    const requiredOccurrences = input.sourceKind === 'disclosure_rule' ? PROBATION_MIN_OCCURRENCES_SENSITIVE : PROBATION_MIN_OCCURRENCES_DEFAULT
     const occCount = this.bumpPendingOccurrence(input.owner, scopeKey, signatureKey, now, input.occurrenceCount ?? 1)
     if (occCount < requiredOccurrences) return { outcome: 'accumulating', occurrenceCount: occCount, requiredOccurrences, signatureKey }
 
-    const mergedPayload: Record<string, unknown> = { ...(input.payload ?? {}), ...(input.title ? { title: input.title } : {}), signatureKey, ...(input.isSensitiveRedaction ? { isSensitiveRedaction: true } : {}), verifiedScopes: [] }
+    const mergedPayload: Record<string, unknown> = { ...(input.payload ?? {}), ...(input.title ? { title: input.title } : {}), signatureKey, verifiedScopes: [] }
     const evalResult = await evaluateRegression({ owner: input.owner, scopeKey, sourceKind: input.sourceKind, ruleText: input.ruleText, payload: mergedPayload, nowMs: now })
     if (!evalResult.passed) {
       this.clearPendingOccurrence(input.owner, scopeKey, signatureKey)

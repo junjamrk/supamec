@@ -421,7 +421,6 @@ export function createEngine(configured: EngineOptions) {
         memoryRouter,
         skillLoader,
         ...(options.skills?.userSkillsDir ? { skillsDir: options.skills.userSkillsDir } : {}),
-        ...(triageChatModel ? { triageDistill: { model: triageChatModel } } : {}),
         nowMs: () => options.clock.now().getTime(),
       })
       store.context.services.evolutionService = evolutionService
