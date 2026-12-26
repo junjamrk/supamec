@@ -94,8 +94,6 @@ export function judgeEvidence(evidence: readonly OutcomeEvidence[]): Verdict {
 
 /** Only machine-verified success may close a loop for good or count toward rule promotion. */
 export const canClose = (v: Verdict) => v.state === 'verified'
-export const canTrainRule = (v: Verdict) => v.state === 'verified' || v.state === 'failed'
-export const canAdjustPreference = (v: Verdict) => v.tier === 'machine' || v.tier === 'behavior'
 
 export function evidenceId(e: OutcomeEvidence): string {
   return createHash('sha256').update(JSON.stringify([e.kind, e.subject, e.source, e.observedAt])).digest('hex').slice(0, 32)

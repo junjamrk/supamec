@@ -228,9 +228,7 @@ export class EvolutionStore {
   // This synchronous step runs under the batch savepoint, after asynchronous regression checks.
   registerEvaluatedDecision(input: EvolutionRegressionCheckInput, support: number, check: EvolutionRegressionCheckResult): ObserveImplicitResult {
     const { owner, scopeKey, sourceKind, ruleText } = input
-    const isTrajectory = sourceKind === 'skill_candidate' && Boolean(input.payload.trajectorySkill)
-    const isDecision = sourceKind === 'preference' && Boolean(input.payload.decisionPolicy)
-    if ((!isDecision && !isTrajectory) || support < 2) throw Error('Invalid decision policy')
+    if (sourceKind !== 'skill_candidate' || !input.payload.trajectorySkill || support < 2) throw Error('Invalid workflow skill')
     const signatureKey = computeRuleSignatureKey(sourceKind,ruleText)
     if (!check.passed) return { outcome:'rejected_by_eval', reason:check.reason, signatureKey }
     const skillSlug = typeof input.payload.skillSlug === 'string' ? input.payload.skillSlug : undefined
@@ -238,9 +236,7 @@ export class EvolutionStore {
     if (blocked) return { outcome:'blocked_tombstoned', ruleId:blocked.ruleId, tombstonedUntil:blocked.tombstonedUntil! }
     const existing = this.findExistingBySignature(owner,scopeKey,sourceKind,signatureKey,skillSlug)
     if (existing) return { outcome:'updated', rule:existing }
-    const extraPayload = isTrajectory
-      ? { trajectorySkill: true, ...(skillSlug ? { skillSlug } : {}), signatureKey, verifiedScopes: [] }
-      : { decisionPolicy: true, signatureKey, verifiedScopes: [] }
+    const extraPayload = { trajectorySkill: true, ...(skillSlug ? { skillSlug } : {}), signatureKey, verifiedScopes: [] }
     return this.enterProbation({ ...input, payload: extraPayload }, support, check)
   }
 
@@ -251,7 +247,7 @@ export class EvolutionStore {
     const result = this.registerEvaluatedDecision(input, support, { passed: replay.gate.passed, checkedAt: createdAt, reason })
     if (!('rule' in result)) throw new Error(result.outcome)
     const rule = result.rule
-    if ((!rule.payload.decisionPolicy && !rule.payload.trajectorySkill) || rule.ruleText !== input.ruleText || rule.scopeKey !== input.scopeKey ||
+    if (!rule.payload.trajectorySkill || rule.ruleText !== input.ruleText || rule.scopeKey !== input.scopeKey ||
         rule.status === 'owner_locked' || rule.payload.replayGeneration || rule.payload.explicit) {
       throw new Error('An existing rule cannot be replaced by this replay')
     }
@@ -309,7 +305,7 @@ export class EvolutionStore {
       const rule = this.getRule(owner, ruleId)
       if (!rule || rule.status === 'tombstoned' || rule.ruleText !== ruleText) return skip('inactive_or_stale_rule')
       if (rule.scopeKey !== scopeKey && rule.scopeKey !== 'global') return skip('wrong_scope')
-      if (evidence.kind === 'approved_format' && rule.sourceKind !== 'style_rule' && rule.sourceKind !== 'preference') {
+      if (rule.sourceKind !== 'style_rule' && rule.sourceKind !== 'preference') {
         return skip('independent_result_required')
       }
       // Replays of the same task or a renamed task with the same versioned artifact count once.
@@ -321,9 +317,8 @@ export class EvolutionStore {
               AND json_extract(detail_json,'$.evidence.version') = ?)) LIMIT 1
       `).get(owner, ruleId, evidence.taskId, evidence.reference, evidence.version)
       if (duplicate) return skip('duplicate_evidence')
-      const positive = evidence.kind === 'approved_format' || evidence.passed
-      const { transitionedTo } = this.commitAdoption(rule, { positive, scopeKey, reason: evidence.kind }, evidence)
-      return { credited: positive, reason: positive ? 'verified' : 'verified_failure', transitionedTo }
+      const { transitionedTo } = this.commitAdoption(rule, { positive: true, scopeKey, reason: evidence.kind }, evidence)
+      return { credited: true, reason: 'verified', transitionedTo }
     })
   }
 

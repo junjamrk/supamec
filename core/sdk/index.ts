@@ -1,5 +1,4 @@
 export * from './pack.ts'
-export { observationSource, type ObservationEntry, signalV1, type SignalV1, type ObservationSourceV1 } from '../connectors/observation-source.ts'
 export {
   type Command,
   createCommandGrammarHelpers,

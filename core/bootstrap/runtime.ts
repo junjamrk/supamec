@@ -1,6 +1,6 @@
 import { enforceLocalOnlySources } from '../connectors/local-only.ts'
 import { bindSourceService, prepareReading } from './reading.ts'
-import { ReplayCoordinator, runRecordedSkillEpisode } from '../learning/replay-coordinator.ts'
+import { ReplayCoordinator } from '../learning/replay-coordinator.ts'
 import { streamSessionId } from '../sessions/memory.ts'
 import { ComputerService } from '../computer/service.ts'
 import { sessionAllowed } from '../sessions/authority.ts'
@@ -413,7 +413,6 @@ export function createEngine(configured: EngineOptions) {
       active.activeOutboundGate = outboundGate
 
       const evolutionService = new EvolutionService({
-        skillEpisodeRunner: runRecordedSkillEpisode,
         db: store.rawDb,
         owner: ownerForKnowledge,
         dualBrain,
@@ -489,7 +488,7 @@ export function createEngine(configured: EngineOptions) {
       })
       const publishVerified = async () => {
         const report = await replay.run()
-        for (const error of report.errors) config?.onError?.(Error('Decision replay failed: ' + error.reason))
+        for (const error of report.errors) config?.onError?.(Error('Skill replay failed: ' + error.reason))
         if (report.promoted) refs.api?.inboxEvents.changed(ownerForKnowledge)
       }
       active.activeHarness = harness

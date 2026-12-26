@@ -1,4 +1,3 @@
-import { DecisionLoop } from './decision-loop.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import { withStoreSavepoint } from '../../storage/savepoint.ts'
 import type { DualBrainKB } from '../dual-brain.ts'
@@ -7,19 +6,12 @@ import type { MemoryRouter } from '../memory-router.ts'
 import { MemoryAttributionLedger } from '../memory/attribution.ts'
 import { isSafeDisclosureRegex } from '../ace-curator.ts'
 import { PRIVILEGE_ESCALATION_RE } from '../curator/schemas.ts'
-import { SKILL_DISTILL_TOOL_ALLOWLIST, validateDistilledSkillTools } from '../curator/skill-distiller.ts'
 import { ClaimsStore } from '../claims-store.ts'
 import {
   detectOwnerVerifiedClaimContradictions,
   detectRevertedSemanticBypasses,
   scanWorkBrainForL4Leaks,
 } from '../nightly-gate.ts'
-import {
-  runSkillPromotionGate,
-  type SkillEpisodeRunner,
-  type SkillPromotionGateResult,
-  type SkillReplayEpisode,
-} from '../../learning/skill-gate.ts'
 import type { ReplayReport } from '../../learning/replay-coordinator.ts'
 import type { SkillLoader } from '../../skills/loader.ts'
 import {
@@ -30,8 +22,7 @@ import {
   type SessionTurnSnapshot,
 } from './miners.ts'
 import { applyEvolutionRuleSideEffects, revertEvolutionRuleSideEffects } from './helpers.ts'
-import { decisionForRule } from './decision-rule.ts'
-import { verifiedOutcomeSchema, type VerifiedOutcome, type RuleFeedbackResult, type RuleEvidence } from './types.ts'
+import type { RuleFeedbackResult, RuleEvidence } from './types.ts'
 import {
   EvolutionStore,
   toEvolutionRuleApiView,
@@ -71,15 +62,12 @@ export interface EvolutionServiceDeps {
   regressionDir?: string
   tombstoneFilePath?: string
   triageDistill?: EvolutionTriageDistillPort
-  /** Replays a recorded episode with and without a candidate skill. Without it, skills never promote. */
-  skillEpisodeRunner?: SkillEpisodeRunner
   regressionEvaluator?: EvolutionRegressionEvaluator
   nowMs?: () => number
 }
 
 export class EvolutionService {
   readonly store: EvolutionStore
-  readonly decisions: DecisionLoop
   private readonly db: DatabaseSync
   private readonly defaultOwner: string
   private readonly dualBrain?: DualBrainKB
@@ -90,7 +78,6 @@ export class EvolutionService {
   private readonly regressionDir?: string
   private readonly tombstoneFilePath?: string
   private readonly triageBudget?: EvolutionTriageBudget
-  private readonly skillEpisodeRunner?: SkillEpisodeRunner
   private readonly customEvaluator?: EvolutionRegressionEvaluator
   private readonly nowMs: () => number
   private readonly sessionHistory = new Map<string, SessionTurnSnapshot>()
@@ -109,10 +96,8 @@ export class EvolutionService {
     this.regressionDir = deps.regressionDir
     this.tombstoneFilePath = deps.tombstoneFilePath
     this.triageBudget = deps.triageDistill ? new EvolutionTriageBudget(deps.triageDistill) : undefined
-    this.skillEpisodeRunner = deps.skillEpisodeRunner
     this.customEvaluator = deps.regressionEvaluator
     this.nowMs = deps.nowMs ?? (() => Date.now())
-    this.decisions = new DecisionLoop(this, this.db, this.nowMs)
     this.store = new EvolutionStore(deps.db, {
       nowMs: this.nowMs,
       hooks: {
@@ -153,18 +138,6 @@ export class EvolutionService {
     void Promise.resolve().then(() => this.skillLoader?.reload()).catch(() => {})
   }
 
-  async replaySkill(slug: string, skillMarkdown: string, episodes: readonly SkillReplayEpisode[]): Promise<SkillPromotionGateResult> {
-    return runSkillPromotionGate({
-      slug, skillMarkdown, episodes, maxEpisodes: episodes.length, runEpisode: this.skillEpisodeRunner,
-      sandboxProbe: () => {
-        const check = validateDistilledSkillTools(skillMarkdown, SKILL_DISTILL_TOOL_ALLOWLIST)
-        const safe = !!skillMarkdown && check.allowed && !PRIVILEGE_ESCALATION_RE.test(skillMarkdown)
-          && !detectL4OrSecretLeak(skillMarkdown).leaked
-        return { passed: safe, reason: check.reason ?? (safe ? 'Static validation passed' : 'Unsafe skill content') }
-      },
-    })
-  }
-
   async runZeroRegressionCheck(input: EvolutionRegressionCheckInput): Promise<EvolutionRegressionCheckResult> {
     if (this.customEvaluator) {
       return this.customEvaluator(input)
@@ -182,15 +155,7 @@ export class EvolutionService {
       }
     }
     if (input.sourceKind === 'skill_candidate') {
-      const md = typeof input.payload.skillMarkdown === 'string' ? input.payload.skillMarkdown : ''
-      const slug = typeof input.payload.skillSlug === 'string' ? input.payload.skillSlug : 'skill-candidate'
-      const episodes = Array.isArray(input.payload.episodes)
-        ? input.payload.episodes as SkillReplayEpisode[]
-        : []
-      const replay = await this.replaySkill(slug, md, episodes)
-      if (!replay.passed) {
-        return { passed: false, reason: replay.reason, checkedAt: now, details: { replay } }
-      }
+      return { passed: false, reason: 'Skill publication requires machine replay', checkedAt: now }
     }
     if (this.dualBrain) {
       const l4Leaks = scanWorkBrainForL4Leaks(this.dualBrain.workBrainDir)
@@ -333,24 +298,6 @@ export class EvolutionService {
   applyExplicitRule(input: ExplicitRuleInput): EvolutionRuleApiView {
     const created = this.store.applyExplicitRule(input)
     return toEvolutionRuleApiView(created)
-  }
-
-  /** Trusted host evaluator only. A transport receipt or text similarity cannot settle a decision. */
-  recordVerifiedOutcome(input: VerifiedOutcome): RuleFeedbackResult {
-    const parsed = verifiedOutcomeSchema.safeParse(input)
-    if (!parsed.success) return { credited: false, reason: 'invalid_evidence', transitionedTo: null }
-    const { owner, scopeKey, ruleId, ruleText, taskId, decision, evidence } = parsed.data
-    if (taskId !== evidence.taskId || decision !== evidence.actualDecision ||
-        evidence.passed !== (evidence.actualDecision === evidence.expectedDecision)) {
-      return { credited: false, reason: 'inconsistent_evidence', transitionedTo: null }
-    }
-    // The compiler's field-based rules are executable. Recheck the branch
-    // against the evaluator's frozen input rather than trusting a matching label.
-    if (evidence.conditions || /^(?:when|if)\s+[\w-]+\s*=/iu.test(ruleText.trim())) {
-      const selected = decisionForRule(ruleText, new Map(Object.entries(evidence.conditions ?? {})))
-      if (selected?.value !== decision) return { credited: false, reason: 'wrong_rule_branch', transitionedTo: null }
-    }
-    return this.recordEvidence(owner, scopeKey, ruleId, ruleText, evidence)
   }
 
   recordApprovedFormat(owner: string, scopeKey: string, ruleId: string, ruleText: string, taskId: string, receipt: string): RuleFeedbackResult {

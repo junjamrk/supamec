@@ -638,7 +638,7 @@ async function handleRegistryRoutes(ctx: ApiRouteContext, runtime: DirectoryAppR
 }
 
 export async function handleApps(ctx: ApiRouteContext): Promise<boolean> {
-  const { req, res, path, deps, auth, owner, url } = ctx
+  const { req, res, path, deps, auth, owner } = ctx
   if (!auth.isOwnerToken) { respond(res, 403, { error: 'Owner token required' }); return true }
 
   if (req.method === 'GET' && path.length === 4 && path[3] === 'sdk.mjs') {
