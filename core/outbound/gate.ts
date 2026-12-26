@@ -15,7 +15,7 @@ import { scanOutboundDrift } from './drift-guard.ts'
 import { OutboundEchoRegistry } from './echo.ts'
 import { buildAndSaveDraftFlow, parseDraftOperation, prepareDraft } from './gate-drafts.ts'
 import type { Clock } from '../clock.ts'
-import { pendingSessionSend, undoStatusOf, type UndoStatus } from './undo.ts'
+import { awaitsAutoSend, pendingSessionSend, undoStatusOf, type UndoStatus } from './undo.ts'
 import { persistIntentUpdateDb } from './intent-store-channels.ts'
 import {
   executeAutoSendFlow,
@@ -25,8 +25,11 @@ import {
   tryExecuteAutoUndoFlow,
 } from './gate-flows.ts'
 import {
+  askOutcome,
+  downgradePlanToManual,
   isChatDelivery,
   labelForSend,
+  recordOutcome,
   type GateContext,
   runtimeDefaults,
 } from './gate-helpers.ts'
@@ -54,6 +57,8 @@ import {
 import { collectCitedSources, hasMemoryAttributionsTable } from './cited-sources.ts'
 import { logOutcome } from './outcome-log.ts'
 import { computeIntentIdempotencyKey, extractDomainIntentText, extractOpText, OutboundError, type IntentFilter, type OutboundIntentRecord, type StopState } from './intents.ts'
+import { isSourceIntent } from './intent-policy.ts'
+import { UNCONFIRMED_SEND_MS } from './intent-types.ts'
 import type { OutboundChannelRouter } from './router.ts'
 import { applyAiCloneSuffix, DEFAULT_RISK_AUTO_BAN_WARNING, type SendTransportPlan } from './send-plan.ts'
 
@@ -89,6 +94,11 @@ export class OutboundGate {
   private readonly ctx: GateContext
   private armUndo?: (intent: OutboundIntentRecord) => void
   private readonly inFlight = new Map<string, Promise<OutboundIntentRecord>>()
+  /** Automatic sends being checked or reviewed in this process. A draft in neither has nobody working on it. */
+  private readonly undoRuns = new Map<string, Promise<ExecuteAutoUndoResult>>()
+  private readonly silentRuns = new Set<string>()
+  /** When to ask a source again about a send nobody confirmed. One that has answered is not asked again by the sweep. */
+  private readonly sourceAsks = new Map<string, { at: number; wait: number }>()
   private readonly attributionLedger?: MemoryAttributionLedger
   private depsEvolutionService?: import('../knowledge/evolution/service.ts').EvolutionService
   private readonly onDraftEditIntake?: (signal: DraftEditIntakeSignal) => void
@@ -131,6 +141,7 @@ export class OutboundGate {
       requireIndependentReview: deps.requireIndependentReview ?? true,
       observeOnly: deps.observeOnly,
       observeByDefault: deps.observeByDefault,
+      sending: new Set(),
       sleep: deps.sleep ?? ((ms: number) => (ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve())),
       nowMs,
     }
@@ -381,7 +392,18 @@ export class OutboundGate {
     const { resolvedInput, extraRedLines } = await this.checkDraft(input)
     if (this.ctx.store.isStopped(input.owner)) throw new OutboundError(423, 'stopped', 'Outbound queue is frozen')
     const draft = this.buildAndSaveDraft(resolvedInput, { extraRedLines, allowNonOwnerWhenDowngraded: true })
-    return executeAutoSendFlow(this.ctx, resolvedInput, draft)
+    const { saved, transportPlan } = draft
+    const run = `${saved.owner}\0${saved.idempotencyKey}`
+    this.silentRuns.add(run)
+    try {
+      return await executeAutoSendFlow(this.ctx, resolvedInput, draft)
+    } catch (error) {
+      const intent = this.holdFailed(saved)
+      if (intent.state !== 'draft' || this.ctx.store.isStopped(saved.owner)) throw error
+      return { executed: false, intent, error, transportPlan: downgradePlanToManual(this.ctx, 'auto_send_failed', transportPlan.level, transportPlan) }
+    } finally {
+      this.silentRuns.delete(run)
+    }
   }
 
   getIntent(owner: string, key: string): OutboundIntentRecord | null {
@@ -555,12 +577,18 @@ export class OutboundGate {
     return labelForSend(this.ctx, intent) ? applyAiCloneSuffix(intent.op.text) : intent.op.text
   }
 
-  async tryExecuteAutoUndo(
+  /** The timer, the sweep and an open client can all ask at once. They share one run, so one reviewer is called. */
+  tryExecuteAutoUndo(
     owner: string,
     key: string,
     opts: { windowMs?: number; maxWaitWithoutVisibleMs?: number } = {},
   ): Promise<ExecuteAutoUndoResult> {
-    return tryExecuteAutoUndoFlow(this.ctx, owner, key, opts)
+    const run = `${owner}\0${key}`
+    const active = this.undoRuns.get(run)
+    if (active) return active
+    const task = tryExecuteAutoUndoFlow(this.ctx, owner, key, opts).finally(() => { this.undoRuns.delete(run) })
+    this.undoRuns.set(run, task)
+    return task
   }
 
   /** 从持久化的创建时间恢复。计时器只触发复核，提交权始终由存储事务领取。 */
@@ -592,8 +620,15 @@ export class OutboundGate {
   }
 
   /** Sends every `auto_undo` draft whose undo window has passed; the rest wait or fall back to ask.
-   * Each card is settled on its own: one that throws waits for the owner at ask, and the others still go. */
+   * Each card is settled on its own: one that throws waits for the owner at ask, and the others still go.
+   * A silent reply nobody is working on was cut short by a restart or an error, so the owner decides. */
   async sweepAutoUndo(owner: string): Promise<ExecuteAutoUndoResult[]> {
+    await this.askOpenSends(owner)
+    for (const intent of this.ctx.store.listIntents(owner, { state: 'draft' })) {
+      if (awaitsAutoSend(intent) && intent.autonomy === 'silent_auto' && !this.silentRuns.has(`${owner}\0${intent.idempotencyKey}`)) {
+        this.holdFailed(intent)
+      }
+    }
     if (this.ctx.store.isStopped(owner)) return []
     const pending = this.ctx.store.listIntents(owner, { state: 'draft' }).filter(intent => intent.autonomy === 'auto_undo')
     const results: ExecuteAutoUndoResult[] = []
@@ -606,6 +641,31 @@ export class OutboundGate {
       }
     }
     return results
+  }
+
+  /** Core stopped before the source answered, or the answer was lost. Asks once the source is connected, never resends. */
+  private async askOpenSends(owner: string): Promise<void> {
+    const { store, channelRouter, sending } = this.ctx
+    for (const intent of store.listIntents(owner, { state: ['submitted', 'unknown'] })) {
+      const { idempotencyKey: key, submittedAt, sendChannel } = intent
+      const now = this.ctx.nowMs()
+      const ask = this.sourceAsks.get(key) ?? { at: 0, wait: 60_000 }
+      if (!isSourceIntent(intent) || sending.has(key) || submittedAt === null || now - submittedAt > UNCONFIRMED_SEND_MS || now < ask.at) continue
+      const connected = !!sendChannel && channelRouter?.hasWriter(sendChannel) === true
+      const later = () => this.sourceAsks.set(key, { at: this.ctx.nowMs() + ask.wait, wait: Math.min(ask.wait * 2, 3_600_000) })
+      try {
+        if (connected) this.sourceAsks.set(key, { at: Infinity, wait: ask.wait })
+        const answer = connected ? await askOutcome(this.ctx, intent) : undefined
+        if (connected && !answer) later()
+        const state = store.getIntent(owner, key)?.state
+        if (state === 'submitted' || (state === 'unknown' && (answer?.state === 'confirmed' || answer?.state === 'denied'))) {
+          recordOutcome(this.ctx, owner, key, answer ?? { state: 'unknown' })
+        }
+      } catch {
+        // The answer could not be stored. The rest of the sweep still runs, and the source is asked again.
+        later()
+      }
+    }
   }
 
   /** A claimed card is past this: claimSubmission is atomic, so only an unclaimed draft is held. */
@@ -625,15 +685,16 @@ export class OutboundGate {
   resolveUnknown(
     owner: string,
     key: string,
-    action: UnknownResolutionAction,
+    action: Exclude<UnknownResolutionAction, 'resend'>,
     note?: string,
   ): ResolveUnknownResult {
     const at = this.ctx.nowMs()
-    if (action === 'mark_sent' || action === 'abandon') {
-      const intent = this.ctx.store.resolveUnknown(owner, key, action, at, note)
-      if (isChatDelivery(this.ctx, intent)) this.ctx.breaker.recordHumanIntervention(owner, at, intent.target)
-      return { action, intent }
-    }
+    const intent = this.ctx.store.resolveUnknown(owner, key, action, at, note)
+    if (isChatDelivery(this.ctx, intent)) this.ctx.breaker.recordHumanIntervention(owner, at, intent.target)
+    return { action, intent }
+  }
+
+  private unknownIntent(owner: string, key: string): OutboundIntentRecord {
     const existing = this.ctx.store.getIntent(owner, key)
     if (!existing) {
       throw new OutboundError(404, 'not_found', 'Outbound intent not found')
@@ -641,7 +702,20 @@ export class OutboundGate {
     if (existing.state !== 'unknown') {
       throw new OutboundError(409, 'invalid_state', `Cannot resolve intent in state ${existing.state}`)
     }
+    return existing
+  }
+
+  /** The source is asked first. If the message did arrive, it is recorded as sent and there is nothing to approve. */
+  async resendUnknown(owner: string, key: string, note?: string): Promise<ResolveUnknownResult> {
+    const answer = await askOutcome(this.ctx, this.unknownIntent(owner, key))
+    const existing = this.unknownIntent(owner, key)
+    if (!answer) {
+      throw new OutboundError(409, 'conflict', 'Connect the source first, so it can be asked whether the message arrived')
+    }
+    if (answer.state === 'confirmed') return { action: 'mark_sent', intent: recordOutcome(this.ctx, owner, key, answer) }
+    const at = this.ctx.nowMs()
     const nextResendIndex = existing.resendIndex + 1
+    const { sourceReply } = existing
     const newKey = computeIntentIdempotencyKey({
       owner: existing.owner,
       sourceRef: existing.sourceRef,
@@ -683,6 +757,9 @@ export class OutboundGate {
         claimRevisions: existing.claimRevisions,
         runId: existing.runId,
         ...(existing.appliedRules !== undefined ? { appliedRules: existing.appliedRules } : {}),
+        // Without it nothing can check that the conversation still stands where the reply was written, so no reply could
+        // be approved. The card the first send replaced is already closed.
+        ...(sourceReply && { sourceReply: { ...sourceReply, replaces: undefined } }),
       },
       at,
       note,

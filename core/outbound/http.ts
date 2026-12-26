@@ -458,7 +458,9 @@ export async function handleOutboundRoute(
         return true
       }
       const body = await parseBody(req, resolveIntent.spec.body, 'Invalid resolve request')
-      const result = gate.resolveUnknown(access.owner, key, body.action, body.note)
+      const result = body.action === 'resend'
+        ? await gate.resendUnknown(access.owner, key, body.note)
+        : gate.resolveUnknown(access.owner, key, body.action, body.note)
       reply(res, resolveIntent, result)
       return true
     }

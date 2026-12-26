@@ -270,6 +270,7 @@ export async function handleInbound(deps: Inbound, prepared?: ReadingDraft & { c
     ...(row.replyTo && { inboundReplyTo: row.replyTo }),
     ...(inboundContext.length && { inboundContext }),
   })
+  if (resultSend.error) console.warn('Automatic reply handed to the owner: a check failed')
   // E4: Also record sampled shadow draft on `draft` / `ask` sessions for match-rate calibration.
   // A conversation that follows the table is sampled at the level the table gives it, or it could never be raised.
   const practised = entry.record.level ?? level

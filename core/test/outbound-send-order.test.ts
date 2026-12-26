@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { VirtualClock } from '../clock.ts'
-import type { Change, Ref } from '../domain.ts'
+import { SourceDelivery } from '../connectors/source-delivery.ts'
+import { parseRef, type Change, type Ref } from '../domain.ts'
 import { OutboundGate } from '../outbound/gate.ts'
 import type { OutboundIntentRecord } from '../outbound/intents.ts'
 import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
@@ -16,16 +17,20 @@ import { conversation, sessionAllowed } from '../sessions/authority.ts'
 import { pendingCards } from '../sessions/cards.ts'
 import { deliveryDraft, prepareDelivery } from '../sessions/delivery.ts'
 import { handleInbound } from '../sessions/inbound.ts'
+import type { UserSessionConnector } from '../ports.ts'
 import { sessionDirectory } from '../sessions/providers.ts'
 import { SessionPreferences } from '../sessions/state.ts'
+import { unconfirmedNotices } from '../sessions/unconfirmed-sends.ts'
 import { Store } from '../storage/store.ts'
+import { officeSession } from '../../packs/office-sources/session.ts'
+import { SlackUserConnector } from '../../packs/slack/connector.ts'
+import { slackReadScopes, slackWriteScope } from '../../packs/slack/manifest.ts'
+import { TelegramUserConnector } from '../../packs/telegram/connector.ts'
 import { workPack } from '../../packs/work/index.ts'
 
 /*
  * Ties the TLA+ model in formal/outbound-send to the code: the real reader, permit, gate and store, with only the
- * source, the clock and the reviewer's answer supplied. A test marked `expectFailure` replays a finding of the model.
- * The pattern is the way it fails today. Once the defect
- * is fixed the test reports itself: remove the mark and update the model.
+ * source, the clock and the reviewer's answer supplied. Each `finding-*` test replays an ordering the model once found.
  */
 const owner = 'owner'
 const ref = (kind: string, id: string) => ('ref:slack/demo/' + kind + '/' + id) as Ref
@@ -43,6 +48,8 @@ function lab(t: TestContext) {
     arrived: [] as string[],
     asked: [] as string[],
     answers: true,
+    /** What the source shows when it is asked later. */
+    shows: true,
     /** Settles when the source has accepted a message; the test decides when Core hears about it. */
     async write(key: string, body: string) {
       source.arrived.push(body)
@@ -70,7 +77,7 @@ function lab(t: TestContext) {
       write: intent => source.write(intent.idempotencyKey!, intent.op?.kind === 'send' ? intent.op.text : ''),
       reconcile: async key => {
         source.asked.push(key)
-        return source.arrived.length ? { state: 'confirmed', receipt: ref('message', 'sent-1') } : { state: 'unknown' }
+        return source.shows && source.arrived.length ? { state: 'confirmed', receipt: ref('message', 'sent-1') } : { state: 'unknown' }
       },
     })
     const sourceService = {
@@ -124,6 +131,12 @@ function lab(t: TestContext) {
         const draft = await deliveryDraft(store, sourceService as never, entry, 'Weekly summary.', sourceRef, 'ask', 'scheduled')
         await prepareDelivery(gate, { ...draft, runId: 'automation-1', sourceRef, initiatedBy: 'agent', sessionLevel: entry.record.level,
           provenance: [{ kind: 'entity', ref: sourceRef as Ref, sensitivity: 'unknown' }] }, entry)
+      },
+      /** What the conversation says to the owner about a message nobody confirmed. */
+      told: async () => {
+        const directory = await sessionDirectory(deps, owner)
+        const { record, seed } = directory.get(directory.attribute({ stream: dm })[0]!)!
+        return { attention: record.attention, notices: unconfirmedNotices(store, owner, seed as never, now()).map(({ title }) => title) }
       },
       approve: ({ idempotencyKey, draftRevision, knowledgeRevisions, audience, grantVersion }: OutboundIntentRecord) =>
         gate.approveAndSubmit(owner, idempotencyKey, { draftRevision, knowledgeRevisions, audience, grantVersion, acknowledgedRedLines: true }),
@@ -204,8 +217,10 @@ describe('the send flow keeps the order the model checks', () => {
     })
   }
 
-  it('calls the source once when two sweeps and the owner work on the same draft', async t => {
+  it('calls the reviewer and the source once when two sweeps and the owner work on the same draft', async t => {
     const room = lab(t)
+    let reviews = 0
+    room.step.review = async () => { reviews += 1; return true }
     const core = room.boot()
     await core.read(await room.asked(core, 'auto_undo'))
     await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
@@ -214,11 +229,12 @@ describe('the send flow keeps the order the model checks', () => {
     ])
     assert.equal(room.source.arrived.length, 1)
     assert.equal(core.draft().state, 'confirmed')
+    assert.equal(reviews, 1)
   })
 })
 
 describe('findings of the model, replayed', () => {
-  it('finding-silent-restart: a silent reply caught in review by a restart reaches the owner', { expectFailure: /neither sent nor on the owner's list after a restart/ }, async t => {
+  it('finding-silent-restart: a silent reply caught in review by a restart reaches the owner', async t => {
     const room = lab(t)
     const first = room.boot()
     const question = await room.asked(first, 'silent_auto')
@@ -238,7 +254,7 @@ describe('findings of the model, replayed', () => {
     assert.ok(room.source.arrived.length === 1 || second.onTheOwnersList() === 1, "neither sent nor on the owner's list after a restart")
   })
 
-  it('finding-silent-error: a silent reply whose check throws reaches the owner', { expectFailure: /neither sent nor on the owner's list after an error/ }, async t => {
+  it('finding-silent-error: a silent reply whose check throws reaches the owner', async t => {
     const room = lab(t)
     room.step.snapshot = async () => { throw new Error('database is busy') }
     const core = room.boot()
@@ -247,7 +263,7 @@ describe('findings of the model, replayed', () => {
     assert.ok(room.source.arrived.length === 1 || core.onTheOwnersList() === 1, "neither sent nor on the owner's list after an error")
   })
 
-  it('finding-late: a reply is not sent by itself more than 30 minutes after it was written', { expectFailure: /sent eight hours late/ }, async t => {
+  it('finding-late: a reply is not sent by itself more than 30 minutes after it was written', async t => {
     const room = lab(t)
     const core = room.boot()
     await core.read(await room.asked(core, 'auto_undo'))
@@ -257,9 +273,10 @@ describe('findings of the model, replayed', () => {
     await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
     await core.gate.sweepAutoUndo(owner)
     assert.deepEqual(room.source.arrived, [], 'sent eight hours late')
+    assert.equal(core.onTheOwnersList(), 1)
   })
 
-  it('finding-handback: a reply handed back to the owner stays for the owner to decide', { expectFailure: /gone at the next expiry pass/ }, async t => {
+  it('finding-handback: a reply handed back to the owner stays for the owner to decide', async t => {
     const room = lab(t)
     const core = room.boot()
     await core.read(await room.asked(core, 'auto_undo'))
@@ -271,7 +288,7 @@ describe('findings of the model, replayed', () => {
   })
 
   /** The source has accepted the message, and Core stops before it hears so. */
-  async function stoppedWhileSending(t: TestContext, scheduled = false) {
+  async function stoppedWhileSending(t: TestContext, scheduled = false, shows = true) {
     const room = lab(t)
     const first = room.boot()
     const question = await room.asked(first, 'auto_undo')
@@ -282,33 +299,133 @@ describe('findings of the model, replayed', () => {
     for (let i = 0; i < 20 && !room.source.arrived.length; i++) await settle()
     assert.equal(first.draft().state, 'submitted')
     first.stop()
-    room.source.answers = true
+    Object.assign(room.source, { answers: true, shows })
     const second = room.boot()
     // The order of bootstrap/connectors.ts and bootstrap/runtime.ts: recovery first, then the sources.
     await second.gate.recoverOnStartup(owner)
+    assert.equal(second.draft().state, 'unknown')
+    await assert.rejects(second.gate.resendUnknown(owner, second.draft().idempotencyKey), /Connect the source first/)
     second.connect()
-    await second.gate.sweepAutoUndo(owner)
     return { room, core: second }
   }
 
-  it('finding-never-asked: after a restart the source is asked whether the message arrived', { expectFailure: /the source was never asked/ }, async t => {
+  it('finding-never-asked: after a restart the source is asked whether the message arrived', async t => {
     const { room, core } = await stoppedWhileSending(t)
+    await core.gate.sweepAutoUndo(owner)
     assert.equal(core.draft().state, 'confirmed', `recorded as ${core.draft().state}, the source was ${room.source.asked.length ? 'asked' : 'never asked'}`)
   })
 
-  it('finding-second-copy: "resend" after a restart does not deliver a scheduled post twice', { expectFailure: /arrived 2 times/ }, async t => {
+  it('finding-second-copy: "resend" after a restart does not deliver a scheduled post twice', async t => {
     const { room, core } = await stoppedWhileSending(t, true)
-    if (core.draft().state === 'unknown') {
-      await core.approve(core.gate.resolveUnknown(owner, core.draft().idempotencyKey, 'resend').intent)
-    }
+    const { action, intent } = await core.gate.resendUnknown(owner, core.draft().idempotencyKey)
+    assert.deepEqual([action, intent.state], ['mark_sent', 'confirmed'])
     assert.equal(room.source.arrived.length, 1, `arrived ${room.source.arrived.length} times`)
   })
 
-  it('finding-resend: the owner can send the reply that "resend" puts in front of them', { expectFailure: /Session delivery unavailable/ }, async t => {
-    const { core } = await stoppedWhileSending(t)
+  it('finding-resend: the owner can send the reply that "resend" puts in front of them', async t => {
+    const { core } = await stoppedWhileSending(t, false, false)
+    await core.gate.sweepAutoUndo(owner)
     assert.equal(core.draft().state, 'unknown')
-    const { intent } = core.gate.resolveUnknown(owner, core.draft().idempotencyKey, 'resend')
+    const told = await core.told()
+    assert.equal(told.attention, 'needs')
+    assert.match(told.notices.join(), /可能已经发出/)
+    const { intent } = await core.gate.resendUnknown(owner, core.draft().idempotencyKey)
     assert.equal(core.onTheOwnersList(), 1)
     assert.equal((await core.approve(intent)).state, 'confirmed')
   })
+})
+
+/** Each server keeps what it accepted and stops answering after that. `connect` is one start of Core. */
+const servers = {
+  slack(now: () => number) {
+    const rows: Record<string, unknown>[] = []
+    const server = { down: false }
+    const api = {
+      async call(method: string, args: Record<string, string> = {}) {
+        if (server.down) throw new Error('offline')
+        if (method === 'auth.test') return { ok: true, team_id: 'T1', user_id: 'UME', response_metadata: { scopes: [...slackReadScopes, slackWriteScope] } }
+        const channel = { id: 'DPEER1', is_im: true, user: 'UPEER' }
+        if (method === 'users.conversations') return { ok: true, channels: [channel] }
+        if (method === 'conversations.info') return { ok: true, channel }
+        if (method === 'users.info') return { ok: true, user: { id: args.user, team_id: 'T1', profile: { display_name: 'Lin' } } }
+        if (method === 'conversations.history') return { ok: true, messages: rows.filter(row => Number(row.ts) >= Number(args.oldest) && Number(row.ts) <= Number(args.latest)) }
+        assert.equal(method, 'chat.postMessage')
+        rows.unshift({ type: 'message', user: 'UME', ts: (now() / 1000).toFixed(6), text: args.text })
+        return new Promise(() => {})
+      },
+      async *events() {},
+    }
+    return { server, rows, target: 'ref:slack/T1/conversation/DPEER1' as Ref, connect: () => new SlackUserConnector({
+      installation: { teamId: 'T1', userId: 'UME', scopes: [...slackReadScopes, slackWriteScope], userToken: 'xoxp-x', appToken: 'xapp-x' },
+      config: { excludeConversations: [] }, api, owner, writeEnabled: true, now, current: () => true,
+    } as never) }
+  },
+  telegram(now: () => number) {
+    const rows: Record<string, unknown>[] = []
+    const server = { down: false }
+    const reach = <T>(value: T) => { if (server.down) throw new Error('offline'); return value }
+    const api = {
+      me: async () => reach({ id: '1', label: 'me' }), dialogs: async () => reach([{ id: '11', kind: 'user', title: 'A' }]),
+      history: async () => reach(rows), messages: async () => reach([]),
+      async send(peerId: string, text: string) {
+        rows.unshift({ id: rows.length + 1, peer: peerId, date: Math.floor(now() / 1000), sender: '1', out: true, text, entities: [] })
+        return new Promise(() => {})
+      },
+      async *updates() {}, close: async () => {},
+    }
+    return { server, rows, target: undefined, connect: () => new TelegramUserConnector({
+      installation: { userId: '1', label: 'me', apiId: 1, session: 's' }, config: { excludePeers: [], includeBroadcastChannels: false },
+      api, owner, writeEnabled: true, isCurrent: () => true, now,
+    } as never) }
+  },
+  office(now: () => number) {
+    const rows: Change[] = []
+    const server = { down: false }
+    const target = 'ref:dingtalk/t/conversation/c1' as Ref, me = 'ref:dingtalk/t/participant/me' as Ref
+    const reader = {
+      me: async () => ({ owner: me, grantVersion: 'g1' }), resolve: async (ref: Ref) => ref, conversation: async () => ({ ref: target, kind: 'dm' }),
+      probe: async () => ({ live: 'push', history: 'range', actions: {} }),
+      backfill: async () => server.down ? { items: [], gaps: [{ from: '', to: '', reason: 'offline' }] } : { items: rows, gaps: [] },
+      streams: async () => ({ items: [target], gaps: [] }), revoke: async () => {},
+    }
+    return { server, rows, target, connect: () => officeSession({ reader: reader as never, active: () => true, deliver: async (stream, text) => {
+      rows.unshift({ id: 'ref:dingtalk/t/message/' + rows.length as Ref, stream, author: me, authorKind: 'human', isSelf: true, kind: 'message.created',
+        occurredAt: new Date(now()).toISOString(), content: { blocks: [{ type: 'text', spans: [{ type: 'text', text }] }] } })
+      return new Promise(() => {})
+    } }) }
+  },
+}
+
+describe('a source answers for a message an earlier Core sent', () => {
+  for (const [name, open] of Object.entries(servers)) {
+    it(`${name}: finds it, says when it is not there, and does not answer when it cannot be read`, async () => {
+      let now = Date.parse('2026-12-10T04:00:00.000Z')
+      const { server, rows, target, connect } = open(() => now)
+      const channelId = 'source.' + name
+      async function start() {
+        const connector = connect() as UserSessionConnector
+        const { items } = await connector.streams()
+        const { owner: member, grantVersion: version } = await connector.me()
+        const { platform } = parseRef(member)
+        const router = new OutboundChannelRouter()
+        const delivery = new SourceDelivery({ connector, member, version, installation: 'i1', writable: true, adapter: {
+          id: name, platform, connectorId: name, identity: 'owner', capabilities: { send: true }, risk: { level: 'low' },
+        } } as never, new VirtualClock(now), router)
+        const stream = target ?? items[0]!
+        return { writer: router.getWriter(channelId)!, stream, grant: (await delivery.route(stream)).grantVersion }
+      }
+      const { writer: first, stream, grant } = await start()
+      const sent = { target: stream, op: { kind: 'send' as const, text: 'The blue one.' }, grant, at: now }
+      void first.write({ channel: channelId, kind: 'send', target: stream, payload: {}, redLines: [], idempotencyKey: 'key-1', op: sent.op }, grant)
+      for (let i = 0; i < 20 && !rows.length; i++) await settle()
+      assert.equal(rows.length, 1)
+
+      now += 90_000
+      const { writer: second } = await start()
+      assert.equal((await second.reconcile!('key-1', sent)).state, 'confirmed')
+      assert.equal((await second.reconcile!('key-2', { ...sent, op: { kind: 'send', text: 'The green one.' } })).state, 'unknown')
+      server.down = true
+      await assert.rejects(second.reconcile!('key-1', sent))
+    })
+  }
 })

@@ -96,7 +96,7 @@ export interface ChannelWriter {
   redlineCheck?(intent: ActionIntent): Promise<ChannelWriterRedlineResult> | ChannelWriterRedlineResult
   autoSendDelayMs?(target: Ref): number
   write(intent: ActionIntent, grant?: string, automaticAudience?: readonly Ref[]): Promise<WriteResult>
-  reconcile?(idempotencyKey: string): Promise<WriteResult>
+  reconcile?(idempotencyKey: string, sent?: import('./ports.ts').SentRecord): Promise<WriteResult>
 }
 
 export interface PackRoutineSeed {

@@ -15,8 +15,7 @@ CONSTANTS
   OwnerActs,    \* owner actions in one run
   Crashes,      \* crashes in one run
   CheckErrors,  \* checks that throw in one run
-  Break,        \* names of guards taken out, to show that a property can fail. {} is the real code
-  Repair        \* names of findings repaired, to show that nothing hides behind them. {} is the real code
+  Break         \* names of guards taken out, to show that a property can fail. {} is the real code
 
 VARIABLES
   row,     \* row[d]: the stored draft
@@ -36,11 +35,10 @@ MuchLater == 3  \* at least another 30 minutes after that
 
 NoRow == [state |-> "none", level |-> "ask", post |-> FALSE, rev |-> 1, age |-> InWindow,
           levelMoved |-> FALSE, stopSeen |-> FALSE, rejected |-> FALSE, linked |-> TRUE,
-          calls |-> 0, copies |-> 0, asked |-> TRUE, hadTime |-> FALSE, wrong |-> {}]
+          calls |-> 0, copies |-> 0, asked |-> TRUE, blind |-> FALSE, returned |-> FALSE, wrong |-> {}]
 Idle == [at |-> "idle", d |-> 0, by |-> "clock", rev |-> 1, level |-> "ask", approved |-> FALSE, told |-> "none"]
 
 Has(g) == g \notin Break
-Fixed(f) == f \in Repair
 
 Automatic(l) == l \in {"undo", "silent"}
 Pending(d) == row[d].state = "draft"
@@ -65,11 +63,12 @@ Init ==
 
 Tripped == conv.count >= Limit
 
-(* autoPolicyBlock: settings, breaker. Stop makes it throw, which also ends the attempt.                         *)
+(* autoPolicyBlock: settings, the 30-minute limit, breaker. Stop makes it throw, which also ends the attempt.    *)
 PolicyBlocks ==
   \/ conv.stopped
   \/ ~conv.live /\ Has("observe")
   \/ Tripped /\ Has("breaker")
+AutoBlocks(d) == PolicyBlocks \/ (row[d].age >= Overdue /\ Has("overdue"))
 
 (* sessionAllowed(..., 'auto'): level, mute, and that the conversation still ends where the draft was written.   *)
 AutoPermit(d) ==
@@ -92,14 +91,14 @@ WrongNow(a, d) ==
       \cup (IF ~conv.live THEN {"observe"} ELSE {})
       \cup (IF ~r.post /\ conv.newest # d THEN {"newer"} ELSE {})
       \cup (IF att[a].level = "undo" /\ r.age = InWindow THEN {"early"} ELSE {})
-      \cup (IF auto /\ att[a].level = "undo" /\ r.age >= Overdue THEN {"late"} ELSE {})
+      \cup (IF auto /\ r.age >= Overdue THEN {"late"} ELSE {})
       \cup (IF auto /\ (~att[a].approved \/ r.rejected) THEN {"unreviewed"} ELSE {})
 
 End(a) == att' = [att EXCEPT ![a] = Idle]
 Goto(a, step) == att' = [att EXCEPT ![a].at = step]
 
 (* autoRefusal / holdFailed -> downgradeToAsk: only a draft that is still automatic goes back to the owner.      *)
-Asked(d) == IF Pending(d) /\ Automatic(row[d].level) THEN [row EXCEPT ![d].level = "ask"] ELSE row
+Asked(d) == IF Pending(d) /\ Automatic(row[d].level) THEN [row EXCEPT ![d].level = "ask", ![d].returned = TRUE] ELSE row
 HandBack(a, d) == row' = Asked(d) /\ End(a)
 
 -------------------------------------------------------------------------------
@@ -138,19 +137,20 @@ PostSaved(d) ==
 -------------------------------------------------------------------------------
 (* The send flow. Each action runs from one await to the next.                                                   *)
 
-(* The undo timer or the 15-second sweep. Nothing marks a draft as being worked on, so both can hold one.        *)
+(* The undo timer, the 15-second sweep or an open client. `undoRuns` makes them share one run of a draft.        *)
 ClockStarts(a, d) ==
   /\ Turn /\ a \in Free /\ Pending(d) /\ row[d].level = "undo" /\ ~conv.stopped
+  /\ ~(\E o \in On(d) : att[o].by = "clock") \/ ~Has("oneRun")
   /\ row[d].age >= Elapsed \/ ~Has("window")
   /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "firing", !.d = d, !.level = "undo", !.rev = row[d].rev]]
   /\ UNCHANGED <<row, reading, conv, core, left>>
 
-(* tryExecuteAutoUndoFlow after its permit: read the row again, then policy, then the 30-minute limit.           *)
+(* tryExecuteAutoUndoFlow after its permit: read the row again, then policy.                                     *)
 ClockChecks(a) ==
   /\ Turn /\ att[a].at = "firing"
   /\ LET d == att[a].d IN
      IF ~Pending(d) \/ row[d].level # "undo" THEN End(a) /\ UNCHANGED row
-     ELSE IF ~AutoPermit(d) \/ PolicyBlocks \/ (row[d].age >= Overdue /\ Has("overdue"))
+     ELSE IF ~AutoPermit(d) \/ AutoBlocks(d)
           THEN HandBack(a, d)
           ELSE Goto(a, "checking") /\ UNCHANGED row
   /\ UNCHANGED <<reading, conv, core, left>>
@@ -159,15 +159,22 @@ ClockChecks(a) ==
 ChecksDone(a) ==
   /\ Turn /\ att[a].at = "checking"
   /\ LET d == att[a].d IN
-     IF AutoPermit(d) /\ ~PolicyBlocks
+     IF AutoPermit(d) /\ ~AutoBlocks(d)
      THEN (IF Has("review") THEN Goto(a, "reviewing") ELSE Goto(a, "rechecking")) /\ UNCHANGED row
      ELSE HandBack(a, d)
   /\ UNCHANGED <<reading, conv, core, left>>
 
-(* A check throws. The timer and the sweep catch it and hand the draft back; executeAutoSend has no such catch.  *)
+(* A silent draft with no run on it was cut short by a crash or an error. The sweep gives it to the owner.       *)
+SweepTakes(d) == Pending(d) /\ row[d].level = "silent" /\ On(d) = {} /\ Has("orphans")
+OrphanHandedBack(d) ==
+  /\ Turn /\ SweepTakes(d)
+  /\ row' = Asked(d)
+  /\ UNCHANGED <<att, reading, conv, core, left>>
+
+(* A check throws. The timer, the sweep and executeAutoSend catch it and hand the draft back.                    *)
 CheckThrows(a) ==
   /\ Turn /\ att[a].at \in {"firing", "checking", "rechecking"} /\ att[a].by # "owner" /\ left.error > 0
-  /\ IF att[a].by = "clock" \/ Fixed("silent") THEN HandBack(a, att[a].d) ELSE End(a) /\ UNCHANGED row
+  /\ IF att[a].by = "clock" \/ Has("catch") THEN HandBack(a, att[a].d) ELSE End(a) /\ UNCHANGED row
   /\ left' = [left EXCEPT !.error = @ - 1]
   /\ UNCHANGED <<reading, conv, core>>
 
@@ -200,9 +207,8 @@ FinalGuard(a, d) ==
   IF att[a].by = "owner"
   THEN /\ ~conv.stopped /\ (conv.live \/ ~Has("observe"))
        /\ OwnerPermit(d) \/ ~Has("claimPermit")
-  ELSE /\ ~PolicyBlocks \/ ~Has("claimPolicy")
+  ELSE /\ ~AutoBlocks(d) \/ ~Has("claimPolicy")
        /\ AutoPermit(d) \/ ~Has("claimPermit")
-       /\ ~(Fixed("late") /\ row[d].age >= Overdue)
 
 Claim(a) ==
   /\ Turn /\ att[a].at = "claiming"
@@ -235,7 +241,8 @@ SourceAnswers(a, arrived, told) ==
 RecordOutcome(a) ==
   /\ Turn /\ att[a].at = "recording"
   /\ LET d == att[a].d IN
-     row' = IF row[d].state = "submitted" THEN [row EXCEPT ![d].state = att[a].told] ELSE row
+     row' = IF row[d].state = "submitted"
+            THEN [row EXCEPT ![d].state = att[a].told, ![d].asked = att[a].told # "unknown"] ELSE row
   /\ End(a)
   /\ UNCHANGED <<reading, conv, core, left>>
 
@@ -256,7 +263,7 @@ OwnerCancels(d) ==
 (* editDraftBody: a new revision, and an automatic draft becomes one that asks.                                  *)
 OwnerEdits(d) ==
   /\ OwnerDoes /\ Pending(d) /\ row[d].rev = 1
-  /\ row' = [row EXCEPT ![d].rev = 2, ![d].level = "ask"]
+  /\ row' = [row EXCEPT ![d].rev = 2, ![d].level = "ask", ![d].returned = TRUE]
   /\ UNCHANGED <<att, reading, conv>>
 
 (* SessionPreferences.apply: lowering the level or muting, and putting it back. Both move autonomy_at.           *)
@@ -271,7 +278,7 @@ OwnerStops ==
   /\ OwnerDoes /\ ~conv.stopped
   /\ conv' = [conv EXCEPT !.stopped = TRUE]
   /\ row' = [o \in Drafts |-> IF ~Pending(o) THEN row[o]
-               ELSE [row[o] EXCEPT !.stopSeen = TRUE,
+               ELSE [row[o] EXCEPT !.stopSeen = TRUE, !.returned = @ \/ (Automatic(row[o].level) /\ Has("stopHolds")),
                                    !.level = IF Automatic(@) /\ Has("stopHolds") THEN "ask" ELSE @]]
   /\ UNCHANGED <<att, reading>>
 
@@ -294,12 +301,17 @@ OwnerApproves(a, d) ==
   /\ att' = [att EXCEPT ![a] = [Idle EXCEPT !.at = "claiming", !.d = d, !.by = "owner", !.rev = row[d].rev, !.level = row[d].level]]
   /\ UNCHANGED <<row, reading, conv>>
 
-(* resolveUnknown('resend'): the old row closes and a new one asks. The copy leaves out the link of a reply.     *)
-OwnerResends(d) ==
+(* resendUnknown asks the source. If it shows the message, the row is settled and nothing is made. Otherwise the *)
+(* old row closes and a new one asks. A source can fail to show a message that arrived. The copy keeps the link  *)
+(* of a reply to its conversation.                                                                               *)
+OwnerResends(d, shown) ==
   /\ OwnerDoes /\ row[d].state = "unknown" /\ On(d) = {}
-  /\ row' = [row EXCEPT ![d] = [NoRow EXCEPT !.state = "draft", !.post = row[d].post, !.rev = row[d].rev,
-                                             !.linked = Fixed("resend"), !.copies = row[d].copies,
-                                             !.asked = row[d].asked, !.wrong = row[d].wrong]]
+  /\ shown => row[d].copies > 0 /\ Has("askFirst")
+  /\ row' = IF shown THEN [row EXCEPT ![d].state = "confirmed", ![d].asked = TRUE]
+            ELSE [row EXCEPT ![d] = [NoRow EXCEPT !.state = "draft", !.post = row[d].post, !.rev = row[d].rev,
+                                             !.linked = row[d].linked /\ Has("link"), !.copies = row[d].copies,
+                                             !.blind = row[d].blind \/ (~Has("askFirst") /\ ~row[d].asked),
+                                             !.wrong = row[d].wrong]]
   /\ UNCHANGED <<att, reading, conv>>
 
 -------------------------------------------------------------------------------
@@ -312,14 +324,13 @@ TimePasses ==
        /\ \A d \in Drafts : age[d] >= row[d].age /\ (~Pending(d) => age[d] = row[d].age)
        /\ \A d, e \in Drafts : (Pending(d) /\ Pending(e) /\ row[d].age > row[e].age) => age[d] >= age[e]
        /\ \E d \in Drafts : age[d] # row[d].age
-       /\ row' = [d \in Drafts |-> [row[d] EXCEPT !.age = age[d],
-                    !.hadTime = @ \/ (age[d] # row[d].age /\ row[d].level = "ask")]]
+       /\ row' = [d \in Drafts |-> [row[d] EXCEPT !.age = age[d]]]
   /\ UNCHANGED <<att, reading, conv, core, left>>
 
-(* expireUnattendedIntents: 30 minutes from creation, except a draft still waiting to send itself.               *)
+(* expireUnattendedIntents: 30 minutes from creation, for a draft that asked from the start and was not edited.  *)
 Expires(d) ==
-  /\ Turn /\ Pending(d) /\ row[d].level # "undo" /\ row[d].age >= Overdue
-  /\ Fixed("handback") => row[d].hadTime
+  /\ Turn /\ Pending(d) /\ ~Automatic(row[d].level) /\ row[d].age >= Overdue
+  /\ ~row[d].returned \/ ~Has("keepReturned")
   /\ row' = [row EXCEPT ![d] = Settled(@, "expired")]
   /\ UNCHANGED <<att, reading, conv, core, left>>
 
@@ -331,29 +342,35 @@ Crash ==
   /\ left' = [left EXCEPT !.crash = @ - 1]
   /\ UNCHANGED <<row, conv>>
 
-(* recoverOnStartup runs before any source writer is registered, so router.reconcile answers "unknown" itself.   *)
+(* askOpenSends, in the sweep, once the source is connected. It never sends.                                     *)
+SweepAsks(d) == row[d].state = "unknown" /\ ~row[d].asked /\ Has("ask")
+SourceAsked(d, shown) ==
+  /\ Turn /\ SweepAsks(d) /\ On(d) = {}
+  /\ shown => row[d].copies > 0
+  /\ row' = [row EXCEPT ![d].asked = TRUE, ![d].state = IF shown THEN "confirmed" ELSE @]
+  /\ UNCHANGED <<att, reading, conv, core, left>>
+
+(* recoverOnStartup runs before any source is connected. It records "unknown", which the owner is shown.         *)
 Restart ==
   /\ core = "down"
   /\ core' = "up"
   /\ row' = [d \in Drafts |->
        CASE row[d].state = "submitted" /\ Has("recovery") ->
-              IF Fixed("reconcile")
-              THEN [row[d] EXCEPT !.state = IF @ = "submitted" /\ row[d].copies > 0 THEN "confirmed" ELSE "refused"]
-              ELSE [row[d] EXCEPT !.state = "unknown", !.asked = FALSE]
-         [] Pending(d) /\ row[d].level = "silent" /\ Fixed("silent") -> [row[d] EXCEPT !.level = "ask"]
+              [row[d] EXCEPT !.state = "unknown", !.asked = FALSE]
          [] OTHER -> row[d]]
   /\ UNCHANGED <<att, reading, conv, left>>
 
 -------------------------------------------------------------------------------
 Next ==
   \/ MessageArrives
-  \/ \E d \in Drafts : ReaderStarts(d) \/ PostSaved(d) \/ Expires(d)
+  \/ \E d \in Drafts : ReaderStarts(d) \/ PostSaved(d) \/ Expires(d) \/ OrphanHandedBack(d)
   \/ \E d \in Drafts, k \in Kinds : ReaderSaves(d, k)
   \/ \E a \in Attempts, d \in Drafts : ClockStarts(a, d) \/ OwnerApproves(a, d)
   \/ \E a \in Attempts : ClockChecks(a) \/ ChecksDone(a) \/ CheckThrows(a) \/ ReviewerApproves(a) \/ ReviewerRefuses(a)
                          \/ RechecksDone(a) \/ Claim(a) \/ CountAndCall(a) \/ RecordOutcome(a)
   \/ \E a \in Attempts, arrived \in BOOLEAN, told \in {"confirmed", "unknown", "refused"} : SourceAnswers(a, arrived, told)
-  \/ \E d \in Drafts : OwnerCancels(d) \/ OwnerEdits(d) \/ OwnerResends(d)
+  \/ \E d \in Drafts : OwnerCancels(d) \/ OwnerEdits(d)
+  \/ \E d \in Drafts, shown \in BOOLEAN : OwnerResends(d, shown) \/ SourceAsked(d, shown)
   \/ \E l \in {"auto", "ask"} : OwnerSetsLevel(l)
   \/ OwnerStops \/ OwnerResumes \/ OwnerObserves
   \/ TimePasses \/ Crash \/ Restart
@@ -380,14 +397,18 @@ SendsInARowLimited == conv.inARow <= Limit
 
 NoSendLeftOpen == core = "up" => \A d \in Drafts : row[d].state = "submitted" => On(d) # {}
 
-(* A draft is with the owner, or the clock will come for it, or a run of the send flow is on it.                 *)
-DraftHasAKeeper == core = "up" => \A d \in Drafts : Pending(d) => row[d].level # "silent" \/ On(d) # {}
+(* A draft is with the owner, or the clock or the sweep will come for it, or a run of the send flow is on it.    *)
+DraftHasAKeeper == core = "up" => \A d \in Drafts : Pending(d) => row[d].level # "silent" \/ On(d) # {} \/ SweepTakes(d)
 
-NotExpiredUnseen == \A d \in Drafts : row[d].state = "expired" => row[d].hadTime
+OneReviewAtATime == \A d \in Drafts : Cardinality({a \in On(d) : att[a].at = "reviewing"}) <= 1
 
-SourceAskedBeforeUnknown == \A d \in Drafts : row[d].state = "unknown" => row[d].asked
+(* What the product took on and gave back, or the owner edited, waits for the owner or for a newer message.      *)
+NotExpiredUnseen == \A d \in Drafts : row[d].state = "expired" => ~row[d].returned
 
-SecondCopyOnlyAfterAsking == \A d \in Drafts : row[d].copies >= 2 => row[d].asked
+(* An unknown outcome is shown to the owner at once. The source has answered about it, or the sweep will ask.    *)
+UnknownGetsAsked == core = "up" => \A d \in Drafts : row[d].state = "unknown" => row[d].asked \/ SweepAsks(d)
+
+SecondCopyOnlyAfterAsking == \A d \in Drafts : row[d].copies >= 2 => ~row[d].blind
 
 (* A reply put in front of the owner can be sent if nothing about the conversation has changed.                  *)
 AskedDraftCanBeSent == \A d \in Drafts : Pending(d) /\ row[d].level = "ask" => row[d].linked \/ row[d].post

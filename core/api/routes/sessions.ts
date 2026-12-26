@@ -4,6 +4,7 @@ import { ownerResults } from '../../reading/brief.ts'
 import { missedReplySuggestion } from '../../sessions/missed-replies.ts'
 import { handleSessionDeliveries } from './session-deliveries.ts'
 import { deliveryView } from '../../sessions/delivery.ts'
+import { unconfirmedNotices } from '../../sessions/unconfirmed-sends.ts'
 import { replyContext } from '../../sessions/reply-context.ts'
 import { applicationMessages } from '../../sessions/applications.ts'
 import { handleSessionActions } from './session-actions.ts'
@@ -106,7 +107,7 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
         received, sent: person.evidence.length - received, evidence: person.evidence.slice(0, 128),
       } }),
       session: record, related: directory.related(id),
-      results: [...missedReplySuggestion(deps, record, nowMs), ...ownerResults(deps, owner, nowMs, { sessionId: id })],
+      results: [...('streams' in seed ? unconfirmedNotices(deps.store, owner, seed, nowMs) : []), ...missedReplySuggestion(deps, record, nowMs), ...ownerResults(deps, owner, nowMs, { sessionId: id })],
       messages,
       ...('streams' in seed && { reading: readingNotices(deps.store, owner, id, nowMs) }),
       ...(context && {

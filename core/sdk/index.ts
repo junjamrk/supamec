@@ -125,6 +125,7 @@ export {
   type Probe,
   type ProjectedObligation,
   type ResponsibilityFact,
+  type SentRecord,
   unverifiedLocalGap,
   type UserSessionConnector,
   WatchCursorExpired,

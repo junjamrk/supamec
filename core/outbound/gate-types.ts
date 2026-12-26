@@ -183,6 +183,8 @@ export interface ExecuteAutoSendResult {
   executed: boolean
   intent: OutboundIntentRecord
   transportPlan: SendTransportPlan
+  /** Why a check could not finish; the draft was handed to the owner. */
+  error?: unknown
 }
 
 export interface ExecuteAutoUndoResult {
