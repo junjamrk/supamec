@@ -7,9 +7,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type {
-  AgentSituationContext,
   PerceptionEvent,
-  PullContextQuery,
   RegisteredActor,
   StreamRoster,
 } from './types.ts'
@@ -20,7 +18,6 @@ import { PresenceSynthesizer } from './ingest/presence-synthesizer.ts'
 import { StreamDisentangler } from './ingest/disentangler.ts'
 import { CrossSourceResolver } from './ingest/artifact-resolver.ts'
 import { SituationGraph } from './graph/situation-graph.ts'
-import { AudienceTaintAssembler } from './proactivity/context-assembler.ts'
 import { consolidateClues, type ConsolidationReport } from './clues/consolidation.ts'
 import { ClueView } from './clues/view.ts'
 
@@ -54,7 +51,6 @@ export class PerceptionEngine {
   readonly resolver: CrossSourceResolver
   readonly clues: ClueView
   readonly graph: SituationGraph
-  readonly assembler: AudienceTaintAssembler
   readonly pipeline: PerceptionPipeline
   private readonly ownsDb: boolean
   private closed = false
@@ -93,7 +89,6 @@ export class PerceptionEngine {
       resolver: this.resolver,
     })
     this.clues = new ClueView(this.db, this.resolver.clues.index, this.graph.loops)
-    this.assembler = new AudienceTaintAssembler(this.db, this.graph)
     this.pipeline = new PerceptionPipeline(this, opts.maxRawChatCacheSize)
   }
 
@@ -113,19 +108,9 @@ export class PerceptionEngine {
     return this.pipeline.flushWarmMicroBatch(owner, options)
   }
 
-  /**
-   * Northbound Pull API: assembles audience-taint-checked, nonce-fenced context for an upper Agent in <10ms.
-   */
-  pullContext(query: PullContextQuery): AgentSituationContext {
-    const { workflowState } = this.presence.getCurrentState(query.owner)
-    return this.assembler.assemble(query, workflowState)
-  }
-
   /** Nightly: re-applies anchor union-find over the whole index and archives finished clues. */
   consolidateClues(owner = this.defaultOwner, nowMs = Date.now()): ConsolidationReport {
-    const report = consolidateClues(this.db, this.resolver.clues.index, owner, nowMs)
-    this.graph.ppr.markDirty()
-    return report
+    return consolidateClues(this.db, this.resolver.clues.index, owner, nowMs)
   }
 
   close(): void {
