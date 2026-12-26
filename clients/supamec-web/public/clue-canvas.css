@@ -340,6 +340,32 @@
   background: #FFFDF9;
   color: #18181B;
 }
+.tc-dialog.tc-drawer {
+  position: absolute;
+  top: 56px;
+  right: 14px;
+  bottom: 50px;
+  left: auto;
+  margin: 0;
+  width: 356px;
+  max-width: calc(100% - 28px);
+  overflow-y: auto;
+  z-index: 24;
+  border-width: 1.5px;
+  border-color: var(--us-edge-strong, rgba(24, 24, 27, 0.16));
+  box-shadow: var(--us-shadow-pop, 0 18px 42px rgba(24, 24, 27, 0.14));
+  background: color-mix(in srgb, var(--sm-surface-1, #FFFDF9) 88%, transparent);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+.tc-wire.tc-lit { stroke-width: 3.2; }
+.tc-wire.tc-dim, .tc-tag.tc-dim { opacity: 0.22; }
+.tc-card.tc-dim { opacity: 0.34; }
+.tc-card.tc-inspecting {
+  border-color: var(--pc-agent, #E04F33);
+  box-shadow: 4px 4px 0 var(--pc-agent, #E04F33);
+  z-index: 10;
+}
 .tc-dialog-top {
   display: flex;
   align-items: center;

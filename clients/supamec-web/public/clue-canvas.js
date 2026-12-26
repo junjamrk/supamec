@@ -371,6 +371,7 @@ export function createProductionClueCanvas({ apiGet, apiPost, apiWrite, esc, get
       }
       renderToolbar()
       drawScene()
+      syncCardFocus()
       empty.hidden = points.size > 0
       if (!points.size) {
         empty.innerHTML = Object.values(filters).some(Boolean)
@@ -381,8 +382,35 @@ export function createProductionClueCanvas({ apiGet, apiPost, apiWrite, esc, get
       else applyView(view)
     }
 
+    function syncCardFocus() {
+      const inspectId = dialog.open && context?.drawer ? context.id : null
+      const connected = new Set()
+      if (inspectId && board) {
+        connected.add(inspectId)
+        ;(board.lines ?? []).forEach((l, idx) => {
+          const hit = l.from === inspectId || l.to === inspectId
+          if (hit) { connected.add(l.from); connected.add(l.to) }
+          world.querySelector(`[data-wire-idx="${idx}"]`)?.classList.toggle('tc-lit', hit)
+          world.querySelector(`[data-wire-idx="${idx}"]`)?.classList.toggle('tc-dim', !hit)
+          world.querySelector(`[data-tag-idx="${idx}"]`)?.classList.toggle('tc-dim', !hit)
+        })
+      } else {
+        world.querySelectorAll('.tc-lit, .tc-dim').forEach(el => el.classList.remove('tc-lit', 'tc-dim'))
+      }
+      world.querySelectorAll('.tc-card[data-task]').forEach(el => {
+        const id = el.dataset.task
+        el.classList.toggle('tc-inspecting', Boolean(inspectId && id === inspectId))
+        el.classList.toggle('tc-dim', Boolean(inspectId && !connected.has(id)))
+      })
+    }
+
+    dialog.addEventListener('close', syncCardFocus, { signal })
+
     function showDialog(html, ctxArgs = {}) {
+      const asDrawer = Boolean(ctxArgs.drawer)
+      if (dialog.open && dialog.classList.contains('tc-drawer') !== asDrawer) dialog.close()
       context = ctxArgs
+      dialog.classList.toggle('tc-drawer', asDrawer)
       dialog.innerHTML = html + '<p class="tc-warning" role="alert" hidden></p>'
       const ackBox = dialog.querySelector('input[name="ack"]')
       const sendBtn = dialog.querySelector('[data-op="send"]')
@@ -390,7 +418,11 @@ export function createProductionClueCanvas({ apiGet, apiPost, apiWrite, esc, get
         sendBtn.disabled = !ackBox.checked
         ackBox.onchange = () => { sendBtn.disabled = !ackBox.checked }
       }
-      if (!dialog.open) dialog.showModal()
+      if (!dialog.open) {
+        if (asDrawer) dialog.show()
+        else dialog.showModal()
+      }
+      syncCardFocus()
     }
 
     async function runGuarded(work) {
@@ -475,6 +507,11 @@ export function createProductionClueCanvas({ apiGet, apiPost, apiWrite, esc, get
     }
 
     root.addEventListener('click', ev => {
+      if (dialog.open && context?.drawer && !dragging &&
+        (ev.target === area || ev.target === world)) {
+        dialog.close()
+        return
+      }
       const lineBtn = ev.target.closest('[data-line]')
       if (lineBtn && board) {
         const line = board.lines[Number(lineBtn.dataset.line)]
@@ -489,7 +526,11 @@ export function createProductionClueCanvas({ apiGet, apiPost, apiWrite, esc, get
       const cardId = ctrl.closest('[data-task]')?.dataset.task ?? ctrl.dataset.card ?? context?.id
 
       void runGuarded(async () => {
-        if (op === 'detail') showDialog(cardDetailDialogHtml(board, board.cards.find(c => c.id === cardId), esc), { id: cardId })
+        if (op === 'detail') {
+          if (dialog.open && context?.drawer && context.id === cardId) { dialog.close(); return }
+          const targetCard = board.cards.find(c => c.id === cardId)
+          if (targetCard) showDialog(cardDetailDialogHtml(board, targetCard, esc), { id: cardId, drawer: true })
+        }
         else if (op === 'connect') showDialog(connectDialogHtml(board, cardId, undefined, esc), { id: cardId })
         else if (op === 'link') {
           const to = dialog.querySelector('[name="to"]').value
