@@ -1,5 +1,7 @@
 # SupaMec 试用指南
 
+> 本文是旧版走查记录。当前版本请先按[真机验证清单](VERIFICATION.md)核对。连接卡、发送与恢复、学习确认和保险库迁移以新清单为准。
+
 这份指南带你坐在电脑前，把每个功能按顺序走一遍。每一步写明点什么、应该看到什么、目前已知哪里不对。
 
 **依据。** 这份指南写的是合并修复之后的版本，代码 `866c9fdd`。走查是 2026-12-25 凌晨在 `b83822d` 上做的，在真实的 Mac 窗口里逐项点过；01:23 前后 Mac 自动锁屏，之后的项目只能通过接口核对。修复都在走查之后，靠自动测试、默认安装的实际运行和少数几次真实智能体调用验证。**因为锁屏，没有一处修复在屏幕上看过，等你来看。** 走查时的聊天来源是一个假的本机 Slack，读消息的多数时候是按脚本回答的替身，所以真实账号下的表现大多还不知道。
@@ -34,8 +36,8 @@
 2. 在独立的仓库副本根目录执行以下命令。首次验证建议先按[本轮验证清单](VERIFICATION.md)使用独立数据目录。
 
 ```sh
-git fetch origin
-git switch --detach origin/refactor/architecture-handoff
+git fetch origin finish/all
+git switch --detach FETCH_HEAD
 npm ci
 npm run dev:desktop -- --observe-only
 ```
