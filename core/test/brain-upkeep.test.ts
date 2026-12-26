@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { readdirSync, readFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, type TestContext } from 'node:test'
 import { bootBrain } from './brain-daemon-fixture.ts'
@@ -59,6 +60,30 @@ describe('the nightly upkeep run', () => {
     assert.ok(brain.calls.some(call => call.purpose === 'skill_review'))
     await brain.api('/api/memory/pause', { body: { paused: false } })
     assert.doesNotMatch(JSON.stringify((await brain.api('/api/memory/search?q=launch')).sections), /March/u)
+  })
+
+  it('lists a night that was merged when Core died before writing it down, and can undo it', async (t) => {
+    const brain = await upkeep(t, () => ['The launch is in March.'])
+    const left = mkdtempSync(join(tmpdir(), 'supamec-brain-'))
+    const journal = brain.store.knowledgeJournal, record = journal.updateDreamRun.bind(journal)
+    journal.updateDreamRun = (owner, id, patch) => {
+      // Core dies here: another one starts on what is on disk.
+      if (patch.pagesUpdated) {
+        brain.store.rawDb.exec(`VACUUM INTO '${join(left, 'super-agent.sqlite')}'`)
+        cpSync(join(brain.stateDir, 'brains'), join(left, 'brains'), { recursive: true })
+      }
+      return record(owner, id, patch)
+    }
+    await brain.night('Morning.')
+
+    const next = await bootBrain(t, () => ({ deltas: [] }), left)
+    const says = async () => JSON.stringify((await next.api('/api/memory/search?q=launch')).sections)
+    assert.match(await says(), /March/u)
+    const { items } = await next.api('/api/learning/feed') as { items: { id: string, canUndo: boolean }[] }
+    const night = items.find(item => item.canUndo)
+    assert.ok(night, 'the change is in the pages and cannot be undone')
+    await next.api(`/api/learning/feed/${night.id}/undo`, { body: {} })
+    assert.doesNotMatch(await says(), /March/u)
   })
 
   it('throws away a night that contradicts what the owner said, and keeps the next good one', async (t) => {

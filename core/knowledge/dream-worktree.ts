@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
+import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
 import type { Store } from '../storage/store.ts'
 import { withStoreSavepoint } from '../storage/savepoint.ts'
 import {
@@ -38,6 +39,7 @@ import {
   DREAM_FACT_PROMOTION,
   formatDreamBriefSummary,
   formatMorningNoteSummary,
+  inferBrainFromBranch,
   MAX_NIGHTLY_DREAM_EDITS,
   normalizeEvalScore,
   type DreamConsolidator,
@@ -77,6 +79,38 @@ export interface DreamWorktreeHost {
   shadowSampleLimit: number
   toolRegistry?: SkillToolRegistryLike
   persistMorningNote: (owner: string, brain: BrainKind, morningNote: string, atMs: number) => void
+}
+
+const countPages = (files: readonly string[]) =>
+  files.filter(f => f !== 'MEMORY.md' && f !== 'SOUL.md' && !isShardedTopicIndexRel(f) && f.endsWith('.md')).length
+
+function dropWorktree(repoDir: string, { worktreePath, branchName }: { worktreePath: string, branchName: string }): void {
+  try { if (existsSync(worktreePath)) runGit(repoDir, ['worktree', 'remove', '--force', worktreePath]) } catch {
+    rmSync(worktreePath, { recursive: true, force: true })
+    try { runGit(repoDir, ['worktree', 'prune']) } catch { /* ignore */ }
+  }
+  try { runGit(repoDir, ['branch', '-D', branchName]) } catch { /* ignore */ }
+}
+
+/** Records a run that ended before it wrote down its result. Its commit is in the history only if it was merged. */
+export function settleDreamRun(host: Pick<DreamWorktreeHost, 'store' | 'dualBrain'>, run: KbDreamRunRecord, why: string): void {
+  const repoDir = host.dualBrain.repoDirFor(inferBrainFromBranch(run.branchName))
+  dropWorktree(repoDir, run)
+  let headSha: string | undefined
+  try {
+    headSha = runGit(repoDir, [
+      'log', '--first-parent', '--reverse', '--format=%H', '--fixed-strings', `--grep=${run.dreamId}`, `${run.baseSha}..HEAD`,
+    ]).split('\n')[0]
+  } catch { /* A history without the run's base holds no merge of it. */ }
+  if (!headSha) {
+    host.store.knowledgeJournal.updateDreamRun(run.owner, run.dreamId, { status: 'failed', diffSummary: why })
+    return
+  }
+  const filesChanged = runGit(repoDir, ['diff', '--name-only', run.baseSha, headSha]).split('\n').map(s => s.trim()).filter(Boolean)
+  host.store.knowledgeJournal.updateDreamRun(run.owner, run.dreamId, {
+    status: 'committed', headSha, filesChanged, pagesUpdated: countPages(filesChanged),
+    diffSummary: runGit(repoDir, ['diff', '--stat', run.baseSha, headSha]),
+  })
 }
 
 export async function runDreamInWorktree(
@@ -147,13 +181,7 @@ export async function runDreamInWorktree(
       worktreePath, status: 'running', evalScoreBefore, createdAt: now,
     })
 
-    const cleanupWorktree = () => {
-      try { if (existsSync(worktreePath)) runGit(repoDir, ['worktree', 'remove', '--force', worktreePath]) } catch {
-        rmSync(worktreePath, { recursive: true, force: true })
-        try { runGit(repoDir, ['worktree', 'prune']) } catch { /* ignore */ }
-      }
-      try { runGit(repoDir, ['branch', '-D', branchName]) } catch { /* ignore */ }
-    }
+    const cleanupWorktree = () => dropWorktree(repoDir, { worktreePath, branchName })
 
     try {
       runGit(repoDir, ['worktree', 'add', '-b', branchName, worktreePath, baseSha])
@@ -526,7 +554,7 @@ export async function runDreamInWorktree(
         .split(/\r?\n/u)
         .map(s => s.trim())
         .filter(Boolean)
-      const pagesUpdated = rawFiles.filter(f => f !== 'MEMORY.md' && f !== 'SOUL.md' && !isShardedTopicIndexRel(f) && f.endsWith('.md')).length
+      const pagesUpdated = countPages(rawFiles)
       const diffSummary = runGit(worktreePath, ['diff', '--stat', baseSha, dreamSha])
 
       let evalScoreAfter: number | null = null
@@ -724,11 +752,7 @@ export async function runDreamInWorktree(
       await nightly?.finish(pendingSignalsToMark.map(signal => signal.signalId))
       return result
     } catch (error) {
-      cleanupWorktree()
-      host.store.knowledgeJournal.updateDreamRun(input.owner, dreamId, {
-        status: 'failed',
-        diffSummary: error instanceof Error ? error.message : String(error),
-      })
+      settleDreamRun(host, inserted, error instanceof Error ? error.message : String(error))
       throw error
     }
   }, repoDir)
