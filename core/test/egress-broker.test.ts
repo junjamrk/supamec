@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, type RequestListener } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { it, type TestContext } from 'node:test'
+import { gzipSync } from 'node:zlib'
 import { HookBus } from '../hooks/bus.ts'
 import { EgressBroker, type EgressBrokerOptions, type UpstreamForwardRequest } from '../security/egress-broker.ts'
 import { signSessionToken } from '../security/session-token.ts'
@@ -48,17 +49,24 @@ async function proxy(t: TestContext, options: Partial<EgressBrokerOptions> = {})
       resolve({ status: answer || tunnel!, output: stdout + stderr })
     })
   })
-  return { broker, seen, curl, session: (limits: Parameters<EgressBroker['mintSessionToken']>[0] = {}) => broker.mintSessionToken(limits) }
+  return { dir, broker, seen, curl, session: (limits: Parameters<EgressBroker['mintSessionToken']>[0] = {}) => broker.mintSessionToken(limits) }
 }
 
 const withKey = ['-H', `Authorization: Bearer ${STAND_IN}`]
 
-it('a program uses the owner\'s key without ever seeing it, even when the server repeats it back or fails', async t => {
+it('a program uses the owner\'s key without ever seeing it, even when the server repeats it back, packed or not, or fails', async t => {
   if (await noLoopback(t)) return
   const sent: unknown[] = []
-  const { broker, curl, session } = await proxy(t, {
+  const bytes = Buffer.from([0, 0xff, 0xfe, 0x80, 0xc3, 0x28])
+  const { dir, broker, curl, session } = await proxy(t, {
     upstreamHandler: async ({ url, headers }) => {
       sent.push(headers.authorization)
+      if (url.endsWith('/download')) {
+        const file = Buffer.concat([bytes, Buffer.from(KEY), bytes])
+        const packed = url.includes('/always/') || /gzip/u.test(String(headers['accept-encoding'])) || headers.te !== undefined
+        const extra: Record<string, string> = packed ? { 'content-encoding': 'gzip' } : { 'content-length': String(file.length) }
+        return { statusCode: 200, headers: { 'content-type': 'application/octet-stream', ...extra } as Record<string, string>, body: packed ? gzipSync(file) : file }
+      }
       if (url.endsWith('/fails')) throw new Error('could not connect with ' + KEY)
       return {
         statusCode: 200, headers: { 'content-type': 'text/plain', 'x-you-sent': KEY }, body: '',
@@ -68,10 +76,16 @@ it('a program uses the owner\'s key without ever seeing it, even when the server
   })
   const echoed = await curl('https://api.model.test/echo', session(), ...withKey)
   assert.equal(echoed.status, 200, echoed.output)
-  assert.match(echoed.output, /you sent \[REDACTED\] to me/u)
+  assert.match(echoed.output, /you sent \[REDACTED\]\** to me/u)
+  const saved = join(dir, 'saved'), asksForGzip = ['-H', 'Accept-Encoding: gzip', '-H', 'TE: gzip', '-o', saved]
+  assert.equal((await curl('https://api.model.test/download', session(), ...withKey, ...asksForGzip)).status, 200)
+  const file = readFileSync(saved)
+  const body = file.subarray(file.indexOf('\r\n\r\n', file.indexOf('octet-stream')) + 4)
+  assert.deepEqual(body, Buffer.concat([bytes, Buffer.from('[REDACTED]'.padEnd(KEY.length, '*')), bytes]), 'the rest of a binary file is untouched')
+  assert.equal((await curl('https://api.model.test/always/download', session(), ...withKey)).status, 502, 'packed although asked not to')
   const failed = await curl('https://api.model.test/fails', session(), ...withKey)
   assert.equal(failed.status, 502)
-  assert.deepEqual(sent, ['Bearer ' + KEY, 'Bearer ' + KEY], 'the server got the real key')
+  assert.deepEqual(sent, Array(4).fill('Bearer ' + KEY), 'the server got the real key')
   assert.ok(!JSON.stringify([echoed, failed, broker.getLoopbackProxyEnv(session()), broker.getAuditLog()]).includes(KEY))
 })
 
