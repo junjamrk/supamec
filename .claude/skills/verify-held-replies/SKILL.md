@@ -9,10 +9,10 @@ A colleague must not receive a stale reply or a second automatic answer. A draft
 
 ## Coverage
 
-Last confirmed against **`062999c8`**. Include uncommitted changes when comparing with that revision.
+Last confirmed against **`d29152ba`**. Include uncommitted changes when comparing with that revision.
 
 ```sh
-git diff 062999c8 -- \
+git diff d29152ba -- \
   core/{reading/{task-gate,detail,work},derive/{chat-worker,chat-reading},storage/task-lines}.ts \
   core/personal/{matters,owner-closure}.ts core/proactivity/scheduler/timers.ts \
   core/sessions/{inbound,authority,reply-context,state,reading-notices,unconfirmed-sends,providers}.ts \

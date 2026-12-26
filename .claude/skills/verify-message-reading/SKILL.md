@@ -12,10 +12,10 @@ The model does not read the code. If you change the code and only rerun the mode
 ## 1. Does the change touch verified code?
 
 ```sh
-git diff 2ade8e72 -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-message-reading/SKILL.md)
+git diff d29152ba -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-message-reading/SKILL.md)
 ```
 
-Covered code, last confirmed against the model at **sync commit `2ade8e72`**:
+Covered code, last confirmed against the model at **sync commit `d29152ba`**:
 
 - `core/connectors/source-runner.ts`: `ingest`, `register`, `live`, `consume`, `recordInterruption`, `disconnect`, `backfill`, `scan`, `connect`, `runBackfillPass`, `pollSync`, `replayLate`, `repairKnownGap`, `check`, `enqueueRunnerChangeToInbox`
 - `core/connectors/source-history.ts`: `resolveDeclaredHistoryBounds`

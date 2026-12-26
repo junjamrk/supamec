@@ -12,10 +12,10 @@ The model does not read the code. If you change the code and only rerun the mode
 ## 1. Does the change touch verified code?
 
 ```sh
-git diff 957c3b88 -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-app-actions/SKILL.md)
+git diff d29152ba -- $(sed -n 's/^- `\(core[^`]*\)`.*/\1/p' .claude/skills/verify-app-actions/SKILL.md)
 ```
 
-Covered code, last confirmed against the model at **sync commit `957c3b88`**:
+Covered code, last confirmed against the model at **sync commit `d29152ba`**:
 
 - `core/extensions/app-action-gate.ts`: all of `AppActionGate`, `hasActionSnapshotDrifted`, `makeExecutionLease`, `isBeingRun`, `isStillProcess`, `resolveDraftConfirmation`
 - `core/extensions/app-action-executor.ts`: all of `AppActionExecutor`

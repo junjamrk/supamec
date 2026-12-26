@@ -9,10 +9,10 @@ description: "Recheck that messages sent in the owner's name go out at most once
 
 ## Does your change touch it?
 
-Last confirmed against the code at commit **`062999c8`**. List what moved since then, including your uncommitted work.
+Last confirmed against the code at commit **`d29152ba`**. List what moved since then, including your uncommitted work.
 
 ```sh
-git diff 062999c8 -- \
+git diff d29152ba -- \
   core/outbound/{gate,gate-auto-send,gate-send,settings,intents,intent-policy,undo,router,breaker,reviewer}.ts \
   core/sessions/{inbound,authority,delivery,reply-context,cards,state}.ts \
   core/policy/gate.ts core/connectors/source-delivery.ts \

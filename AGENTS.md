@@ -4,7 +4,7 @@ SupaMec is a local-first personal agent: a Node 24 TypeScript Core (`core/`, `pa
 
 ## Product rules
 
-- **Answers come from the owner's agents over ACP.** Core's own calls to model providers (`core/model/router.ts`, `core/harness/agent-loop*`) are a leftover that is being removed: add nothing to that path, and put tests on the stand-in ACP agent (`core/test/acp-stub-agent.mjs`).
+- **Answers come from the owner's agents over ACP.** Test Mec, helpers and workflows with the [stand-in agent](core/test/acp-stub-agent.mjs). Core manages connections, permissions and budgets. Keep model execution in the selected agent.
 - **Meaning is judged by an agent, with a quoted line as evidence.** Code keeps facts and format checks (a secret's shape, an amount, `@all`). A word list or regular expression that concludes what a text means is a defect.
 - **Memory uses no embeddings, no similarity scores and no downloaded or small local models.**
 - **Keys live in the keychain or the vault.** Nothing is written into the owner's agent folders (`~/.claude`, `~/.codex`).
@@ -18,11 +18,12 @@ SupaMec is a local-first personal agent: a Node 24 TypeScript Core (`core/`, `pa
 Three layers, each for what it is good at.
 
 1. **Tests: only the necessary ones.** A test earns its place when it protects something an owner would notice breaking, or an invariant that is costly to break (sending as the owner, privacy, sandbox, keys, money, data across restart and upgrade), through the production path, and when it has been seen to fail with its rule broken. A fix is proven by the one case that reproduces it. Tests that restate the implementation, assert strings or structure, or depend on a short fixed wait are removed, not repaired.
-2. **Models: where the order of events decides.** Four parts are modelled in TLA+ under `formal/`, each with a replay test that drives the real code through the model's steps and a verify skill that says which files it covers:
+2. **Models: where the order of events decides.** Five parts are modelled in TLA+ under `formal/`, each with a replay test that drives the real code through the model's steps and a verify skill that says which files it covers:
 
    | Part | Model | Verify skill |
    |---|---|---|
    | Sending as the owner | `formal/outbound-send` | `.claude/skills/verify-outbound-send` |
+   | Held replies and delivery recovery | `formal/held-replies` | `.claude/skills/verify-held-replies` |
    | App actions and money | `formal/app-actions` | `.claude/skills/verify-app-actions` |
    | Work handed to assistants | `formal/handed-out-work` | `.claude/skills/verify-handed-out-work` |
    | Reading a message | `formal/message-reading` | `.claude/skills/verify-message-reading` |
