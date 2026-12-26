@@ -12,7 +12,7 @@ import { Store } from '../storage/store.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 
 // The model in formal/message-reading, played against the real Core. Only the source and the agent's answers are scripted.
-// Each named test is a defect the model found, now repaired. README.md there says how, and which check takes the repair out again.
+// README.md there maps each failure to the step that prevents it and the check that takes that step out again.
 
 const pause = (ms: number) => new Promise(done => setTimeout(done, ms))
 function gate() { let open = () => {}; const opened = new Promise<void>(done => { open = done }); return { open, opened } }
@@ -371,4 +371,26 @@ test('sign-in: the same account keeps its pending live work under the new grant'
   await after.eventually(() => after.replies(queued.id).length, 'a reply to the newest message')
   assert.equal(after.replies(queued.id).length, 1)
   assert.equal(after.replies(waiting.id).length, 0)
+})
+
+test('level: after an autonomy change a draft taken back after handover is replaced', async t => {
+  const core = await desk(t)
+  await core.connect()
+  const gate = core.daemon.outboundGate()!, send = gate.executeAutoSend.bind(gate)
+  let changed = false
+  gate.executeAutoSend = async input => {
+    const result = await send(input)
+    if (!changed) {
+      changed = true
+      const session = input.project.slice('session/'.length)
+      await core.api('/api/sessions/' + encodeURIComponent(session), { method: 'PATCH', body: { level: 'draft' } })
+    }
+    return result
+  }
+  const row = await core.writes('Where is the checklist?')
+  await core.eventually(() => core.reading(row.id)?.deep_at || core.reading(row.id)?.deep_wait, 'the handover')
+  assert.ok(changed)
+  const { delivery } = await core.api('/api/sessions/' + encodeURIComponent(String(core.reading(row.id)!.session)))
+  assert.equal(delivery?.state, 'draft')
+  assert.equal(core.replies(row.id).filter(intent => intent.state !== 'denied').length, 1)
 })

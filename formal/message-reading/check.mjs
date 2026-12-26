@@ -19,6 +19,7 @@ const one = { ...calm, Msgs: [1] }
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
 const checks = {
   code: {},
+  'code-level': { ...one, Crashes: 1, LevelChanges: 3, Failures: 1, Changes: 1, Edits: 1 },
   'code-sign-in': { ...one, SignIns: 2, Crashes: 1, Slow: 1, Failures: 1, ArrivalFailures: 5 },
   'signed-in': { ...one, SignIns: 2, Crashes: 1, Slow: 1, ArrivalFailures: 5, SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain' },
   'code-arrival': { ...one, Crashes: 1, Drops: 1, ArrivalFailures: 6 },
@@ -58,6 +59,7 @@ const checks = {
   'broken-notice': { ...one, ArrivalFailures: 5, Break: ['notice'], fails: 'ArrivalWaitIsShown' },
   'broken-lost': { ...one, Poll: true, Late: 1, Break: ['overlap'], fails: 'NothingSkipped' },
   'broken-edited': { ...one, Resent: true, Edits: 1, Break: ['edit'], fails: 'EditKeepsLane' },
+  'broken-level': { ...one, LevelChanges: 1, Break: ['level'], fails: 'NoReplyDropped' },
   'broken-reply-dropped': { ...one, Changes: 1, Break: ['dropped'], fails: 'NoReplyDropped' },
   'broken-not-counted': { ...calm, Private: true, Break: ['withheld'], fails: 'NotReadIsShown' },
   'broken-parked': { ...one, Failures: 1, Break: ['parked'], SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain', fails: 'FailureIsTriedAgain' },

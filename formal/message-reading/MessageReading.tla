@@ -14,6 +14,7 @@ CONSTANTS
   Private,       \* the conversation is kept on this Mac and the reader is not local
   DuringScan,    \* messages may be written while the source is still going through its history
   Crashes, Drops, Slow, Failures, Changes, Edits, Late,   \* how often each of these may happen
+  LevelChanges,  \* the owner changes how far the agent may go while a reply is being handed over
   SignIns,       \* the installed account signs in under another grant
   ArrivalFailures, \* how often handling an inbox receipt throws before it has a reading row
   ReplayWindows, \* zero or more hours of delayed arrivals, the first of them checked every other pass
@@ -59,12 +60,12 @@ vars == <<m, blind, conn, managed, worker, refused, job, left, offence>>
 
 New == [at |-> "unsent", fresh |-> FALSE, old |-> FALSE, window |-> 0, gap |-> FALSE, passed |-> FALSE, edit |-> "none", tag |-> FALSE, inbox |-> "none", errors |-> 0,
         lane |-> "none", judged |-> FALSE, reads |-> 0, deep |-> FALSE, wait |-> "none", replies |-> 0, tries |-> 0, failed |-> 0, retry |-> FALSE]
-Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, gone |-> FALSE]
+Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, level |-> FALSE, gone |-> FALSE]
 
 Init ==
   /\ m = [i \in Msgs |-> New]
   /\ blind = FALSE /\ conn = "off" /\ managed = FALSE /\ worker = "idle" /\ refused = FALSE /\ job = Free
-  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1, arrival |-> ArrivalFailures, signIn |-> SignIns]
+  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1, arrival |-> ArrivalFailures, signIn |-> SignIns, level |-> LevelChanges]
   /\ offence = {}
 
 Spend(what) == left[what] > 0 /\ left' = [left EXCEPT ![what] = @ - 1]
@@ -252,6 +253,15 @@ MaterialChanges ==
   /\ job' = [job EXCEPT !.stale = TRUE]
   /\ UNCHANGED <<m, blind, conn, managed, worker, refused, offence>>
 
+\* A change to the session level invalidates both the outgoing draft and
+\* the snapshot given to the reader (pagesHold). Only the latter causes a retry.
+LevelChanged ==
+  /\ Quiet /\ job.step \in {"handing", "handed"} /\ ~job.stale /\ Spend("level")
+  /\ job' = [job EXCEPT !.stale = TRUE, !.level = TRUE]
+  /\ UNCHANGED <<m, blind, conn, managed, worker, refused, offence>>
+
+Reask == "dropped" \notin Break /\ (~job.level \/ "level" \notin Break)
+
 \* ReadingWork.outdated: asked again at once, and the third time it waits, with no time set to try again.
 Outdated(r) == IF r.tries >= 2 /\ "bound" \notin Break THEN [r EXCEPT !.tries = 0, !.wait = "permission"] ELSE [r EXCEPT !.tries = @ + 1]
 
@@ -284,7 +294,7 @@ HandedOver ==
   /\ IF job.gone THEN job' = Free /\ UNCHANGED <<m, offence>>
      ELSE IF ~Newest(i) \/ (r.replies > 0 /\ "previous" \notin Break) THEN over /\ UNCHANGED offence
      ELSE IF job.stale /\ "handover" \notin Break
-     THEN IF "dropped" \notin Break THEN job' = Free /\ Set(i, Outdated(r)) /\ UNCHANGED offence
+     THEN IF Reask THEN job' = Free /\ Set(i, Outdated(r)) /\ UNCHANGED offence
           ELSE over /\ offence' = offence \cup {"reply dropped"}
      ELSE /\ Set(i, [r EXCEPT !.replies = @ + 1]) /\ job' = [job EXCEPT !.step = "handed"]
           /\ offence' = offence \cup (IF job.stale THEN {"reply from old material"} ELSE {})
@@ -301,7 +311,7 @@ StageEnds ==
 TakenBack ==
   LET i == job.m IN
   /\ Quiet /\ job.step = "handed" /\ job.stale /\ ~job.gone /\ job' = Free
-  /\ IF "dropped" \notin Break THEN Set(i, Outdated([m[i] EXCEPT !.replies = @ - 1])) /\ UNCHANGED offence
+  /\ IF Reask THEN Set(i, Outdated([m[i] EXCEPT !.replies = @ - 1])) /\ UNCHANGED offence
      ELSE Set(i, [m[i] EXCEPT !.replies = @ - 1, !.deep = TRUE]) /\ offence' = offence \cup {"reply dropped"}
   /\ UNCHANGED <<blind, conn, managed, worker, refused, left>>
 
@@ -349,7 +359,7 @@ Next ==
   \/ \E i \in Msgs : Handle(i)
   \/ \E i \in Msgs : Commit(i)
   \/ \E i \in Msgs : Start(i)
-  \/ MaterialChanges \/ Answered \/ HandedOver \/ StageEnds \/ TakenBack \/ Fails
+  \/ MaterialChanges \/ LevelChanged \/ Answered \/ HandedOver \/ StageEnds \/ TakenBack \/ Fails
   \/ \E i \in Msgs : ReadHistory(i)
   \/ \E i \in Msgs : TriedAgain(i)
   \/ Crash
