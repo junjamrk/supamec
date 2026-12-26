@@ -1,0 +1,3672 @@
+{
+  "source": "https://uistacks.dev/components",
+  "verifiedAt": "2026-12-26",
+  "totalCategories": 23,
+  "totalComponents": 705,
+  "freeComponents": 73,
+  "categories": [
+    {
+      "name": "AI agents",
+      "count": 129,
+      "items": [
+        {
+          "slug": "plan-card",
+          "title": "Plan card",
+          "free": false
+        },
+        {
+          "slug": "agent-map",
+          "title": "Agent map",
+          "free": false
+        },
+        {
+          "slug": "trace-waterfall",
+          "title": "Trace waterfall",
+          "free": false
+        },
+        {
+          "slug": "mcp-servers",
+          "title": "MCP servers",
+          "free": false
+        },
+        {
+          "slug": "live-runs",
+          "title": "Live runs",
+          "free": false
+        },
+        {
+          "slug": "spend-breakdown",
+          "title": "Spend breakdown",
+          "free": false
+        },
+        {
+          "slug": "agent-roster",
+          "title": "Agent roster",
+          "free": false
+        },
+        {
+          "slug": "cost-estimate",
+          "title": "Cost estimate",
+          "free": false
+        },
+        {
+          "slug": "approval-request",
+          "title": "Approval request",
+          "free": true
+        },
+        {
+          "slug": "tool-call",
+          "title": "Tool call",
+          "free": false
+        },
+        {
+          "slug": "run-card",
+          "title": "Run card",
+          "free": false
+        },
+        {
+          "slug": "agent-control-frame",
+          "title": "Agent control frame",
+          "free": false
+        },
+        {
+          "slug": "diff-block",
+          "title": "Diff block",
+          "free": false
+        },
+        {
+          "slug": "model-card",
+          "title": "Model card",
+          "free": false
+        },
+        {
+          "slug": "preflight-checks",
+          "title": "Preflight checks",
+          "free": false
+        },
+        {
+          "slug": "workflow-canvas",
+          "title": "Workflow canvas",
+          "free": false
+        },
+        {
+          "slug": "browser-frame",
+          "title": "Browser frame",
+          "free": false
+        },
+        {
+          "slug": "checks-list",
+          "title": "Checks list",
+          "free": false
+        },
+        {
+          "slug": "attention-queue",
+          "title": "Attention queue",
+          "free": false
+        },
+        {
+          "slug": "extracted-fields",
+          "title": "Extracted fields",
+          "free": false
+        },
+        {
+          "slug": "automation-card",
+          "title": "Automation card",
+          "free": false
+        },
+        {
+          "slug": "agent-permissions",
+          "title": "Agent permissions",
+          "free": false
+        },
+        {
+          "slug": "eval-scorecard",
+          "title": "Eval scorecard",
+          "free": false
+        },
+        {
+          "slug": "relay-timeline",
+          "title": "Relay timeline",
+          "free": false
+        },
+        {
+          "slug": "run-schedule",
+          "title": "Run schedule",
+          "free": false
+        },
+        {
+          "slug": "memory-list",
+          "title": "Memory list",
+          "free": false
+        },
+        {
+          "slug": "ai-form-fill",
+          "title": "AI form fill",
+          "free": false
+        },
+        {
+          "slug": "change-preview",
+          "title": "Change preview",
+          "free": false
+        },
+        {
+          "slug": "trust-level",
+          "title": "Trust level",
+          "free": false
+        },
+        {
+          "slug": "live-pill",
+          "title": "Live pill",
+          "free": false
+        },
+        {
+          "slug": "prompt-versions",
+          "title": "Prompt versions",
+          "free": false
+        },
+        {
+          "slug": "model-fallback",
+          "title": "Model fallback",
+          "free": false
+        },
+        {
+          "slug": "interview-card",
+          "title": "Interview card",
+          "free": false
+        },
+        {
+          "slug": "session-replay",
+          "title": "Session replay",
+          "free": false
+        },
+        {
+          "slug": "agent-board",
+          "title": "Agent board",
+          "free": false
+        },
+        {
+          "slug": "restore-points",
+          "title": "Restore points",
+          "free": false
+        },
+        {
+          "slug": "connect-apps",
+          "title": "Connect apps",
+          "free": false
+        },
+        {
+          "slug": "attempt-compare",
+          "title": "Attempt compare",
+          "free": false
+        },
+        {
+          "slug": "agent-handoff",
+          "title": "Agent handoff",
+          "free": false
+        },
+        {
+          "slug": "task-queue",
+          "title": "Task queue",
+          "free": false
+        },
+        {
+          "slug": "action-items",
+          "title": "Action items",
+          "free": false
+        },
+        {
+          "slug": "agent-card",
+          "title": "Agent card",
+          "free": false
+        },
+        {
+          "slug": "ai-column",
+          "title": "AI column",
+          "free": false
+        },
+        {
+          "slug": "email-draft",
+          "title": "Email draft",
+          "free": false
+        },
+        {
+          "slug": "voice-call",
+          "title": "Voice call",
+          "free": false
+        },
+        {
+          "slug": "nl-filter",
+          "title": "NL filter",
+          "free": false
+        },
+        {
+          "slug": "run-logs",
+          "title": "Run logs",
+          "free": false
+        },
+        {
+          "slug": "agent-inbox",
+          "title": "Agent inbox",
+          "free": false
+        },
+        {
+          "slug": "agent-knowledge",
+          "title": "Agent knowledge",
+          "free": false
+        },
+        {
+          "slug": "human-checkpoint",
+          "title": "Human checkpoint",
+          "free": false
+        },
+        {
+          "slug": "agent-dock",
+          "title": "Agent dock",
+          "free": false
+        },
+        {
+          "slug": "memory-graph",
+          "title": "Memory graph",
+          "free": false
+        },
+        {
+          "slug": "agent-run-tree",
+          "title": "Agent run tree",
+          "free": false
+        },
+        {
+          "slug": "scheduling-agent",
+          "title": "Scheduling agent",
+          "free": false
+        },
+        {
+          "slug": "subagent-tree",
+          "title": "Subagent tree",
+          "free": false
+        },
+        {
+          "slug": "agent-builder",
+          "title": "Agent builder",
+          "free": false
+        },
+        {
+          "slug": "agent-activity",
+          "title": "Agent activity",
+          "free": false
+        },
+        {
+          "slug": "tool-catalog",
+          "title": "Tool catalog",
+          "free": false
+        },
+        {
+          "slug": "agent-thread",
+          "title": "Agent thread",
+          "free": false
+        },
+        {
+          "slug": "agent-status-board",
+          "title": "Agent status board",
+          "free": false
+        },
+        {
+          "slug": "token-budget",
+          "title": "Token budget",
+          "free": false
+        },
+        {
+          "slug": "agent-gallery",
+          "title": "Agent gallery",
+          "free": false
+        },
+        {
+          "slug": "changeset-review",
+          "title": "Changeset review",
+          "free": false
+        },
+        {
+          "slug": "inbox-triage",
+          "title": "Inbox triage",
+          "free": false
+        },
+        {
+          "slug": "policy-block",
+          "title": "Policy block",
+          "free": false
+        },
+        {
+          "slug": "agents-at-work",
+          "title": "Agents at work",
+          "free": false
+        },
+        {
+          "slug": "agent-pr",
+          "title": "Agent PR",
+          "free": false
+        },
+        {
+          "slug": "bulk-generation",
+          "title": "Bulk generation",
+          "free": false
+        },
+        {
+          "slug": "agent-goal-card",
+          "title": "Agent goal card",
+          "free": false
+        },
+        {
+          "slug": "retry-timeline",
+          "title": "Retry timeline",
+          "free": false
+        },
+        {
+          "slug": "eval-compare",
+          "title": "Eval compare",
+          "free": false
+        },
+        {
+          "slug": "guardrail-hits",
+          "title": "Guardrail hits",
+          "free": false
+        },
+        {
+          "slug": "generation-queue",
+          "title": "Generation queue",
+          "free": false
+        },
+        {
+          "slug": "computer-use",
+          "title": "Computer use",
+          "free": false
+        },
+        {
+          "slug": "agent-terminal",
+          "title": "Agent terminal",
+          "free": false
+        },
+        {
+          "slug": "dataset-labeler",
+          "title": "Dataset labeler",
+          "free": false
+        },
+        {
+          "slug": "prompt-playground",
+          "title": "Prompt playground",
+          "free": false
+        },
+        {
+          "slug": "sandbox-preview",
+          "title": "Sandbox preview",
+          "free": false
+        },
+        {
+          "slug": "deploy-run",
+          "title": "Deploy run",
+          "free": false
+        },
+        {
+          "slug": "sql-agent",
+          "title": "SQL agent",
+          "free": false
+        },
+        {
+          "slug": "injection-warning",
+          "title": "Injection warning",
+          "free": false
+        },
+        {
+          "slug": "meeting-recap",
+          "title": "Meeting recap",
+          "free": false
+        },
+        {
+          "slug": "hypothesis-board",
+          "title": "Hypothesis board",
+          "free": false
+        },
+        {
+          "slug": "live-timeline",
+          "title": "Live timeline",
+          "free": false
+        },
+        {
+          "slug": "eval-grid",
+          "title": "Eval grid",
+          "free": false
+        },
+        {
+          "slug": "call-transcript",
+          "title": "Call transcript",
+          "free": false
+        },
+        {
+          "slug": "claim-check",
+          "title": "Claim check",
+          "free": false
+        },
+        {
+          "slug": "retrieval-results",
+          "title": "Retrieval results",
+          "free": false
+        },
+        {
+          "slug": "code-review",
+          "title": "Code review",
+          "free": false
+        },
+        {
+          "slug": "lead-signals",
+          "title": "Lead signals",
+          "free": false
+        },
+        {
+          "slug": "day-log",
+          "title": "Day log",
+          "free": false
+        },
+        {
+          "slug": "run-pulse",
+          "title": "Run pulse",
+          "free": false
+        },
+        {
+          "slug": "eta-range",
+          "title": "ETA range",
+          "free": false
+        },
+        {
+          "slug": "source-funnel",
+          "title": "Source funnel",
+          "free": false
+        },
+        {
+          "slug": "doc-assembly",
+          "title": "Doc assembly",
+          "free": false
+        },
+        {
+          "slug": "file-ledger",
+          "title": "File ledger",
+          "free": false
+        },
+        {
+          "slug": "agent-todos",
+          "title": "Agent to-dos",
+          "free": false
+        },
+        {
+          "slug": "context-compaction",
+          "title": "Context compaction",
+          "free": false
+        },
+        {
+          "slug": "run-walkthrough",
+          "title": "Run walkthrough",
+          "free": false
+        },
+        {
+          "slug": "parallel-attempts",
+          "title": "Parallel attempts",
+          "free": false
+        },
+        {
+          "slug": "away-digest",
+          "title": "Away digest",
+          "free": false
+        },
+        {
+          "slug": "stream-resume",
+          "title": "Stream resume",
+          "free": false
+        },
+        {
+          "slug": "answer-now",
+          "title": "Answer now",
+          "free": false
+        },
+        {
+          "slug": "preview-fix",
+          "title": "Preview fix",
+          "free": false
+        },
+        {
+          "slug": "task-confidence",
+          "title": "Task confidence",
+          "free": false
+        },
+        {
+          "slug": "sandbox-boot",
+          "title": "Sandbox boot",
+          "free": false
+        },
+        {
+          "slug": "process-tray",
+          "title": "Process tray",
+          "free": false
+        },
+        {
+          "slug": "plan-comments",
+          "title": "Plan comments",
+          "free": false
+        },
+        {
+          "slug": "agent-tabs",
+          "title": "Agent tabs",
+          "free": false
+        },
+        {
+          "slug": "cell-trace",
+          "title": "Cell trace",
+          "free": false
+        },
+        {
+          "slug": "file-intake",
+          "title": "File intake",
+          "free": false
+        },
+        {
+          "slug": "incident-postmortem",
+          "title": "Postmortem draft",
+          "free": false
+        },
+        {
+          "slug": "undo-window",
+          "title": "Undo window",
+          "free": false
+        },
+        {
+          "slug": "prompt-compare",
+          "title": "Prompt compare",
+          "free": false
+        },
+        {
+          "slug": "agent-skills",
+          "title": "Agent skills",
+          "free": false
+        },
+        {
+          "slug": "agent-rules",
+          "title": "House rules",
+          "free": false
+        },
+        {
+          "slug": "agent-vault",
+          "title": "Agent sign-ins",
+          "free": false
+        },
+        {
+          "slug": "agent-purchase",
+          "title": "Agent purchase",
+          "free": false
+        },
+        {
+          "slug": "loop-breaker",
+          "title": "Loop breaker",
+          "free": false
+        },
+        {
+          "slug": "prompt-cache-bar",
+          "title": "Prompt cache",
+          "free": false
+        },
+        {
+          "slug": "chunk-preview",
+          "title": "Chunk preview",
+          "free": false
+        },
+        {
+          "slug": "embedding-map",
+          "title": "Embedding map",
+          "free": false
+        },
+        {
+          "slug": "tool-schema",
+          "title": "Tool definition",
+          "free": false
+        },
+        {
+          "slug": "model-router",
+          "title": "Model router",
+          "free": false
+        },
+        {
+          "slug": "agent-simulation",
+          "title": "Practice customers",
+          "free": false
+        },
+        {
+          "slug": "knowledge-gaps",
+          "title": "Knowledge gaps",
+          "free": false
+        },
+        {
+          "slug": "taught-steps",
+          "title": "Taught steps",
+          "free": false
+        },
+        {
+          "slug": "tool-health",
+          "title": "Tool health",
+          "free": false
+        },
+        {
+          "slug": "notify-when-done",
+          "title": "Tell me when it’s done",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "AI chat",
+      "count": 105,
+      "items": [
+        {
+          "slug": "connectors-strip",
+          "title": "Connectors strip",
+          "free": false
+        },
+        {
+          "slug": "voice-orb",
+          "title": "Voice orb",
+          "free": false
+        },
+        {
+          "slug": "prompt-input",
+          "title": "Prompt input",
+          "free": false
+        },
+        {
+          "slug": "ai-recap",
+          "title": "AI recap",
+          "free": false
+        },
+        {
+          "slug": "model-compare",
+          "title": "Model compare",
+          "free": false
+        },
+        {
+          "slug": "image-generations",
+          "title": "Image generations",
+          "free": false
+        },
+        {
+          "slug": "suggested-edits",
+          "title": "Suggested edits",
+          "free": false
+        },
+        {
+          "slug": "chart-answer",
+          "title": "Chart answer",
+          "free": false
+        },
+        {
+          "slug": "usage-limit",
+          "title": "Usage limit",
+          "free": false
+        },
+        {
+          "slug": "streaming-table",
+          "title": "Streaming table",
+          "free": false
+        },
+        {
+          "slug": "citation-row",
+          "title": "Citation row",
+          "free": false
+        },
+        {
+          "slug": "assistant-picker",
+          "title": "Assistant picker",
+          "free": false
+        },
+        {
+          "slug": "prompt-enhancer",
+          "title": "Prompt enhancer",
+          "free": false
+        },
+        {
+          "slug": "message",
+          "title": "Message",
+          "free": false
+        },
+        {
+          "slug": "thinking-state",
+          "title": "Thinking state",
+          "free": false
+        },
+        {
+          "slug": "citation",
+          "title": "Citation",
+          "free": false
+        },
+        {
+          "slug": "effort-slider",
+          "title": "Effort slider",
+          "free": false
+        },
+        {
+          "slug": "suggestions",
+          "title": "Suggestions",
+          "free": false
+        },
+        {
+          "slug": "feedback",
+          "title": "Feedback",
+          "free": false
+        },
+        {
+          "slug": "context-meter",
+          "title": "Context meter",
+          "free": false
+        },
+        {
+          "slug": "model-picker",
+          "title": "Model picker",
+          "free": false
+        },
+        {
+          "slug": "review-stack",
+          "title": "Review stack",
+          "free": false
+        },
+        {
+          "slug": "attachment",
+          "title": "Attachment",
+          "free": false
+        },
+        {
+          "slug": "starter-cards",
+          "title": "Starter cards",
+          "free": false
+        },
+        {
+          "slug": "clarifying-question",
+          "title": "Clarifying question",
+          "free": false
+        },
+        {
+          "slug": "effort-heat",
+          "title": "Effort heat",
+          "free": false
+        },
+        {
+          "slug": "ai-summary",
+          "title": "AI summary",
+          "free": false
+        },
+        {
+          "slug": "voice-prompt",
+          "title": "Voice prompt",
+          "free": false
+        },
+        {
+          "slug": "prompt-composer-docked",
+          "title": "Docked composer",
+          "free": false
+        },
+        {
+          "slug": "correction",
+          "title": "Correction",
+          "free": false
+        },
+        {
+          "slug": "branch-switcher",
+          "title": "Branch switcher",
+          "free": false
+        },
+        {
+          "slug": "inline-ask",
+          "title": "Inline ask",
+          "free": false
+        },
+        {
+          "slug": "mention-prompt",
+          "title": "Mention prompt",
+          "free": false
+        },
+        {
+          "slug": "conversation-list",
+          "title": "Conversation list",
+          "free": false
+        },
+        {
+          "slug": "prompt-attachments",
+          "title": "Prompt with attachments",
+          "free": false
+        },
+        {
+          "slug": "frosting-chatbox",
+          "title": "Frost UI",
+          "free": true
+        },
+        {
+          "slug": "artifact-panel",
+          "title": "Artifact panel",
+          "free": false
+        },
+        {
+          "slug": "generation-progress",
+          "title": "Generation progress",
+          "free": true
+        },
+        {
+          "slug": "mini-prompt",
+          "title": "Mini prompt",
+          "free": false
+        },
+        {
+          "slug": "prompt-library",
+          "title": "Prompt library",
+          "free": false
+        },
+        {
+          "slug": "share-chat",
+          "title": "Share chat",
+          "free": false
+        },
+        {
+          "slug": "ghost-autocomplete",
+          "title": "Ghost autocomplete",
+          "free": false
+        },
+        {
+          "slug": "live-transcript",
+          "title": "Live transcript",
+          "free": false
+        },
+        {
+          "slug": "search-results",
+          "title": "Search results",
+          "free": false
+        },
+        {
+          "slug": "source-viewer",
+          "title": "Source viewer",
+          "free": false
+        },
+        {
+          "slug": "redacted-text",
+          "title": "Redacted text",
+          "free": false
+        },
+        {
+          "slug": "chat-search",
+          "title": "Chat search",
+          "free": false
+        },
+        {
+          "slug": "message-edit",
+          "title": "Message edit",
+          "free": false
+        },
+        {
+          "slug": "translate-panel",
+          "title": "Translate panel",
+          "free": false
+        },
+        {
+          "slug": "web-search-progress",
+          "title": "Web search progress",
+          "free": false
+        },
+        {
+          "slug": "deep-research",
+          "title": "Deep research",
+          "free": false
+        },
+        {
+          "slug": "welcome-composer",
+          "title": "Welcome composer",
+          "free": false
+        },
+        {
+          "slug": "typing-indicator",
+          "title": "Typing indicator",
+          "free": false
+        },
+        {
+          "slug": "ui-generation",
+          "title": "UI generation",
+          "free": false
+        },
+        {
+          "slug": "group-chat",
+          "title": "Group chat",
+          "free": false
+        },
+        {
+          "slug": "memory-toast",
+          "title": "Memory toast",
+          "free": false
+        },
+        {
+          "slug": "context-picker",
+          "title": "Context picker",
+          "free": false
+        },
+        {
+          "slug": "rich-answer",
+          "title": "Rich answer",
+          "free": false
+        },
+        {
+          "slug": "quote-reply",
+          "title": "Quote reply",
+          "free": false
+        },
+        {
+          "slug": "scheduled-task",
+          "title": "Scheduled task",
+          "free": false
+        },
+        {
+          "slug": "apply-patch",
+          "title": "Apply patch",
+          "free": false
+        },
+        {
+          "slug": "doc-canvas",
+          "title": "Doc canvas",
+          "free": false
+        },
+        {
+          "slug": "project-panel",
+          "title": "Project panel",
+          "free": false
+        },
+        {
+          "slug": "jump-to-latest",
+          "title": "Jump to latest",
+          "free": false
+        },
+        {
+          "slug": "image-inpaint",
+          "title": "Image inpaint",
+          "free": false
+        },
+        {
+          "slug": "document-qa",
+          "title": "Document Q&A",
+          "free": false
+        },
+        {
+          "slug": "read-aloud",
+          "title": "Read aloud",
+          "free": false
+        },
+        {
+          "slug": "token-counter",
+          "title": "Token counter",
+          "free": false
+        },
+        {
+          "slug": "response-variants",
+          "title": "Response variants",
+          "free": false
+        },
+        {
+          "slug": "code-artifact",
+          "title": "Code artifact",
+          "free": false
+        },
+        {
+          "slug": "citations-panel",
+          "title": "Citations panel",
+          "free": false
+        },
+        {
+          "slug": "chat-feedback-form",
+          "title": "Chat feedback form",
+          "free": false
+        },
+        {
+          "slug": "persona-switcher",
+          "title": "Persona switcher",
+          "free": false
+        },
+        {
+          "slug": "generation-controls",
+          "title": "Generation controls",
+          "free": false
+        },
+        {
+          "slug": "tone-rewrite",
+          "title": "Tone rewrite",
+          "free": false
+        },
+        {
+          "slug": "prompt-template",
+          "title": "Prompt template",
+          "free": false
+        },
+        {
+          "slug": "pinned-context",
+          "title": "Pinned context",
+          "free": false
+        },
+        {
+          "slug": "chat-mode-toggle",
+          "title": "Chat mode toggle",
+          "free": false
+        },
+        {
+          "slug": "product-answer",
+          "title": "Product answer",
+          "free": false
+        },
+        {
+          "slug": "quiz-answer",
+          "title": "Quiz answer",
+          "free": false
+        },
+        {
+          "slug": "video-generation",
+          "title": "Video generation",
+          "free": false
+        },
+        {
+          "slug": "music-generation",
+          "title": "Music generation",
+          "free": false
+        },
+        {
+          "slug": "upscale-compare",
+          "title": "Upscale compare",
+          "free": false
+        },
+        {
+          "slug": "slide-generation",
+          "title": "Slide generation",
+          "free": false
+        },
+        {
+          "slug": "diagram-generation",
+          "title": "Diagram generation",
+          "free": false
+        },
+        {
+          "slug": "storyboard-generation",
+          "title": "Storyboard generation",
+          "free": false
+        },
+        {
+          "slug": "sketch-to-image",
+          "title": "Sketch to image",
+          "free": false
+        },
+        {
+          "slug": "background-remove",
+          "title": "Background remove",
+          "free": false
+        },
+        {
+          "slug": "model-3d-generation",
+          "title": "Image to 3D",
+          "free": false
+        },
+        {
+          "slug": "canvas-expand",
+          "title": "Canvas expand",
+          "free": false
+        },
+        {
+          "slug": "voice-clone",
+          "title": "Voice clone",
+          "free": false
+        },
+        {
+          "slug": "dub-timeline",
+          "title": "AI dubbing",
+          "free": false
+        },
+        {
+          "slug": "queued-follow-ups",
+          "title": "Queued follow-ups",
+          "free": false
+        },
+        {
+          "slug": "stage-ribbon",
+          "title": "Stage ribbon",
+          "free": false
+        },
+        {
+          "slug": "tile-render",
+          "title": "Tile render",
+          "free": false
+        },
+        {
+          "slug": "weather-answer",
+          "title": "Weather answer",
+          "free": false
+        },
+        {
+          "slug": "flight-answer",
+          "title": "Flight answer",
+          "free": false
+        },
+        {
+          "slug": "nearby-answer",
+          "title": "Nearby answer",
+          "free": false
+        },
+        {
+          "slug": "worked-answer",
+          "title": "Worked answer",
+          "free": false
+        },
+        {
+          "slug": "recipe-answer",
+          "title": "Recipe answer",
+          "free": false
+        },
+        {
+          "slug": "route-answer",
+          "title": "Route answer",
+          "free": false
+        },
+        {
+          "slug": "unit-answer",
+          "title": "Unit converter",
+          "free": false
+        },
+        {
+          "slug": "verdict-answer",
+          "title": "Verdict",
+          "free": false
+        },
+        {
+          "slug": "word-answer",
+          "title": "Word answer",
+          "free": false
+        },
+        {
+          "slug": "timer-stack",
+          "title": "Timers",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Actions",
+      "count": 19,
+      "items": [
+        {
+          "slug": "button",
+          "title": "Button",
+          "free": true
+        },
+        {
+          "slug": "icon-button",
+          "title": "Icon button",
+          "free": true
+        },
+        {
+          "slug": "split-button",
+          "title": "Split button",
+          "free": true
+        },
+        {
+          "slug": "bell-button",
+          "title": "Bell button",
+          "free": true
+        },
+        {
+          "slug": "border-beam",
+          "title": "Border beam",
+          "free": false
+        },
+        {
+          "slug": "morph-button",
+          "title": "Morph button",
+          "free": false
+        },
+        {
+          "slug": "action-bar",
+          "title": "Action bar",
+          "free": false
+        },
+        {
+          "slug": "copy-button",
+          "title": "Copy button",
+          "free": true
+        },
+        {
+          "slug": "hold-to-confirm",
+          "title": "Hold to confirm",
+          "free": false
+        },
+        {
+          "slug": "speed-dial",
+          "title": "Speed dial",
+          "free": false
+        },
+        {
+          "slug": "invite-link",
+          "title": "Invite link",
+          "free": false
+        },
+        {
+          "slug": "reaction-button",
+          "title": "Reaction button",
+          "free": false
+        },
+        {
+          "slug": "swipe-confirm",
+          "title": "Swipe to confirm",
+          "free": false
+        },
+        {
+          "slug": "follow-button",
+          "title": "Follow button",
+          "free": false
+        },
+        {
+          "slug": "download-button",
+          "title": "Download button",
+          "free": false
+        },
+        {
+          "slug": "add-to-calendar",
+          "title": "Add to calendar",
+          "free": false
+        },
+        {
+          "slug": "copy-as",
+          "title": "Copy as",
+          "free": false
+        },
+        {
+          "slug": "snooze-menu",
+          "title": "Snooze menu",
+          "free": false
+        },
+        {
+          "slug": "keycap",
+          "title": "Keycap",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Text entry",
+      "count": 32,
+      "items": [
+        {
+          "slug": "input",
+          "title": "Input",
+          "free": true
+        },
+        {
+          "slug": "textarea",
+          "title": "Textarea",
+          "free": true
+        },
+        {
+          "slug": "chip-input",
+          "title": "Chip input",
+          "free": true
+        },
+        {
+          "slug": "select",
+          "title": "Select",
+          "free": false
+        },
+        {
+          "slug": "password-input",
+          "title": "Password input",
+          "free": true
+        },
+        {
+          "slug": "otp-input",
+          "title": "OTP input",
+          "free": true
+        },
+        {
+          "slug": "search-input",
+          "title": "Search input",
+          "free": true
+        },
+        {
+          "slug": "currency-input",
+          "title": "Currency input",
+          "free": true
+        },
+        {
+          "slug": "inline-edit",
+          "title": "Inline edit",
+          "free": true
+        },
+        {
+          "slug": "phone-input",
+          "title": "Phone input",
+          "free": true
+        },
+        {
+          "slug": "expanding-search",
+          "title": "Expanding search",
+          "free": true
+        },
+        {
+          "slug": "time-input",
+          "title": "Time input",
+          "free": true
+        },
+        {
+          "slug": "card-input",
+          "title": "Card input",
+          "free": false
+        },
+        {
+          "slug": "file-upload",
+          "title": "File upload",
+          "free": false
+        },
+        {
+          "slug": "number-input",
+          "title": "Number input",
+          "free": true
+        },
+        {
+          "slug": "rich-text-toolbar",
+          "title": "Rich text toolbar",
+          "free": false
+        },
+        {
+          "slug": "copy-field",
+          "title": "Copy field",
+          "free": true
+        },
+        {
+          "slug": "address-autocomplete",
+          "title": "Address autocomplete",
+          "free": false
+        },
+        {
+          "slug": "signature-pad",
+          "title": "Signature pad",
+          "free": false
+        },
+        {
+          "slug": "amount-input",
+          "title": "Amount input",
+          "free": false
+        },
+        {
+          "slug": "keypad",
+          "title": "Keypad",
+          "free": false
+        },
+        {
+          "slug": "markdown-editor",
+          "title": "Markdown editor",
+          "free": false
+        },
+        {
+          "slug": "url-input",
+          "title": "URL input",
+          "free": false
+        },
+        {
+          "slug": "fluid-stepper",
+          "title": "Fluid stepper",
+          "free": false
+        },
+        {
+          "slug": "duration-input",
+          "title": "Duration input",
+          "free": false
+        },
+        {
+          "slug": "unit-input",
+          "title": "Unit input",
+          "free": false
+        },
+        {
+          "slug": "passkey-sign-in",
+          "title": "Passkey sign-in",
+          "free": false
+        },
+        {
+          "slug": "email-link-sign-in",
+          "title": "Email link sign-in",
+          "free": false
+        },
+        {
+          "slug": "upload-stack",
+          "title": "Upload stack",
+          "free": false
+        },
+        {
+          "slug": "natural-date",
+          "title": "Natural date field",
+          "free": false
+        },
+        {
+          "slug": "formula-field",
+          "title": "Formula field",
+          "free": false
+        },
+        {
+          "slug": "merge-fields",
+          "title": "Merge fields",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Choice",
+      "count": 43,
+      "items": [
+        {
+          "slug": "checkbox",
+          "title": "Checkbox",
+          "free": true
+        },
+        {
+          "slug": "switch",
+          "title": "Switch",
+          "free": true
+        },
+        {
+          "slug": "segmented-control",
+          "title": "Segmented control",
+          "free": false
+        },
+        {
+          "slug": "radio-group",
+          "title": "Radio group",
+          "free": true
+        },
+        {
+          "slug": "combobox",
+          "title": "Combobox",
+          "free": true
+        },
+        {
+          "slug": "date-picker",
+          "title": "Date picker",
+          "free": false
+        },
+        {
+          "slug": "filter-chips",
+          "title": "Filter chips",
+          "free": true
+        },
+        {
+          "slug": "time-slot-picker",
+          "title": "Time slot picker",
+          "free": false
+        },
+        {
+          "slug": "slider",
+          "title": "Slider",
+          "free": false
+        },
+        {
+          "slug": "quantity-stepper",
+          "title": "Quantity stepper",
+          "free": true
+        },
+        {
+          "slug": "permission-matrix",
+          "title": "Permission matrix",
+          "free": false
+        },
+        {
+          "slug": "histogram-range",
+          "title": "Histogram range",
+          "free": false
+        },
+        {
+          "slug": "rating",
+          "title": "Rating",
+          "free": true
+        },
+        {
+          "slug": "theme-toggle",
+          "title": "Theme toggle",
+          "free": true
+        },
+        {
+          "slug": "step-slider",
+          "title": "Step slider",
+          "free": true
+        },
+        {
+          "slug": "wheel-picker",
+          "title": "Wheel picker",
+          "free": false
+        },
+        {
+          "slug": "color-picker",
+          "title": "Color picker",
+          "free": false
+        },
+        {
+          "slug": "date-strip",
+          "title": "Date strip",
+          "free": false
+        },
+        {
+          "slug": "people-picker",
+          "title": "People picker",
+          "free": false
+        },
+        {
+          "slug": "value-stepper",
+          "title": "Value stepper",
+          "free": false
+        },
+        {
+          "slug": "color-swatch",
+          "title": "Color swatch",
+          "free": false
+        },
+        {
+          "slug": "time-zone-picker",
+          "title": "Time zone picker",
+          "free": false
+        },
+        {
+          "slug": "emoji-picker",
+          "title": "Emoji picker",
+          "free": false
+        },
+        {
+          "slug": "date-range-picker",
+          "title": "Date range picker",
+          "free": false
+        },
+        {
+          "slug": "toggle-group",
+          "title": "Toggle group",
+          "free": false
+        },
+        {
+          "slug": "label-picker",
+          "title": "Label picker",
+          "free": false
+        },
+        {
+          "slug": "likert-scale",
+          "title": "Likert scale",
+          "free": false
+        },
+        {
+          "slug": "poll",
+          "title": "Poll",
+          "free": false
+        },
+        {
+          "slug": "checkbox-tree",
+          "title": "Checkbox tree",
+          "free": false
+        },
+        {
+          "slug": "transfer-list",
+          "title": "Transfer list",
+          "free": false
+        },
+        {
+          "slug": "icon-picker",
+          "title": "Icon picker",
+          "free": false
+        },
+        {
+          "slug": "country-select",
+          "title": "Country select",
+          "free": false
+        },
+        {
+          "slug": "fluid-slider",
+          "title": "Fluid slider",
+          "free": false
+        },
+        {
+          "slug": "fluid-segmented",
+          "title": "Fluid segmented",
+          "free": false
+        },
+        {
+          "slug": "fluid-switch",
+          "title": "Fluid switch",
+          "free": false
+        },
+        {
+          "slug": "tune-panel",
+          "title": "Tune panel",
+          "free": false
+        },
+        {
+          "slug": "recurrence-picker",
+          "title": "Repeat picker",
+          "free": false
+        },
+        {
+          "slug": "business-hours",
+          "title": "Opening hours",
+          "free": false
+        },
+        {
+          "slug": "period-picker",
+          "title": "Compare periods",
+          "free": false
+        },
+        {
+          "slug": "cascade-select",
+          "title": "Cascade select",
+          "free": false
+        },
+        {
+          "slug": "multi-select",
+          "title": "Multi select",
+          "free": false
+        },
+        {
+          "slug": "allocation-bar",
+          "title": "Allocation bar",
+          "free": false
+        },
+        {
+          "slug": "daylight-dial",
+          "title": "Daylight dial",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Navigation",
+      "count": 23,
+      "items": [
+        {
+          "slug": "tabs",
+          "title": "Tabs",
+          "free": true
+        },
+        {
+          "slug": "accordion",
+          "title": "Accordion",
+          "free": true
+        },
+        {
+          "slug": "filter-bar",
+          "title": "Filter bar",
+          "free": false
+        },
+        {
+          "slug": "sidebar-nav",
+          "title": "Sidebar nav",
+          "free": false
+        },
+        {
+          "slug": "tree-view",
+          "title": "Tree view",
+          "free": true
+        },
+        {
+          "slug": "pagination",
+          "title": "Pagination",
+          "free": true
+        },
+        {
+          "slug": "app-switcher",
+          "title": "App switcher",
+          "free": false
+        },
+        {
+          "slug": "breadcrumbs",
+          "title": "Breadcrumbs",
+          "free": true
+        },
+        {
+          "slug": "form-wizard",
+          "title": "Form wizard",
+          "free": false
+        },
+        {
+          "slug": "mega-menu",
+          "title": "Mega menu",
+          "free": false
+        },
+        {
+          "slug": "dock",
+          "title": "Dock",
+          "free": false
+        },
+        {
+          "slug": "scroll-spy-toc",
+          "title": "Scroll-spy TOC",
+          "free": false
+        },
+        {
+          "slug": "vertical-stepper",
+          "title": "Vertical stepper",
+          "free": false
+        },
+        {
+          "slug": "bottom-tab-bar",
+          "title": "Bottom tab bar",
+          "free": false
+        },
+        {
+          "slug": "page-header",
+          "title": "Page header",
+          "free": false
+        },
+        {
+          "slug": "doc-outline",
+          "title": "Doc outline",
+          "free": false
+        },
+        {
+          "slug": "tabs-overflow",
+          "title": "Tabs overflow",
+          "free": false
+        },
+        {
+          "slug": "jump-back-in",
+          "title": "Jump back in",
+          "free": false
+        },
+        {
+          "slug": "index-scrubber",
+          "title": "Index scrubber",
+          "free": false
+        },
+        {
+          "slug": "sidebar-ai-chat",
+          "title": "AI chat sidebar",
+          "free": false
+        },
+        {
+          "slug": "sidebar-agents",
+          "title": "Agents sidebar",
+          "free": false
+        },
+        {
+          "slug": "sidebar-dev",
+          "title": "Dev sidebar",
+          "free": false
+        },
+        {
+          "slug": "sidebar-inbox",
+          "title": "Inbox sidebar",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Overlays",
+      "count": 24,
+      "items": [
+        {
+          "slug": "tooltip",
+          "title": "Tooltip",
+          "free": true
+        },
+        {
+          "slug": "dialog",
+          "title": "Dialog",
+          "free": false
+        },
+        {
+          "slug": "dropdown-menu",
+          "title": "Dropdown menu",
+          "free": false
+        },
+        {
+          "slug": "command-palette",
+          "title": "Command palette",
+          "free": false
+        },
+        {
+          "slug": "popover",
+          "title": "Popover",
+          "free": true
+        },
+        {
+          "slug": "notification-center",
+          "title": "Notification center",
+          "free": false
+        },
+        {
+          "slug": "lightbox",
+          "title": "Lightbox",
+          "free": false
+        },
+        {
+          "slug": "bottom-sheet",
+          "title": "Bottom sheet",
+          "free": false
+        },
+        {
+          "slug": "side-sheet",
+          "title": "Side sheet",
+          "free": false
+        },
+        {
+          "slug": "coachmark",
+          "title": "Coachmark",
+          "free": false
+        },
+        {
+          "slug": "hover-card",
+          "title": "Hover card",
+          "free": false
+        },
+        {
+          "slug": "context-menu",
+          "title": "Context menu",
+          "free": false
+        },
+        {
+          "slug": "image-cropper",
+          "title": "Image cropper",
+          "free": false
+        },
+        {
+          "slug": "display-options",
+          "title": "Display options",
+          "free": false
+        },
+        {
+          "slug": "shortcuts-dialog",
+          "title": "Shortcuts dialog",
+          "free": false
+        },
+        {
+          "slug": "action-sheet",
+          "title": "Action sheet",
+          "free": false
+        },
+        {
+          "slug": "confirm-delete",
+          "title": "Confirm delete",
+          "free": false
+        },
+        {
+          "slug": "floating-toolbar",
+          "title": "Floating toolbar",
+          "free": false
+        },
+        {
+          "slug": "move-to-folder",
+          "title": "Move to folder",
+          "free": false
+        },
+        {
+          "slug": "feedback-widget",
+          "title": "Feedback button",
+          "free": false
+        },
+        {
+          "slug": "whats-new",
+          "title": "What’s new",
+          "free": false
+        },
+        {
+          "slug": "cookie-choices",
+          "title": "Cookie choices",
+          "free": false
+        },
+        {
+          "slug": "permission-ask",
+          "title": "Permission ask",
+          "free": false
+        },
+        {
+          "slug": "session-timeout",
+          "title": "Session timeout",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Feedback",
+      "count": 21,
+      "items": [
+        {
+          "slug": "badge",
+          "title": "Badge",
+          "free": true
+        },
+        {
+          "slug": "alert-banner",
+          "title": "Alert banner",
+          "free": true
+        },
+        {
+          "slug": "progress",
+          "title": "Progress",
+          "free": true
+        },
+        {
+          "slug": "empty-state",
+          "title": "Empty state",
+          "free": true
+        },
+        {
+          "slug": "toast",
+          "title": "Toast",
+          "free": false
+        },
+        {
+          "slug": "skeleton",
+          "title": "Skeleton",
+          "free": true
+        },
+        {
+          "slug": "onboarding-checklist",
+          "title": "Onboarding checklist",
+          "free": false
+        },
+        {
+          "slug": "status-icon",
+          "title": "Status icon",
+          "free": true
+        },
+        {
+          "slug": "usage-meter",
+          "title": "Usage meter",
+          "free": false
+        },
+        {
+          "slug": "priority-icon",
+          "title": "Priority icon",
+          "free": true
+        },
+        {
+          "slug": "date-chip",
+          "title": "Date chip",
+          "free": true
+        },
+        {
+          "slug": "forecast-alert",
+          "title": "Forecast alert",
+          "free": false
+        },
+        {
+          "slug": "toast-stack",
+          "title": "Toast stack",
+          "free": false
+        },
+        {
+          "slug": "status-page",
+          "title": "Status page",
+          "free": false
+        },
+        {
+          "slug": "upload-queue",
+          "title": "Upload queue",
+          "free": false
+        },
+        {
+          "slug": "countdown-timer",
+          "title": "Countdown timer",
+          "free": false
+        },
+        {
+          "slug": "save-status",
+          "title": "Save status",
+          "free": false
+        },
+        {
+          "slug": "update-ready",
+          "title": "Update ready",
+          "free": false
+        },
+        {
+          "slug": "last-updated",
+          "title": "Last updated",
+          "free": false
+        },
+        {
+          "slug": "form-errors",
+          "title": "Error summary",
+          "free": false
+        },
+        {
+          "slug": "unsaved-changes",
+          "title": "Unsaved changes",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Data display",
+      "count": 70,
+      "items": [
+        {
+          "slug": "data-table",
+          "title": "Data table",
+          "free": false
+        },
+        {
+          "slug": "stat-card",
+          "title": "Stat card",
+          "free": true
+        },
+        {
+          "slug": "timeline",
+          "title": "Timeline",
+          "free": true
+        },
+        {
+          "slug": "brand-mark",
+          "title": "Brand mark",
+          "free": true
+        },
+        {
+          "slug": "kbd",
+          "title": "Kbd",
+          "free": true
+        },
+        {
+          "slug": "leaderboard",
+          "title": "Leaderboard",
+          "free": true
+        },
+        {
+          "slug": "avatar",
+          "title": "Avatar",
+          "free": true
+        },
+        {
+          "slug": "settings-row",
+          "title": "Settings row",
+          "free": false
+        },
+        {
+          "slug": "week-calendar",
+          "title": "Week calendar",
+          "free": false
+        },
+        {
+          "slug": "code-block",
+          "title": "Code block",
+          "free": true
+        },
+        {
+          "slug": "gantt-chart",
+          "title": "Gantt chart",
+          "free": false
+        },
+        {
+          "slug": "org-chart",
+          "title": "Org chart",
+          "free": false
+        },
+        {
+          "slug": "sortable-list",
+          "title": "Sortable list",
+          "free": true
+        },
+        {
+          "slug": "sparkline-table",
+          "title": "Sparkline table",
+          "free": false
+        },
+        {
+          "slug": "audio-player",
+          "title": "Audio player",
+          "free": true
+        },
+        {
+          "slug": "rolling-number",
+          "title": "Rolling number",
+          "free": true
+        },
+        {
+          "slug": "resizable-panels",
+          "title": "Resizable panels",
+          "free": false
+        },
+        {
+          "slug": "avatar-stack",
+          "title": "Avatar stack",
+          "free": true
+        },
+        {
+          "slug": "api-key-row",
+          "title": "API key row",
+          "free": false
+        },
+        {
+          "slug": "month-calendar",
+          "title": "Month calendar",
+          "free": false
+        },
+        {
+          "slug": "cohort-table",
+          "title": "Cohort table",
+          "free": false
+        },
+        {
+          "slug": "file-manager",
+          "title": "File manager",
+          "free": false
+        },
+        {
+          "slug": "gantt-row",
+          "title": "Gantt row",
+          "free": false
+        },
+        {
+          "slug": "integration-card",
+          "title": "Integration card",
+          "free": false
+        },
+        {
+          "slug": "carousel",
+          "title": "Carousel",
+          "free": false
+        },
+        {
+          "slug": "cycle-card",
+          "title": "Cycle card",
+          "free": false
+        },
+        {
+          "slug": "expandable-table",
+          "title": "Expandable table",
+          "free": false
+        },
+        {
+          "slug": "swipe-row",
+          "title": "Swipe row",
+          "free": false
+        },
+        {
+          "slug": "profile-header",
+          "title": "Profile header",
+          "free": false
+        },
+        {
+          "slug": "json-viewer",
+          "title": "JSON viewer",
+          "free": false
+        },
+        {
+          "slug": "elastic-list",
+          "title": "Elastic list",
+          "free": false
+        },
+        {
+          "slug": "key-value-list",
+          "title": "Key value list",
+          "free": false
+        },
+        {
+          "slug": "editable-grid",
+          "title": "Editable grid",
+          "free": false
+        },
+        {
+          "slug": "swipe-deck",
+          "title": "Swipe deck",
+          "free": false
+        },
+        {
+          "slug": "comparison-table",
+          "title": "Comparison table",
+          "free": false
+        },
+        {
+          "slug": "contact-card",
+          "title": "Contact card",
+          "free": false
+        },
+        {
+          "slug": "review-summary",
+          "title": "Review summary",
+          "free": false
+        },
+        {
+          "slug": "storage-meter",
+          "title": "Storage meter",
+          "free": false
+        },
+        {
+          "slug": "estimate-calculator",
+          "title": "Estimate calculator",
+          "free": false
+        },
+        {
+          "slug": "day-strip",
+          "title": "Day strip",
+          "free": false
+        },
+        {
+          "slug": "dose-list",
+          "title": "Dose list",
+          "free": false
+        },
+        {
+          "slug": "compare-slider",
+          "title": "Compare slider",
+          "free": false
+        },
+        {
+          "slug": "seat-map",
+          "title": "Seat map",
+          "free": false
+        },
+        {
+          "slug": "stat-row",
+          "title": "Stat row",
+          "free": false
+        },
+        {
+          "slug": "floor-plan",
+          "title": "Floor plan",
+          "free": false
+        },
+        {
+          "slug": "building-facade",
+          "title": "Building facade",
+          "free": false
+        },
+        {
+          "slug": "stock-runway",
+          "title": "Stock runway",
+          "free": false
+        },
+        {
+          "slug": "day-agenda",
+          "title": "Day agenda",
+          "free": false
+        },
+        {
+          "slug": "resource-timeline",
+          "title": "Resource timeline",
+          "free": false
+        },
+        {
+          "slug": "itinerary",
+          "title": "Itinerary",
+          "free": false
+        },
+        {
+          "slug": "episode-waveform",
+          "title": "Episode waveform",
+          "free": false
+        },
+        {
+          "slug": "queue-forecast",
+          "title": "Queue forecast",
+          "free": false
+        },
+        {
+          "slug": "document-fields",
+          "title": "Document fields",
+          "free": false
+        },
+        {
+          "slug": "inspection-checklist",
+          "title": "Inspection checklist",
+          "free": false
+        },
+        {
+          "slug": "room-conditions",
+          "title": "Room conditions",
+          "free": false
+        },
+        {
+          "slug": "latency-card",
+          "title": "Latency card",
+          "free": false
+        },
+        {
+          "slug": "error-breakdown",
+          "title": "Most errored",
+          "free": false
+        },
+        {
+          "slug": "spreadsheet",
+          "title": "Spreadsheet",
+          "free": false
+        },
+        {
+          "slug": "goals",
+          "title": "Goals",
+          "free": false
+        },
+        {
+          "slug": "filter-builder",
+          "title": "Filter builder",
+          "free": false
+        },
+        {
+          "slug": "trip-timeline",
+          "title": "Trip timeline",
+          "free": false
+        },
+        {
+          "slug": "saved-views",
+          "title": "Saved views",
+          "free": false
+        },
+        {
+          "slug": "column-profile",
+          "title": "Column profile",
+          "free": false
+        },
+        {
+          "slug": "pivot-table",
+          "title": "Pivot table",
+          "free": false
+        },
+        {
+          "slug": "quick-add",
+          "title": "Quick add",
+          "free": false
+        },
+        {
+          "slug": "record-merge",
+          "title": "Merge records",
+          "free": false
+        },
+        {
+          "slug": "search-tokens",
+          "title": "Search with filters",
+          "free": false
+        },
+        {
+          "slug": "sort-builder",
+          "title": "Sort order",
+          "free": false
+        },
+        {
+          "slug": "column-merge",
+          "title": "Merge two columns",
+          "free": false
+        },
+        {
+          "slug": "export-panel",
+          "title": "Export",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Charts",
+      "count": 62,
+      "items": [
+        {
+          "slug": "forecast-chart",
+          "title": "Forecast chart",
+          "free": false
+        },
+        {
+          "slug": "grouped-bar",
+          "title": "Grouped bar",
+          "free": true
+        },
+        {
+          "slug": "activity-heatmap",
+          "title": "Activity heatmap",
+          "free": false
+        },
+        {
+          "slug": "dot-globe",
+          "title": "Dot globe",
+          "free": false
+        },
+        {
+          "slug": "treemap",
+          "title": "Treemap",
+          "free": false
+        },
+        {
+          "slug": "compare-bars",
+          "title": "Compare bars",
+          "free": true
+        },
+        {
+          "slug": "bullet-chart",
+          "title": "Bullet chart",
+          "free": false
+        },
+        {
+          "slug": "threshold-gauge",
+          "title": "Threshold gauge",
+          "free": false
+        },
+        {
+          "slug": "scatter-plot",
+          "title": "Scatter plot",
+          "free": false
+        },
+        {
+          "slug": "candlestick",
+          "title": "Candlestick",
+          "free": false
+        },
+        {
+          "slug": "dot-map",
+          "title": "Dot map",
+          "free": false
+        },
+        {
+          "slug": "waffle-chart",
+          "title": "Waffle chart",
+          "free": false
+        },
+        {
+          "slug": "ring-stats",
+          "title": "Ring stats",
+          "free": true
+        },
+        {
+          "slug": "donut-chart",
+          "title": "Donut chart",
+          "free": true
+        },
+        {
+          "slug": "portfolio-chart",
+          "title": "Portfolio chart",
+          "free": false
+        },
+        {
+          "slug": "funnel-chart",
+          "title": "Funnel chart",
+          "free": false
+        },
+        {
+          "slug": "since-last-visit",
+          "title": "Since last visit",
+          "free": false
+        },
+        {
+          "slug": "sankey-chart",
+          "title": "Sankey chart",
+          "free": false
+        },
+        {
+          "slug": "hour-heatmap",
+          "title": "Hour heatmap",
+          "free": false
+        },
+        {
+          "slug": "radar-chart",
+          "title": "Radar chart",
+          "free": false
+        },
+        {
+          "slug": "uptime-bars",
+          "title": "Uptime bars",
+          "free": false
+        },
+        {
+          "slug": "waterfall-chart",
+          "title": "Waterfall chart",
+          "free": false
+        },
+        {
+          "slug": "annotated-line",
+          "title": "Annotated line",
+          "free": false
+        },
+        {
+          "slug": "stacked-area",
+          "title": "Stacked area",
+          "free": false
+        },
+        {
+          "slug": "multi-line",
+          "title": "Multi-line chart",
+          "free": false
+        },
+        {
+          "slug": "box-plot",
+          "title": "Box plot",
+          "free": false
+        },
+        {
+          "slug": "bar-race",
+          "title": "Bar race",
+          "free": false
+        },
+        {
+          "slug": "bubble-chart",
+          "title": "Bubble chart",
+          "free": false
+        },
+        {
+          "slug": "lollipop-chart",
+          "title": "Lollipop chart",
+          "free": false
+        },
+        {
+          "slug": "step-line",
+          "title": "Step line",
+          "free": false
+        },
+        {
+          "slug": "radial-bar",
+          "title": "Radial bar",
+          "free": false
+        },
+        {
+          "slug": "stream-graph",
+          "title": "Stream graph",
+          "free": false
+        },
+        {
+          "slug": "dumbbell-chart",
+          "title": "Dumbbell chart",
+          "free": false
+        },
+        {
+          "slug": "area-range",
+          "title": "Area range",
+          "free": false
+        },
+        {
+          "slug": "slope-chart",
+          "title": "Slope chart",
+          "free": false
+        },
+        {
+          "slug": "metric-morph",
+          "title": "Metric morph",
+          "free": false
+        },
+        {
+          "slug": "medication-effect",
+          "title": "Medication effect",
+          "free": false
+        },
+        {
+          "slug": "dual-axis-line",
+          "title": "Dual-axis line",
+          "free": false
+        },
+        {
+          "slug": "labeled-lines",
+          "title": "Labeled lines",
+          "free": false
+        },
+        {
+          "slug": "kpi-card",
+          "title": "KPI card",
+          "free": false
+        },
+        {
+          "slug": "power-flow",
+          "title": "Power flow",
+          "free": false
+        },
+        {
+          "slug": "state-tile-map",
+          "title": "State tile map",
+          "free": false
+        },
+        {
+          "slug": "sleep-stages",
+          "title": "Sleep stages",
+          "free": false
+        },
+        {
+          "slug": "line-flow",
+          "title": "Line flow",
+          "free": false
+        },
+        {
+          "slug": "anomaly-bars",
+          "title": "Anomaly bars",
+          "free": false
+        },
+        {
+          "slug": "packed-bubbles",
+          "title": "Packed bubbles",
+          "free": false
+        },
+        {
+          "slug": "hex-heatmap",
+          "title": "Hex heat map",
+          "free": false
+        },
+        {
+          "slug": "audience-hours",
+          "title": "Audience hours",
+          "free": false
+        },
+        {
+          "slug": "level-meter",
+          "title": "Level meter",
+          "free": false
+        },
+        {
+          "slug": "swap-impact",
+          "title": "Swap impact",
+          "free": false
+        },
+        {
+          "slug": "post-rhythm",
+          "title": "Post rhythm",
+          "free": false
+        },
+        {
+          "slug": "score-breakdown",
+          "title": "Score breakdown",
+          "free": false
+        },
+        {
+          "slug": "bump-chart",
+          "title": "Bump chart",
+          "free": false
+        },
+        {
+          "slug": "beeswarm-chart",
+          "title": "Beeswarm",
+          "free": false
+        },
+        {
+          "slug": "pareto-chart",
+          "title": "Pareto chart",
+          "free": false
+        },
+        {
+          "slug": "quadrant-chart",
+          "title": "Quadrant",
+          "free": false
+        },
+        {
+          "slug": "correlation-matrix",
+          "title": "Correlation matrix",
+          "free": false
+        },
+        {
+          "slug": "flame-graph",
+          "title": "Flame graph",
+          "free": false
+        },
+        {
+          "slug": "ridgeline-chart",
+          "title": "Ridgeline",
+          "free": false
+        },
+        {
+          "slug": "chord-diagram",
+          "title": "Chord diagram",
+          "free": false
+        },
+        {
+          "slug": "sunburst-chart",
+          "title": "Sunburst",
+          "free": false
+        },
+        {
+          "slug": "control-chart",
+          "title": "Control chart",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Developer",
+      "count": 10,
+      "items": [
+        {
+          "slug": "install-tabs",
+          "title": "Install command",
+          "free": false
+        },
+        {
+          "slug": "env-vars",
+          "title": "Environment variables",
+          "free": false
+        },
+        {
+          "slug": "webhook-log",
+          "title": "Webhook log",
+          "free": false
+        },
+        {
+          "slug": "commit-graph",
+          "title": "Commit graph",
+          "free": false
+        },
+        {
+          "slug": "test-results",
+          "title": "Test results",
+          "free": false
+        },
+        {
+          "slug": "db-schema",
+          "title": "Database schema",
+          "free": false
+        },
+        {
+          "slug": "request-inspector",
+          "title": "API request",
+          "free": false
+        },
+        {
+          "slug": "cron-builder",
+          "title": "Cron builder",
+          "free": false
+        },
+        {
+          "slug": "bundle-size",
+          "title": "Bundle size",
+          "free": false
+        },
+        {
+          "slug": "rate-limits",
+          "title": "Rate limits",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Account",
+      "count": 15,
+      "items": [
+        {
+          "slug": "sign-in-options",
+          "title": "Sign-in options",
+          "free": false
+        },
+        {
+          "slug": "two-step-setup",
+          "title": "Two-step setup",
+          "free": false
+        },
+        {
+          "slug": "recovery-codes",
+          "title": "Recovery codes",
+          "free": false
+        },
+        {
+          "slug": "signed-in-devices",
+          "title": "Signed-in devices",
+          "free": false
+        },
+        {
+          "slug": "account-switcher",
+          "title": "Account switcher",
+          "free": false
+        },
+        {
+          "slug": "bulk-invite",
+          "title": "Bulk invite",
+          "free": false
+        },
+        {
+          "slug": "role-picker",
+          "title": "Role picker",
+          "free": false
+        },
+        {
+          "slug": "seat-usage",
+          "title": "Seat usage",
+          "free": false
+        },
+        {
+          "slug": "status-picker",
+          "title": "Status picker",
+          "free": false
+        },
+        {
+          "slug": "out-of-office",
+          "title": "Out of office",
+          "free": false
+        },
+        {
+          "slug": "notification-preferences",
+          "title": "Notification preferences",
+          "free": false
+        },
+        {
+          "slug": "locale-picker",
+          "title": "Language and region",
+          "free": false
+        },
+        {
+          "slug": "contrast-check",
+          "title": "Contrast checker",
+          "free": false
+        },
+        {
+          "slug": "avatar-upload",
+          "title": "Avatar upload",
+          "free": false
+        },
+        {
+          "slug": "username-field",
+          "title": "Username field",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Collaboration",
+      "count": 22,
+      "items": [
+        {
+          "slug": "kanban-board",
+          "title": "Kanban board",
+          "free": false
+        },
+        {
+          "slug": "comment-thread",
+          "title": "Comment thread",
+          "free": false
+        },
+        {
+          "slug": "activity-feed",
+          "title": "Activity feed",
+          "free": false
+        },
+        {
+          "slug": "issue-list",
+          "title": "Issue list",
+          "free": false
+        },
+        {
+          "slug": "roadmap-timeline",
+          "title": "Roadmap timeline",
+          "free": false
+        },
+        {
+          "slug": "document-card",
+          "title": "Document card",
+          "free": false
+        },
+        {
+          "slug": "board-card",
+          "title": "Board card",
+          "free": false
+        },
+        {
+          "slug": "project-card",
+          "title": "Project card",
+          "free": false
+        },
+        {
+          "slug": "property-panel",
+          "title": "Property panel",
+          "free": false
+        },
+        {
+          "slug": "issue-row",
+          "title": "Issue row",
+          "free": false
+        },
+        {
+          "slug": "version-history",
+          "title": "Version history",
+          "free": false
+        },
+        {
+          "slug": "reaction-bar",
+          "title": "Reaction bar",
+          "free": false
+        },
+        {
+          "slug": "live-cursors",
+          "title": "Live cursors",
+          "free": false
+        },
+        {
+          "slug": "approval-chain",
+          "title": "Approval chain",
+          "free": false
+        },
+        {
+          "slug": "presence-bar",
+          "title": "Presence bar",
+          "free": false
+        },
+        {
+          "slug": "comment-pins",
+          "title": "Comment pins",
+          "free": false
+        },
+        {
+          "slug": "shift-schedule",
+          "title": "Shift schedule",
+          "free": false
+        },
+        {
+          "slug": "subtask-list",
+          "title": "Subtask list",
+          "free": false
+        },
+        {
+          "slug": "standup-card",
+          "title": "Standup card",
+          "free": false
+        },
+        {
+          "slug": "kudos-card",
+          "title": "Kudos card",
+          "free": false
+        },
+        {
+          "slug": "pipeline-board",
+          "title": "Pipeline board",
+          "free": false
+        },
+        {
+          "slug": "skill-matrix",
+          "title": "Skill matrix",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Commerce",
+      "count": 23,
+      "items": [
+        {
+          "slug": "product-card",
+          "title": "Product card",
+          "free": false
+        },
+        {
+          "slug": "cart-summary",
+          "title": "Cart summary",
+          "free": false
+        },
+        {
+          "slug": "receipt",
+          "title": "Receipt",
+          "free": false
+        },
+        {
+          "slug": "pricing-table",
+          "title": "Pricing table",
+          "free": false
+        },
+        {
+          "slug": "payment-picker",
+          "title": "Payment picker",
+          "free": false
+        },
+        {
+          "slug": "order-tracker",
+          "title": "Order tracker",
+          "free": false
+        },
+        {
+          "slug": "subscription-manager",
+          "title": "Subscription manager",
+          "free": false
+        },
+        {
+          "slug": "supplier-compare",
+          "title": "Supplier compare",
+          "free": false
+        },
+        {
+          "slug": "pricing-calculator",
+          "title": "Pricing calculator",
+          "free": false
+        },
+        {
+          "slug": "order-summary",
+          "title": "Order summary",
+          "free": false
+        },
+        {
+          "slug": "cart-item",
+          "title": "Cart item",
+          "free": false
+        },
+        {
+          "slug": "billing-plan-card",
+          "title": "Billing plan card",
+          "free": false
+        },
+        {
+          "slug": "coupon-input",
+          "title": "Coupon input",
+          "free": false
+        },
+        {
+          "slug": "shipping-options",
+          "title": "Shipping options",
+          "free": false
+        },
+        {
+          "slug": "variant-picker",
+          "title": "Variant picker",
+          "free": false
+        },
+        {
+          "slug": "refund-request",
+          "title": "Refund request",
+          "free": false
+        },
+        {
+          "slug": "price-calendar",
+          "title": "Price calendar",
+          "free": false
+        },
+        {
+          "slug": "address-map",
+          "title": "Address map",
+          "free": false
+        },
+        {
+          "slug": "customer-note",
+          "title": "Customer note",
+          "free": false
+        },
+        {
+          "slug": "cancel-plan",
+          "title": "Cancel plan",
+          "free": false
+        },
+        {
+          "slug": "trial-status",
+          "title": "Trial status",
+          "free": false
+        },
+        {
+          "slug": "feature-gate",
+          "title": "Feature gate",
+          "free": false
+        },
+        {
+          "slug": "credit-top-up",
+          "title": "Credit top-up",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Finance",
+      "count": 25,
+      "items": [
+        {
+          "slug": "swap-card",
+          "title": "Swap card",
+          "free": false
+        },
+        {
+          "slug": "balance-card",
+          "title": "Balance card",
+          "free": false
+        },
+        {
+          "slug": "transaction-list",
+          "title": "Transaction list",
+          "free": false
+        },
+        {
+          "slug": "watchlist",
+          "title": "Watchlist",
+          "free": false
+        },
+        {
+          "slug": "invoice-editor",
+          "title": "Invoice editor",
+          "free": false
+        },
+        {
+          "slug": "budget-bars",
+          "title": "Budget bars",
+          "free": false
+        },
+        {
+          "slug": "payment-card",
+          "title": "Payment card",
+          "free": false
+        },
+        {
+          "slug": "wallet-stack",
+          "title": "Wallet stack",
+          "free": false
+        },
+        {
+          "slug": "spend-limit",
+          "title": "Spend limit",
+          "free": false
+        },
+        {
+          "slug": "recurring-bills",
+          "title": "Recurring bills",
+          "free": false
+        },
+        {
+          "slug": "invoice-list",
+          "title": "Invoice list",
+          "free": false
+        },
+        {
+          "slug": "payout-schedule",
+          "title": "Payout schedule",
+          "free": false
+        },
+        {
+          "slug": "currency-converter",
+          "title": "Currency converter",
+          "free": false
+        },
+        {
+          "slug": "expense-split",
+          "title": "Expense split",
+          "free": false
+        },
+        {
+          "slug": "loan-calculator",
+          "title": "Loan calculator",
+          "free": false
+        },
+        {
+          "slug": "stock-ticker",
+          "title": "Stock ticker",
+          "free": false
+        },
+        {
+          "slug": "tax-summary",
+          "title": "Tax summary",
+          "free": false
+        },
+        {
+          "slug": "send-amount",
+          "title": "Send amount",
+          "free": false
+        },
+        {
+          "slug": "pay-stub",
+          "title": "Pay stub",
+          "free": false
+        },
+        {
+          "slug": "cash-flow",
+          "title": "Cash flow",
+          "free": false
+        },
+        {
+          "slug": "category-spend",
+          "title": "Category spend",
+          "free": false
+        },
+        {
+          "slug": "runway-forecast",
+          "title": "Runway forecast",
+          "free": false
+        },
+        {
+          "slug": "receipt-match",
+          "title": "Receipt match",
+          "free": false
+        },
+        {
+          "slug": "position-card",
+          "title": "Position card",
+          "free": false
+        },
+        {
+          "slug": "savings-goals",
+          "title": "Savings goals",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Health",
+      "count": 14,
+      "items": [
+        {
+          "slug": "vitals-panel",
+          "title": "Vitals panel",
+          "free": false
+        },
+        {
+          "slug": "appointment-booker",
+          "title": "Appointment booker",
+          "free": false
+        },
+        {
+          "slug": "lab-results",
+          "title": "Lab results",
+          "free": false
+        },
+        {
+          "slug": "care-plan",
+          "title": "Care plan",
+          "free": false
+        },
+        {
+          "slug": "patient-summary",
+          "title": "Patient summary",
+          "free": false
+        },
+        {
+          "slug": "symptom-log",
+          "title": "Symptom log",
+          "free": false
+        },
+        {
+          "slug": "claim-status",
+          "title": "Insurance claims",
+          "free": false
+        },
+        {
+          "slug": "visit-waiting-room",
+          "title": "Video visit waiting room",
+          "free": false
+        },
+        {
+          "slug": "nutrition-tracker",
+          "title": "Nutrition tracker",
+          "free": false
+        },
+        {
+          "slug": "sleep-trend",
+          "title": "Sleep trend",
+          "free": false
+        },
+        {
+          "slug": "distance-goal",
+          "title": "Distance goal",
+          "free": false
+        },
+        {
+          "slug": "run-week",
+          "title": "Running week",
+          "free": false
+        },
+        {
+          "slug": "glucose-day",
+          "title": "Glucose day",
+          "free": false
+        },
+        {
+          "slug": "meal-impact",
+          "title": "Meal impact",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "HR",
+      "count": 9,
+      "items": [
+        {
+          "slug": "leave-balance",
+          "title": "Leave balance",
+          "free": false
+        },
+        {
+          "slug": "hiring-pipeline",
+          "title": "Hiring pipeline",
+          "free": false
+        },
+        {
+          "slug": "people-directory",
+          "title": "People directory",
+          "free": false
+        },
+        {
+          "slug": "payroll-run",
+          "title": "Payroll run",
+          "free": false
+        },
+        {
+          "slug": "performance-review",
+          "title": "Performance review",
+          "free": false
+        },
+        {
+          "slug": "benefits-enrollment",
+          "title": "Benefits enrollment",
+          "free": false
+        },
+        {
+          "slug": "headcount-plan",
+          "title": "Headcount plan",
+          "free": false
+        },
+        {
+          "slug": "onboarding-tracker",
+          "title": "New hire onboarding",
+          "free": false
+        },
+        {
+          "slug": "engagement-survey",
+          "title": "Engagement survey",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Rental",
+      "count": 4,
+      "items": [
+        {
+          "slug": "unit-occupancy",
+          "title": "Unit occupancy",
+          "free": false
+        },
+        {
+          "slug": "rent-roll",
+          "title": "Rent roll",
+          "free": false
+        },
+        {
+          "slug": "lease-timeline",
+          "title": "Lease timeline",
+          "free": false
+        },
+        {
+          "slug": "maintenance-requests",
+          "title": "Maintenance requests",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Education",
+      "count": 5,
+      "items": [
+        {
+          "slug": "course-progress",
+          "title": "Course progress",
+          "free": false
+        },
+        {
+          "slug": "gradebook",
+          "title": "Gradebook",
+          "free": false
+        },
+        {
+          "slug": "quiz-builder",
+          "title": "Quiz builder",
+          "free": false
+        },
+        {
+          "slug": "rubric-grading",
+          "title": "Rubric grading",
+          "free": false
+        },
+        {
+          "slug": "attendance-sheet",
+          "title": "Attendance sheet",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Logistics",
+      "count": 5,
+      "items": [
+        {
+          "slug": "shipment-list",
+          "title": "Shipments",
+          "free": false
+        },
+        {
+          "slug": "fleet-status",
+          "title": "Fleet status",
+          "free": false
+        },
+        {
+          "slug": "dock-schedule",
+          "title": "Dock schedule",
+          "free": false
+        },
+        {
+          "slug": "route-stops",
+          "title": "Route stops",
+          "free": false
+        },
+        {
+          "slug": "pick-list",
+          "title": "Pick list",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Hospitality",
+      "count": 5,
+      "items": [
+        {
+          "slug": "room-grid",
+          "title": "Room availability",
+          "free": false
+        },
+        {
+          "slug": "housekeeping-board",
+          "title": "Housekeeping board",
+          "free": false
+        },
+        {
+          "slug": "guest-folio",
+          "title": "Guest folio",
+          "free": false
+        },
+        {
+          "slug": "kitchen-tickets",
+          "title": "Kitchen tickets",
+          "free": false
+        },
+        {
+          "slug": "table-waitlist",
+          "title": "Table waitlist",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Marketing",
+      "count": 21,
+      "items": [
+        {
+          "slug": "testimonial-card",
+          "title": "Testimonial card",
+          "free": false
+        },
+        {
+          "slug": "announcement-pill",
+          "title": "Announcement pill",
+          "free": true
+        },
+        {
+          "slug": "copy-prompt-box",
+          "title": "Copy-prompt box",
+          "free": true
+        },
+        {
+          "slug": "cta-banner",
+          "title": "CTA banner",
+          "free": true
+        },
+        {
+          "slug": "faq-list",
+          "title": "FAQ list",
+          "free": false
+        },
+        {
+          "slug": "steps-card",
+          "title": "Steps card",
+          "free": false
+        },
+        {
+          "slug": "testimonial-wall",
+          "title": "Testimonial wall",
+          "free": true
+        },
+        {
+          "slug": "feature-tabs",
+          "title": "Feature tabs",
+          "free": true
+        },
+        {
+          "slug": "feature-grid",
+          "title": "Feature grid",
+          "free": false
+        },
+        {
+          "slug": "stats-band",
+          "title": "Stats band",
+          "free": true
+        },
+        {
+          "slug": "metric-strip",
+          "title": "Metric strip",
+          "free": true
+        },
+        {
+          "slug": "changelog-entry",
+          "title": "Changelog entry",
+          "free": true
+        },
+        {
+          "slug": "newsletter-signup",
+          "title": "Newsletter signup",
+          "free": true
+        },
+        {
+          "slug": "sticky-signup",
+          "title": "Sticky signup",
+          "free": true
+        },
+        {
+          "slug": "waitlist-form",
+          "title": "Waitlist form",
+          "free": true
+        },
+        {
+          "slug": "campaign-table",
+          "title": "Campaign table",
+          "free": false
+        },
+        {
+          "slug": "audience-builder",
+          "title": "Audience builder",
+          "free": false
+        },
+        {
+          "slug": "tracked-links",
+          "title": "Tracked links",
+          "free": false
+        },
+        {
+          "slug": "content-calendar",
+          "title": "Content calendar",
+          "free": false
+        },
+        {
+          "slug": "referral-card",
+          "title": "Referral card",
+          "free": false
+        },
+        {
+          "slug": "feature-requests",
+          "title": "Feature requests",
+          "free": false
+        }
+      ]
+    },
+    {
+      "name": "Effects",
+      "count": 19,
+      "items": [
+        {
+          "slug": "ascii-globe",
+          "title": "ASCII globe",
+          "free": false
+        },
+        {
+          "slug": "confetti",
+          "title": "Confetti",
+          "free": true
+        },
+        {
+          "slug": "ascii-text",
+          "title": "ASCII text",
+          "free": false
+        },
+        {
+          "slug": "ascii-image",
+          "title": "ASCII image",
+          "free": false
+        },
+        {
+          "slug": "ascii-loader",
+          "title": "ASCII loader",
+          "free": false
+        },
+        {
+          "slug": "ascii-field",
+          "title": "ASCII field",
+          "free": false
+        },
+        {
+          "slug": "content-resolve",
+          "title": "Content resolve",
+          "free": true
+        },
+        {
+          "slug": "spotlight-card",
+          "title": "Spotlight card",
+          "free": false
+        },
+        {
+          "slug": "text-scramble",
+          "title": "Text scramble",
+          "free": false
+        },
+        {
+          "slug": "shiny-text",
+          "title": "Shiny text",
+          "free": false
+        },
+        {
+          "slug": "tilt-card",
+          "title": "Tilt card",
+          "free": false
+        },
+        {
+          "slug": "dot-field",
+          "title": "Dot field",
+          "free": false
+        },
+        {
+          "slug": "bubble-cluster",
+          "title": "Bubble cluster",
+          "free": false
+        },
+        {
+          "slug": "typewriter-text",
+          "title": "Typewriter text",
+          "free": false
+        },
+        {
+          "slug": "ripple-button",
+          "title": "Ripple button",
+          "free": false
+        },
+        {
+          "slug": "magnetic-button",
+          "title": "Magnetic button",
+          "free": false
+        },
+        {
+          "slug": "poof-remove",
+          "title": "Poof remove",
+          "free": false
+        },
+        {
+          "slug": "instant-print",
+          "title": "Instant print",
+          "free": false
+        },
+        {
+          "slug": "pixel-grid",
+          "title": "Pixel grid",
+          "free": false
+        }
+      ]
+    }
+  ]
+}
