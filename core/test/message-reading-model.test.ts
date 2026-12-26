@@ -108,9 +108,10 @@ async function desk(t: TestContext, delivery: 'push' | 'poll' = 'push') {
 
   let running = { daemon: core.daemon, stateDir: core.stateDir }
   /** Core dies here. Another one starts on the files as they are at this moment. */
-  async function crash() {
+  async function crash(release?: () => void) {
     const stateDir = mkdtempSync(join(tmpdir(), 'reading-crash-'))
     cpSync(running.stateDir, stateDir, { recursive: true, filter: path => !path.endsWith('.sock') })
+    release?.()
     await running.daemon.stop()
     const daemon = createSuperAgentDaemon({ config: { stateDir, apiPort: 0, observeOnly: false }, sourceAdapters: [conversation.adapter], clock })
     t.after(async () => { await daemon.stop(); rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
@@ -140,8 +141,7 @@ test('a reply the owner discarded is not written again when Core dies before the
   assert.ok(reply)
   core.store.outbound.discardDraft(core.owner, reply.idempotencyKey, core.clock.now().getTime(), 'owner_discarded')
   assert.equal(core.reading(row.id)!.deep_at, null)
-  setTimeout(hold.open, 50)
-  const after = await core.crash()
+  const after = await core.crash(hold.open)
   await after.eventually(() => after.reading(row.id)?.deep_at, 'the message to be read again')
   assert.equal(after.replies(row.id).length, 1)
 })
@@ -158,8 +158,7 @@ test('a message missed while Core was off is read, also when Core dies again dur
   const pushed = await core.writes('And the template?')
   await second.eventually(() => second.stored(pushed.id), 'the pushed message')
   assert.equal(second.stored(missed.id), false)
-  setTimeout(() => { core.source.scan = Promise.resolve(); scan.open() }, 50)
-  const third = await core.crash()
+  const third = await core.crash(() => { core.source.scan = Promise.resolve(); scan.open() })
   await third.eventually(() => third.reading(missed.id)?.judged_at, 'the missed message')
 })
 
@@ -186,8 +185,7 @@ test('restart: a live message is still live when Core dies before the inbox work
   const row = await core.writes('Where is the checklist?')
   await core.eventually(() => core.stored(row.id), 'the message')
   assert.deepEqual({ ...core.entry(row.id) }, { status: 'queued', live: 1 })
-  setTimeout(release, 50)
-  const after = await core.crash()
+  const after = await core.crash(release)
   await after.eventually(() => after.reading(row.id)?.judged_at, 'the message to be read')
   assert.equal(after.reading(row.id)!.lane, 'live', 'It was read as history')
 })
@@ -349,4 +347,28 @@ test('arrival: after five failed handoffs the owner sees the wait and reading re
   await core.eventually(() => core.reading(row.id)?.judged_at, 'the retry')
   assert.equal(core.reading(row.id)!.lane, 'live')
   assert.deepEqual((await core.api(path)).reading, [])
+})
+
+test('sign-in: the same account keeps its pending live work under the new grant', async t => {
+  const core = await desk(t)
+  await core.connect()
+  const { decide } = core.reader
+  Object.assign(core.reader, { decide: async () => ({ status: 'unavailable', reason: 'privacy' }) })
+  const waiting = await core.writes('Where is the checklist?')
+  await core.eventually(() => core.reading(waiting.id)?.judge_wait, 'a paused reading')
+  const release = core.holdWorker()
+  const queued = await core.writes('And the template?')
+  await core.eventually(() => core.entry(queued.id), 'the next message')
+  assert.equal(core.entry(queued.id)!.status, 'queued')
+  core.connector.me = async () => ({ owner: core.conversation.me, grantVersion: 'renewed' })
+  Object.assign(core.reader, { decide })
+  const after = await core.crash(release)
+  for (const row of [waiting, queued]) {
+    const item = () => after.store.rawDb.prepare("SELECT * FROM reading_items WHERE event=? AND version='renewed'").get(row.id)
+    await after.eventually(() => item()?.judged_at, 'the new grant to read the message')
+    assert.equal(item()!.lane, 'live')
+  }
+  await after.eventually(() => after.replies(queued.id).length, 'a reply to the newest message')
+  assert.equal(after.replies(queued.id).length, 1)
+  assert.equal(after.replies(waiting.id).length, 0)
 })

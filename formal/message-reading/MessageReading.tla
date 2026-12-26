@@ -14,6 +14,7 @@ CONSTANTS
   Private,       \* the conversation is kept on this Mac and the reader is not local
   DuringScan,    \* messages may be written while the source is still going through its history
   Crashes, Drops, Slow, Failures, Changes, Edits, Late,   \* how often each of these may happen
+  SignIns,       \* the installed account signs in under another grant
   ArrivalFailures, \* how often handling an inbox receipt throws before it has a reading row
   ReplayWindows, \* zero or more hours of delayed arrivals, the first of them checked every other pass
   Retries,       \* how often a failed call is tried again by time (retryWaits)
@@ -35,7 +36,7 @@ VARIABLES
   \*     errors    failure_count for the receipt. Waiting for the source never adds to this count
   \*     lane      reading_items.lane, "none" without a row
   \*     judged    judged_at is set
-  \*     reads     how often this text was judged, for the rules
+  \*     reads     how often this text was judged under this grant, for the rules
   \*     deep      deep_at is set
   \*     wait      judge_wait or deep_wait of the stage it is in: "none", "permission", "failed", "privacy"
   \*     replies   drafts handed to the outbound gate for this message
@@ -63,7 +64,7 @@ Free == [m |-> 0, stage |-> "none", step |-> "none", stale |-> FALSE, gone |-> F
 Init ==
   /\ m = [i \in Msgs |-> New]
   /\ blind = FALSE /\ conn = "off" /\ managed = FALSE /\ worker = "idle" /\ refused = FALSE /\ job = Free
-  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1, arrival |-> ArrivalFailures]
+  /\ left = [crash |-> Crashes, drop |-> Drops, slow |-> Slow, fail |-> Failures, change |-> Changes, edit |-> Edits, late |-> Late, turn |-> 1, arrival |-> ArrivalFailures, signIn |-> SignIns]
   /\ offence = {}
 
 Spend(what) == left[what] > 0 /\ left' = [left EXCEPT ![what] = @ - 1]
@@ -136,6 +137,20 @@ ScanEnds ==
   IN /\ Quiet /\ conn = "scan" /\ conn' = "on" /\ managed' = TRUE
      /\ m' = IF managed THEN Armed(ready, refused) ELSE Registered(read, TRUE)
      /\ UNCHANGED <<blind, worker, refused, job, left, offence>>
+
+\* A new grant for the same account. Work.renew transfers only the unfinished
+\* arrivals. The new reader must check the evidence and judge again. A reply
+\* that already exists still counts. Registered places those still in the inbox.
+Renewed(r) ==
+  IF r.at # "in" \/ ~r.tag \/ r.deep THEN r ELSE
+    [r EXCEPT !.lane = IF (IF @ = "none" THEN "grant-inbox" ELSE "grant-work") \in Break THEN "history" ELSE @,
+              !.judged = FALSE, !.reads = 0, !.tries = 0, !.failed = 0, !.retry = FALSE, !.wait = "none"]
+
+SignIn ==
+  /\ Quiet /\ conn = "on" /\ Spend("signIn")
+  /\ m' = Armed(Registered([i \in Msgs |-> Renewed(m[i])], TRUE), refused)
+  /\ job' = Free
+  /\ UNCHANGED <<blind, conn, managed, worker, refused, offence>>
 
 \* live(): a pushed message. A source that catches up from history does not move that stream's saved position.
 Push(i) ==
@@ -326,7 +341,7 @@ Next ==
   \/ \E i \in Msgs : Appears(i)
   \/ \E i \in Msgs : Edit(i)
   \/ \E i \in Msgs : Age(i)
-  \/ Connect \/ ScanEnds \/ PollPass \/ ReplayPass \/ Drop
+  \/ Connect \/ ScanEnds \/ SignIn \/ PollPass \/ ReplayPass \/ Drop
   \/ \E i \in Msgs : Push(i)
   \/ \E i \in Msgs : EditStored(i)
   \/ WorkerWaits \/ WorkerGoesOn

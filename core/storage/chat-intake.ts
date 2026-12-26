@@ -16,6 +16,9 @@ export const liveArrivalsSQL=`SELECT status,failure_count,payload_json->>'$.rece
   payload_json->>'$.receipt.version' AS version,payload_json->>'$.receipt.event' AS event,
   payload_json->>'$.receipt.stream' AS stream,payload_json->'$.receipt' AS receipt,received_at_ms AS received
   FROM inbox_entries WHERE owner=? AND status IN ('queued','leased','failed') AND payload_json->>'$.receipt.live'=1`
+/** A recovered lease can still point to a message that was handled before the crash. */
+export const unplacedLiveSQL=`SELECT a.* FROM (${liveArrivalsSQL}) a WHERE NOT EXISTS
+  (SELECT 1 FROM reading_items i WHERE i.scope=? AND i.version=a.version AND i.event=a.event)`
 export type SavedChatSignal={signal:ChatSignal,root:Ref,proofs:Ref[]}
 export interface ChatBatching { idleMs: number; size: number }
 
@@ -39,9 +42,9 @@ export class ChatQueue {
   }
   /** What arrived live in this conversation and has no place in the reading queue yet. */
   liveArrivals(owner:string,connector:string,member:Ref,version:string,stream:Ref,scope:string) {
-    return this.db.prepare(`SELECT receipt,received FROM (${liveArrivalsSQL}) a WHERE connector=? AND member=? AND version=? AND stream=?
-      AND NOT EXISTS (SELECT 1 FROM reading_items i WHERE i.scope=? AND i.version=a.version AND i.event=a.event)`)
-      .all(owner,connector,member,version,stream,scope)
+    return this.db.prepare(`SELECT receipt,received FROM (${unplacedLiveSQL}) a WHERE connector=? AND member=? AND stream=?
+      AND NOT EXISTS (SELECT 1 FROM reading_items i WHERE i.scope=? AND i.version=? AND i.event=a.event)`)
+      .all(owner,scope,connector,member,stream,scope,version)
       .map(row=>({receipt:JSON.parse(String(row.receipt)) as SourceReceipt,received:Number(row.received)}))
   }
   /** Whether Core stored this message as arriving live: it is in the live lane, or still in the inbox on its way there. */

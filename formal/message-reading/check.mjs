@@ -19,6 +19,8 @@ const one = { ...calm, Msgs: [1] }
 // `fails` names the one rule TLC must report as broken. Without it, every rule listed must hold.
 const checks = {
   code: {},
+  'code-sign-in': { ...one, SignIns: 2, Crashes: 1, Slow: 1, Failures: 1, ArrivalFailures: 5 },
+  'signed-in': { ...one, SignIns: 2, Crashes: 1, Slow: 1, ArrivalFailures: 5, SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain' },
   'code-arrival': { ...one, Crashes: 1, Drops: 1, ArrivalFailures: 6 },
   'arrival-retried': { ...one, Crashes: 1, Drops: 1, ArrivalFailures: 6, SPECIFICATION: 'FairSpec', PROPERTY: 'FailureIsTriedAgain' },
   'code-replay': { ...one, Crashes: 1, Drops: 1, Poll: true, Late: 1, ReplayWindows: 3 },
@@ -50,6 +52,8 @@ const checks = {
   'broken-reconnect': { ...one, Drops: 1, Slow: 1, Break: ['lane'], fails: 'LiveStaysLive' },
   'broken-late': { ...one, Poll: true, Late: 1, Break: ['late'], fails: 'ConnectedMeansLive' },
   'broken-replay': { ...one, Poll: true, Late: 1, ReplayWindows: 3, Break: ['replay'], SPECIFICATION: 'FairSpec', PROPERTY: 'EveryMessageIsStored', fails: 'EveryMessageIsStored' },
+  'broken-sign-in-inbox': { ...one, SignIns: 1, Break: ['grant-inbox'], fails: 'LiveStaysLive' },
+  'broken-sign-in-work': { ...one, SignIns: 1, Break: ['grant-work'], fails: 'LiveStaysLive' },
   'broken-arrival': { ...one, ArrivalFailures: 5, Break: ['abandon'], fails: 'NotReadIsShown' },
   'broken-notice': { ...one, ArrivalFailures: 5, Break: ['notice'], fails: 'ArrivalWaitIsShown' },
   'broken-lost': { ...one, Poll: true, Late: 1, Break: ['overlap'], fails: 'NothingSkipped' },
