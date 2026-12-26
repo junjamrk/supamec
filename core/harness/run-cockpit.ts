@@ -1,4 +1,4 @@
-import { enqueueSessionForConcurrency, isSessionQueued } from './launch-queue.ts'
+import { enqueueSessionForConcurrency, isSessionQueued, queuedLaunch } from './launch-queue.ts'
 import { computeRunCosts, getRunControlRecord, reportedCostUsd, saveRunControlPatch, type RunCosts } from './run-controls.ts'
 import type { HarnessSession } from './schema.ts'
 import { HarnessPolicyError, type HarnessCoreState } from './types.ts'
@@ -83,7 +83,10 @@ export async function pauseHarnessRun(params: {
     // It may have finished or been stopped while the one before it was interrupted.
     if (!works(core.store.getSession(s.sessionId))) continue
     try {
-      await interruptSession(s.sessionId, reason)
+      const interrupted = interruptSession(s.sessionId, reason)
+      // Stored before the wait: a crash in it must not leave the helper with nothing to go on with.
+      core.launchQueue.add(queuedLaunch(core, { runId, sessionId: s.sessionId, op: 'resume', launch: { prompt: '' }, reason: 'run_paused' }))
+      await interrupted
       const latest = core.store.getSession(s.sessionId)
       if (latest && latest.state !== 'stopped') {
         pausedSessionIds.push(s.sessionId)

@@ -365,7 +365,7 @@ export class SessionRunner {
       this.core.launchingSessions.delete(sessionId)
       if (error instanceof LaunchHeld) {
         if (this.core.closed) return session
-        if (isHarnessRunPaused(this.core, run.runId)) markQueued(this.core, sessionId, 'run_paused')
+        markQueued(this.core, sessionId, isHarnessRunPaused(this.core, run.runId) ? 'run_paused' : 'queued_for_concurrency')
         this.core.onSessionSlotFreed?.()
         return this.core.store.getSession(sessionId) ?? session
       }

@@ -12,8 +12,6 @@ import { until } from './default-install.ts'
 import { repository, ScriptedAgent } from './scripted-agent.ts'
 
 // The model in formal/handed-out-work, played against the real engine and database. Only the agent's program is scripted.
-// A test marked `expectFailure` is a finding of that model. Once its defect is fixed the test reports a failure:
-// remove the mark, and the finding from formal/handed-out-work/README.md.
 
 /** Something the agent's program does only when the test lets it, for the helper whose id or prompt contains the given text. */
 function gate() {
