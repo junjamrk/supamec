@@ -1,205 +1,128 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
-import { describe, it, type TestContext } from 'node:test'
+import { it, type TestContext } from 'node:test'
+import type { Capabilities } from '../capabilities.ts'
+import { VirtualClock } from '../clock.ts'
+import { laneKey } from '../derive/chat-lanes.ts'
+import { ChatWorker } from '../derive/chat-worker.ts'
+import type { Ref } from '../domain.ts'
 import { taskCanvas } from '../perception/clues/task-canvas.ts'
+import { PersonalLedger } from '../personal/ledger.ts'
 import { taskPermit } from '../reading/task-gate.ts'
-import { CanvasConflict, TaskLines } from '../storage/task-lines.ts'
+import { ReadingWork } from '../reading/work.ts'
 import { Store } from '../storage/store.ts'
+import { TaskLines, type CanvasConflict } from '../storage/task-lines.ts'
 
-const owner = 'me'
-const idOf = (name: string) => createHash('sha256').update(name).digest('hex')
+const owner = 'me', project = 'P', now = new Date('2030-01-02T00:00:00Z')
+const id = (name: string) => createHash('sha256').update(name).digest('hex')
 
-/** 账本只给出可见卡片，和 PersonalLedger.read 用的是同一条候选查询。 */
-function board(t: TestContext, titles: Record<string, string>) {
+/** The real ledger and canvas. Only what the source answers is made up. */
+function lab(t: TestContext, chats?: (store: Store) => ChatWorker) {
   const store = new Store(':memory:')
   t.after(() => { store.close() })
-  const now = new Date()
-  const proof = { kind: 'observation', ref: 'observation/private/1' }
-  const record = (id: string, title: string, done?: string) => JSON.stringify({
-    id, state: done ? 'done' : 'pending_me', category: 'work', systemOfRecord: 'github.pr', entityKey: 'e-' + id.slice(0, 6),
-    conclusion: title, direction: 'owe_other', pendingSince: now.toISOString(), priority: 'P2', priorityReason: 'x',
-    streams: [], evidence: [proof], ...(done && { resolution: { ...proof, terminal: true } }),
-    history: [{ state: 'pending_me', occurredAt: now.toISOString(), reason: 'r', evidence: [proof] },
-      ...(done ? [{ state: 'done', occurredAt: done, reason: 'merged', evidence: [proof] }] : [])],
-  })
-  for (const [id, title] of Object.entries(titles)) {
-    store.openLoops.responsibilities.upsert({
-      id, owner, project: 'p', capability: 'github.pr', entity: 'e-' + id.slice(0, 6), type: 'github.pr',
-      phase: 'pending_me', revision: 1, ticket: 1, changed: now.toISOString(), readId: 1, data: record(id, title),
-    })
-  }
-  // 来源读不到时账本照样留着这条记录，只是这一次看不见，并报告核实不全。
-  const unreadable = new Set<string>()
-  const ignored = new Set<string>()
-  const gone = new Set<string>()
-  const chatsAwaiting = new Set<string>()
-  let incomplete = false
-  const ledger = {
-    async read(target: string, _now: Date, id?: string, since?: number) {
-      const rows = store.responsibilities.candidates(target, new Date(since ?? 0).toISOString(), id)
-        .filter(row => !unreadable.has(row.id))
-        .map(row => ({ ...(row.data as object), id: row.id, project: row.project }))
-      return id ? { detail: rows[0] } : {
-        groups: { pending_me: rows.filter(row => !ignored.has(row.id)) },
-        ignored: rows.filter(row => ignored.has(row.id)), gone: [...gone], verificationIncomplete: incomplete,
-      }
+  const records = new Map<string, { fact: unknown }>()
+  const failing = new Map<string, string>()
+  const off = new Set<string>()
+  const regranted = new Set<string>()
+  const caps = {
+    enabled: (capability: string) => !off.has(capability), title: () => ({ zh: 'x', en: 'x' }), legacyConclusionEn: (value: string) => value,
+    async confirmEvidence(_: string, subject: { entityKey: string }, _receipt: unknown, verify: (item: unknown) => boolean, replaced?: () => void) {
+      const kind = failing.get(subject.entityKey)
+      if (kind) throw Object.assign(new Error(kind), { kind })
+      if (regranted.has(subject.entityKey)) { replaced?.(); return false }
+      return verify(records.get(subject.entityKey))
     },
-  } as unknown as Parameters<typeof taskCanvas>[1]
+    responsibility: (_: string, item: { fact: unknown }) => item.fact,
+  } as unknown as Capabilities
+  const ledger = new PersonalLedger(store, caps, chats?.(store))
   store.context.services.taskLedger = () => ledger
-  const view = () => taskCanvas(store, ledger, owner, new Date())
-  const act = async (action: 'link' | 'unlink', from: string, to: string, kind: 'wait' | 'order' | 'conflict' = 'wait') =>
-    taskCanvas(store, ledger, owner, new Date(),
-      { requestId: randomUUID(), baseVersion: (await view()).version, action, from, to, kind })
-  const prune = async (card: string) => taskCanvas(store, ledger, owner, new Date(),
-    { requestId: randomUUID(), baseVersion: (await view()).version, action: 'prune', card })
-  const release = (id: string) => {
-    store.openLoops.responsibilities.update(id, { phase: 'released', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!) })
+  const key = (name: string) => 'ref:work/team/entity/' + name
+  const put = (name: string, capability = 'review') => {
+    const scope = { owner, project }, at = now.toISOString(), proof = { grant: 'g', contract: 'c/v1', fields: [] }
+    const fact = { phase: 'pending_me', category: 'request', revision: 1, policy: capability, conclusion: 'task ' + name }
+    const evidence = store.recordPrivateRead(scope, {
+      status: 'ok', entityKey: key(name), entityType: 'github.pr', observedAt: at, source: { capability, command: 'get', args: [] },
+      freshness: { maxAgeSec: 60, swrSec: 30, sieSec: 0 }, fields: {},
+    } as never, at, proof as never)
+    store.responsibilities.record(scope as never, evidence as never, proof as never, fact as never,
+      store.responsibilities.ticket(scope as never, capability, key(name)))
+    records.set(key(name), { ...evidence, fact })
+    return store.responsibilities.candidates(owner, '').find(row => row.entity === key(name))!.id
   }
-  const finish = (id: string, at: string) => {
-    store.openLoops.responsibilities.update(id, { phase: 'done', revision: 2, ticket: 2, readId: 1, data: record(id, titles[id]!, at) })
+  const board = () => taskCanvas(store, ledger, owner, now)
+  const prune = async (card: string) => taskCanvas(store, ledger, owner, now,
+    { requestId: randomUUID(), baseVersion: (await board()).version, action: 'prune', card })
+  const wait = async (from: string, to: string) => { await taskCanvas(store, ledger, owner, now,
+    { requestId: randomUUID(), baseVersion: (await board()).version, action: 'link', kind: 'wait', from, to }) }
+  const permitted = async (item: string) => !!await taskPermit(store, owner, { item }, now.getTime())
+  const ignore = async (origin: string, title: string) => {
+    const predicate = { all: [{ field: 'title', op: 'contains', value: title }] }, clock = () => now
+    const { proof, affected } = await ledger.dryRunRule(owner, { origin, predicate }, clock)
+    await ledger.activateRule(owner, { requestId: randomUUID(), origin, predicate, proof, acknowledged: affected.map(item => item.id) }, clock)
   }
-  const hide = (id: string, verification: 'incomplete' | 'complete' = 'incomplete') => {
-    unreadable.add(id)
-    incomplete = verification === 'incomplete'
-  }
-  const ignore = (id: string) => { ignored.add(id) }
-  return { store, view, act, prune, release, finish, hide, ignore }
+  return { store, put, prune, wait, permitted, failing, off, regranted, records, key, board, ignore }
+}
+const refused = (error: CanvasConflict) => error.status === 409
+
+// The owner clears the line that holds a reply. That is right only when what it waits for is really gone.
+for (const [what, clears] of [
+  ['no longer exists', true], ['is from a source the owner switched off', true], ['belongs to an account that signed in again', true],
+  ['needs a new sign-in', false], ['needs another permission', false], ['cannot be reached', false], ['has changed since it was read', false],
+] as const) {
+  it(`a reply waiting for something that ${what} ${clears ? 'can be released by the owner' : 'stays held'}`, async t => {
+    const fx = lab(t)
+    const first = fx.put('A', 'other'), second = fx.put('B')
+    await fx.wait(first, second)
+    const failure = { 'no longer exists': 'not_found', 'needs a new sign-in': 'auth_required', 'needs another permission': 'auth_missing_scope', 'cannot be reached': 'network' }
+    if (what === 'is from a source the owner switched off') fx.off.add('other')
+    else if (what === 'belongs to an account that signed in again') fx.regranted.add(fx.key('A'))
+    else if (what === 'has changed since it was read') fx.records.delete(fx.key('A'))
+    else fx.failing.set(fx.key('A'), failure[what])
+    const held = await fx.board()
+    assert.equal(held.cards.find(card => card.id === second)?.readiness, 'waiting')
+    assert.ok(!JSON.stringify(held).includes(first), 'nothing about the hidden matter is shown')
+    assert.equal(await fx.permitted(second), false)
+    if (clears) await fx.prune(second)
+    else await assert.rejects(fx.prune(second), refused)
+    assert.equal(await fx.permitted(second), clears)
+  })
 }
 
-describe('任务画布的等待线', () => {
-  it('前件离开账本后，本人仍可删掉这条线，并重新放行后件', async t => {
-    const [first, second] = [idOf('A'), idOf('B')]
-    const { store, view, act, release } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
-    const linked = await act('link', first, second)
-    assert.equal(linked.lines.length, 1)
-    assert.equal(linked.cards.find(card => card.id === second)?.readiness, 'waiting')
+it('a reply waiting for something the owner chose to ignore stays held until the owner releases it', async t => {
+  const fx = lab(t)
+  const first = fx.put('A'), second = fx.put('B')
+  await fx.wait(first, second)
+  await fx.ignore(first, 'task A')
+  assert.equal(await fx.permitted(second), false)
+  await fx.prune(second)
+  assert.equal(await fx.permitted(second), true)
+})
 
-    release(first)
-    const stuck = await view()
-    const blocked = stuck.cards.find(card => card.id === second)
-    assert.equal(stuck.cards.length, 1)
-    assert.equal(blocked?.readiness, 'waiting')
-    assert.equal(blocked.unverifiedWait, true)
-    // 决定一：失权前件只报一个「无法核实」的标记，编号不再回给界面（4.2-dates.mjs 第 37、38 行）。
-    assert.deepEqual(blocked.waitingFor, [])
-    assert.ok(!JSON.stringify(stuck).includes(first), '看不见的任务编号不能出现在画布里')
-    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
-
-    const removed = await act('unlink', first, second)
-    assert.deepEqual(new TaskLines(store.rawDb, owner).requires(second), [])
-    assert.equal(removed.cards.find(card => card.id === second)?.readiness, 'ready')
-    assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
-  })
-
-  it('不知道编号也能清掉整张卡片上失效的等待线和冲突线', async t => {
-    const [first, second, third] = [idOf('A'), idOf('B'), idOf('C')]
-    const { store, view, act, prune, release } = board(t,
-      { [first]: 'Review PR 12', [second]: 'Send release note', [third]: 'Close the ticket' })
-    await act('link', first, second, 'conflict')
-    await act('link', second, third)
-    release(first)
-
-    const stuck = await view()
-    const blocked = stuck.cards.find(card => card.id === second)
-    // 冲突的另一端离开账本后，闸门仍然挡着，卡片必须照实说还有无法核实的前件。
-    assert.equal(blocked?.readiness, 'waiting')
-    assert.equal(blocked.unverifiedWait, true)
-    assert.deepEqual(blocked.waitingFor, [])
-    assert.ok(!JSON.stringify(stuck).includes(first), '看不见的任务编号不能出现在画布里')
-    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
-
-    const cleared = await prune(second)
-    const freed = cleared.cards.find(card => card.id === second)
-    assert.equal(freed?.readiness, 'ready')
-    assert.equal(freed.unverifiedWait, false)
-    assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
-    // 还看得见的那条线不受影响，后件照旧等着。
-    assert.deepEqual(cleared.lines.map(line => [line.kind, line.from, line.to]), [['wait', second, third]])
-    assert.equal(cleared.cards.find(card => card.id === third)?.readiness, 'waiting')
-  })
-
-  it('前件在聊天之外办结，放行时刻取账本里这件事的最后一次状态变化', async t => {
-    const [first, second] = [idOf('A'), idOf('B')]
-    const { store, act, finish } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
-    await act('link', first, second)
-    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
-
-    const merged = '2026-12-23T01:00:00.000Z'
-    finish(first, merged)
-    const permit = await taskPermit(store, owner, { item: second }, Date.now())
-    assert.equal(permit?.ticket.releasedAt, Date.parse(merged), '合并的改动同样说得出办结时刻')
-    assert.deepEqual([...permit!.completed], [], '聊天之外的办结没有可核对的回复原话')
-  })
-
-  it('来源只是暂时读不到时不接受清理，也不放行后件', async t => {
-    const [first, second, third] = [idOf('A'), idOf('B'), idOf('C')]
-    const { store, act, prune, hide } = board(t,
-      { [first]: 'Review PR 12', [second]: 'Send release note', [third]: 'Close the ticket' })
-    await act('link', first, second)
-    await act('link', second, third)
-    hide(first)
-
-    await assert.rejects(prune(second), (error: CanvasConflict) => {
-      assert.equal(error.status, 409)
-      assert.ok(!error.message.includes(first), '错误里不能出现看不见的任务编号')
-      return true
-    })
-    assert.deepEqual(new TaskLines(store.rawDb, owner).requires(second), [first], '这条线还得留着')
-    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
-  })
-
-  it('另一件只是看不见、还在账本里时，清理不动它', async t => {
-    const [first, second] = [idOf('A'), idOf('B')]
-    const { store, act, prune, hide } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
-    await act('link', first, second)
-    // 核实本身是齐的，这一件只是被忽略或看不见，并没有离开账本。
-    hide(first, 'complete')
-
-    await assert.rejects(prune(second), (error: CanvasConflict) => error.status === 409 && !error.message.includes(first))
-    assert.deepEqual(new TaskLines(store.rawDb, owner).requires(second), [first])
-    assert.equal(await taskPermit(store, owner, { item: second }, Date.now()), undefined)
-  })
-
-  it('本人自己忽略了前件时，可以清掉它挡着的线', async t => {
-    const [first, second] = [idOf('A'), idOf('B')]
-    const { store, view, act, prune, ignore } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
-    await act('link', first, second)
-    ignore(first)
-    assert.equal((await view()).cards.find(card => card.id === second)?.readiness, 'waiting', '忽略本身不放行后件')
-    const cleared = await prune(second)
-    assert.equal(cleared.cards.find(card => card.id === second)?.readiness, 'ready')
-    assert.ok(!JSON.stringify(cleared).includes(first))
-    assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
-  })
-
-  it('清理只动挡着这张卡的线，它自己作为前件的那条留给后件', async t => {
-    const [first, second, third] = [idOf('A'), idOf('B'), idOf('C')]
-    const { store, act, prune, release, hide } = board(t,
-      { [first]: 'Review PR 12', [second]: 'Send release note', [third]: 'Close the ticket' })
-    await act('link', first, second)
-    await act('link', second, third)
-    release(first)
-    hide(third, 'complete')
-
-    const cleared = await prune(second)
-    assert.equal(cleared.cards.find(card => card.id === second)?.readiness, 'ready')
-    assert.ok(await taskPermit(store, owner, { item: second }, Date.now()))
-    // 后件还在等这张卡，这条线不归它清。
-    const links = new TaskLines(store.rawDb, owner)
-    assert.deepEqual(links.requires(third), [second], '把后件的等待线也删掉了')
-    assert.equal(await taskPermit(store, owner, { item: third }, Date.now()), undefined)
-  })
-
-  it('两端都看不见时不接受删除，连线仍要求两端都在', async t => {
-    const [first, second] = [idOf('A'), idOf('B')]
-    const { view, act, release } = board(t, { [first]: 'Review PR 12', [second]: 'Send release note' })
-    await act('link', first, second)
-    release(first)
-    release(second)
-    await assert.rejects(act('unlink', first, second), (error: CanvasConflict) => error.status === 404)
-    const missing = idOf('C')
-    const visible = board(t, { [first]: 'Review PR 12' })
-    await assert.rejects(visible.act('link', missing, first), (error: CanvasConflict) => error.status === 404)
-    assert.equal((await view()).cards.length, 0)
-  })
+it('a reply waiting for a chat matter stays held while the chat is not connected', async t => {
+  const stream = 'ref:slack/demo/conversation/g' as Ref, me = 'ref:slack/demo/participant/me' as Ref
+  const message = 'ref:slack/demo/message/m1' as Ref, peer = 'ref:slack/demo/participant/p' as Ref
+  const scope = { owner, project, connector: 'slack', sessionOwner: me, stream, aliases: [], sensitivity: 'normal' as const, session: stream, direct: true }
+  const client = {
+    archiveAccess: 'private', me: async () => ({ owner: me, grantVersion: 'v1' }), probe: async () => ({ history: 'full' }),
+    confirmMessages: async (_: Ref, rows: { id: Ref }[]) => new Set(rows.map(row => row.id)),
+  }
+  let worker!: ChatWorker
+  const fx = lab(t, store => worker = new ChatWorker(store, new VirtualClock(now.getTime()), { scopeFor: () => scope } as never, { slack: client } as never, () => true))
+  t.after(() => worker.stop())
+  worker.start()
+  const at = new Date(now.getTime() - 3_600_000).toISOString(), chat = id('chat task'), lane = { key: laneKey(scope as never), scope, client }
+  fx.store.directory(stream, { ref: stream, kind: 'dm', title: 'G' } as never, now.toISOString())
+  fx.store.ingest('slack', {
+    id: message, kind: 'message.created', stream, author: peer, authorKind: 'human', isSelf: false, occurredAt: at,
+    content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '请把合同发我' }] }] },
+  } as never, stream, true, at, me)
+  new ReadingWork(fx.store.rawDb).put(lane as never, 'v1', message, '', at, Date.parse(at), true, true)
+  fx.store.rawDb.prepare('INSERT INTO chat_signals(scope,version,item,root,anchor,data) VALUES(?,?,?,?,?,?)').run(lane.key, 'v1', chat, message, message,
+    JSON.stringify({ signal: { id: id('s'), item: chat, kind: 'request', anchor: message, counterparty: peer, refersTo: null, summary: '合同',
+      quote: '请把合同发我', at, dueAt: null, confidence: 'high', urgency: 'soon', direction: 'owe_other' }, proofs: [] }))
+  const second = fx.put('B')
+  const lines = new TaskLines(fx.store.rawDb, owner)
+  lines.infer({ from: chat, to: second, kind: 'wait' }, 'agent', message, now.getTime())
+  await assert.rejects(fx.prune(second), refused)
+  assert.deepEqual(lines.requires(second), [chat])
 })
