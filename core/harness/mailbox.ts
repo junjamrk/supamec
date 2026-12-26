@@ -2,10 +2,7 @@ import { tellPendingHelper } from './launch-queue.ts'
 import { canReadSessionText, delegationActor } from './delegation-guard.ts'
 import {
   canSessionReadTaint,
-  extractCanonicalRuntimeId,
-  isExternalCliRuntime,
   mergeTaintTags,
-  sensitivityFromTaintTags,
   WITHHELD_RESULT,
   type HarnessSession,
 } from './schema.ts'

@@ -1,5 +1,4 @@
 import { z } from 'zod'
-import type { HarnessFacade } from '../../harness/facade.ts'
 import { defineAgentToolSchema, type DefineAgentToolInput } from '../../harness/agent-spec.ts'
 import { defaultAssistantDescription, hasHelperBinding, listHelperSpecs } from '../../harness/helper-spec.ts'
 import { chiefSpecId, isChiefSpec } from '../../harness/chief-spec.ts'
@@ -8,7 +7,6 @@ import {
   enforceAgentSpecElevation,
 } from '../../harness/facade/lifecycle.ts'
 import {
-  canReadSessionText,
   canReadTaggedText,
   coordinatesEveryAssistant,
   delegationActor,

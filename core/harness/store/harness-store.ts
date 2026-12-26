@@ -5,8 +5,8 @@ import { isProcessAlive } from '../../runtime/adapter.ts'
 import type {
   AgentSpec, BoardMessage, DiffNote, DiffNoteStatus,
   DurableRequestRecord, DurableRequestScope, DurableRequestStatus, DurableToolCheckpoint, DurableToolStatus,
-  DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessRun, HarnessSession,
-  HarnessState, SharedTask, TaskStatus, ToolReplayPolicy,
+  DurableTranscriptMessage, TranscriptAppend, HarnessEvent, HarnessSession,
+  HarnessState, TaskStatus, ToolReplayPolicy,
 } from '../schema.ts'
 import { revokeToken } from '../../security/session-token.ts'
 import { ensureOrchestrationSchema } from '../../storage/migrations/066-orchestration.ts'

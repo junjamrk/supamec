@@ -2,7 +2,7 @@ import { immutableSet } from '../sdk/collections.ts'
 import type { AgentSpecElevationCheck } from './facade/lifecycle.ts'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { resolveDefaultWorktreeTarget } from '../workspace/worktree-migration.ts'
 import type { ApiVerificationReceipt } from '../api/schemas.ts'
 import type { AgentSessionLevel } from '../policy/autonomy.ts'
@@ -25,9 +25,7 @@ import type { SessionStylePlaybookState } from './runner/shared.ts'
 import type { LaunchQueue } from './launch-queue.ts'
 import {
   type AgentSpec,
-  type ForkMode,
   type HarnessEvent,
-  type HarnessRun,
   type HarnessSession,
   type HarnessState,
   type ProviderCeiling,

@@ -89,7 +89,6 @@ export interface WiredCoreSubsystems {
   packRegistry: ScenarioPackRegistry
   dualBrain: DualBrainKB
   tempBrainsDir: string | undefined
-  triageChatModel: ChatModelPort | undefined
   memoryRouter: MemoryRouter
   hookBus: HookBus
   toolPlane: UnifiedToolPlane
@@ -410,7 +409,6 @@ export async function wireCoreSubsystems(params: {
     packRegistry,
     dualBrain,
     tempBrainsDir,
-    triageChatModel,
     memoryRouter,
     hookBus,
     toolPlane,

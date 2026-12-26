@@ -1,7 +1,6 @@
 import {
   isExternalCliRuntime,
   isSensitivityPermitted,
-  resolveProviderSensitivityCeiling,
   sensitivityFromTaintTags,
   type HarnessSession,
   type ProviderCeiling,

@@ -9,7 +9,7 @@ import { VirtualClock } from '../clock.ts'
 import { findManagedBusinessTerminalStateAssertions } from '../contract/banned.ts'
 import { validateConversationalResponse, validateVerdict } from '../contract/validate.ts'
 import { createEngine } from '../main.ts'
-import type { ChatModelPort, ModelPort, ModelRequest } from '../ports.ts'
+import type { ModelPort, ModelRequest } from '../ports.ts'
 import { InMemoryTestVault } from '../security/vault.ts'
 import { loopbackClient } from './loopback.ts'
 import { readingSource } from './reading-source-fixture.ts'
@@ -27,7 +27,6 @@ it('an answer or a title that states a business result without evidence is not s
 
   let triageCalls = 0
   let deepCalls = 0
-  let chiefTurn = 0
   const badChatModel: ModelPort = {
     model: 'mock-triage',
     async generate<T>(req: ModelRequest<T>): Promise<T> {

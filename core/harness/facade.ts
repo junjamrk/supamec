@@ -38,16 +38,12 @@ import { waitForMcpApproval } from './runner/acp-permissions.ts'
 import { SessionRunner } from './runner/lifecycle.ts'
 import { settleClaimedSessionTasksOnSuccess, settleFinishedTurns } from './task-completion.ts'
 import {
-  extractCanonicalRuntimeId,
-  INTERNAL_RUNTIMES,
-  isExternalCliRuntime,
   type AgentSpec,
   type HarnessEvent,
   type HarnessRun,
   type HarnessSession,
   type ProviderCeiling,
   type SharedTask,
-  type WorkflowMode,
 } from './schema.ts'
 import { SessionSpawner } from './spawner.ts'
 import type { AgentSpecSyncService } from './spec-sync.ts'
@@ -77,7 +73,6 @@ import {
   type StartRunInput,
   type WaitConditionInput,
   type WaitResult,
-  type WorkflowStepOutcome,
 } from './types.ts'
 import { WorkflowExecutor } from './workflow.ts'
 
