@@ -17,7 +17,7 @@ export function closeByOwner({ store, chats }: Closure, owner: string, id: strin
   if (!ledger.getMatter(owner, id)) throw new CorrectionError(404, 'Not found')
   const closed = ledger.resolveMatter({ owner, matterId: id, reason: 'completed', nowMs })
   if (chats) chats.resumeTasks(owner)
-  else resumeTasks(store, owner)
+  else resumeTasks(store, owner, nowMs)
   return closed
 }
 

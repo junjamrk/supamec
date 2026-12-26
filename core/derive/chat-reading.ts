@@ -651,7 +651,7 @@ export function createBatchReader(input: {
           saveRelation(store.rawDb, l.scope.owner, job, message, refs.get(id) ?? [], relation, now)
           if (relation?.type === 'choice' && relation.choice !== 'none') cancelBlocked(store, l.scope.owner, now)
         }
-        if (signal?.kind === 'resolution') resumeTasks(store, l.scope.owner)
+        if (signal?.kind === 'resolution') resumeTasks(store, l.scope.owner, now)
         if (signal?.progress) {
           if (!decisions.get(id)?.should_speak) work.resolved(job, id, now)
           continue

@@ -1068,6 +1068,7 @@ extension SessionDetail.ReadingItem {
     case noAgent
     case failed
     case notClosed
+    case prerequisite
     case undocumented(String)
 
     public static let wireValues: [(Code, String)] = [
@@ -1078,6 +1079,7 @@ extension SessionDetail.ReadingItem {
       (.noAgent, "no_agent"),
       (.failed, "failed"),
       (.notClosed, "not_closed"),
+      (.prerequisite, "prerequisite"),
     ]
     public var undocumentedValue: String? { if case .undocumented(let value) = self { return value }; return nil }
   }
