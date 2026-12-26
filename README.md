@@ -13,7 +13,7 @@ git clone https://github.com/junjamrk/supamec.git
 cd supamec
 npm ci
 npm run typecheck
-node --test core/test/verified-transfer.test.ts core/test/local-workflows.test.ts
+npm run core:test -- core/test/verified-transfer.test.ts core/test/local-workflows.test.ts
 ```
 
 - **处理代码**　复现单文件 CI 失败，隔离执行修复，核对通过后另存副本。

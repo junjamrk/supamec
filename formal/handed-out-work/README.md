@@ -11,7 +11,7 @@ The question is about the order of events, so this is a TLA+ model that TLC chec
 ```sh
 node formal/handed-out-work/check.mjs                        # everything, about a minute
 node formal/handed-out-work/check.mjs code broken-batch     # only these checks
-node --test core/test/handed-out-work-model.test.ts          # what the model found, against the real code, about 10 seconds
+npm run core:test -- core/test/handed-out-work-model.test.ts          # what the model found, against the real code, about 10 seconds
 ```
 
 The first run downloads the pinned checker and a Java runtime into `~/.cache/supamec-formal` (`formal/tools.sh`). There are two kinds of check:

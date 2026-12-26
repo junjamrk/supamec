@@ -36,7 +36,7 @@ Also look for new code that writes `personal_outbound_intents` or calls a source
 ## Run it
 
 ```sh
-node --test core/test/outbound-send-order.test.ts
+npm run core:test -- core/test/outbound-send-order.test.ts
 node formal/outbound-send/check.mjs
 ```
 

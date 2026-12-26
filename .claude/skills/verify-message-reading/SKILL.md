@@ -58,7 +58,7 @@ Write the model from the code before you run it. Do not shape it by what passes.
 
 ```sh
 node formal/message-reading/check.mjs
-node --test core/test/message-reading-model.test.ts core/test/slow-agent.test.ts core/test/source-delivery.test.ts core/test/reading-notices.test.ts
+npm run core:test -- core/test/message-reading-model.test.ts core/test/slow-agent.test.ts core/test/source-delivery.test.ts core/test/reading-notices.test.ts
 ```
 
 The first takes about two minutes. It must end with "All … checks ended as expected". The first run downloads the checker into a cache outside the repository and honours `HTTPS_PROXY`.

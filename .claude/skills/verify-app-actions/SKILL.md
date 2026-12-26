@@ -50,7 +50,7 @@ Write the model from the code before you run it. Do not shape it by what passes.
 
 ```sh
 node formal/app-actions/check.mjs
-node --test core/test/app-actions-model.test.ts core/test/app-outbound-writes.test.ts
+npm run core:test -- core/test/app-actions-model.test.ts core/test/app-outbound-writes.test.ts
 ```
 
 The first takes about 80 seconds. It must end with "All … checks ended as expected". The first run downloads the checker into a cache outside the repository and honours `HTTPS_PROXY`.

@@ -11,7 +11,7 @@ The risk is the order of events: a minute of undo window, a review of up to 30 s
 ```sh
 node formal/outbound-send/check.mjs          # every check, about two minutes
 node formal/outbound-send/check.mjs code     # the code as it is, about 20 seconds
-node --test core/test/outbound-send-order.test.ts   # the same steps on the real code
+npm run core:test -- core/test/outbound-send-order.test.ts   # the same steps on the real code
 ```
 
 The first run downloads the pinned checker and a Java runtime into a per-user cache (`formal/tools.sh`, honours `HTTPS_PROXY`). The tests need Node 24.15 or later.

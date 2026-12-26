@@ -54,7 +54,7 @@ Write the model from the code before you run it. Do not shape it by what passes.
 
 ```sh
 node formal/handed-out-work/check.mjs
-node --test core/test/handed-out-work-model.test.ts core/test/harness-runs.test.ts
+npm run core:test -- core/test/handed-out-work-model.test.ts core/test/harness-runs.test.ts
 ```
 
 The first takes about a minute. It must end with "All … checks ended as expected". The first run downloads the checker into a cache outside the repository and honours `HTTPS_PROXY`.
