@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { accessSync, constants, lstatSync, realpathSync, readFileSync, writeFileSync } from 'node:fs'
+import { accessSync, constants, linkSync, lstatSync, realpathSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import type { MasterKeychain } from '../security/vault.ts'
@@ -14,7 +14,7 @@ export interface TemporaryKeychain {
 
 const accountName = z.string().regex(/^[a-f0-9]{64}$/u).brand<'ProviderAccount'>()
 const secretValue = z.string().min(1).max(8192).regex(/^[^\0\r\n]+$/u)
-type Operation = { op: 'put', secret: string } | { op: 'get' | 'has' | 'remove' }
+type Operation = { op: 'put', secret: string, createOnly?: boolean } | { op: 'get' | 'has' | 'remove' }
 const helperName = 'supamec-provider-keychain'
 const SECURITY_CLI = '/usr/bin/security'
 const ERR_SEC_ITEM_NOT_FOUND = 44
@@ -155,7 +155,7 @@ function runSecurityCli(
     const hexSecret = Buffer.from(operation.secret, 'utf8').toString('hex')
     const cmd = [
       'add-generic-password',
-      '-U',
+      ...(operation.createOnly ? [] : ['-U']),
       '-s', quoteSecurityArg(service),
       '-a', quoteSecurityArg(account),
       '-X', hexSecret,
@@ -271,26 +271,43 @@ export class ProviderKeychain {
 }
 
 // The identifier travels with the encrypted file. Reusing the old directory starts a distinct vault.
-function vaultScope(stateDir: string): string {
-  const file = join(stateDir, 'vault.keychain.id')
-  try {
-    writeFileSync(file, randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o600, flush: true })
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-  }
-  if (!lstatSync(file).isFile()) unavailable()
+function vaultId(file: string): string | undefined {
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  if (!stat) return undefined
+  if (!stat.isFile() || stat.size !== 64) unavailable()
   const id = readFileSync(file, 'utf8')
   if (!/^[0-9a-f]{64}$/u.test(id)) unavailable()
-  return 'vault.' + id
+  return id
 }
 
 export function vaultKeychain(stateDir: string, temporary?: TemporaryKeychain): MasterKeychain | undefined {
   if (process.platform !== 'darwin' || testProcess() !== Boolean(temporary)) return undefined
   if (!temporary && resolve(homedir()) !== resolve(userInfo().homedir)) return undefined
   const target = temporary && testTarget(temporary)
+  const file = join(stateDir, 'vault.keychain.id')
   // Keep the same signed system client across unsigned development builds.
-  let scope: string | undefined
-  const run = (operation: Operation) =>
-    runSecurityCli(stateDir, scope ??= vaultScope(stateDir), 'master', operation, target)
-  return { get: () => run({ op: 'get' }), put: secret => run({ op: 'put', secret }) }
+  const run = (id: string, operation: Operation) =>
+    runSecurityCli(stateDir, 'vault.' + id, 'master', operation, target)
+  let previous: string | undefined
+  return {
+    get() {
+      previous = vaultId(file)
+      return previous && run(previous, { op: 'get' })
+    },
+    put(secret) {
+      // A restored key file may sit next to an identifier shared with another copy. Never
+      // overwrite its key. Publish a fresh identifier only after the new key reads back.
+      const id = randomBytes(32).toString('hex')
+      run(id, { op: 'put', secret, createOnly: true })
+      if (run(id, { op: 'get' }) !== secret || vaultId(file) !== previous) unavailable()
+      const temp = file + '.' + id
+      writeFileSync(temp, id, { flag: 'wx', mode: 0o600, flush: true })
+      try {
+        if (previous) renameSync(temp, file)
+        else linkSync(temp, file)
+      } finally {
+        if (lstatSync(temp, { throwIfNoEntry: false })) unlinkSync(temp)
+      }
+    },
+  }
 }

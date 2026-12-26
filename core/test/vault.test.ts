@@ -65,6 +65,20 @@ it('a moved vault opens in the same keychain and a new vault at the old location
   assert.equal(open(old, vaultKeychain(old, target)).getSecret('model'), 'different')
 })
 
+it('restoring a legacy vault into a directory with a stale identifier cannot lock the other vault', { skip: process.platform !== 'darwin' }, t => {
+  const root = folder(t), target = temporaryKeychain(root)
+  const first = join(root, 'first'), restored = join(root, 'restored')
+  mkdirSync(first)
+  mkdirSync(restored)
+  open(first, vaultKeychain(first, target)).setSecret('one', 'first')
+  open(restored).setSecret('two', 'second')
+  writeFileSync(join(restored, 'vault.keychain.id'), readFileSync(join(first, 'vault.keychain.id')), { mode: 0o600 })
+  assert.equal(open(restored, vaultKeychain(restored, target)).getSecret('two'), 'second')
+  assert.equal(open(first, vaultKeychain(first, target)).getSecret('one'), 'first')
+  assert.equal(keyFile(restored), false)
+  assert.equal(open(restored, vaultKeychain(restored, target)).getSecret('two'), 'second')
+})
+
 it('a move of the master key that is cut off or refused loses nothing, and the next start finishes it', t => {
   const fail = () => { throw new Error('unavailable') }
   const cutOff: Record<string, (kept: { key?: string }) => MasterKeychain> = {
