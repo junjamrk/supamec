@@ -1,4 +1,5 @@
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { resolveMecPaths } from '../storage/paths.ts'
 import type { DatabaseSync } from 'node:sqlite'
 import type { ChatModelPort } from '../ports.ts'
 import type { KbDreamRunRecord } from '../storage/knowledge-journal.ts'
@@ -40,12 +41,6 @@ import { maintenanceReceipt } from './maintenance.ts'
 import type { NightlyReading } from './nightly-reading.ts'
 import { runDreamInWorktree, settleDreamRun } from './dream-worktree.ts'
 import { DualBrainKB, runGit } from './dual-brain.ts'
-import {
-  ProposalApplier,
-  resolveProposalSkillsDir,
-  type KnowledgeProposalExecutorDeps,
-  type SkillLoaderReloader,
-} from './proposal-applier.ts'
 import type { SkillToolRegistryLike } from './ace-curator.ts'
 import type { BrainKind } from './trust.ts'
 
@@ -63,8 +58,6 @@ export {
   isDreamConsolidationAllowed,
   isFirstPartyDreamModel,
   MAX_NIGHTLY_DREAM_EDITS,
-  ProposalApplier,
-  resolveProposalSkillsDir,
   type DreamConsolidateContext,
   type DreamConsolidator,
   type DreamDeviceState,
@@ -74,14 +67,23 @@ export {
   type DreamIsolationContext,
   type DreamLayer,
   type DreamPageConsolidation,
-  type KnowledgeProposalExecutorDeps,
   type L0RealtimeCheckResult,
   type NightlyDualBrainResult,
   type RevertDreamResult,
   type RunDreamInput,
   type RunDreamResult,
-  type SkillLoaderReloader,
   type WeeklyDreamSummary,
+}
+
+function resolveSkillsDir(deps: {
+  skillsDir?: string
+  stateDir?: string
+  dualBrain?: Pick<DualBrainKB, 'baseDir'>
+}): string {
+  if (deps.skillsDir) return resolve(deps.skillsDir)
+  if (deps.stateDir) return resolve(deps.stateDir, 'skills')
+  if (deps.dualBrain?.baseDir) return resolve(dirname(deps.dualBrain.baseDir), 'skills')
+  return resolveMecPaths().skillsDir
 }
 
 export class DreamEngine {
@@ -123,7 +125,7 @@ export class DreamEngine {
     this.nightlyReading = options.nightlyReading
     this.defaultConsolidate = options.defaultConsolidate
     this.defaultEvalRunner = options.defaultEvalRunner
-    this.skillsDir = resolveProposalSkillsDir({
+    this.skillsDir = resolveSkillsDir({
       skillsDir: options.skillsDir,
       stateDir: options.stateDir,
       dualBrain: this.dualBrain,
