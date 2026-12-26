@@ -23,6 +23,12 @@ const client = { archiveAccess: 'private' } as unknown as UserSessionConnector
 const ref = (kind: 'conversation' | 'participant' | 'message', id: string) =>
   formatRef({ platform: 'slack', tenant: 'demo', kind, nativeId: id })
 
+const roomB = {
+  scenario: 'slack', kind: 'person' as const, key: [owner, 'slack', me, 'linhe'], surface: 'chat',
+  title: '林禾', updatedAt: 0, source: { id: 'slack', label: 'Slack' },
+  streams: [ref('conversation', 'dm-b')], authors: [ref('participant', 'linhe')],
+}
+
 /** 两个会话：前件在甲会话里办结，等它的回复在乙会话里。 */
 function rooms(t: TestContext, options: { live: boolean; file?: string }) {
   const store = new Store(options.file ?? ':memory:')
@@ -134,7 +140,7 @@ describe('等待事项的回复在来源重开和服务恢复之后', () => {
     if (!pointer) work.finishStage(job, 'deep', closedAt + 2, 'already-saved')
     const later = closedAt + 3 * 86_400_000
     const jobs = () => work.next(job, { idleMs: 100, size: 1 }, later).filter(row => row.stage === 'deep')
-    const notices = () => readingNotices(restarted, owner, 'slack:dm-b', later)
+    const notices = () => readingNotices(restarted, owner, 'slack:dm-b', later, roomB)
     assert.equal(change(restarted, itemA, 'new', later).effect, 'updated')
     assert.equal(taskCurrent(restarted, owner, permit.ticket), false)
     resumeTasks(restarted, owner, later)
@@ -169,7 +175,7 @@ describe('等待事项的回复在来源重开和服务恢复之后', () => {
     work.wait(job, 'prerequisite')
     new UnifiedMatterLedger(store.rawDb).resolveMatter({ owner, matterId: itemB, reason: 'completed', nowMs: closedAt + 1 })
     assert.equal(resumeTasks(store, owner, closedAt + 1), false)
-    assert.deepEqual(readingNotices(store, owner, 'slack:dm-b', closedAt + 1), [])
+    assert.deepEqual(readingNotices(store, owner, 'slack:dm-b', closedAt + 1, roomB), [])
     assert.deepEqual(work.next(job, { idleMs: 100, size: 1 }, closedAt + 1).filter(row => row.stage === 'deep'), [])
   })
 
