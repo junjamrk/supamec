@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { it, type TestContext } from 'node:test'
+import { it } from 'node:test'
 import { InboxSourceRuntime } from '../connectors/inbox-runtime.ts'
 import { McpSourceService } from '../connectors/mcp-source.ts'
 import { VirtualClock } from '../clock.ts'

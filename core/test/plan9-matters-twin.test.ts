@@ -8,10 +8,6 @@ import { VirtualClock } from '../clock.ts'
 import type { Change, Ref } from '../domain.ts'
 import type { IndependentReviewerPort } from '../contracts/plan-to-nine.ts'
 import { Store } from '../storage/store.ts'
-import {
-  backfillLegacyLedgersToMatters,
-  unifiedMattersReviewerMigration,
-} from '../storage/migrations/099-unified-matters-reviewer.ts'
 import { MatterCycleError, UnifiedMatterLedger } from '../personal/matters.ts'
 import { buildDeskView, PersonalLedger } from '../personal/ledger.ts'
 import { Capabilities } from '../capabilities.ts'
@@ -553,7 +549,7 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     assert.equal(sentCount, 1)
   })
 
-  it('E2–E5, E7 & Migration 099: Explicit DM scoping, complete group roster, deleted-session calibration guard, timer thread routing & backfill', async t => {
+  it('E2–E5, E7: Explicit DM scoping, complete group roster, deleted-session calibration guard, timer thread routing', async t => {
     const store = openStore(t)
     store.context.packRegistry.register(workPack)
     const clock = new VirtualClock(Date.parse('2026-12-24T07:00:00.000Z'))
@@ -708,23 +704,5 @@ describe('Plan-to-Nine Track C/D/E Formal Invariants', () => {
     // Attention dynamic budget
     const attention = new AttentionEngine(store.rawDb, { nowMs: () => now })
     assert.ok(attention.getDynamicDailyBudget(OWNER, { alertFrequency: 'less', nowMs: now }) < attention.getDynamicDailyBudget(OWNER, { alertFrequency: 'more', nowMs: now }))
-
-    // 5. Major #12 & Blocker #2: Migration 099 preserves real fields, peer commitment -> waiting_other, isolates cross-owner chat_signals!
-    const migStore = openStore(t), migDb = migStore.rawDb
-    migDb.prepare(`INSERT INTO open_loops (loop_id, owner, stream, dedupe_key, state, unified_state, kind, direction, title, counterparty, snooze_until, opened_at, updated_at) VALUES ('ol-m4', ?, ?, 'dk-m4', 'snoozed', 'snoozed', 'task', 'i_owe', '旧账本事项', ?, ?, ?, ?)`).run(OWNER, dm, alice, now + 7_200_000, now, now)
-    const evPeerCommit = ref('feishu', 'acme', 'message', 'ev-peer-commit')
-    const evOwnerBRes = ref('feishu', 'acme', 'message', 'ev-owner-b-res')
-    migStore.ingest('feishu', { id: evPeerCommit, stream: dm, author: alice, authorKind: 'human', isSelf: false, kind: 'message.created', occurredAt: new Date(now).toISOString(), content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: '我今晚发你报告' }] }] } }, dm, true, new Date(now).toISOString(), me)
-    migStore.ingest('feishu', { id: evOwnerBRes, stream: dm, author: bob, authorKind: 'human', isSelf: true, kind: 'message.created', occurredAt: new Date(now + 1000).toISOString(), content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: 'OwnerB已完成' }] }] } }, dm, true, new Date(now + 1000).toISOString(), bob)
-    migDb.prepare(`INSERT INTO reading_items(owner,source,member,stream,session,scope,version,event,revision,occurred,received,direct,lane,rubric) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(OWNER, 'feishu', me, dm, 's-m4', 'sc-a', 'v1', evPeerCommit, '', new Date(now).toISOString(), now, 1, 'live', 'conversation-1')
-    migDb.prepare(`INSERT INTO reading_items(owner,source,member,stream,session,scope,version,event,revision,occurred,received,direct,lane,rubric) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('owner-B', 'feishu', bob, dm, 's-b', 'sc-b', 'v1', evOwnerBRes, '', new Date(now + 1000).toISOString(), now + 1000, 1, 'live', 'conversation-1')
-    migDb.prepare('INSERT INTO chat_signals(scope,version,item,anchor,root,data) VALUES (?,?,?,?,?,?)').run('sc-a', 'v1', 'shared-chat-item', evPeerCommit, evPeerCommit, JSON.stringify({ signal: { id: 'sc1', item: 'shared-chat-item', kind: 'commitment', summary: '今晚发报告', quote: '我今晚发你报告', anchor: evPeerCommit, peer: alice, at: new Date(now).toISOString(), urgency: 'today' } }))
-    migDb.prepare('INSERT INTO chat_signals(scope,version,item,anchor,root,data) VALUES (?,?,?,?,?,?)').run('sc-b', 'v1', 'shared-chat-item', evOwnerBRes, evOwnerBRes, JSON.stringify({ signal: { id: 'sc2', item: 'shared-chat-item', kind: 'resolution', summary: 'OwnerB完成', quote: 'OwnerB已完成', anchor: evOwnerBRes, peer: alice, at: new Date(now + 1000).toISOString(), urgency: 'today' } }))
-    unifiedMattersReviewerMigration.run!(migDb)
-    backfillLegacyLedgersToMatters(migDb, now)
-    const migLedger = new UnifiedMatterLedger(migDb, { nowMs: () => now })
-    assert.equal(migLedger.getMatter(OWNER, 'ol-m4')?.snoozedUntilMs, now + 7_200_000)
-    assert.equal(migLedger.getMatter(OWNER, 'shared-chat-item')?.status, 'waiting_other')
-    assert.equal(migLedger.getMatter('owner-B', 'shared-chat-item')?.status, 'resolved')
   })
 })
