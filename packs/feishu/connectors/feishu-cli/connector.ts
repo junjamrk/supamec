@@ -579,9 +579,9 @@ export class FeishuCliSource implements UserSessionConnector {
     }
   }
 
-  async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
+  async write(target: Ref, op: Op, idempotencyKey: string, grant: string, audience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult> {
     if (this.revoked) return { state: 'denied' }
-    if (this.writer) return this.writer.write(target, op, idempotencyKey, grant)
+    if (this.writer) return this.writer.write(target, op, idempotencyKey, grant, audience, canWrite)
     return { state: 'unsupported' }
   }
 
@@ -698,10 +698,10 @@ function createLazyFeishuCliConnector(
       const src = await ensureSource()
       return src.backfill(stream, from, to, page)
     },
-    async write(target: Ref, op: Op, idempotencyKey: string, grant: string): Promise<WriteResult> {
+    async write(target: Ref, op: Op, idempotencyKey: string, grant: string, audience?: readonly Ref[], canWrite?: () => boolean): Promise<WriteResult> {
       if (revoked) return { state: 'denied' }
-      if (inner) return inner.write(target, op, idempotencyKey, grant)
-      if (options.writer) return options.writer.write(target, op, idempotencyKey, grant)
+      if (inner) return inner.write(target, op, idempotencyKey, grant, audience, canWrite)
+      if (options.writer) return options.writer.write(target, op, idempotencyKey, grant, audience, canWrite)
       return { state: 'unsupported' }
     },
     async reconcile(idempotencyKey: string): Promise<WriteResult> {

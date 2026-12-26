@@ -50,7 +50,12 @@ it('a reply through the desktop chat app goes to the person it was written for, 
   const send = async (target = room('self', 'ada'), op: object = { kind: 'send', text: 'See you at six.' }) =>
     (await connector.write(target, op as never, 'key-' + ++keys, grantVersion)).state
 
+  const target = room('self', 'ada')
+  const op = { kind: 'send' as const, text: 'See you at six.' }
+  assert.equal((await connector.write(target, op, 'late', grantVersion, undefined, () => false)).state, 'denied')
   assert.equal(await send(), 'confirmed')
+  const resumed = await source('wechat.desktop').connect(ctx)
+  assert.equal((await resumed.reconcile('key-1', { target, op, grant: grantVersion, at: ctx.clock.now().getTime() })).state, 'confirmed')
   assert.deepEqual(app.written, [{ kind: 'dm', roomId: 'ada', peerId: 'ada' }])
 
   app.opens = target => ({ ...target, peerId: 'lin' })

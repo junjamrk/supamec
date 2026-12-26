@@ -200,7 +200,7 @@ async function connect(
         actions: send ? { send: 'user', reply: 'user' } : {},
       }
     },
-    async write(ref, op, idempotencyKey, grant) {
+    async write(ref, op, idempotencyKey, grant, _audience, canWrite) {
       if (mode === 'reader') return { state: 'unsupported' }
       if (!writable || !ctx.writeEnabled || grant !== grantVersion || !nativeId.safeParse(idempotencyKey).success) {
         return { state: 'denied' }
@@ -229,7 +229,7 @@ async function connect(
         if (prior && prior !== proof) return { state: 'denied' }
         if (prior) return await readBack(idempotencyKey, proof).catch((): WriteResult => ({ state: 'unknown' }))
         current()
-        if (!ctx.writeEnabled) return { state: 'denied' }
+        if (!ctx.writeEnabled || canWrite?.() === false) return { state: 'denied' }
         attempts.set(idempotencyKey, proof)
         submitted = true
         const result = await run(sender, { op: 'write', scope, delivery: { ...draft, binding: proof } })

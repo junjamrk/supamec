@@ -280,6 +280,7 @@ export async function dispatchSubmitted(
   options?: {
     connector?: OutboundConnector
     checkedSourceWriter?: ChannelWriter
+    deliveryBlock?: () => string | undefined
     opOverride?: OutboundOp
     sendChannel?: ExtensibleSendChannel
   },
@@ -299,6 +300,12 @@ async function dispatchClaimed(
   const op = options?.opOverride ?? intent.op
   const sendChannel = options?.sendChannel ?? intent.sendChannel ?? intent.actionIntent?.channel ?? defaultManualChannel(ctx)
   const fallback = !isSourceIntent(intent) && isChatDelivery(ctx, intent, sendChannel) ? conn : undefined
+  const check = options?.deliveryBlock
+  let blocked: string | undefined
+  const canWrite = check && (() => {
+    blocked ??= check()
+    return !blocked
+  })
   let result: WriteResult
   let lastError: string | undefined
   try {
@@ -308,11 +315,12 @@ async function dispatchClaimed(
         channelOverride: sendChannel,
         fallbackConnector: fallback,
         checkedSourceWriter: options?.checkedSourceWriter,
+        canWrite,
       })
     } else if (!fallback || op.kind === 'action') {
       result = { state: 'unsupported' }
     } else {
-      const raw = await conn.write(intent.target, op, intent.idempotencyKey, intent.grantVersion)
+      const raw = await conn.write(intent.target, op, intent.idempotencyKey, intent.grantVersion, undefined, canWrite)
       result = writeResultSchema.parse(raw)
     }
   } catch (err) {
@@ -334,6 +342,9 @@ async function dispatchClaimed(
     } else {
       result = await askOutcome(ctx, { ...intent, sendChannel }, conn) ?? { state: 'unknown' }
     }
+  }
+  if (blocked && lastError === undefined && result.state === 'denied') {
+    return ctx.store.downgradeToAsk(intent.owner, intent.idempotencyKey, blocked, ctx.nowMs(), 'unwritten')
   }
   return recordOutcome(ctx, intent.owner, intent.idempotencyKey, result, {
     sendChannel,

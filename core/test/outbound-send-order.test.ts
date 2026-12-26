@@ -65,6 +65,7 @@ function lab(t: TestContext) {
     snapshot: undefined as undefined | (() => Promise<never>),
     pause: async (_ms: number) => {},
     delayMs: 0,
+    beforePost: async () => {},
   }
 
   /** One run of Core over the same database file. */
@@ -76,7 +77,11 @@ function lab(t: TestContext) {
     const connect = () => channelRouter.registerWriter({
       channelId: channel,
       autoSendDelayMs: () => step.delayMs,
-      write: intent => source.write(intent.idempotencyKey!, intent.op?.kind === 'send' ? intent.op.text : ''),
+      async write(intent, _grant, _audience, canWrite) {
+        await step.beforePost()
+        if (canWrite && !canWrite()) return { state: 'denied' }
+        return source.write(intent.idempotencyKey!, intent.op?.kind === 'send' ? intent.op.text : '')
+      },
       reconcile: async key => {
         source.asked.push(key)
         return source.shows && source.arrived.length ? { state: 'confirmed', receipt: ref('message', 'sent-1') } : { state: 'unknown' }
@@ -222,6 +227,65 @@ describe('the send flow keeps the order the model checks', () => {
     await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
     await core.gate.sweepAutoUndo(owner)
     assert.equal(room.source.arrived.length, 2)
+  })
+
+  it('sleep during channel checks hands back a claimed reply before the provider sees it', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    await core.read(await room.asked(core, 'auto_undo'))
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    room.step.beforePost = async () => {
+      assert.equal(core.draft().state, 'submitted')
+      await room.clock.advanceBy(UNATTENDED_EXPIRATION_MS)
+    }
+    await core.gate.sweepAutoUndo(owner)
+    assert.deepEqual(room.source.arrived, [])
+    assert.equal(core.onTheOwnersList(), 1)
+    await core.gate.sweepAutoUndo(owner)
+    assert.deepEqual(room.source.arrived, [])
+    assert.equal((await core.approve(core.draft())).state, 'confirmed')
+    assert.equal(room.source.arrived.length, 1)
+  })
+
+  for (const level of ['ask', 'auto_undo'] as const) it(`retires the ${level} reminder if its matter closes during channel checks`, async t => {
+    const room = lab(t)
+    const core = room.boot()
+    await room.asked(core, 'auto_undo')
+    await core.read(...await core.followUp())
+    await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+    if (level === 'ask') {
+      await core.setLevel(level)
+      await core.gate.sweepAutoUndo(owner)
+      assert.equal(core.draft().autonomy, 'ask')
+    }
+    room.step.beforePost = async () => {
+      assert.equal(core.draft().state, 'submitted')
+      new UnifiedMatterLedger(core.store.rawDb).resolveMatter({
+        owner, matterId: 'delivery', reason: 'completed', nowMs: room.now(),
+      })
+    }
+    if (level === 'ask') await core.approve(core.draft())
+    else await core.gate.sweepAutoUndo(owner)
+    assert.deepEqual(room.source.arrived, [])
+    assert.equal(core.onTheOwnersList(), 0)
+    assert.equal(core.draft().state, 'denied')
+  })
+
+  it('the writer observes a lower level or a new message that lands during channel checks', async t => {
+    for (const change of ['level', 'message']) {
+      const room = lab(t)
+      const core = room.boot()
+      await core.read(await room.asked(core, 'auto_undo'))
+      await room.clock.advanceBy(AUTO_UNDO_WINDOW_MS)
+      room.step.beforePost = async () => {
+        assert.equal(core.draft().state, 'submitted')
+        if (change === 'level') await core.setLevel('ask')
+        else core.archive(room.says(peer, 'Found it.'))
+      }
+      await core.gate.sweepAutoUndo(owner)
+      assert.deepEqual(room.source.arrived, [])
+      assert.equal(core.draft().autonomy, 'ask')
+    }
   })
 
   const acts: Record<string, (core: Core, room: ReturnType<typeof lab>) => unknown> = {
@@ -461,7 +525,15 @@ describe('a source answers for a message an earlier Core sent', () => {
       }
       const { writer: first, stream, grant } = await start()
       const sent = { target: stream, op: { kind: 'send' as const, text: 'The blue one.' }, grant, at: now }
-      void first.write({ channel: channelId, kind: 'send', target: stream, payload: {}, redLines: [], idempotencyKey: 'key-1', op: sent.op }, grant)
+      const message = { channel: channelId, kind: 'send', target: stream, payload: {}, redLines: [], idempotencyKey: 'key-1', op: sent.op }
+      let expired = false
+      const held = await first.write(message, grant, undefined, () => {
+        queueMicrotask(() => { expired = true })
+        return !expired
+      })
+      assert.equal(held.state, 'denied')
+      assert.equal(rows.length, 0, 'expired during the account or room check')
+      void first.write(message, grant)
       for (let i = 0; i < 20 && !rows.length; i++) await settle()
       assert.equal(rows.length, 1)
 

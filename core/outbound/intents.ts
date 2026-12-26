@@ -664,7 +664,8 @@ export class OutboundStore {
     })
   }
 
-  downgradeToAsk(owner: string, key: string, reason: string, at: number): OutboundIntentRecord {
+  /** Only the writer that declined before posting may return a submitted draft to the owner. */
+  downgradeToAsk(owner: string, key: string, reason: string, at: number, from: 'draft' | 'unwritten' = 'draft'): OutboundIntentRecord {
     const normalizedOwner = requireText(owner, 'owner')
     const normalizedKey = requireText(key, 'idempotencyKey')
     const timestamp = validTime(at)
@@ -673,10 +674,17 @@ export class OutboundStore {
       if (!current) {
         throw new OutboundError(404, 'not_found', 'Outbound intent not found')
       }
-      if (current.state !== 'draft' || !current.autonomy || !isAutoLevel(current.autonomy)) return current
-      const { effectiveText: _text, ...draft } = current
+      if (from === 'unwritten' ? current.state !== 'submitted'
+        : current.state !== 'draft' || !current.autonomy || !isAutoLevel(current.autonomy)) return current
+      const { effectiveText: _text, acknowledgedRedLines: _ack, ...draft } = current
+      // Matter closure has already run its draft cleanup while this row was submitted.
+      const closed = reason === 'matter_resolved'
       return this.persistUpdate({
         ...draft,
+        state: closed ? 'denied' : 'draft',
+        resolvedAt: closed ? timestamp : null,
+        submittedAt: null,
+        approvedAt: null,
         autonomy: 'ask',
         revertedReason: reason,
         updatedAt: timestamp,
