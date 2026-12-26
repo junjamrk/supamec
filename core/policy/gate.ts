@@ -487,8 +487,8 @@ export class UnifiedPolicyGate implements PolicyGatePort {
       .map(r => mapLearningProposal(r))
   }
 
-  dismissLearningProposal(owner: string, proposalId: string, nowMs = this.nowMs()): LearningProposalRecord {
-    return this.write(() => resolveProposalRecord(this.db, owner, proposalId, 'dismissed', nowMs))
+  resolveLearningProposal(owner: string, proposalId: string, decision: 'accepted' | 'dismissed', nowMs = this.nowMs()): LearningProposalRecord {
+    return this.write(() => resolveProposalRecord(this.db, owner, proposalId, decision, nowMs))
   }
 
   grantAgentSpecElevation(input: {

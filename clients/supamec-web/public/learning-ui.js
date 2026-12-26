@@ -16,10 +16,10 @@ const LABEL = { applied: { skill: 'brain_new_skill', preference: 'learning_new_p
 const TONE = { applied: 'badge-green', candidate: 'badge-purple', proposed: 'badge-warn' }
 const UNDO = { dismiss: 'learning_dismiss', retract: 'brain_incorrect' }
 
-export async function withdraw(ctx, row) {
+async function decide(ctx, row, decision = 'undo') {
   if (!row?.canUndo) throw Error(t('brain_no_undo'))
   try {
-    await ctx.apiPost(endpoint + '/' + encodeURIComponent(row.id) + '/undo', {})
+    await ctx.apiPost(endpoint + '/' + encodeURIComponent(row.id) + '/' + decision, {})
   } catch (error) {
     await ctx.refresh()
     if (error.status === 409) throw Error(t('learning_conflict'))
@@ -45,12 +45,12 @@ export function rollbackSkill(ctx, action, skill) {
   const older = !row && cursor
   if (!row?.canUndo && !older) return ''
   return action('brain_undo', async () => {
-    if (row) return withdraw(ctx, row)
+    if (row) return decide(ctx, row)
     let current = cursor
     while (current) {
       const page = await next(ctx, current)
       const found = page.items.find(match)
-      if (found) return withdraw(ctx, found)
+      if (found) return decide(ctx, found)
       current = page.nextCursor
     }
     throw Error(t('brain_no_undo'))
@@ -78,7 +78,7 @@ export function learning(ctx, { learning: feed }, { action }) {
       title: kind === 'skill' ? `<span class="mono">${text(row.skillSlug || title)}</span>` : text(title),
       badge: row.kind === 'dream' && published ? badge('badge-neutral', text(dayTime(row.at))) : badge(TONE[row.state] ?? 'badge-neutral', label),
       desc: row.state === 'candidate' ? t('learning_candidate_note') : ['preference', 'task'].includes(row.kind) ? '' : text(row.summary),
-      meta: row.state === 'candidate' ? text(describeReplay(row)) : ['undone', 'inactive'].includes(row.state) ? when : '',
+      meta: row.state === 'candidate' ? text(describeReplay(row)) : ['undone', 'inactive', 'confirmed'].includes(row.state) ? when : '',
     }
     const view = () => openInfo(label, item({ ...details, meta: when }) +
       (row.replay ? `<pre>${text(row.summary)}</pre>` : '') +
@@ -92,11 +92,13 @@ export function learning(ctx, { learning: feed }, { action }) {
     }) : ''
     const proposed = row.state === 'proposed'
     const changes = row.diff || proposed ? action(proposed ? 'brain_view_proposal' : 'brain_view_changes', view) : ''
-    const undo = row.canUndo ? action(UNDO[row.undo] ?? 'brain_undo', () => withdraw(ctx, row)) : ''
-    return item({ ...details, actions: see + changes + undo })
+    const undo = row.canUndo ? action(UNDO[row.undo] ?? 'brain_undo', () => decide(ctx, row)) : ''
+    const confirm = proposed && row.kind === 'proposal' && row.canUndo
+      ? action('learning_confirm', () => decide(ctx, row, 'confirm')) : ''
+    return item({ ...details, actions: see + changes + confirm + undo })
   }
   const section = (label, state, note) => group(t(label), note && t(note)) + (rows.filter(r => r.state === state).map(render).join('') || empty)
-  const past = rows.filter(r => ['undone', 'inactive'].includes(r.state) && r.kind !== 'task')
+  const past = rows.filter(r => ['undone', 'inactive', 'confirmed'].includes(r.state) && r.kind !== 'task')
   const changes = rows.flatMap(row => {
     const title = decisionTitle(row)
     if (!title) return []
@@ -117,6 +119,6 @@ export function learning(ctx, { learning: feed }, { action }) {
     ctx.brain('learning')
   }) : ''
   return section('brain_active', 'applied', 'brain_active_note') + section('brain_verifying', 'candidate') +
-    section('brain_proposed', 'proposed') + decisions + history + more
+    section('brain_proposed', 'proposed', 'learning_confirm_note') + decisions + history + more
 }
 

@@ -402,3 +402,23 @@ it('tells what a person said themselves from what someone else said about them',
   assert.equal(isHearsay(db, mine, ana), false)
   assert.notEqual(me, peer)
 })
+
+it('only the displayed version of an owner proposal can be confirmed, once', async t => {
+  const { store, owner, api } = await bootBrain(t, () => nothing)
+  const db = store.rawDb
+  db.prepare(`INSERT INTO learning_proposals VALUES ('sample', ?, 'dream_owner_locked', 'kb:apollo', ?, 'open', ?, NULL)`)
+    .run(owner, JSON.stringify({ proposedChange: 'Move launch to May' }), Date.now())
+  const proposal = async () => (await api('/api/learning/feed')).items.find((row: { sourceId: string }) => row.sourceId === 'sample')
+  const confirm = (id: string) => api('/api/learning/feed/' + id + '/confirm', { body: {} })
+  const first = await proposal()
+  db.prepare("UPDATE learning_proposals SET payload_json=? WHERE proposal_id='sample'").run(JSON.stringify({ proposedChange: 'Move launch to June' }))
+  await assert.rejects(confirm(first.id), /409/u)
+  const next = await proposal()
+  assert.equal(next.state, 'proposed')
+  assert.equal((await confirm(next.id)).ok, true)
+  await assert.rejects(confirm(next.id), /409/u)
+  const done = await proposal()
+  assert.equal(done.status, 'accepted')
+  assert.equal(done.canUndo, false)
+  assert.notEqual(done.state, 'proposed')
+})

@@ -15,6 +15,13 @@ export const getLearningFeed = defineRoute({
   response: z.object({ items: z.array(learningFeedItemSchema), nextCursor: z.string().nullable() }),
 })
 
+export const confirmLearningProposal = defineRoute({
+  method: 'POST', path: '/api/learning/feed/{id}/confirm',
+  summary: 'Acknowledge the displayed proposal without changing permissions or locked pages.',
+  params: z.object({ id: token }),
+  response: z.object({ ok: z.literal(true), id: z.string() }),
+})
+
 export const undoLearningFeedItem = defineRoute({
   method: 'POST', path: '/api/learning/feed/{id}/undo',
   summary: 'Undo one unchanged learning activity, including the whole publication for a replayed skill.',
