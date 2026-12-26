@@ -1,10 +1,13 @@
 import { z } from 'zod'
+import { ARRIVAL_RETRY_THRESHOLD } from '../connectors/inbox-worker.ts'
+import { liveArrivalsSQL } from '../storage/chat-intake.ts'
+import type { StreamSeed } from './model.ts'
 import { keyFor } from '../reading/policy.ts'
 import type { Store } from '../storage/store.ts'
 
 /** Why the newest messages here have no badge, no draft or an open matter the owner would expect to be closed. */
 export const readingNotice = z.object({
-  code: z.enum(['drafts_paused', 'reading_limited', 'paused', 'local_only', 'no_agent', 'failed', 'not_closed']),
+  code: z.enum(['drafts_paused', 'reading_limited', 'paused', 'local_only', 'no_agent', 'failed', 'arrival_retry', 'not_closed']),
   count: z.number().int().positive(),
   until: z.number().int().optional().describe('When the reading allowance renews, in epoch milliseconds.'),
   text: z.string().optional(),
@@ -17,7 +20,7 @@ const codeOf: Record<string, ReadingNotice['code']> = {
   permission: 'failed', unsupported: 'failed', deadline: 'failed', invalid_response: 'failed', provider_error: 'failed',
 }
 
-export function readingNotices(store: Store, owner: string, session: string, now: number): ReadingNotice[] {
+export function readingNotices(store: Store, owner: string, session: string, now: number, seed: StreamSeed): ReadingNotice[] {
   const since = now - RECENT_MS
   // A message the owner has answered since needs no explanation.
   const waiting = store.rawDb.prepare(`SELECT COALESCE(i.judge_wait,i.deep_wait) reason, i.judge_wait IS NOT NULL unjudged, count(*) n
@@ -27,6 +30,15 @@ export function readingNotices(store: Store, owner: string, session: string, now
     GROUP BY reason,unjudged`).all(owner, session, since)
   const { readingModels, usage } = store.context.services
   const notices = new Map<ReadingNotice['code'], ReadingNotice>()
+  const member = seed.kind === 'connection' ? null : seed.key[2] ?? null
+  const pending = store.rawDb.prepare(`SELECT count(*) AS n FROM (${liveArrivalsSQL}) a
+    WHERE failure_count>=? AND stream IN (SELECT value FROM json_each(?))
+      AND connector IN (SELECT value FROM json_each(?)) AND (? IS NULL OR member=?)
+      AND NOT EXISTS (SELECT 1 FROM reading_items i WHERE i.owner=? AND i.member=a.member AND i.stream=a.stream
+        AND i.source=a.connector AND i.event=a.event AND i.lane='live')`)
+    .get(owner, ARRIVAL_RETRY_THRESHOLD, JSON.stringify(seed.streams), JSON.stringify(seed.readers ?? [seed.source.id]),
+      member, member, owner)
+  if (pending?.n) notices.set('arrival_retry', { code: 'arrival_retry', count: Number(pending.n) })
   for (const row of waiting) {
     const reason = String(row.reason)
     const code = reason === 'limit' ? row.unjudged ? 'reading_limited' : 'drafts_paused' : codeOf[reason]

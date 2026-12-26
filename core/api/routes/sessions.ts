@@ -107,7 +107,7 @@ export async function handleSessions(ctx: ApiRouteContext): Promise<boolean> {
       session: record, related: directory.related(id),
       results: [...('streams' in seed ? unconfirmedNotices(deps.store, owner, seed, nowMs) : []), ...missedReplySuggestion(deps, record, nowMs), ...ownerResults(deps, owner, nowMs, { sessionId: id })],
       messages,
-      ...('streams' in seed && { reading: readingNotices(deps.store, owner, id, nowMs) }),
+      ...('streams' in seed && { reading: readingNotices(deps.store, owner, id, nowMs, seed) }),
       ...(context && {
         replyRevision: context.revision,
         delivery: context.card && deliveryView(context.card, deps.outboundGate),

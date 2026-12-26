@@ -401,9 +401,13 @@ export class ChatWorker {
   }
   /** Apply the wake rules to one arrival. `briefing` and `gone` wake no agent; undefined means nobody reads here. */
   consider(receipt:SourceReceipt,received:number):WakeReason|'history'|'gone'|undefined {
-    const {connector,member,version,stream,event,live}=receipt
+    const {connector,member,stream,event,live}=receipt
     const l=this.rooms.open(connector,member,stream)
     if(!l)return
+    // An inbox lease can outlive its grant. Registration has transferred any
+    // unfinished row. Only an arrival without a row still needs placing.
+    const version=live ? this.versions.get(l.key)??receipt.version : receipt.version
+    if(version!==receipt.version && this.work.get({scope:l.key,version:receipt.version},event))return 'gone'
     const row=readingEvidence(this.store,l,event)
     const entry=row && readingLine(l,row)
     if(!entry)return 'gone'
