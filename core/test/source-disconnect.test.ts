@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
-import type { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync } from 'node:sqlite'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
 import { agentConversation } from './agent-conversation-fixture.ts'
+import { defaultInstall, installApp, until } from './default-install.ts'
 import { readingSource } from './reading-source-fixture.ts'
 import { sourceEngine } from './source-engine-fixture.ts'
 
@@ -84,4 +85,29 @@ it('after the owner removes a declared source, its items, to-dos and reminders a
   // What Core decided and when stays, by id only. The search index keeps the id until it merges its pages.
   assert.deepEqual(traces(db, id).filter(table => table !== 'decision_logs' && table !== 'matter_fts_data'), [])
   assert.equal((await call('POST', '/api/sources/generic.parcels/poll', {})).status, 404)
+})
+
+it('what an app fetched goes when the owner uninstalls it, and stays when they keep its data', async t => {
+  const core = await defaultInstall(t)
+  const db = new DatabaseSync(join(core.state, 'super-agent.sqlite'))
+  t.after(() => db.close())
+  const install = (id: string, says: string) => installApp(t, core, id, {
+    workerEntryPath: 'worker/index.mjs', permissions: { notifications: true }, alerts: [{ eventName: 'news', title: 'News', description: 'Something new.' }],
+    sources: [{ id: 'news', declaration: {
+      id: 'news', platform: 'news', name: 'News', version: '1.0.0', origin: 'app', transport: 'http_poll', configFields: [], pollIntervalMs: 1_000,
+      itemSchema: { idField: 'id', statusField: 'status', refField: 'ref', titleField: 'title', occurredAtField: 'at' },
+      risk: { level: 'low', readOnly: true, allowedDomains: [], identityMode: 'anonymous', note: 'Made up here' },
+    } }],
+  }, { 'worker/index.mjs': `export async function onPoll(id, sdk) { sdk.emitChange({ eventName: 'news', summary: '${says}', ref: '${id}:n2', externalId: 'n2' }); return { items: [{ id: 'n1', status: 'new', ref: '${id}:n1', title: '${says}', at: '2026-12-26T00:00:00Z' }] } }` })
+  const uninstall = async (id: string, keepData: boolean) =>
+    assert.equal((await core.post(`/api/apps/v2/${id}/lifecycle`, { action: 'uninstall', keepData })).status, 200)
+  const kept = '白瓷计划', delivered = ['inbox_entries', 'situation_episodes', 'situations', 'artifacts_index', 'app_notices', 'outbox_schedule_queue']
+  await install('fetcher', word)
+  await install('keeper', kept)
+  for (const says of [word, kept]) await until(() => delivered.every(table => traces(db, says).includes(table)), 'the item to become a clue')
+
+  await uninstall('keeper', true)
+  await uninstall('fetcher', false)
+  assert.deepEqual(traces(db, word), [], 'the uninstalled app left what it fetched')
+  assert.deepEqual(delivered.filter(table => !traces(db, kept).includes(table)), [])
 })

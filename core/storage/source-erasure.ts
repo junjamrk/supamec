@@ -14,6 +14,8 @@ export interface SourceErasureDeps {
   member?: string
   /** The id its items, matters and per-item state are filed under. */
   sourceId?: string
+  /** An installed app whose sources delivered. Its clue records carry the app's own scope. */
+  appId?: string
   loops?: {
     eraseBySourceRefs(owner: string, sourceRefs: readonly string[]): number
     eraseBySource?(owner: string, sourceId: string): number
@@ -130,7 +132,8 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string | null, de
         if (hasTable(db, table)) report.derivedRows += Number(db.prepare(`DELETE FROM ${table} WHERE ${column} IN (${marks})`).run(...chunk).changes)
       }
       if (hasTable(db, 'situation_episodes')) {
-        report.episodes += eraseEpisodes(db, deps.owner, chunk)
+        report.episodes += eraseEpisodes(db, deps.owner, `EXISTS(SELECT 1 FROM json_each(event_refs_json) r
+          WHERE r.value IN (SELECT value FROM json_each(?)))`, JSON.stringify(chunk))
       }
       if (hasTable(db, 'message_withdrawals')) db.prepare(`DELETE FROM message_withdrawals WHERE target IN (${marks})`).run(...chunk)
       report.derivedRows += deps.facts?.eraseBySourceRefs(deps.owner, chunk) ?? 0
@@ -143,6 +146,10 @@ export function eraseSourceEvents(db: DatabaseSync, connector: string | null, de
       for (const table of ['inbox_entries', 'source_items', 'source_item_states', 'inbox_cursors']) {
         if (hasTable(db, table)) db.prepare(`DELETE FROM ${table} WHERE owner=? AND source_id=?`).run(deps.owner, deps.sourceId)
       }
+    }
+    if (deps.appId) {
+      if (hasTable(db, 'situation_episodes')) report.episodes += eraseEpisodes(db, deps.owner, 'audience_scope=?', `system:app:${deps.appId}`)
+      eraseAppNotices(db, deps.owner, deps.appId)
     }
     eraseUnlabelled(db, labelled)
     report.derivedRows += eraseOrphanedBehaviourSignals(db, deps.owner, touchedStreams)
@@ -168,10 +175,18 @@ function eraseUnlabelled(db: DatabaseSync, refs: readonly string[]) {
   db.prepare(`DELETE FROM participants WHERE ref ${unknown}`).run(list)
 }
 
-function eraseEpisodes(db: DatabaseSync, owner: string, events: string[]) {
-  const episodes = db.prepare(`DELETE FROM situation_episodes WHERE owner=? AND EXISTS(
-    SELECT 1 FROM json_each(event_refs_json) r WHERE r.value IN (SELECT value FROM json_each(?)))
-    RETURNING episode_id,stream_id,source_kind,situation_id`).all(owner, JSON.stringify(events))
+/** What the app told the owner, and the alerts still queued with those words. Core's own notices about its actions stay. */
+function eraseAppNotices(db: DatabaseSync, owner: string, appId: string) {
+  const notices = JSON.stringify(db.prepare("DELETE FROM app_notices WHERE owner=? AND app_id=? AND kind='app_notify' RETURNING notice_id")
+    .all(owner, appId).map(row => row.notice_id))
+  if (hasTable(db, 'outbox_schedule_queue')) {
+    db.prepare("DELETE FROM outbox_schedule_queue WHERE owner=? AND payload_json->>'$.alert.notice' IN (SELECT value FROM json_each(?))").run(owner, notices)
+  }
+}
+
+function eraseEpisodes(db: DatabaseSync, owner: string, where: string, value: string) {
+  const episodes = db.prepare(`DELETE FROM situation_episodes WHERE owner=? AND ${where}
+    RETURNING episode_id,stream_id,source_kind,situation_id`).all(owner, value)
   if (!episodes.length) return 0
   const dropEdges = db.prepare(`DELETE FROM situation_edges WHERE owner=?
     AND (source_episode_id=? OR src_node=? OR dst_node=?)`)
