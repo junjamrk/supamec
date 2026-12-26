@@ -214,7 +214,6 @@ export function wireProactivitySubsystems(params: {
       proactiveArbitrator,
       hasPendingProjection: (key) => store.archive.hasPendingProjectionForEvent(key),
       getRoutineState: (routineId) => routineScheduler.getRoutine(routineId)?.state ?? null,
-      getActiveWorkspace: (owner) => store.context.services.workspaceSensor?.getLatest(owner)?.activeRepoPath ?? undefined,
       onNotifyInbox: (owner) => refs.api?.inboxEvents.changed(owner),
       onError: config?.onError,
     },

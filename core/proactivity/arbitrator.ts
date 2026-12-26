@@ -1,9 +1,6 @@
 import type { DelegationStore, ProactiveActionTier, QuotaCheckResult } from '../storage/delegation-store.ts'
 import type { EventMailboxRecord, EventMailboxStatus, EventMailboxStore, EventTrustOrigin } from '../storage/event-mailbox.ts'
 import type { OpenLoopRecord, UnifiedLoopLedger, UnifiedLoopRecord } from './unified-loops.ts'
-
-export const DEFAULT_ACTIONABLE_CONFIDENCE = 0.7
-export const DEFAULT_LOW_UTILITY_THRESHOLD = 0.35
 export const DEFAULT_PER_ROUTINE_HOURLY_CAP = 3
 export const DEFAULT_GLOBAL_HOURLY_CAP = 10
 
@@ -36,7 +33,6 @@ export interface ProactiveCandidate {
   artifactRef?: string
   dedupeKey?: string
   excludeLoopIds?: readonly string[]
-  actionableConfidence?: number
 }
 
 export interface BusySessionContext {
@@ -47,11 +43,7 @@ export interface BusySessionContext {
 
 export interface AttentionContext {
   deferOnQuota?: boolean
-  activeWorkspace?: string
-  focusTopics?: string[]
   mutedTopics?: string[]
-  dndActive?: boolean
-  historicMuteRate?: number
   perRoutineHourlyCap?: number
   globalHourlyCap?: number
   busySession?: BusySessionContext
@@ -70,16 +62,10 @@ export interface ArbitrationResult {
   routeDecision: string | null
   interruptUser: boolean
   mailboxRecord: EventMailboxRecord
-  utilityScore?: number
   quota?: QuotaCheckResult
   quotaDowngraded?: boolean
   quotaReason?: QuotaCheckResult['reason']
   wakeDirective?: ProactiveWakeDirective
-}
-
-function clampUnit(value: number): number {
-  if (!Number.isFinite(value)) return 0
-  return Math.max(0, Math.min(1, value))
 }
 
 function isTerminalMailboxStatus(status: EventMailboxStatus): boolean {
@@ -106,15 +92,6 @@ function isActiveLoop(loop: OpenLoopRecord | UnifiedLoopRecord): boolean {
   return !isClosedLoop(loop) && loop.supersededById === null
 }
 
-function urgencyBonus(urgency: ProactiveUrgency): number {
-  switch (urgency) {
-    case 'low': return 0
-    case 'normal': return 0.15
-    case 'high': return 0.3
-    case 'critical': return 0.45
-  }
-}
-
 function matchesMutedTopic(candidate: ProactiveCandidate, mutedTopics?: readonly string[]): boolean {
   if (!mutedTopics?.length) return false
   const haystack = `${candidate.title}\n${candidate.summary ?? ''}`.toLowerCase()
@@ -123,38 +100,6 @@ function matchesMutedTopic(candidate: ProactiveCandidate, mutedTopics?: readonly
     if (topic.length > 0 && haystack.includes(topic)) return true
   }
   return false
-}
-
-function matchesFocusOrWorkspace(candidate: ProactiveCandidate, ctx: AttentionContext): boolean {
-  const corpus = [
-    candidate.title,
-    candidate.summary,
-    candidate.streamRef,
-    candidate.artifactRef,
-    ...(candidate.entityKeys ?? []),
-  ].filter((part): part is string => typeof part === 'string' && part.length > 0).join('\n').toLowerCase()
-  if (!corpus) return false
-
-  for (const rawTopic of ctx.focusTopics ?? []) {
-    const topic = rawTopic.trim().toLowerCase()
-    if (topic.length > 0 && corpus.includes(topic)) return true
-  }
-
-  const workspace = ctx.activeWorkspace?.trim().toLowerCase()
-  if (workspace) {
-    if (corpus.includes(workspace)) return true
-    const leaf = workspace.split('/').filter(Boolean).at(-1)
-    if (leaf && leaf.length >= 3 && corpus.includes(leaf)) return true
-  }
-  return false
-}
-
-function computeUtilityScore(candidate: ProactiveCandidate, ctx: AttentionContext, urgency: ProactiveUrgency): number {
-  const confidence = clampUnit(candidate.actionableConfidence ?? DEFAULT_ACTIONABLE_CONFIDENCE)
-  const focusBoost = matchesFocusOrWorkspace(candidate, ctx) ? 0.2 : 0
-  const muteRate = clampUnit(ctx.historicMuteRate ?? 0)
-  const raw = 0.6 * confidence + urgencyBonus(urgency) + focusBoost - 0.35 * muteRate
-  return Number(clampUnit(raw).toFixed(4))
 }
 
 export class ProactiveArbitrator {
@@ -316,24 +261,7 @@ export class ProactiveArbitrator {
       }
     }
 
-    const utilityScore = computeUtilityScore(candidate, attentionContext, urgency)
-    if (utilityScore < DEFAULT_LOW_UTILITY_THRESHOLD && urgency !== 'critical') {
-      return {
-        decision: 'silent',
-        reason: 'low_utility_stay_silent',
-        routeDecision: 'low_utility_stay_silent',
-        interruptUser: false,
-        utilityScore,
-        mailboxRecord: transition('suppressed_silent', 'low_utility_stay_silent'),
-      }
-    }
-
-    let targetTier: ProactiveActionTier = candidate.desiredTier ?? (urgency === 'low' ? 'note' : 'notify')
-    let dndDowngraded = false
-    if (targetTier === 'notify' && Boolean(attentionContext.dndActive) && urgency !== 'critical') {
-      targetTier = 'note'
-      dndDowngraded = true
-    }
+    const targetTier: ProactiveActionTier = candidate.desiredTier ?? (urgency === 'low' ? 'note' : 'notify')
 
     const busy = attentionContext.busySession
     if (targetTier === 'wake' && busy?.isBusy && busy.collisionPolicy === 'skip_if_busy') {
@@ -357,7 +285,6 @@ export class ProactiveArbitrator {
         reason: 'skipped_busy',
         routeDecision: 'skipped_busy',
         interruptUser: false,
-        utilityScore,
         quota,
         quotaDowngraded: false,
         wakeDirective,
@@ -381,14 +308,13 @@ export class ProactiveArbitrator {
       // would turn every later attempt into a duplicate.
       if (attentionContext.deferOnQuota) {
         return { decision:'deferred', reason:routeDecision, routeDecision, interruptUser:false,
-          utilityScore, quota, mailboxRecord:initialRecord }
+          quota, mailboxRecord:initialRecord }
       }
       return {
         decision: 'note',
         reason: routeDecision,
         routeDecision,
         interruptUser: false,
-        utilityScore,
         quota,
         quotaDowngraded: true,
         quotaReason: quota.reason,
@@ -397,16 +323,14 @@ export class ProactiveArbitrator {
     }
 
     if (targetTier === 'note') {
-      const routeDecision = dndDowngraded ? 'dnd_downgraded_note' : 'note'
       return {
         decision: 'note',
-        reason: routeDecision,
-        routeDecision,
+        reason: 'note',
+        routeDecision: 'note',
         interruptUser: false,
-        utilityScore,
         quota,
         quotaDowngraded: false,
-        mailboxRecord: transition('noted', routeDecision),
+        mailboxRecord: transition('noted', 'note'),
       }
     }
 
@@ -416,7 +340,6 @@ export class ProactiveArbitrator {
         reason: 'notify',
         routeDecision: 'notify',
         interruptUser: true,
-        utilityScore,
         quota,
         quotaDowngraded: false,
         mailboxRecord: transition('notified', 'notify'),
@@ -455,7 +378,6 @@ export class ProactiveArbitrator {
       reason: routeDecision,
       routeDecision,
       interruptUser: false,
-      utilityScore,
       quota,
       quotaDowngraded: false,
       wakeDirective,
