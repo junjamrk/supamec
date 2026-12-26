@@ -10,9 +10,9 @@ import { forwardApprovedAppWrite, type ApprovedAppWrite, type ApprovedAppWriteRe
 import { EphemeralCaAuthority } from './egress-broker/ephemeral-ca.ts'
 import { handleBrokerConnectRequest, handleBrokerHttpRequest, sendBrokerJsonError } from './egress-broker/http-connect-handlers.ts'
 import {
-  extractSessionTokenFlexible, headerAsString, isBinaryOrCompressedResponse, isPrivateOrLoopbackHost,
+  extractSessionTokenFlexible, headerAsString, isPrivateOrLoopbackHost,
   matchesAllowlistPattern, matchesDomainPattern, normalizeTargetHost, parseAuthorityHostPort,
-  sanitizeUpstreamHeaders, scrubHeaderRecord, scrubSecrets,
+  sanitizeUpstreamHeaders,
 } from './egress-broker/network-policy.ts'
 import { authenticateBrokerRequest, evaluateBrokerDomainPolicy, resolveBrokerCredentialInjection } from './egress-broker/policy-and-credentials.ts'
 import type {
@@ -499,29 +499,6 @@ export class EgressBroker {
       ok: true, host: policy.normalizedHost, headers: outboundHeaders, injectedSecrets: cred.injectedSecrets,
       ...(policy.pinnedIps ? { pinnedIps: policy.pinnedIps } : {}),
     }
-  }
-
-  redactHookResponse(opts: {
-    headers: Record<string, string | string[]>
-    body: Buffer | string
-    secretsToRedact: readonly string[]
-  }): { headers: Record<string, string | string[]>; body: Buffer | string } {
-    const outHeaders: Record<string, string | string[]> = {}
-    for (const [k, v] of Object.entries(opts.headers)) {
-      if (k.toLowerCase() === 'transfer-encoding') continue
-      outHeaders[k] = v
-    }
-    const scrubbedHeaders = scrubHeaderRecord(outHeaders, opts.secretsToRedact)
-    if (opts.secretsToRedact.length === 0 || isBinaryOrCompressedResponse(scrubbedHeaders)) {
-      return { headers: scrubbedHeaders, body: opts.body }
-    }
-    const text = Buffer.isBuffer(opts.body) ? opts.body.toString('utf8') : opts.body
-    const redactedText = scrubSecrets(text, opts.secretsToRedact)
-    const safeBody = Buffer.isBuffer(opts.body) ? Buffer.from(redactedText, 'utf8') : redactedText
-    for (const k of Object.keys(scrubbedHeaders)) {
-      if (k.toLowerCase() === 'content-length') scrubbedHeaders[k] = String(Buffer.byteLength(redactedText, 'utf8'))
-    }
-    return { headers: scrubbedHeaders, body: safeBody }
   }
 
   private sendRevokedHttp403(res: ServerResponse, reason: string): void {

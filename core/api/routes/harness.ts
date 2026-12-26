@@ -424,15 +424,7 @@ export async function handleHarnessRoutes(resource: string, ctx: ApiRouteContext
     }
     const { decision, reason } = parsed.data
     if (decision === 'always_allow_rule') {
-      deps.policyGate?.upsertToolRule({
-        ruleId: `tr_allow_${owner}_${pending.toolName}`,
-        owner,
-        scopeLevel: 'tool',
-        targetPattern: pending.toolName,
-        effect: 'always_allow',
-        priority: 100,
-        nowMs,
-      })
+      deps.policyGate?.allowToolCall({ owner, tool: pending.toolName, args: pending.args, nowMs })
     }
     const approved = decision !== 'deny'
     const session = await deps.harness.resolvePendingApproval(pending.sessionId, {

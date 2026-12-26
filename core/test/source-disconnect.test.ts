@@ -38,8 +38,7 @@ it('after the owner disconnects a source, no page shows what it delivered', asyn
   assert.deepEqual(['events', 'events_fts', 'chat_signals', 'matters', 'matter_fts', 'situations', 'situation_episodes', 'reading_findings'].filter(table => kept.includes(table)), [])
 })
 
-// The eraser misses the inbox entry, the record of what the reader decided and the waiting draft.
-it('after the owner disconnects a source, its messages are gone from the database', { expectFailure: /still holds/ }, async t => {
+it('after the owner disconnects a source, its messages are gone from the database', async t => {
   const { left } = await disconnected(t)
   assert.deepEqual(left(), [], 'the database still holds a message')
 })

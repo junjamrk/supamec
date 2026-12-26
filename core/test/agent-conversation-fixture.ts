@@ -42,6 +42,8 @@ if (request.items) output = { items: request.items.map(item => {
   for (const [key, question] of Object.entries(request.questions)) {
     answers[key] = labels[key] ?? false
     if (question.quoteFor) quotes[key] = question.quoteFor.includes(String(answers[key])) ? [{ from: item.id, quote: cite(line.text) }] : []
+    // The reviewer of a draft clears it by quoting what the draft rests on, never the draft itself.
+    if (key === 'permitted' && answers[key] === true) quotes[key] = [{ from: request.background[0].id, quote: JSON.parse(request.background[0].evidence).text }]
   }
   return { id: item.id, answers, quotes }
 }) }

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import type { MatterEvidence } from '../contracts/plan-to-nine.ts'
 import type { PackKVStore } from '../pack-ports.ts'
 import { ClaimsStore } from '../knowledge/claims-store.ts'
 import {
@@ -168,16 +169,64 @@ export class UnifiedLoopLedger extends LoopRecords {
             EXISTS(SELECT 1 FROM json_each(evidence_json) WHERE json_extract(value, '$.ref') IN (${sph}))
           )
         `).all(owner, ...directLoopIds, ...directLoopIds, ...srcRefSet) as Array<{ matter_id: string }>
-        for (const vm of victimMatters) {
-          const mId = String(vm.matter_id)
-          if (this.hasTable('matter_fts')) {
-            this.db.prepare('DELETE FROM matter_fts WHERE owner = ? AND matter_id = ?').run(owner, mId)
-          }
-          this.db.prepare('DELETE FROM matters WHERE owner = ? AND matter_id = ?').run(owner, mId)
-        }
+        this.eraseMatters(owner, victimMatters.map(row => String(row.matter_id)))
+        this.eraseNotices(owner, directLoopIds)
       }
       return erased
     })
+  }
+
+  /**
+   * Source erasure for items a source reports itself (a mail, a pull request). A matter only that source vouched for
+   * goes. One that another source also vouches for stays, told in the words of what is left.
+   */
+  eraseBySource(owner: string, sourceId: string): number {
+    if (!this.hasTable('matters')) return 0
+    return this.withTx(() => {
+      const rows = this.db.prepare(`SELECT matter_id, source_ids_json, evidence_json FROM matters
+        WHERE owner = ? AND EXISTS(SELECT 1 FROM json_each(evidence_json) WHERE value->>'sourceId' = ?)`).all(owner, sourceId)
+      // A message another account also received is still stored, and still counts.
+      const stored = this.db.prepare('SELECT 1 FROM events WHERE id = ?')
+      const alone: string[] = []
+      for (const row of rows) {
+        const matterId = String(row.matter_id)
+        const evidence = JSON.parse(String(row.evidence_json)) as MatterEvidence[]
+        const left = evidence.filter(item => item.sourceId !== sourceId || stored.get(item.ref))
+        if (left.length === evidence.length) continue
+        const words = left.findLast(item => item.excerpt)?.excerpt
+        if (!words) { alone.push(matterId); continue }
+        // An item overwrites the title and summary of the matter it joins.
+        this.db.prepare('UPDATE matters SET title = ?, summary = ?, evidence_json = ?, source_ids_json = ? WHERE owner = ? AND matter_id = ?')
+          .run(words.slice(0, 80), words, JSON.stringify(left),
+            JSON.stringify((JSON.parse(String(row.source_ids_json)) as string[]).filter(id => id !== sourceId)), owner, matterId)
+        this.db.prepare('UPDATE matter_fts SET title = ?, summary = ? WHERE owner = ? AND matter_id = ?').run(words.slice(0, 80), words, owner, matterId)
+        this.eraseNotices(owner, [matterId])
+      }
+      this.eraseMatters(owner, alone)
+      return rows.length
+    })
+  }
+
+  /** A matter with its timers, and everything that would still ring for it or tell its title. */
+  private eraseMatters(owner: string, matterIds: readonly string[]): void {
+    const ids = JSON.stringify(matterIds)
+    for (const table of ['matter_fts', 'matters', 'timers', 'inbox_entries']) {
+      if (this.hasTable(table)) {
+        this.db.prepare(`DELETE FROM ${table} WHERE owner = ? AND matter_id IN (SELECT value FROM json_each(?))`).run(owner, ids)
+      }
+    }
+    this.eraseNotices(owner, matterIds)
+  }
+
+  /** Queued reminders and the record of shown ones carry titles. */
+  private eraseNotices(owner: string, ids: readonly string[]): void {
+    if (!ids.length) return
+    const wanted = JSON.stringify(ids)
+    const erase = (table: string, where: string) => {
+      if (this.hasTable(table)) this.db.prepare(`DELETE FROM ${table} WHERE owner = ?1 AND ${where}`).run(owner, wanted)
+    }
+    erase('outbox_schedule_queue', `coalesce(payload_json->>'$.alert.id', payload_json->>'$.alert.escalation.itemId') IN (SELECT value FROM json_each(?2))`)
+    erase('attention_ledger', `coalesce(payload_json->>'$.ref', payload_json->>'$.itemId') IN (SELECT value FROM json_each(?2))`)
   }
 
   markCandidateDoneByEntity(owner: string, entityKey: string, at: number): number {

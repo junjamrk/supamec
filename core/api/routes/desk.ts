@@ -88,13 +88,11 @@ export async function handleWebhookRoute(
     const rawBody = await readRawBody(req)
     const sigHeader = headerValue(req.headers['x-mec-signature']) ?? headerValue(req.headers['x-webhook-signature'])
     const tsHeader = headerValue(req.headers['x-mec-timestamp']) ?? headerValue(req.headers['x-webhook-timestamp'])
-    const eventId = headerValue(req.headers['x-mec-event-id']) ?? headerValue(req.headers['x-webhook-id'])
     const verified = verifyWebhookRequest({
       secret,
       rawBody,
       signatureHeader: sigHeader,
       timestampHeader: tsHeader,
-      eventId,
       nowMs: deps.clock.now().getTime(),
       deduplicator: deps.webhookDeduplicator,
     })

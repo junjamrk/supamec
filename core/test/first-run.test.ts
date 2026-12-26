@@ -7,15 +7,19 @@ import { it, type TestContext } from 'node:test'
 import { RuntimeRegistry } from '../runtime/adapter.ts'
 import { ProgramAssistants } from '../runtime/program-assistants.ts'
 import { ProgramDirectory } from '../runtime/programs.ts'
+import { ensureKeyProgram } from '../runtime/programs/key.ts'
 import { InstallError, installProgram, type InstallScope } from '../runtime/programs/install.ts'
 import { parseSystemProxy } from '../runtime/programs/system-proxy.ts'
 import { seedChiefSpec } from '../harness/chief-spec.ts'
 import type { ProviderAccess } from '../model/provider-access.ts'
+import { ConnectionError } from '../model/connection-types.ts'
 import { ProviderConnections } from '../model/provider-connections.ts'
+import { UsageLedger } from '../model/usage.ts'
 import { keyCarriers, providerPresets } from '../model/provider-catalog.ts'
 import { SessionPreferences } from '../sessions/state.ts'
 import { sessionId } from '../sessions/model.ts'
 import { Store } from '../storage/store.ts'
+import { bootAcpDaemon } from './acp-daemon-fixture.ts'
 import { defaultInstall, until } from './default-install.ts'
 
 const mac = { skip: process.platform !== 'darwin' }
@@ -206,4 +210,56 @@ it('an owner who already worked with a supplied assistant keeps it on the left a
   const choice = (id: string) => new SessionPreferences(store.rawDb).list(owner).get(sessionId({ scenario: 'core', kind: 'assistant', key: [id] }))
   assert.equal(choice('used')?.listed, true)
   assert.equal(choice('untouched'), undefined)
+})
+
+it('the install button gets its reason from the real installer', mac, async t => {
+  const core = await bootAcpDaemon(t)
+  // Tests run offline and nothing is cached.
+  const refused = await core.api('POST', '/api/runtimes/programs/install', { id: 'pi' })
+  assert.deepEqual([refused.status, refused.body.code], [503, 'install_offline'])
+})
+
+/** Programs that can carry a key. Only looking for them and downloading them is replaced. */
+function keyPrograms(installable: boolean) {
+  const installed = new Set<string>(), asked: string[] = []
+  const programs = {
+    keyReader: (id: string) => installed.has(id) ? { kind: id, command: '/bin/echo', searchPath: '/usr/bin:/bin', args: [], modelFlag: '-m', schemaFlag: '-s' } : undefined,
+    async install(id: string) {
+      asked.push(id)
+      if (!installable) throw Error('no room')
+      installed.add(id)
+    },
+  } as unknown as ProgramDirectory
+  return { programs, asked }
+}
+
+it('a key pasted on a clean Mac installs the agent that carries it, or says that it could not', async () => {
+  const works = keyPrograms(true)
+  assert.equal((await ensureKeyProgram(works.programs, { wireApi: 'chat' }))?.program, 'pi')
+  assert.deepEqual(works.asked, ['pi'])
+  await assert.rejects(ensureKeyProgram(keyPrograms(false).programs, { wireApi: 'chat' }),
+    (error: unknown) => error instanceof ConnectionError && error.message === 'install_failed')
+})
+
+it('a key saved before the update gets its agent at start, and reading then catches up once', async t => {
+  const start = async (installable: boolean) => {
+    const dir = mkdtempSync(join(tmpdir(), 'saved-key-')), store = new Store(':memory:')
+    t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }) })
+    const { programs, asked } = keyPrograms(installable)
+    Object.assign(store.context.services, { programs, usage: new UsageLedger({ db: store.rawDb, owner, now: () => 1 }) })
+    writeFileSync(join(dir, 'providers.json'), JSON.stringify({
+      activeModel: 'chat-1', activeProviderId: 'p-1', roleBindings: { chief: { primary: { providerId: 'p-1', model: 'chat-1' } } },
+      customProviders: [{ id: 'p-1', name: 'Loop', baseUrl: 'http://127.0.0.1:9/v1', wireApi: 'chat', enabled: true, models: ['chat-1'], defaultModel: 'chat-1',
+        revision: '6f1d3b0c-2a4e-4a9b-9c7d-5e8f0a1b2c3d', authCommand: { command: 'supamec-provider-key', args: ['a'.repeat(64)] } }],
+    }))
+    const access = { account: () => 'a'.repeat(64), has: () => true, get: () => 'FAKE-KEY', require: () => 'FAKE-KEY', change() {} } as unknown as ProviderAccess
+    let resumed = 0
+    store.context.services.onReadingResume.add(async () => { resumed += 1 })
+    const connections = new ProviderConnections({ store, owner, stateDir: dir, access, now: () => 1, reload() {} })
+    await connections.ensurePrograms()
+    await connections.ensurePrograms()
+    return { asked, resumed }
+  }
+  assert.deepEqual(await start(true), { asked: ['pi'], resumed: 1 })
+  assert.equal((await start(false)).resumed, 0, 'nothing can read yet')
 })

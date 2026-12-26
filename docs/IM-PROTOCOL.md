@@ -153,13 +153,7 @@ LarkAgentX 走飞书网页端的非公开协议，没有开源许可证，作者
 在仓库根目录使用 Node 24。常规测试使用模拟平台响应、隔离 SQLite 和本机临时 HTTP 服务，不连接真实 IM。
 
 ```sh
-node --test core/test/optional-messaging.test.ts core/test/im-live.test.ts core/test/person-identity.test.ts core/test/shared-matter.test.ts
-```
-
-使用现有的隔离服务辅助程序和已安装的本机 Radicale 可运行真实 CalDAV 读写。该命令在随机回环端口启动独立服务，使用新的临时目录，退出时停止服务并清理。需要 core/test/radicale-server.mjs 中 RADICALE_BIN 指向可执行程序。
-
-```sh
-MEC_TEST_RADICALE=1 node --test core/test/shared-matter.test.ts
+node --test core/test/source-choices.test.ts core/test/im-live.test.ts core/test/person-identity.test.ts
 ```
 
 以上测试不验证平台生产账号的实际授权、限流、VPN、消息送达或人工验收。
