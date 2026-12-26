@@ -103,7 +103,12 @@ export class AppHotReloader {
         this.debounceTimers.delete(appId)
         const changed = [...(this.pendingFiles.get(appId) ?? [])]
         this.pendingFiles.delete(appId)
-        void this.reconcile(appId, changed)
+        void this.reconcile(appId, changed).then((event) => {
+          // Not taken yet, so these files still count when the folder is valid again.
+          if (event?.type === 'reload_error' && this.watchers.has(appId)) {
+            this.pendingFiles.set(appId, new Set([...changed, ...(this.pendingFiles.get(appId) ?? [])]))
+          }
+        })
       }, this.deps.debounceMs ?? 120)
       timer.unref?.()
       this.debounceTimers.set(appId, timer)

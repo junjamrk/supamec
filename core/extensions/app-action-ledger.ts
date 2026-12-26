@@ -146,6 +146,10 @@ export class AppActionLedger {
     return this.getAction(owner, actionLogId)
   }
 
+  setOutboundIntent(owner: string, actionLogId: string, outboundIntentId: string): void {
+    this.db.prepare('UPDATE app_action_ledger SET outbound_intent_id = ? WHERE owner = ? AND action_log_id = ?').run(outboundIntentId, owner, actionLogId)
+  }
+
   listExecutingActions(owner?: string): AppActionLedgerEntry[] {
     const rows = owner
       ? (this.db.prepare("SELECT * FROM app_action_ledger WHERE owner = ? AND outcome = 'executing'").all(owner) as Array<Record<string, unknown>>)
@@ -154,25 +158,16 @@ export class AppActionLedger {
   }
 
   /**
-   * Settles `executing` rows left behind by a dead process. One that had already sent its request, or that may
-   * have changed the paper book, ends as `unknown`; the others never got that far.
+   * Settles an `executing` row nobody works on any more. One that had already sent its request, or that may have
+   * changed the paper book, ends as `unknown`; any other never got that far.
    */
-  failInterruptedExecutingActions(
-    owner?: string,
-    shouldFailRow?: (entry: AppActionLedgerEntry) => boolean,
-  ): number {
-    const rows = this.listExecutingActions(owner)
-    let count = 0
-    for (const entry of rows) {
-      if (shouldFailRow && !shouldFailRow(entry)) continue
-      const sent = readSentWrite(entry.result)
-      const outcome = sent || (entry.simulatedPaper && entry.amount !== null) ? 'unknown' : 'denied'
-      const res = this.db
-        .prepare("UPDATE app_action_ledger SET outcome = ?, result_json = ? WHERE owner = ? AND action_log_id = ? AND outcome = 'executing'")
-        .run(outcome, JSON.stringify({ error: 'interrupted_during_execution', ...(sent && { _sentWrite: sent }) }), entry.owner, entry.actionLogId)
-      count += Number(res.changes)
-    }
-    return count
+  settleInterruptedAction(entry: AppActionLedgerEntry): AppActionLedgerEntry | null {
+    const sent = readSentWrite(entry.result)
+    const outcome = sent || (entry.simulatedPaper && entry.amount !== null) ? 'unknown' : 'denied'
+    return this.updateActionOutcome(
+      entry.owner, entry.actionLogId, outcome, { error: 'interrupted_during_execution', ...(sent && { _sentWrite: sent }) },
+      { expectedOutcome: 'executing' },
+    )
   }
 
   listScheduledAutoUndoActions(owner?: string): AppActionLedgerEntry[] {
@@ -200,11 +195,18 @@ export class AppActionLedger {
     return rows.map((r) => this.mapActionRow(r))
   }
 
-  /** The oldest execution of this action whose effect nobody has confirmed or ruled out. */
-  findUnresolvedAction(owner: string, appId: string, actionId: string): AppActionLedgerEntry | null {
+  /**
+   * The oldest execution whose effect nobody has confirmed or ruled out, and which therefore holds this action back:
+   * one of the same action or, for an action that moves money, any the app moved money with.
+   */
+  findUnresolvedAction(owner: string, appId: string, actionId: string, movesMoney: boolean): AppActionLedgerEntry | null {
     const row = this.db
-      .prepare("SELECT * FROM app_action_ledger WHERE owner = ? AND app_id = ? AND action_id = ? AND outcome = 'unknown' ORDER BY created_at ASC LIMIT 1")
-      .get(owner, appId, actionId) as Record<string, unknown> | undefined
+      .prepare(`
+        SELECT * FROM app_action_ledger
+        WHERE owner = ? AND app_id = ? AND outcome = 'unknown' AND (action_id = ? OR (? = 1 AND involves_money = 1))
+        ORDER BY created_at ASC LIMIT 1
+      `)
+      .get(owner, appId, actionId, movesMoney ? 1 : 0) as Record<string, unknown> | undefined
     return row ? this.mapActionRow(row) : null
   }
 

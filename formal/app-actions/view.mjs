@@ -6,7 +6,7 @@ const outside = { none: '', travelling: ', request on its way', took: ', the ser
 export function state(v) {
   const row = v.row[1]
   if (row === 'none') return 'Not asked for'
-  if (row === 'pending') return v.draft[1] ? 'Waiting for the owner' : 'Shown as waiting, can no longer be approved'
+  if (row === 'pending') return 'Waiting for the owner'
   if (row === 'scheduled') return 'Waiting out the undo window'
   if (row === 'executing') {
     if (v.work[1] === 'idle') return 'Shown as running, nobody runs it'
@@ -27,7 +27,7 @@ export const colors = { Before: 'blue', Running: 'yellow', Open: 'orange', Settl
 
 const labels = {
   Request: 'the app or the chief asks', SayNo: 'the owner says no', UndoWindowEnds: 'the undo window ends',
-  DraftExpires: '30 minutes pass', GateRefuses: 'the outbound gate refuses', WorkerSends: 'the app uses its one request',
+  DraftExpires: '30 minutes pass', DraftIsRenewed: 'the request is drafted again', GateRefuses: 'the outbound gate refuses', WorkerSends: 'the app uses its one request', WorkerIsHeldBack: 'an earlier outcome is unknown, so nothing is sent',
   AnswerComes: 'the answer comes', AnswerLost: 'the connection breaks', ActionTimesOut: 'the app says nothing for 45 s',
   WorkerDies: 'the app stops', StopEnds: 'the app is stopped', Restart: 'Core restarts', Wake: 'the app cannot start',
 }

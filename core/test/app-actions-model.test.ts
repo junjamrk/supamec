@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
@@ -16,11 +16,10 @@ import { OutboundChannelRouter } from '../outbound/router.ts'
 import { EgressBroker } from '../security/egress-broker.ts'
 import { migrate } from '../storage/migrate.ts'
 import { MIGRATIONS } from '../storage/migrations/index.ts'
-import { until } from './default-install.ts'
+import { defaultInstall, installApp, until } from './default-install.ts'
 
 // The model in formal/app-actions, played against the real gate, worker process and proxy.
-// A test marked `expectFailure` is a finding of that model. Once its defect is fixed the test reports a failure:
-// remove the mark, and the finding from formal/app-actions/README.md.
+// Each test named `<finding>: …` is an order of events that model found to break the code of its time.
 
 const workerCode = (version: number) => `
 const wait = ms => new Promise(done => setTimeout(done, ms))
@@ -61,10 +60,10 @@ async function broker(t: TestContext) {
   save('app.json', JSON.stringify({
     protocol: 'supamec.app.v2', id: 'trader', name: 'Trader', version: '1.0.0', author: 'T', description: 'Trades.', provenance: 'owner_authored',
     tabs: [{ id: 'main', title: 'Main', entryPath: 'ui/index.html' }], workerEntryPath: 'worker/index.mjs',
-    actions: [{
-      id: 'buy', title: 'Buy', description: 'Buys.', kind: 'financial_order', risk: 'money', defaultAutonomy: 'ask',
+    actions: ['buy', 'sell'].map(id => ({
+      id, title: id, description: 'Trades.', kind: 'financial_order', risk: 'money', defaultAutonomy: 'ask',
       spendLimits: { currency: 'USD', maxAmountPerAction: 100, maxDailyAmount: 200 }, egressDomains: ['api.broker.test'],
-    }],
+    })),
     permissions: { egressDomains: ['api.broker.test'] },
   }))
   save('ui/index.html', '<p>x</p>')
@@ -78,8 +77,8 @@ async function broker(t: TestContext) {
     app, seen, server, clock, gate, dir, save, decide,
     restart: async () => { await app.runtime.close(); app.runtime = start() },
     outcome: (id: string) => app.runtime.storage.getAction('alice', id)?.outcome,
-    order: async (order: string, args: object = {}) => {
-      const asked = await app.runtime.invokeGatedAction({ owner: 'alice', appId: 'trader', actionId: 'buy', caller: 'app_worker', args: { amount: 60, order, ...args } })
+    order: async (order: string, args: object = {}, actionId = 'buy') => {
+      const asked = await app.runtime.invokeGatedAction({ owner: 'alice', appId: 'trader', actionId, caller: 'app_worker', args: { amount: 60, order, ...args } })
       assert.equal(asked.outcome, 'pending_owner_approval', asked.reason)
       return asked.actionLogId
     },
@@ -103,7 +102,7 @@ test('an order approved while its app is being switched off is not sent', async 
   assert.equal(seen.length, 0)
 })
 
-test('idle-stop: a poll that ends during an order does not stop the order', { expectFailure: /cut off/ }, async t => {
+test('idle-stop: a poll that ends during an order does not stop the order', async t => {
   const { app, order, decide, seen } = await broker(t)
   const id = await order('a', { think: 7_000 })
   const poll = app.runtime.processHost.runScheduledSourcePoll('trader', 'quotes')
@@ -114,7 +113,7 @@ test('idle-stop: a poll that ends during an order does not stop the order', { ex
   assert.deepEqual([result.outcome, seen.length], ['executed', 1], `The order was cut off: ${result.reason}`)
 })
 
-test('newer-code: an order runs the code it was approved for', { expectFailure: /other code/ }, async t => {
+test('newer-code: an order runs the code it was approved for', async t => {
   const { order, decide, save, seen } = await broker(t)
   const id = await order('a')
   const running = decide(id, 'approve')
@@ -123,7 +122,7 @@ test('newer-code: an order runs the code it was approved for', { expectFailure: 
   assert.deepEqual(seen.filter(sent => sent.version !== 1), [], 'The order was sent by other code than the approved one')
 })
 
-test('older-code: a new version of the worker is loaded although the folder was briefly invalid', { expectFailure: /other code/ }, async t => {
+test('older-code: a new version of the worker is loaded although the folder was briefly invalid', async t => {
   const { app, order, decide, save, dir, seen } = await broker(t)
   const events: AppHotReloadEvent['type'][] = []
   app.runtime.hotReloader.onEvent(event => { events.push(event.type) })
@@ -139,18 +138,18 @@ test('older-code: a new version of the worker is loaded although the folder was 
   assert.deepEqual(seen.map(sent => sent.version), [2], 'The order was sent by other code than the approved one')
 })
 
-test('sent-over-unknown: a second order is held once the outcome of the first is unknown', { expectFailure: /second order left/ }, async t => {
+test('sent-over-unknown: a second order is held once the outcome of the first is unknown', async t => {
   const { order, decide, server, seen, outcome } = await broker(t)
-  const first = await order('a'), second = await order('b', { think: 1_500 })
+  const first = await order('a'), second = await order('b', { think: 1_500 }, 'sell')
   server.answer = async order => { if (order === 'a') throw new Error('socket hang up'); return { statusCode: 200, body: '' } }
   const running = [decide(first, 'approve'), decide(second, 'approve')]
   await running[0]
   assert.deepEqual([outcome(first), seen.length], ['unknown', 1])
   await running[1]
-  assert.equal(seen.length, 1, 'The second order left')
+  assert.deepEqual([outcome(second), seen.length], ['denied', 1], 'The second order left')
 })
 
-test('late-answer: an order the server confirms is not kept as denied', { expectFailure: /thrown away/ }, async t => {
+test('late-answer: an order the server confirms is not kept as denied', async t => {
   const { app, order, decide, server, outcome } = await broker(t)
   let answer = () => {}
   server.answer = () => new Promise(done => { answer = () => done({ statusCode: 201, body: '' }) })
@@ -159,13 +158,12 @@ test('late-answer: an order the server confirms is not kept as denied', { expect
   await until(() => app.runtime.storage.listExecutingActions('alice').some(row => (row.result as { _sentWrite?: unknown })._sentWrite), 'the order to leave')
   process.kill(app.runtime.processHost.getStatus('trader').pid!, 'SIGKILL')
   assert.equal((await running).outcome, 'unknown')
-  await decide(id, 'did_not_happen').catch(() => undefined)
+  await assert.rejects(decide(id, 'did_not_happen'), /has not answered yet/)
   answer()
-  await sleep(300)
-  assert.notEqual(outcome(id), 'denied', 'The answer of the server was thrown away')
+  await until(() => outcome(id) === 'executed', 'the answer of the server to be kept')
 })
 
-test('not-told: the owner hears about an order whose outcome was lost in a restart', { expectFailure: /not told/ }, async t => {
+test('not-told: the owner hears about an order whose outcome was lost in a restart', async t => {
   const { app, leftBehind, restart, outcome } = await broker(t)
   const id = leftBehind(spawnSync(process.execPath, ['-e', '']).pid)
   await restart()
@@ -173,21 +171,46 @@ test('not-told: the owner hears about an order whose outcome was lost in a resta
   assert.ok(app.runtime.listNotifications().some(notice => notice.kind === 'action_unknown'), 'The owner was not told')
 })
 
-test('stuck: an order is settled although another program got the old process number', { expectFailure: /still executing/ }, async t => {
+test('not-told: a Core that crashed during an order alerts the owner when it is back', async t => {
+  const first = await defaultInstall(t)
+  await installApp(t, first, 'desk', {
+    workerEntryPath: 'worker/index.mjs',
+    actions: [{
+      id: 'order', title: 'Order', description: 'Orders on paper.', kind: 'financial_order', defaultAutonomy: 'ask',
+      spendLimits: { currency: 'USD', maxAmountPerAction: 100 },
+    }],
+  }, { 'worker/index.mjs': 'export const onAction = () => new Promise(() => {})' })
+  const { actionLogId } = (await first.post('/api/apps/v2/desk/actions/invoke', { actionId: 'order', args: { amount: 60 } })).body
+  first.post(`/api/apps/v2/desk/actions/${actionLogId}/decision`, { decision: 'approve' }).catch(() => undefined)
+  const outcome = async (core: typeof first) =>
+    (await core.get('/api/apps/v2/desk/actions')).body.items.find((row: { actionLogId: string }) => row.actionLogId === actionLogId).outcome
+  await until(async () => await outcome(first) === 'executing', 'the order to run')
+  await first.crash()
+
+  const second = await defaultInstall(t, state => cpSync(first.state, state, { recursive: true, filter: path => !path.endsWith('.sock') }))
+  assert.equal(await outcome(second), 'unknown')
+  const db = new DatabaseSync(join(second.state, 'super-agent.sqlite'), { readOnly: true })
+  t.after(() => db.close())
+  await until(() => db.prepare("SELECT 1 FROM outbox_schedule_queue WHERE coalesce_key LIKE 'app:%:action_unknown'").get(), 'the alert')
+})
+
+test('stuck: an order is settled although another program got the old process number', async t => {
   const { leftBehind, restart, outcome } = await broker(t)
   const other = spawn('/bin/sleep', ['60'])
   t.after(() => { other.kill() })
-  const id = leftBehind(other.pid!)
+  // The other program may also be the new Core itself.
+  const ids = [other.pid!, process.pid].map(leftBehind)
   await restart()
-  assert.notEqual(outcome(id), 'executing', 'The order is still executing')
+  assert.deepEqual(ids.map(outcome), ['unknown', 'unknown'], 'The order is still executing')
 })
 
-test('expired: an order shown as waiting for approval can be approved', { expectFailure: /cannot be approved/ }, async t => {
-  const { order, decide, clock, gate, outcome } = await broker(t)
+test('expired: an order shown as waiting for approval can be approved', async t => {
+  const { order, decide, clock, gate, outcome, seen } = await broker(t)
   const id = await order('a')
   await clock.advanceBy(31 * 60_000)
-  gate.expireUnattended('alice')
-  if (outcome(id) !== 'pending_owner_approval') return
+  assert.equal(gate.expireUnattended('alice').length, 1)
+  assert.equal(outcome(id), 'pending_owner_approval')
   const result = await decide(id, 'approve')
   assert.equal(result.outcome, 'executed', `It was shown as waiting and cannot be approved: ${result.reason}`)
+  assert.equal(seen.length, 1)
 })
