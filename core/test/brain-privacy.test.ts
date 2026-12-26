@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { it, type TestContext } from 'node:test'
+import type { Ref } from '../domain.ts'
+import { buildAutoScopedFacts } from '../reading/twin.ts'
+import { Store } from '../storage/store.ts'
 import { bootAcpDaemon, script, type StubStep } from './acp-daemon-fixture.ts'
 import { bootBrain } from './brain-daemon-fixture.ts'
 
@@ -83,4 +86,25 @@ it('a link placed among the pages does not let the brain read a file outside it'
   const read = await core.api('GET', '/api/memory/pages/work/pages/escape')
   assert.notEqual(read.status, 200)
   assert.doesNotMatch(JSON.stringify(read.body), /Private file/u)
+})
+
+it('a fact noted about a person is not assumed to be known to them when a reply goes out by itself', (t) => {
+  const store = new Store(':memory:')
+  t.after(() => store.close())
+  const ref = (kind: string, id: string) => `ref:feishu/acme/${kind}/${id}` as Ref
+  const at = Date.parse('2026-12-24T07:00:00.000Z'), alice = ref('participant', 'alice')
+  const learn = (value: string, sourceRef: string) => store.claims.reconcileClaim({
+    owner: 'me', brain: 'work', subjectId: alice, predicate: 'role', qualifier: value, value, trustTag: 'agent_consolidated', sensitivity: 'normal',
+    occurredAt: new Date(at).toISOString(), recordedAt: new Date(at).toISOString(), sourceRef, sourceQuote: value,
+  })
+  const own = ref('message', 'hers'), direct = ref('conversation', 'dm')
+  store.ingest('feishu', { id: own, stream: direct, author: alice, authorKind: 'human', isSelf: false, kind: 'message.created', occurredAt: new Date(at).toISOString(),
+    content: { blocks: [{ type: 'text', spans: [{ type: 'text', text: 'Okapi' }] }] } }, direct, true, new Date(at).toISOString(), ref('participant', 'me'))
+  learn('Zanzibar', 'somebody else said so')
+  learn('Okapi', own)
+  const allowed = JSON.stringify(buildAutoScopedFacts(store, {
+    owner: 'me', project: 'p', connector: 'feishu', sessionOwner: ref('participant', 'me'), stream: direct, direct: true, aliases: [], sensitivity: 'normal', timeZone: 'UTC',
+  }, alice, at))
+  assert.match(allowed, /Okapi/u)
+  assert.doesNotMatch(allowed, /Zanzibar/u)
 })
