@@ -142,7 +142,7 @@ export function downgradePlanToManual(
 
 // Old records can carry a business intent alongside a synthetic send/conversation.
 // Prefer the stored action and registered channel over that legacy envelope.
-export function isChatDelivery(ctx: GateContext, intent: OutboundIntentRecord,
+export function isChatDelivery(ctx: Pick<GateContext, 'store' | 'channelRouter'>, intent: OutboundIntentRecord,
   channel = intent.sendChannel ?? intent.actionIntent?.channel ?? defaultManualChannel(ctx)): boolean {
   if (!streamSchema.safeParse(intent.target).success || intent.op.kind === 'action'
       || (intent.actionKind && intent.actionKind !== 'message')) return false

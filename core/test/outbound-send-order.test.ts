@@ -7,7 +7,7 @@ import { VirtualClock } from '../clock.ts'
 import { SourceDelivery } from '../connectors/source-delivery.ts'
 import { parseRef, type Change, type Ref } from '../domain.ts'
 import { OutboundGate } from '../outbound/gate.ts'
-import type { OutboundIntentRecord } from '../outbound/intents.ts'
+import { bindingOf, type OutboundIntentRecord } from '../outbound/intents.ts'
 import { OutOfBandActionReviewer } from '../outbound/reviewer.ts'
 import { OutboundChannelRouter } from '../outbound/router.ts'
 import { UnifiedMatterLedger } from '../personal/matters.ts'
@@ -194,6 +194,38 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 
 describe('the send flow keeps the order the model checks', () => {
   type Core = ReturnType<ReturnType<typeof lab>['boot']>
+  it('a chat message on a non-source channel waits visibly for its receipt, without another send', async t => {
+    const room = lab(t)
+    const core = room.boot()
+    await room.asked(core, 'ask')
+    await room.clock.advanceBy(6000)
+    let calls = 0
+    let visible = false
+    const gate = new OutboundGate({
+      store: core.store.outbound, clock: room.clock, breaker: core.store.breaker,
+      connector: {
+        async write() { calls++; return { state: 'unknown' } },
+        async reconcile() { return visible ? { state: 'confirmed', receipt: ref('message', 'received') } : { state: 'unknown' } },
+      },
+    })
+    const draft = gate.createDraft({
+      owner, initiatedBy: 'owner', project: 'session/' + (await core.session()).id, sourceRef: 'manual',
+      target: dm, targetKind: 'dm', op: { kind: 'send', text: 'The blue one.' },
+      knowledgeRevisions: [], audience: [peer], grantVersion: 'manual', ownerHasSentToTarget: true,
+      provenance: [{ kind: 'conversation', ref: dm, sensitivity: 'normal' }],
+    })
+    const sent = await gate.approveAndSubmit(owner, draft.idempotencyKey, { ...bindingOf(draft), acknowledgedRedLines: true })
+    assert.equal(sent.state, 'unknown')
+    await gate.sweepAutoUndo(owner)
+    assert.equal((await core.told()).notices.length, 1)
+    visible = true
+    await room.clock.advanceBy(60_000)
+    await gate.sweepAutoUndo(owner)
+    assert.equal((await core.told()).notices.length, 0)
+    assert.equal(gate.getIntent(owner, draft.idempotencyKey)?.state, 'confirmed')
+    assert.equal(calls, 1)
+  })
+
   it('a matter timer and an incoming question never send two answers to the same conversation head', async t => {
     const room = lab(t)
     const core = room.boot()

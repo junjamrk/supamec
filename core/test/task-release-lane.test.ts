@@ -90,7 +90,7 @@ function rooms(t: TestContext, options: { live: boolean; file?: string }) {
   work.finding(job, { kind: 'task', id: rootB.id, summary: itemB, quote: itemB, related: null }, closedAt)
   work.finishStage(job, 'digest', closedAt, 'digest')
   work.projected(job, rootB.id, closedAt)
-  return { store, itemA, itemB, rootB, closedAt, job, stop }
+  return { store, itemA, itemB, rootB, closedAt, job, stop, details }
 }
 
 function change(store: Store, item: string, status: 'new' | 'resolved', nowMs: number) {
@@ -106,7 +106,7 @@ describe('等待事项的回复在来源重开和服务恢复之后', () => {
     const dir = mkdtempSync(join(tmpdir(), 'held-reply-'))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
     const file = join(dir, 'core.db')
-    const { store, itemA, itemB, rootB, job, closedAt, stop } = rooms(t, { live: true, file })
+    const { store, itemA, itemB, rootB, job, closedAt, stop, details } = rooms(t, { live: true, file })
     const task = { scope: job.scope, version, item: itemB, anchor: rootB.id }
     const permit = await taskPermit(store, owner, task, closedAt + 1)
     assert.ok(permit)
@@ -130,12 +130,14 @@ describe('等待事项的回复在来源重开和服务恢复之后', () => {
     t.after(() => restarted.close())
     restarted.context.services.taskLedger = services
     const work = new ReadingWork(restarted.rawDb)
+    // After restart the reader can see the saved draft and finish without publishing a second one.
+    if (!pointer) work.finishStage(job, 'deep', closedAt + 2, 'already-saved')
     const later = closedAt + 3 * 86_400_000
     const jobs = () => work.next(job, { idleMs: 100, size: 1 }, later).filter(row => row.stage === 'deep')
     const notices = () => readingNotices(restarted, owner, 'slack:dm-b', later)
     assert.equal(change(restarted, itemA, 'new', later).effect, 'updated')
     assert.equal(taskCurrent(restarted, owner, permit.ticket), false)
-    resumeTasks(restarted, owner, later + 2)
+    resumeTasks(restarted, owner, later)
     assert.equal(restarted.outbound.getIntent(owner, draft.idempotencyKey)?.state, 'denied')
     assert.equal(work.get(job, rootB.id)?.draft, null)
     assert.deepEqual(jobs(), [])
@@ -145,14 +147,20 @@ describe('等待事项的回复在来源重开和服务恢复之后', () => {
     ledger.upsertMatter({ owner, matterId: conflict, title: '冲突项', nowMs: later })
     new TaskLines(restarted.rawDb, owner).infer({ from: itemB, to: conflict, kind: 'conflict' }, 'agent', rootB.id, later)
     change(restarted, itemA, 'resolved', later + 1)
-    assert.equal(resumeTasks(restarted, owner, later + 2), false)
+    assert.equal(resumeTasks(restarted, owner, later + 1), false)
     assert.deepEqual(jobs(), [])
     ledger.resolveMatter({ owner, matterId: conflict, reason: 'completed', nowMs: later + 2 })
+    details.set(conflict, { id: conflict, state: 'done', resolution: { kind: 'owner' },
+      history: [{ state: 'done', occurredAt: new Date(later + 2).toISOString() }] })
     assert.equal(resumeTasks(restarted, owner, later + 2), true)
     assert.equal(resumeTasks(restarted, owner, later + 2), false)
     assert.deepEqual(notices(), [])
     assert.deepEqual(jobs().map(row => row.ids), [[rootB.id]])
     assert.equal(taskCurrent(restarted, owner, permit.ticket), false)
+    const refreshed = await taskPermit(restarted, owner, task, later + 2)
+    assert.ok(refreshed)
+    assert.equal(refreshed.current(), true)
+    assert.equal(refreshed.ticket.releasedAt, later + 2)
   })
 
   it('后件在等待中被办结时，不再放行，也不再提示等待', t => {
