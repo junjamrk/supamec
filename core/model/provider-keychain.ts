@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { accessSync, constants, lstatSync, realpathSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { createHash, randomBytes } from 'node:crypto'
+import { accessSync, constants, lstatSync, realpathSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir, userInfo } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import type { MasterKeychain } from '../security/vault.ts'
 import { z } from 'zod'
 
 /** Test-only capability supplied by the demo's parent. Never serialize in settings. */
@@ -267,4 +268,29 @@ export class ProviderKeychain {
       unavailable()
     }
   }
+}
+
+// The identifier travels with the encrypted file. Reusing the old directory starts a distinct vault.
+function vaultScope(stateDir: string): string {
+  const file = join(stateDir, 'vault.keychain.id')
+  try {
+    writeFileSync(file, randomBytes(32).toString('hex'), { flag: 'wx', mode: 0o600, flush: true })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  }
+  if (!lstatSync(file).isFile()) unavailable()
+  const id = readFileSync(file, 'utf8')
+  if (!/^[0-9a-f]{64}$/u.test(id)) unavailable()
+  return 'vault.' + id
+}
+
+export function vaultKeychain(stateDir: string, temporary?: TemporaryKeychain): MasterKeychain | undefined {
+  if (process.platform !== 'darwin' || testProcess() !== Boolean(temporary)) return undefined
+  if (!temporary && resolve(homedir()) !== resolve(userInfo().homedir)) return undefined
+  const target = temporary && testTarget(temporary)
+  // Keep the same signed system client across unsigned development builds.
+  let scope: string | undefined
+  const run = (operation: Operation) =>
+    runSecurityCli(stateDir, scope ??= vaultScope(stateDir), 'master', operation, target)
+  return { get: () => run({ op: 'get' }), put: secret => run({ op: 'put', secret }) }
 }
