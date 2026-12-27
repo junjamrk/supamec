@@ -15,15 +15,97 @@ const themeEngine = createThemeEngine()
 
 const AGENTS = Object.create(null)
 function agentOf(id) {
-  return AGENTS[id] || { id: id || 'agent', name: id || 'Agent', role: 'ACP', img: 'supamec' }
+  const known = typeof AGENTS !== 'undefined' ? AGENTS[id] : null
+  return known || { id: id || 'agent', name: id || 'Agent', role: 'ACP', img: 'supamec' }
 }
 function agentAvatar(id, size) {
   const ag = agentOf(id)
-  return PICTURES.has(ag.img) ? avatarHtml({ img: ag.img, label: ag.name }, size) : cliIconHtml(ag.preset ?? 'custom', ag.name, size)
+  if (typeof PICTURES !== 'undefined' && PICTURES.has(ag.img)) {
+    return avatarHtml({ img: ag.img, label: ag.name }, size)
+  }
+  return typeof cliIconHtml === 'function' ? cliIconHtml(ag.preset ?? 'custom', ag.name, size) : ''
 }
 function syncAgents(list) {
   for (const key of Object.keys(AGENTS)) delete AGENTS[key]
   for (const ag of list || []) AGENTS[ag.id] = ag
+}
+
+function loadLookMode() {
+  try {
+    if (typeof localStorage === 'undefined') return 'standard'
+    const v = localStorage.getItem('supamec.look.v1')
+    return (v === 'glass' || v === 'studio' || v === 'standard') ? v : 'standard'
+  } catch {
+    return 'standard'
+  }
+}
+
+function applyLookMode(mode) {
+  const valid = (mode === 'glass' || mode === 'studio') ? mode : 'standard'
+  if (typeof document !== 'undefined' && document.documentElement?.dataset) {
+    document.documentElement.dataset.smLook = valid
+  }
+  return valid
+}
+
+function setLookMode(nextMode) {
+  const valid = applyLookMode(nextMode)
+  ui.lookMode = valid
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem('supamec.look.v1', valid)
+  } catch {}
+  if (typeof renderStage === 'function' && ui.data) renderStage()
+}
+
+function renderLookSwitchHtml() {
+  const cur = ui.lookMode || 'standard'
+  const items = [
+    { id: 'studio', label: 'Studio' },
+    { id: 'standard', label: 'Standard' },
+    { id: 'glass', label: 'Glass' },
+  ]
+  return `<div class="us-look-switch" role="group" aria-label="${esc(isEn() ? 'Surface Look' : '表面质感')}">${items.map((it) => `<button type="button" data-us-look="${it.id}" class="${cur === it.id ? 'active' : ''}">${it.label}</button>`).join('')}</div>`
+}
+
+function aiDotMatrixSvg(size = 15) {
+  const pts = [
+    [2, 2], [7, 2], [12, 2],
+    [2, 7], [7, 7], [12, 7],
+    [2, 12], [7, 12], [12, 12],
+  ]
+  return `<svg class="us-ai-matrix" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true" style="flex-shrink:0">${pts.map(([x, y], i) => `<rect x="${x}" y="${y}" width="2.4" height="2.4" rx="0.8" fill="${i % 2 === 0 ? 'var(--pc-agent)' : 'var(--pc-green)'}"/>`).join('')}</svg>`
+}
+
+function onlineSourcesCountOf(data) {
+  const wsSources = data?.workspace?.sources
+  if (Array.isArray(wsSources)) {
+    return wsSources.filter((s) => s.on || s.phase === 'connected').length
+  }
+  const summaryCount = data?.workspace?.settings?.summary?.connectedSources
+  if (Number.isFinite(summaryCount)) return summaryCount
+  const accounts = data?.workspace?.settings?.accounts
+  if (Array.isArray(accounts)) return accounts.length
+  const sessions = data?.workspace?.sessions
+  if (Array.isArray(sessions)) {
+    return new Set(sessions.map((s) => s.sourceId).filter(Boolean)).size
+  }
+  return 0
+}
+
+function renderDraftCitationsHtml(ep) {
+  if (ep.customDraft || !Array.isArray(ep.draftParts) || !ep.draftParts.length) {
+    return esc(getDraftPlainText(ep))
+  }
+  return ep.draftParts.map((part) => {
+    if (!part.cite) return esc(part.text)
+    const c = part.cite
+    const attrs = c.obsId
+      ? `data-cite-obl="${esc(c.obligationId)}" data-cite-obs="${esc(c.obsId)}"`
+      : c.eventRef
+        ? `data-cite-obl="${esc(c.obligationId)}" data-cite-ev="${esc(c.eventRef)}"`
+        : ''
+    return `<button type="button" class="us-cite-chip" ${attrs} title="${esc(c.detail || c.label || '')}">${esc(part.text)} <span class="mono" style="opacity:0.75">[${esc(c.label || '1')}]</span></button>`
+  }).join('')
 }
 
 const veil = document.getElementById('privacy-veil')
@@ -49,7 +131,13 @@ const ui = {
   pollTimer: null,
   ruleState: null,        // { originId, proposal, selectedIndices, dryRun, ackIds, busy, error }
   undoAction: null,
+  hudBentoOpen: false,
+  appearPopOpen: false,
+  canvasInspectId: null,
+  lookMode: loadLookMode(),
 }
+
+applyLookMode(ui.lookMode)
 
 const $ = (id) => document.getElementById(id)
 
@@ -386,6 +474,14 @@ function renderSidebar() {
   const briefingTime = chief.briefingTime || next?.toLocaleTimeString(locale, { timeStyle: 'short', hourCycle: 'h23' }) || ''
 
   box.innerHTML = `
+    <button type="button" id="btn-side-search" class="us-side-search" title="${esc(isEn() ? 'Search tasks, commands, or ask Mec (⌘K)' : '搜索待办、命令或直接问 ' + assistantDisplayName() + ' (⌘K)')}">
+      <span class="row" style="gap:7px;min-width:0">
+        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;opacity:0.75"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span class="truncate">${esc(isEn() ? 'Search or ask…' : '搜索或问 ' + assistantDisplayName() + '…')}</span>
+      </span>
+      <kbd class="us-kbd">⌘K</kbd>
+    </button>
+
     <div id="mec-hero-card" class="mec-hero-card ${chiefActive ? 'active' : ''}" role="button" tabindex="0">
       ${chiefActive ? '<span class="side-bar"></span>' : ''}
       <div class="mec-hero-sheen"></div>
@@ -413,7 +509,8 @@ function renderSidebar() {
       </div>
 
       <div class="mec-hero-pulse-bar">
-        <svg width="36" height="14" viewBox="0 0 42 16" aria-hidden="true" style="flex-shrink:0">
+        ${aiDotMatrixSvg(14)}
+        <svg width="32" height="13" viewBox="0 0 42 16" aria-hidden="true" style="flex-shrink:0">
           <path class="mec-ecg-svg-path" d="M0 9 L9 9 L13 2 L18 14 L23 5 L27 9 L42 9" />
         </svg>
         <span id="mec-hero-ticker" class="truncate" style="font-size:11px;font-weight:600;color:var(--pc-ink)">${esc(pulseLines[mecPulseIdx % pulseLines.length])}</span>
@@ -426,21 +523,19 @@ function renderSidebar() {
       </div>
     </div>
 
-    <button data-route="desk" class="pinned-card mec-desk-secondary-card ${ui.route === 'desk' ? 'active' : ''}">
+    <button data-route="desk" class="us-nav-row ${ui.route === 'desk' ? 'active' : ''}">
       ${ui.route === 'desk' ? '<span class="side-bar"></span>' : ''}
-      <span class="icon-circle-purple">${icon('canvas', 18)}</span>
-      <div class="side-body">
-        <div class="between">
-          <span class="side-title">${esc(t('clues_tasks'))}</span>
-          ${pendingCnt > 0 ? `<span class="count-pill">${pendingCnt}</span>` : `<span class="text-xs bold" style="color:var(--pc-green)">${esc(t('tasks_all_clear'))}</span>`}
-        </div>
-        <div class="side-sub">${esc(blockedCnt ? t('tasks_sub_blocked', { n: blockedCnt }) : runningCnt ? t('tasks_sub_running', { n: runningCnt }) : t('tasks_sub_default'))}</div>
-      </div>
+      <span class="us-nav-ico">${icon('canvas', 16)}</span>
+      <span class="us-nav-title">${esc(t('clues_tasks'))}</span>
+      ${pendingCnt > 0
+        ? `<span class="count-pill">${pendingCnt}</span>`
+        : `<span class="us-nav-meta" style="color:var(--pc-green)">${esc(t('tasks_all_clear'))}</span>`}
     </button>
 
     ${workspace.sidebar()}
   `
 
+  document.getElementById('btn-side-search')?.addEventListener('click', () => openPalette())
   const heroCard = document.getElementById('mec-hero-card')
   const activateChiefHome = () => {
     const wasAlreadyChief = ui.route === 'chief'
@@ -976,20 +1071,37 @@ function renderEpisodeDetail() {
       </div>
     </section>
 
-    ${ep.status === 'pending' ? `
+    ${ep.status === 'pending' ? (() => {
+      const allAgents = Object.values(AGENTS)
+      const recAgent = allAgents.find((ag) => ag.id === ep.suggestedAgent) || allAgents[0]
+      const altAgents = recAgent ? allAgents.filter((ag) => ag.id !== recAgent.id) : []
+      return `
       <!-- Step 1: Delegation & Execution -->
       <section class="panel-card">
         <div class="between text-xs">
           <span class="bold">${esc(t('desk_detail_delegate'))}</span>
           <span class="muted">${esc(t('desk_detail_precheck'))}</span>
         </div>
-        <div class="row-wrap">
-          ${Object.values(AGENTS).map((ag) => `
-            <button data-dispatch="${esc(ag.id)}" class="btn-chip ${ep.suggestedAgent === ag.id ? 'rec' : ''}">
-              ${agentAvatar(ag.id, 18)}
-              <span>${esc(t(ep.suggestedAgent === ag.id ? 'desk_detail_ask_suggested' : 'desk_detail_ask', { name: ag.name }))}</span>
+        <div class="row-wrap" style="align-items:center">
+          ${recAgent ? `
+            <button data-dispatch="${esc(recAgent.id)}" class="btn-chip rec">
+              ${agentAvatar(recAgent.id, 18)}
+              <span>${esc(t(ep.suggestedAgent === recAgent.id ? 'desk_detail_ask_suggested' : 'desk_detail_ask', { name: recAgent.name }))}</span>
             </button>
-          `).join('')}
+          ` : ''}
+          ${altAgents.length ? `
+            <details class="us-more-agents">
+              <summary class="btn-chip">${esc(isEn() ? 'Other agent ▾' : '换个助手 ▾')}</summary>
+              <div class="us-more-agents-pop">
+                ${altAgents.map((ag) => `
+                  <button type="button" data-dispatch="${esc(ag.id)}" class="us-pop-row">
+                    ${agentAvatar(ag.id, 16)}
+                    <span>${esc(t('desk_detail_ask', { name: ag.name }))}</span>
+                  </button>
+                `).join('')}
+              </div>
+            </details>
+          ` : ''}
           ${ep.externalLink ? `<button id="btn-ext-link" class="btn-ink-sm">${esc(ep.externalLink.label)}</button>` : ''}
         </div>
         ${ep.job ? `
@@ -1006,7 +1118,8 @@ function renderEpisodeDetail() {
           </div>
         ` : `<div class="text-xs muted">${esc(t('desk_dispatch_hint'))}</div>`}
         ${rtCtrl.renderEpisodeSessionsHtml(ep)}
-      </section>
+      </section>`
+    })() + `
 
       <!-- Step 2: Cited Reply Draft & Actions -->
       ${ep.replyStatusKey ? `<div class="panel-card bold">${esc(t(ep.replyStatusKey))}</div>` : ''}
@@ -1083,14 +1196,12 @@ function renderEpisodeDetail() {
         </div>
       </section>
     `}
-
-    <!-- Progress & Handoff Timeline -->
-    <section class="stack-sm">
-      <div class="between text-xs muted">
-        <span class="bold" style="color:var(--pc-ink)">${esc(t('desk_detail_history', { n: ep.timeline.length }))}</span>
-        <span>${esc(t('desk_detail_synced'))}</span>
-      </div>
-      <div class="timeline">
+    <details class="us-tl-fold" ${ep.status !== 'pending' ? 'open' : ''}>
+      <summary class="us-tl-summary">
+        <span class="bold" style="color:var(--pc-ink)">${esc(t('desk_detail_history', { n: ep.timeline.length }))} ▾</span>
+        <span class="muted">${esc(t('desk_detail_synced'))}</span>
+      </summary>
+      <div class="timeline" style="margin-top:10px">
         ${ep.timeline.map((entry) => `
           <div class="tl-item">
             <span class="tl-dot"></span>
@@ -1105,7 +1216,7 @@ function renderEpisodeDetail() {
           </div>
         `).join('')}
       </div>
-    </section>
+    </details>
   `
 
   const back = $('btn-back-q')
@@ -1483,10 +1594,15 @@ function renderChiefStage() {
   const workingSessions = (ui.data.runtime?.sessions || []).filter((s) => s.status === 'working' || s.status === 'blocked')
   const memCount = ui.data.me?.memorySentences?.length ?? 0
   const agentName = assistantDisplayName()
-  const available = ui.data.runtime.runtimes.filter(r => r.auth === 'ok' && !r.hidden)
+  const available = (ui.data.runtime?.runtimes || []).filter(r => r.auth === 'ok' && !r.hidden)
   const delegate = item => available.find(r => r.id === item?.suggestedAgent) || available[0]
   const helper = delegate(topEp)
   const reference = pending.map(e => e.title.match(/\b[A-Z]+[_-]\d+\b/)?.[0]).find(Boolean) || topEp?.title
+  const en = isEn()
+  const onlineSourcesCount = onlineSourcesCountOf(ui.data)
+  const curThemeLabel = typeof themeEngine !== 'undefined' && typeof themeText === 'function'
+    ? t('cmd_theme', { name: themeText(themeEngine.getActiveTheme()) })
+    : (en ? 'Color Theme' : '颜色主题')
 
   $('stage-header').innerHTML = `
     <div class="row" style="gap:12px;">
@@ -1505,12 +1621,26 @@ function renderChiefStage() {
         <div class="text-xs muted">${esc(ui.data.me?.profile?.assistantRole || t('mec_default_role'))} · ${esc(t('session_chief_details'))}</div>
       </div>
     </div>
-    <div class="row-wrap">
-      <button type="button" id="btn-hdr-lang" class="btn-pill" style="font-weight:700" title="${esc(t('rail_lang_tip'))}">${isEn() ? '中文' : 'EN'}</button>
-      <a href="/mobile" class="btn-pill" style="text-decoration:none;font-weight:600" title="${esc(t('btn_mobile_tip'))}">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="3"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
-        <span>${esc(t('btn_mobile_ui'))}</span>
-      </a>
+    <div class="row-wrap" style="position:relative">
+      <div style="position:relative">
+        <button type="button" id="btn-hdr-appear" class="btn-pill" aria-expanded="${Boolean(ui.appearPopOpen)}">
+          <span>${esc(en ? 'Appearance ▾' : '外观 ▾')}</span>
+        </button>
+        ${ui.appearPopOpen ? `
+          <div class="us-hud-pop" style="right:0;top:38px;min-width:240px">
+            <div class="text-xs bold muted">${esc(en ? 'Surface Look' : '表面质感')}</div>
+            ${renderLookSwitchHtml()}
+            <button type="button" id="btn-hdr-theme" class="btn-pill" style="width:100%;justify-content:space-between;height:28px">
+              <span class="truncate">${esc(curThemeLabel)}</span>
+              <kbd class="us-kbd">⌘K ⌘T</kbd>
+            </button>
+            <div class="between" style="padding-top:6px;border-top:1px solid var(--us-edge)">
+              <button type="button" id="btn-hdr-lang" class="btn-pill" style="height:27px;font-weight:700" title="${esc(t('rail_lang_tip'))}">${en ? '中文' : 'EN'}</button>
+              <a href="/mobile" class="btn-pill" style="height:27px;text-decoration:none;font-weight:600" title="${esc(t('btn_mobile_tip'))}">${esc(t('btn_mobile_ui'))} ↗</a>
+            </div>
+          </div>
+        ` : ''}
+      </div>
       ${setupButton(chiefSetupId(ui.data.workspace), esc)}
       <button id="btn-open-latest" data-briefing class="btn-purple">${esc(t('past_briefings'))}</button>
       ${workspace.outboundModePillHtml?.() ?? ''}
@@ -1518,9 +1648,25 @@ function renderChiefStage() {
       ${privacyBtnHtml()}
     </div>
   `
+  $('btn-hdr-appear')?.addEventListener('click', (e) => {
+    e.stopPropagation()
+    ui.appearPopOpen = !ui.appearPopOpen
+    renderChiefStage()
+  })
+  $('stage-header')?.querySelectorAll?.('[data-us-look]')?.forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation()
+      setLookMode(btn.dataset.usLook)
+    }
+  })
+  $('btn-hdr-theme')?.addEventListener('click', () => {
+    ui.appearPopOpen = false
+    if (typeof openThemeQuickPick === 'function') openThemeQuickPick()
+  })
   $('btn-hdr-lang')?.addEventListener('click', () => {
-    toggleLanguage()
-    renderAll()
+    ui.appearPopOpen = false
+    if (typeof toggleLanguage === 'function') toggleLanguage()
+    if (typeof renderAll === 'function') renderAll()
   })
   $('mec-hdr-av-btn')?.addEventListener('click', () => profileCtrl.openProfileModal('assistant'))
   $('mec-hdr-role-pill')?.addEventListener('click', () => profileCtrl.openProfileModal('assistant'))
@@ -1552,30 +1698,54 @@ function renderChiefStage() {
     const delegateTo = delegate(ep)
     const draftText = getDraftPlainText(ep)
     const send = approvalControl(ep, ep === shortcutEp)
+    const job = ep.job
+    const agName = delegateTo?.name || agentName
+    let stepsHtml = ''
+    if (job?.status === 'running') {
+      stepsHtml = `<div class="us-plan-steps">
+        <div class="us-step-row is-done"><span class="us-step-check">✓</span><span>${esc(en ? `Synced context (${ep.systemOfRecord})` : `已同步原始上下文（${ep.systemOfRecord}）`)}</span></div>
+        <div class="us-step-row">${aiDotMatrixSvg(15)}<span class="us-shiny-text">${esc(job.summary || (en ? 'Running pre-check…' : '正在后台预检…'))}</span></div>
+      </div>`
+    } else if (job?.status === 'done') {
+      const takeaways = (job.bullets?.length ? job.bullets : [job.summary]).filter(Boolean).slice(0, 3)
+      stepsHtml = `<div class="us-plan-steps">${takeaways.map((b) => `<div class="us-step-row is-done"><span class="us-step-check">✓</span><span>${esc(b)}</span></div>`).join('')}</div>`
+    } else {
+      stepsHtml = `<div class="us-plan-steps">
+        <div class="us-step-row is-done"><span class="us-step-check">✓</span><span>${esc(ep.summary ? ep.summary : t('card_default_desc'))}</span></div>
+        <div class="us-step-row"><span class="us-step-ring"></span><span>${esc(en ? `Ready for pre-check by ${agName} or direct confirmation` : `可交由 ${agName} 预审，或核对引用与草稿后确认发送`)}</span></div>
+      </div>`
+    }
     return `
-      <article class="mec-focus-card">
-        <div class="between">
-          <div class="row" style="gap:7px;">
-            <span class="badge badge-purple">${esc(rankLabel)}</span>
-            <strong style="font-size:14.5px;">${esc(ep.title)}</strong>
-          </div>
-          <span class="badge badge-green">${esc(t('synced_from', { sor: ep.systemOfRecord }))}</span>
-        </div>
-        <div class="text-xs muted" style="line-height:1.5;">${esc(ep.summary ? ep.summary : t('card_default_desc'))}</div>
-        ${draftText ? `
-          <div class="mec-draft-box">
-            <div class="between" style="margin-bottom:4px;">
-              <span class="text-xs bold" style="color:var(--pc-agent)">${esc(t('send_to_prefix', { target: replyTarget(ep) }))}</span>
-              <span class="text-xs muted">${esc(t('edit_by_voice_hint'))}</span>
+      <article class="us-plan-card mec-focus-card">
+        <div class="us-plan-head">
+          <div class="between" style="gap:8px;flex-wrap:wrap">
+            <div class="row" style="gap:7px;min-width:0">
+              <span class="badge badge-purple">${esc(rankLabel)}</span>
+              <strong class="us-plan-title truncate">${esc(ep.title)}</strong>
             </div>
-            <div class="sx-auto-text">${esc(draftText)}</div>
+            <div class="row" style="gap:6px;flex-shrink:0">
+              ${ep.ageHours ? `<span class="badge badge-neutral mono us-tabular">${ep.ageHours}h</span>` : ''}
+              <span class="badge badge-green">${esc(t('synced_from', { sor: ep.systemOfRecord }))}</span>
+            </div>
           </div>
-        ` : ''}
-        <div class="between" style="flex-wrap:wrap;gap:8px;padding-top:2px;">
+        </div>
+        <div class="us-plan-tray">
+          ${stepsHtml}
+          ${draftText ? `
+            <div class="mec-draft-box" style="background:var(--sm-surface-1);border:0;box-shadow:var(--us-shadow-hairline);border-radius:12px;padding:10px 12px">
+              <div class="between" style="margin-bottom:5px;gap:8px;flex-wrap:wrap">
+                <span class="text-xs bold" style="color:var(--pc-agent)">${esc(t('send_to_prefix', { target: replyTarget(ep) }))}</span>
+                <span class="text-xs muted">${esc(t('edit_by_voice_hint'))}</span>
+              </div>
+              <div class="us-plan-draft sx-auto-text">${renderDraftCitationsHtml(ep)}</div>
+            </div>
+          ` : ''}
+        </div>
+        <div class="us-plan-actions">
           <div class="row-wrap" style="gap:6px;">
-            ${delegateTo ? `<button data-mec-dispatch="${esc(ep.id)}" data-mec-agent="${esc(delegateTo.id)}" class="btn-purple" style="height:29px;padding:0 12px;">${esc(t('session_assign', { agent: delegateTo.name }))}</button>` : ''}
-            ${ep.replyStatusKey ? '' : `<button data-mec-rewrite="${esc(ep.id)}" class="btn-pill" style="height:29px;">${esc(t('btn_softer_tone'))}</button>`}
-            <button data-go-desk="${esc(ep.id)}" class="btn-pill" style="height:29px;">${esc(t('btn_view_context'))}</button>
+            ${delegateTo ? `<button data-mec-dispatch="${esc(ep.id)}" data-mec-agent="${esc(delegateTo.id)}" class="btn-purple" style="height:30px;padding:0 12px;">${esc(t('session_assign', { agent: delegateTo.name }))}</button>` : ''}
+            ${ep.replyStatusKey ? '' : `<button data-mec-rewrite="${esc(ep.id)}" class="btn-pill" style="height:30px;">${esc(t('btn_softer_tone'))}</button>`}
+            <button data-go-desk="${esc(ep.id)}" class="btn-pill" style="height:30px;">${esc(t('btn_view_context'))}</button>
           </div>
           <button data-mec-approve="${esc(ep.id)}" ${ep === shortcutEp ? 'id="btn-approve"' : ''} ${send.disabled ? 'disabled' : ''} class="btn-ink-sm" style="height:30px;padding:0 15px;">${esc(send.label)}</button>
         </div>
@@ -1585,15 +1755,48 @@ function renderChiefStage() {
 
   renderChiefBody(`
     <div class="mec-core-stage">
-      <!-- Tier 1: Live Situational Pulse HUD -->
-      <div class="mec-live-hud">
-        <div class="row-wrap" style="gap:8px;">
-          <span class="mec-hud-pill"><span class="mec-hud-dot"></span><span>${t('hud_filter', { n: saved })}</span></span>
-          <span class="mec-hud-pill"><span class="mec-hud-dot verm"></span><span>${t('hud_sandbox', { n: workingSessions.length })}</span></span>
-          <span class="mec-hud-pill"><span>${t('hud_memory', { n: memCount })}</span></span>
-          ${workspace.eagerBar('global', { label: t('level_title') })}
+      <div class="us-hud-v-b-wrap">
+        <div class="mec-live-hud us-hud-single">
+          <div class="row-wrap" style="gap:7px;">
+            <button type="button" id="btn-hud-sources" class="us-conn-strip">
+              <span class="dot-green"></span>
+              <span class="us-tabular">${esc(en ? `${onlineSourcesCount} online` : `${onlineSourcesCount} 在线`)}</span>
+            </button>
+            <span class="mec-hud-pill"><span class="mec-hud-dot"></span><span>${t('hud_filter', { n: saved })}</span></span>
+            <span class="mec-hud-pill"><span class="mec-hud-dot verm"></span><span>${t('hud_sandbox', { n: workingSessions.length })}</span></span>
+            <span class="mec-hud-pill"><span>${t('hud_memory', { n: memCount })}</span></span>
+          </div>
+          <div class="row" style="gap:8px;">
+            <button type="button" id="btn-hud-bento" class="us-hud-pill-btn" aria-expanded="${Boolean(ui.hudBentoOpen)}">${esc(ui.hudBentoOpen ? (en ? 'Hide Telemetry ▴' : '收起遥测 ▴') : (en ? 'Live Telemetry ▾' : '展开实时遥测 ▾'))}</button>
+            ${pending.length > 0 ? `<button data-go-desk="" class="btn-link" style="font-size:12px;">${esc(t('hud_go_tasks', { n: pending.length }))}</button>` : ''}
+          </div>
         </div>
-        ${pending.length > 0 ? `<button data-go-desk="" class="btn-link" style="font-size:12px;">${esc(t('hud_go_tasks', { n: pending.length }))}</button>` : ''}
+        ${ui.hudBentoOpen ? `
+          <div class="us-hud-bento">
+            <div class="us-bento-tile">
+              <span class="text-xs muted">${esc(en ? 'Sources' : '数据源')}</span>
+              <strong class="us-tabular">${esc(en ? `${onlineSourcesCount} Online` : `${onlineSourcesCount} 个在线来源`)}</strong>
+              <button type="button" id="btn-bento-sources" class="btn-link" style="font-size:11.5px;padding:0;text-align:left">${esc(en ? 'Manage sources ->' : '管理来源 ->')}</button>
+            </div>
+            <div class="us-bento-tile">
+              <span class="text-xs muted">${esc(en ? '4-Stage Perception' : '四段感知')}</span>
+              <strong class="us-tabular">${t('hud_filter', { n: saved })}</strong>
+              <button type="button" class="btn-link" style="font-size:11.5px;padding:0;text-align:left" data-sx-settings-open="models">${esc(en ? 'Reading & budget ->' : '阅读收据与预算 ->')}</button>
+            </div>
+            <div class="us-bento-tile">
+              <span class="text-xs muted">${esc(en ? 'Clues & Sandbox' : '线索与沙箱')}</span>
+              <strong class="us-tabular">${esc(en ? `${pending.length} open · ${workingSessions.length} sandbox` : `${pending.length} 待办 · ${workingSessions.length} 沙箱`)}</strong>
+              <button type="button" class="btn-link" style="font-size:11.5px;padding:0;text-align:left" data-go-desk="">${esc(en ? 'Open desk ->' : '查看线索工作台 ->')}</button>
+            </div>
+            <div class="us-bento-tile">
+              <div class="between text-xs">
+                <span class="muted">${esc(en ? 'Brain & Autonomy' : '大脑与主动度')}</span>
+                <button type="button" class="btn-link" style="font-size:11.5px;padding:0" data-sx-brain-open="you">${t('hud_memory', { n: memCount })}</button>
+              </div>
+              ${workspace.eagerBar('global', { label: t('level_title') })}
+            </div>
+          </div>
+        ` : ''}
       </div>
 
       <!-- Tier 2: Proactive Report + Top 1-2 Priority Cards + Conversation Stream -->
@@ -1609,7 +1812,7 @@ function renderChiefStage() {
               : `
                 <div class="mec-fold-card" data-mec-expand="${esc(secondEp.id)}">
                   <div class="row" style="gap:8px;min-width:0;">
-                    <span class="badge badge-neutral">#02</span>
+                    <span class="badge badge-neutral mono">#02</span>
                     <strong class="truncate" style="font-size:13.5px;">${esc(secondEp.title)}</strong>
                     <span class="text-xs muted truncate">· ${esc(secondEp.person || secondEp.systemOfRecord)}</span>
                   </div>
@@ -1619,13 +1822,13 @@ function renderChiefStage() {
           ) : ''}
 
           ${restCount > 0 ? `
-            <div class="between" style="padding:8px 14px;border-radius:12px;background:var(--sm-surface-2);border:1px solid var(--pc-line);font-size:12px;">
+            <div class="between" style="padding:8px 14px;border-radius:14px;background:var(--us-subtle);box-shadow:var(--us-shadow-hairline);font-size:12px;">
               <span class="muted">${esc(t('rest_items_note', { n: restCount }))}</span>
               <button data-go-desk="" class="btn-link" style="font-weight:700;">${esc(t('rest_items_cta'))}</button>
             </div>
           ` : ''}
 
-          ${workspace.automations()}
+          ${workspace.automations?.() ?? ''}
           ${renderChiefAttention(ui.data)}
           ${stream.map((s) => {
             if (s.type === 'notif') {
@@ -1634,7 +1837,7 @@ function renderChiefStage() {
                   ${assistantAv(34)}
                   <div class="stack-sm" style="gap:5px;">
                     <div class="row text-xs"><span class="bold">${esc(agentName)}</span><span class="badge badge-neutral">${esc(t('core_reminder', { id: s.n.decisionId }))}</span><span class="muted">${fmtTime(s.n.deliveredAt)}</span></div>
-                    <div class="bubble-notice">
+                    <div class="bubble-notice" style="box-shadow:var(--us-shadow-hairline)">
                       <div class="text-sm bold">${esc(s.n.reason)}</div>
                       <div class="text-xs mono muted">${esc(t('ref_label', { refs: (s.n.knowledgeRefs || []).join(', ') || t('none') }))}</div>
                       <div class="row-wrap">
@@ -1650,7 +1853,7 @@ function renderChiefStage() {
                 ${s.r.isSelf ? ownerAv(34) : assistantAv(34)}
                 <div class="stack-sm" style="gap:4px;align-items:${s.r.isSelf ? 'flex-end' : 'flex-start'}">
                   <div class="row text-xs"><span class="bold">${esc(s.r.isSelf ? ownerDisplayName() : agentName)}</span><span class="muted">${fmtTime(s.r.at)}</span></div>
-                  <div class="${s.r.isSelf ? 'bubble-human' : 'bubble-neutral'}">
+                  <div class="${s.r.isSelf ? 'bubble-human' : 'bubble-neutral'}" style="box-shadow:var(--us-shadow-hairline)">
                     <div class="sx-auto-text">${esc(s.r.text)}</div>
                     ${s.r.reference ? `<div class="text-xs mono" style="color:var(--pc-agent);margin-top:4px;">${esc(t('ref_short', { ref: s.r.reference }))}</div>` : ''}
                     ${workspace.hostFactsBadgesHtml?.(s.r) ?? [s.r.verificationBadge].filter(Boolean).map(label => `<div class="text-xs muted">${esc(label)}</div>`).join('')}
@@ -1664,25 +1867,37 @@ function renderChiefStage() {
           ${workspace.chiefResults()}
         </div>
       </div>
-
-      <!-- Tier 3: Unified Super Omnibar -->
-      <div class="mec-omnibar-wrap">
-        <div class="mec-omnibar">
+      <div class="mec-omnibar-wrap sx-omnibar-dock">
+        <div class="mec-omnibar us-prompt-card comp-b">
           ${workspace.chiefFocusBarHtml?.() ?? ''}
-          <div class="row-wrap" style="gap:6px;">
+          <div class="row-wrap us-comp-b-chips">
             ${topEp && helper ? `<button data-mec-dispatch="${esc(topEp.id)}" data-mec-agent="${esc(helper.id)}" class="mec-omni-chip">${esc(t('session_assist', { agent: helper.name }))}</button>` : ''}
             ${kwChat ? `<button data-qpa="${esc(t('qpa_cmd_sla', { h: nextH }))}" class="mec-omni-chip">${esc(t('qpa_change_sla', { h: nextH }))}</button>` : ''}
             <button data-add-memory class="mec-omni-chip">${esc(t('qpa_remember'))}</button>
             ${reference ? `<button data-qpa="${esc(t('session_question', { task: reference }))}" class="mec-omni-chip">${esc(t('session_remind', { task: reference }))}</button>` : ''}
           </div>
-          <div class="composer-row" style="margin:0;">
-            <input id="pa-input" type="text" value="${esc(ui.chiefDraft ?? '')}" placeholder="${esc(t(helper ? 'session_default_prompt' : 'session_no_agent', { name: agentName, agent: helper?.name }))}" />
-            <button id="pa-send" class="send-circle" ${chiefRequest ? 'disabled' : ''} aria-label="${esc(t('session_send'))}">${chiefRequest ? '…' : '↑'}</button>
+          <div class="composer-row us-prompt-row">
+            <span class="us-capsule-av">${renderLivingAssistantAvatar(24)}</span>
+            <input id="pa-input" class="us-prompt-input" type="text" value="${esc(ui.chiefDraft ?? '')}" placeholder="${esc(t(helper ? 'session_default_prompt' : 'session_no_agent', { name: agentName, agent: helper?.name }))}" autocomplete="off" />
+            <button id="pa-send" class="send-circle us-send-btn" ${chiefRequest ? 'disabled' : ''} aria-label="${esc(t('session_send'))}">${chiefRequest ? '…' : '↑'}</button>
           </div>
         </div>
       </div>
     </div>
   `)
+  $('btn-hud-sources')?.addEventListener('click', () => workspace.settings?.('sources'))
+  $('btn-bento-sources')?.addEventListener('click', () => workspace.settings?.('sources'))
+  $('btn-hud-bento')?.addEventListener('click', () => {
+    ui.hudBentoOpen = !ui.hudBentoOpen
+    renderChiefStage()
+  })
+  document.querySelectorAll('[data-cite-obl]').forEach((chip) => {
+    chip.onclick = (e) => {
+      e.stopPropagation()
+      if (chip.dataset.citeObs) void openObservationDrawer(chip.dataset.citeObl, chip.dataset.citeObs)
+      else if (chip.dataset.citeEv) void openMessageDrawer(chip.dataset.citeObl, chip.dataset.citeEv)
+    }
+  })
   document.querySelectorAll('[data-go-desk]').forEach((b) => {
     b.onclick = () => { if (b.dataset.goDesk) ui.selectedId = b.dataset.goDesk; ui.route = 'desk'; ui.deskSub = 'queue'; renderAll() }
   })
@@ -2157,6 +2372,7 @@ function openPalette() {
   const aName = assistantDisplayName()
   const cmds = [
     { label: t('cmd_theme', { name: themeText(curTheme) }), hint: '⌘K ⌘T', kw: 'theme color dark light 主题 换肤 颜色 深色 浅色', fn: () => { openThemeQuickPick() } },
+    { label: isEn() ? `Surface Look: Studio / Standard / Glass (${ui.lookMode})` : `切换表面质感：Studio / Standard / Glass（当前 ${ui.lookMode}）`, hint: '✦', kw: 'look glass studio standard uistacks 毛玻璃 质感 外观', fn: () => { const order = ['standard', 'glass', 'studio']; setLookMode(order[(order.indexOf(ui.lookMode) + 1) % order.length]) } },
     { label: t('cmd_lang_toggle'), hint: '🌐', kw: 'language english chinese 语言 英文 中文 i18n', fn: () => { toggleLanguage(); renderAll() } },
     { label: t('cmd_mobile'), hint: '📱', kw: 'mobile phone ios 手机 移动 随身', fn: () => { window.location.href = '/mobile' } },
     { label: t('cmd_theme_json'), hint: '↵', kw: 'theme json vscode appearance 外观 导入 自定义', fn: () => { profileCtrl.openSettingsModal('appearance') } },
@@ -2340,6 +2556,20 @@ document.addEventListener('keydown', (e) => {
     profileCtrl.closeSettingsModal()
     rtCtrl.closeModals()
     const ep = $('edge-pop'); if (ep) ep.classList.add('hidden')
+    if (ui.appearPopOpen) {
+      ui.appearPopOpen = false
+      if (ui.route === 'chief' && ui.data) renderChiefStage()
+    }
+    if (ui.canvasInspectId) {
+      ui.canvasInspectId = null
+      if (ui.route === 'desk' && ui.deskSub === 'canvas' && ui.data) renderDeskCanvas()
+    }
+  }
+})
+document.addEventListener('click', (e) => {
+  if (ui.appearPopOpen && !e.target?.closest?.('.us-hud-pop, #btn-hdr-appear')) {
+    ui.appearPopOpen = false
+    if (ui.route === 'chief' && ui.data) renderChiefStage()
   }
 })
 window.addEventListener('resize', () => { if (ui.data && ui.route === 'desk' && ui.deskSub === 'queue') renderDeskQueue() })

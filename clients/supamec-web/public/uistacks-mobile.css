@@ -1,0 +1,21 @@
+:root {
+  --sm-shadow-card:
+    0 0 0 1px color-mix(in srgb, var(--pc-ink) 8.5%, transparent),
+    0 2px 6px rgba(9, 1, 20, 0.04),
+    0 8px 18px -6px rgba(9, 1, 20, 0.05);
+}
+[data-color-scheme="dark"] {
+  --sm-shadow-card:
+    0 0 0 1px rgba(255, 255, 255, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.045);
+}
+.mono,
+.m-tab-badge,
+.m-studio-badge,
+.m-ios-time {
+  font-variant-numeric: tabular-nums;
+}
+button:active {
+  transform: scale(0.97);
+  transition: transform 130ms cubic-bezier(0.22, 1, 0.36, 1);
+}

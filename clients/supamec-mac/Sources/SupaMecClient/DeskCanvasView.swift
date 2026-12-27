@@ -34,6 +34,7 @@ struct DeskCanvasView: View {
   @Binding var zoom: CGFloat
   let onOpenEpisode: (String) -> Void
   let onOpenRuleEditor: (String) -> Void
+  var onInspectEvidence: ((DeskDrawerContent) -> Void)? = nil
 
   var body: some View {
     NativeClueCanvasView(

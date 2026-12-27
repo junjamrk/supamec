@@ -6,6 +6,7 @@ import SwiftUI
 /// attached to other sessions, and the material dropped into the brain itself.
 @MainActor
 struct NativeBrainKnowledge: View {
+  @ObservedObject var model: NativeBrainModel
   let pages: ListBrainPagesResponse
   @ObservedObject var navigation: SessionNavigation
   let owner: String
@@ -13,6 +14,7 @@ struct NativeBrainKnowledge: View {
   let client: CoreClient
   let onDeleted: () -> Void
 
+  @State private var dropTargeted = false
   @State private var selectedPerson: (title: String, source: String, canonicalSlug: String?)?
   @State private var openedPage: ListBrainPagesResponse.ImportedItem?
   @State private var deletingID: String?
@@ -39,81 +41,213 @@ struct NativeBrainKnowledge: View {
     if let deleteError {
       NativeBrainMessage(text: deleteError)
     }
+
+    intakeBar
+
     NativeBrainSection(title: sessionText("brain_people"), note: sessionText("brain_people_note"),
                        empty: pages.people.isEmpty && pages.known.isEmpty)
-    ForEach(pages.people, id: \.sessionId) { person in
-      let session = rows[person.sessionId]
-      NativeBrainCard {
-        NativeBrainItem(badge: person.source, title: person.title,
-                        desc: sessionText("person_activity", ["received": String(person.received), "sent": String(person.sent)]),
-                        meta: nativeBrainDay(person.lastAt)) {
-          HStack(spacing: 8) {
-            Button(sessionText("brain_person_page_btn")) {
-              selectedPerson = (person.title, person.source ?? "", canonicalPersonSlug(for: person, session: session))
+    if !pages.people.isEmpty || !pages.known.isEmpty {
+      LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+        ForEach(pages.people, id: \.sessionId) { person in
+          let session = rows[person.sessionId]
+          NativeBrainCard {
+            HStack(spacing: 10) {
+              Avatar(label: person.title, size: 36)
+              VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                  Text(verbatim: person.title).font(Theme.font(14, .bold)).lineLimit(1)
+                  if let src = person.source, !src.isEmpty {
+                    NativeBrainTag(text: src, tint: Theme.agent)
+                  }
+                }
+                Text(nativeBrainDay(person.lastAt)).font(.caption).foregroundStyle(.secondary)
+              }
+              Spacer(minLength: 4)
             }
-            .buttonStyle(.link)
-            open(person.sessionId, exists: session != nil)
+            Text(sessionText("person_activity", ["received": String(person.received), "sent": String(person.sent)]))
+              .font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+              Spacer(minLength: 0)
+              Button(sessionText("brain_person_page_btn")) {
+                selectedPerson = (person.title, person.source ?? "", canonicalPersonSlug(for: person, session: session))
+              }
+              .buttonStyle(.link)
+              open(person.sessionId, exists: session != nil).buttonStyle(.link)
+            }
+          }
+        }
+        ForEach(pages.known, id: \.slug) { person in
+          NativeBrainCard {
+            HStack(spacing: 10) {
+              Avatar(label: person.title, size: 36)
+              VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: person.title).font(Theme.font(14, .bold)).lineLimit(1)
+                Text(nativeBrainDay(person.updatedAt)).font(.caption).foregroundStyle(.secondary)
+              }
+              Spacer(minLength: 4)
+              Button(sessionText("brain_person_page_btn")) { selectedPerson = (person.title, "", person.slug) }
+                .buttonStyle(.link)
+            }
+            if !person.facts.isEmpty {
+              Text(verbatim: person.facts).font(.callout).foregroundStyle(.secondary)
+            }
+          }
+        }
+      }
+      .sheet(isPresented: Binding(get: { selectedPerson != nil }, set: { if !$0 { selectedPerson = nil } })) {
+        if let selectedPerson {
+          NativePersonPageSheet(
+            personTitle: selectedPerson.title,
+            personSource: selectedPerson.source,
+            preferredSlug: selectedPerson.canonicalSlug,
+            client: client
+          ) {
+            self.selectedPerson = nil
           }
         }
       }
     }
-    ForEach(pages.known, id: \.slug) { person in
-      NativeBrainCard {
-        NativeBrainItem(title: person.title, desc: person.facts, meta: nativeBrainDay(person.updatedAt)) {
-          Button(sessionText("brain_person_page_btn")) { selectedPerson = (person.title, "", person.slug) }
-            .buttonStyle(.link)
-        }
-      }
-    }
-    .sheet(isPresented: Binding(get: { selectedPerson != nil }, set: { if !$0 { selectedPerson = nil } })) {
-      if let selectedPerson {
-        NativePersonPageSheet(
-          personTitle: selectedPerson.title,
-          personSource: selectedPerson.source,
-          preferredSlug: selectedPerson.canonicalSlug,
-          client: client
-        ) {
-          self.selectedPerson = nil
-        }
-      }
-    }
+
     NativeBrainSection(title: sessionText("brain_projects"), note: sessionText("brain_projects_note"), empty: projects.isEmpty)
     ForEach(projects, id: \.self) { item in
       let session = rows[item.sessionId]
-      NativeBrainCard {
-        NativeBrainItem(badge: session?.kind == .worktree ? sessionText("brain_codebase") : item.sessionTitle,
-                        title: item.page.title, desc: item.page.path,
-                        meta: sessionText("brain_indexed", ["n": String(item.page.parts)])) {
-          HStack(spacing: 8) {
-            deleteButton(pageID: item.page.id, sessionID: item.sessionId)
-            open(item.sessionId, exists: session != nil)
-          }
-        }
-      }
+      documentCard(
+        badge: session?.kind == .worktree ? sessionText("brain_codebase") : item.sessionTitle,
+        title: item.page.title,
+        path: item.page.path,
+        parts: item.page.parts,
+        pageID: item.page.id,
+        deleteSessionID: item.sessionId,
+        sessionId: item.sessionId,
+        exists: session != nil
+      )
     }
+
     NativeBrainSection(title: sessionText("brain_materials"), note: sessionText("brain_materials_note"),
                        empty: materials.isEmpty && pages.imported.isEmpty)
     ForEach(materials, id: \.self) { item in
-      NativeBrainCard {
-        NativeBrainItem(badge: sessionText("brain_all_sessions"), title: item.page.title,
-                        meta: sessionText("brain_indexed", ["n": String(item.page.parts)])) {
-          deleteButton(pageID: item.page.id, sessionID: nil)
-        }
-      }
+      documentCard(
+        badge: sessionText("brain_all_sessions"),
+        title: item.page.title,
+        path: nil,
+        parts: item.page.parts,
+        pageID: item.page.id,
+        deleteSessionID: nil,
+        sessionId: nil,
+        exists: false
+      )
     }
     ForEach(pages.imported, id: \.self) { page in
       NativeBrainCard {
-        NativeBrainItem(badge: sessionText("brain_imported"), title: page.title, meta: nativeBrainDay(page.updatedAt)) {
+        HStack(alignment: .center, spacing: 12) {
+          Text(verbatim: "MD")
+            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+            .foregroundStyle(Theme.agent)
+            .frame(width: 32, height: 32)
+            .background(Theme.purple, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .accessibilityHidden(true)
+          VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+              NativeBrainTag(text: sessionText("brain_imported"))
+              Text(verbatim: page.title).font(.body.weight(.semibold))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            }
+            Text(nativeBrainDay(page.updatedAt)).font(.caption).foregroundStyle(.secondary)
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
           HStack(spacing: 8) {
             Button(sessionText("brain_view")) { openedPage = page }.buttonStyle(.link)
             Button(sessionText("docs_remove"), role: .destructive) { removeImported(page) }
               .buttonStyle(.link).disabled(deletingID != nil)
           }
+          .fixedSize()
         }
       }
     }
     .sheet(isPresented: Binding(get: { openedPage != nil }, set: { if !$0 { openedPage = nil } })) {
       if let openedPage { NativeImportedPageSheet(page: openedPage, client: client) { self.openedPage = nil } }
+    }
+  }
+
+  private var intakeBar: some View {
+    Button {
+      navigation.sheet = .knowledge(brainID)
+    } label: {
+      HStack(spacing: 11) {
+        Image(systemName: "tray.and.arrow.down.fill")
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(Theme.agent)
+          .frame(width: 32, height: 32)
+          .background(Theme.purple, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        Text(L10n.text("拖拽文件、代码目录或粘贴链接导入大脑知识库", "Import files, folders, or URLs into Brain"))
+          .font(Theme.font(13, .semibold))
+          .foregroundStyle(Theme.ink)
+          .lineLimit(1)
+        Spacer(minLength: 8)
+        Text(sessionText("brain_import"))
+          .font(Theme.font(11.5, .semibold))
+          .foregroundStyle(Theme.agent)
+          .padding(.horizontal, 10).frame(height: 25)
+          .background(Theme.purple, in: Capsule())
+      }
+      .padding(.horizontal, 14).padding(.vertical, 10)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .background(dropTargeted ? Theme.agent.opacity(0.08) : DeskColors.inset.opacity(0.72),
+                  in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(dropTargeted ? Theme.agent : Theme.line,
+                        style: StrokeStyle(lineWidth: dropTargeted ? 1.5 : 1, dash: [5, 4]))
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("brain.knowledge.intake")
+    .dropDestination(for: URL.self) { urls, _ in
+      guard !urls.isEmpty else { return false }
+      model.present(.library(brainID, urls))
+      return true
+    } isTargeted: { hovering in
+      dropTargeted = hovering
+    }
+  }
+
+  private func documentCard(badge: String, title: String, path: String?, parts: Int,
+                            pageID: String, deleteSessionID: String?,
+                            sessionId: String?, exists: Bool) -> some View {
+    NativeBrainCard {
+      HStack(alignment: .center, spacing: 12) {
+        Text(verbatim: "MD")
+          .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+          .foregroundStyle(Theme.agent)
+          .frame(width: 32, height: 32)
+          .background(Theme.purple, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            NativeBrainTag(text: badge)
+            Text(verbatim: title).font(.body.weight(.semibold))
+              .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          }
+          if let path, !path.isEmpty {
+            Text(verbatim: path).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
+              .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: 10) {
+          Text(sessionText("brain_indexed", ["n": String(parts)]))
+            .font(.caption.weight(.semibold)).monospacedDigit().foregroundStyle(.secondary)
+            .padding(.horizontal, 9).frame(height: 23)
+            .background(DeskColors.inset, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.line, lineWidth: 0.7))
+          deleteButton(pageID: pageID, sessionID: deleteSessionID)
+          if let sessionId {
+            open(sessionId, exists: exists).buttonStyle(.link)
+          }
+        }
+        .fixedSize()
+      }
     }
   }
 

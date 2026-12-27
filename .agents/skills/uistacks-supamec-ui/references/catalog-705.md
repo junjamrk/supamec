@@ -1,0 +1,754 @@
+# UIStacks Complete Component Catalog (23 Categories, 705 Components)
+
+Source: `https://uistacks.dev/components` (705 components across 23 categories; 73 `[Free]` components available at `https://uistacks.dev/r/<slug>.json`; 632 Pro components documented at `https://uistacks.dev/components/<slug>` and `https://uistacks.dev/mcp`).
+
+### 1. AI agents (129)
+- `plan-card` — Plan card
+- `agent-map` — Agent map
+- `trace-waterfall` — Trace waterfall
+- `mcp-servers` — MCP servers
+- `live-runs` — Live runs
+- `spend-breakdown` — Spend breakdown
+- `agent-roster` — Agent roster
+- `cost-estimate` — Cost estimate
+- `approval-request` — Approval request [Free]
+- `tool-call` — Tool call
+- `run-card` — Run card
+- `agent-control-frame` — Agent control frame
+- `diff-block` — Diff block
+- `model-card` — Model card
+- `preflight-checks` — Preflight checks
+- `workflow-canvas` — Workflow canvas
+- `browser-frame` — Browser frame
+- `checks-list` — Checks list
+- `attention-queue` — Attention queue
+- `extracted-fields` — Extracted fields
+- `automation-card` — Automation card
+- `agent-permissions` — Agent permissions
+- `eval-scorecard` — Eval scorecard
+- `relay-timeline` — Relay timeline
+- `run-schedule` — Run schedule
+- `memory-list` — Memory list
+- `ai-form-fill` — AI form fill
+- `change-preview` — Change preview
+- `trust-level` — Trust level
+- `live-pill` — Live pill
+- `prompt-versions` — Prompt versions
+- `model-fallback` — Model fallback
+- `interview-card` — Interview card
+- `session-replay` — Session replay
+- `agent-board` — Agent board
+- `restore-points` — Restore points
+- `connect-apps` — Connect apps
+- `attempt-compare` — Attempt compare
+- `agent-handoff` — Agent handoff
+- `task-queue` — Task queue
+- `action-items` — Action items
+- `agent-card` — Agent card
+- `ai-column` — AI column
+- `email-draft` — Email draft
+- `voice-call` — Voice call
+- `nl-filter` — NL filter
+- `run-logs` — Run logs
+- `agent-inbox` — Agent inbox
+- `agent-knowledge` — Agent knowledge
+- `human-checkpoint` — Human checkpoint
+- `agent-dock` — Agent dock
+- `memory-graph` — Memory graph
+- `agent-run-tree` — Agent run tree
+- `scheduling-agent` — Scheduling agent
+- `subagent-tree` — Subagent tree
+- `agent-builder` — Agent builder
+- `agent-activity` — Agent activity
+- `tool-catalog` — Tool catalog
+- `agent-thread` — Agent thread
+- `agent-status-board` — Agent status board
+- `token-budget` — Token budget
+- `agent-gallery` — Agent gallery
+- `changeset-review` — Changeset review
+- `inbox-triage` — Inbox triage
+- `policy-block` — Policy block
+- `agents-at-work` — Agents at work
+- `agent-pr` — Agent PR
+- `bulk-generation` — Bulk generation
+- `agent-goal-card` — Agent goal card
+- `retry-timeline` — Retry timeline
+- `eval-compare` — Eval compare
+- `guardrail-hits` — Guardrail hits
+- `generation-queue` — Generation queue
+- `computer-use` — Computer use
+- `agent-terminal` — Agent terminal
+- `dataset-labeler` — Dataset labeler
+- `prompt-playground` — Prompt playground
+- `sandbox-preview` — Sandbox preview
+- `deploy-run` — Deploy run
+- `sql-agent` — SQL agent
+- `injection-warning` — Injection warning
+- `meeting-recap` — Meeting recap
+- `hypothesis-board` — Hypothesis board
+- `live-timeline` — Live timeline
+- `eval-grid` — Eval grid
+- `call-transcript` — Call transcript
+- `claim-check` — Claim check
+- `retrieval-results` — Retrieval results
+- `code-review` — Code review
+- `lead-signals` — Lead signals
+- `day-log` — Day log
+- `run-pulse` — Run pulse
+- `eta-range` — ETA range
+- `source-funnel` — Source funnel
+- `doc-assembly` — Doc assembly
+- `file-ledger` — File ledger
+- `agent-todos` — Agent to-dos
+- `context-compaction` — Context compaction
+- `run-walkthrough` — Run walkthrough
+- `parallel-attempts` — Parallel attempts
+- `away-digest` — Away digest
+- `stream-resume` — Stream resume
+- `answer-now` — Answer now
+- `preview-fix` — Preview fix
+- `task-confidence` — Task confidence
+- `sandbox-boot` — Sandbox boot
+- `process-tray` — Process tray
+- `plan-comments` — Plan comments
+- `agent-tabs` — Agent tabs
+- `cell-trace` — Cell trace
+- `file-intake` — File intake
+- `incident-postmortem` — Postmortem draft
+- `undo-window` — Undo window
+- `prompt-compare` — Prompt compare
+- `agent-skills` — Agent skills
+- `agent-rules` — House rules
+- `agent-vault` — Agent sign-ins
+- `agent-purchase` — Agent purchase
+- `loop-breaker` — Loop breaker
+- `prompt-cache-bar` — Prompt cache
+- `chunk-preview` — Chunk preview
+- `embedding-map` — Embedding map
+- `tool-schema` — Tool definition
+- `model-router` — Model router
+- `agent-simulation` — Practice customers
+- `knowledge-gaps` — Knowledge gaps
+- `taught-steps` — Taught steps
+- `tool-health` — Tool health
+- `notify-when-done` — Tell me when it’s done
+
+### 2. AI chat (105)
+- `connectors-strip` — Connectors strip
+- `voice-orb` — Voice orb
+- `prompt-input` — Prompt input
+- `ai-recap` — AI recap
+- `model-compare` — Model compare
+- `image-generations` — Image generations
+- `suggested-edits` — Suggested edits
+- `chart-answer` — Chart answer
+- `usage-limit` — Usage limit
+- `streaming-table` — Streaming table
+- `citation-row` — Citation row
+- `assistant-picker` — Assistant picker
+- `prompt-enhancer` — Prompt enhancer
+- `message` — Message
+- `thinking-state` — Thinking state
+- `citation` — Citation
+- `effort-slider` — Effort slider
+- `suggestions` — Suggestions
+- `feedback` — Feedback
+- `context-meter` — Context meter
+- `model-picker` — Model picker
+- `review-stack` — Review stack
+- `attachment` — Attachment
+- `starter-cards` — Starter cards
+- `clarifying-question` — Clarifying question
+- `effort-heat` — Effort heat
+- `ai-summary` — AI summary
+- `voice-prompt` — Voice prompt
+- `prompt-composer-docked` — Docked composer
+- `correction` — Correction
+- `branch-switcher` — Branch switcher
+- `inline-ask` — Inline ask
+- `mention-prompt` — Mention prompt
+- `conversation-list` — Conversation list
+- `prompt-attachments` — Prompt with attachments
+- `frosting-chatbox` — Frost UI [Free]
+- `artifact-panel` — Artifact panel
+- `generation-progress` — Generation progress [Free]
+- `mini-prompt` — Mini prompt
+- `prompt-library` — Prompt library
+- `share-chat` — Share chat
+- `ghost-autocomplete` — Ghost autocomplete
+- `live-transcript` — Live transcript
+- `search-results` — Search results
+- `source-viewer` — Source viewer
+- `redacted-text` — Redacted text
+- `chat-search` — Chat search
+- `message-edit` — Message edit
+- `translate-panel` — Translate panel
+- `web-search-progress` — Web search progress
+- `deep-research` — Deep research
+- `welcome-composer` — Welcome composer
+- `typing-indicator` — Typing indicator
+- `ui-generation` — UI generation
+- `group-chat` — Group chat
+- `memory-toast` — Memory toast
+- `context-picker` — Context picker
+- `rich-answer` — Rich answer
+- `quote-reply` — Quote reply
+- `scheduled-task` — Scheduled task
+- `apply-patch` — Apply patch
+- `doc-canvas` — Doc canvas
+- `project-panel` — Project panel
+- `jump-to-latest` — Jump to latest
+- `image-inpaint` — Image inpaint
+- `document-qa` — Document Q&A
+- `read-aloud` — Read aloud
+- `token-counter` — Token counter
+- `response-variants` — Response variants
+- `code-artifact` — Code artifact
+- `citations-panel` — Citations panel
+- `chat-feedback-form` — Chat feedback form
+- `persona-switcher` — Persona switcher
+- `generation-controls` — Generation controls
+- `tone-rewrite` — Tone rewrite
+- `prompt-template` — Prompt template
+- `pinned-context` — Pinned context
+- `chat-mode-toggle` — Chat mode toggle
+- `product-answer` — Product answer
+- `quiz-answer` — Quiz answer
+- `video-generation` — Video generation
+- `music-generation` — Music generation
+- `upscale-compare` — Upscale compare
+- `slide-generation` — Slide generation
+- `diagram-generation` — Diagram generation
+- `storyboard-generation` — Storyboard generation
+- `sketch-to-image` — Sketch to image
+- `background-remove` — Background remove
+- `model-3d-generation` — Image to 3D
+- `canvas-expand` — Canvas expand
+- `voice-clone` — Voice clone
+- `dub-timeline` — AI dubbing
+- `queued-follow-ups` — Queued follow-ups
+- `stage-ribbon` — Stage ribbon
+- `tile-render` — Tile render
+- `weather-answer` — Weather answer
+- `flight-answer` — Flight answer
+- `nearby-answer` — Nearby answer
+- `worked-answer` — Worked answer
+- `recipe-answer` — Recipe answer
+- `route-answer` — Route answer
+- `unit-answer` — Unit converter
+- `verdict-answer` — Verdict
+- `word-answer` — Word answer
+- `timer-stack` — Timers
+
+### 3. Actions (19)
+- `button` — Button [Free]
+- `icon-button` — Icon button [Free]
+- `split-button` — Split button [Free]
+- `bell-button` — Bell button [Free]
+- `border-beam` — Border beam
+- `morph-button` — Morph button
+- `action-bar` — Action bar
+- `copy-button` — Copy button [Free]
+- `hold-to-confirm` — Hold to confirm
+- `speed-dial` — Speed dial
+- `invite-link` — Invite link
+- `reaction-button` — Reaction button
+- `swipe-confirm` — Swipe to confirm
+- `follow-button` — Follow button
+- `download-button` — Download button
+- `add-to-calendar` — Add to calendar
+- `copy-as` — Copy as
+- `snooze-menu` — Snooze menu
+- `keycap` — Keycap
+
+### 4. Text entry (32)
+- `input` — Input [Free]
+- `textarea` — Textarea [Free]
+- `chip-input` — Chip input [Free]
+- `select` — Select
+- `password-input` — Password input [Free]
+- `otp-input` — OTP input [Free]
+- `search-input` — Search input [Free]
+- `currency-input` — Currency input [Free]
+- `inline-edit` — Inline edit [Free]
+- `phone-input` — Phone input [Free]
+- `expanding-search` — Expanding search [Free]
+- `time-input` — Time input [Free]
+- `card-input` — Card input
+- `file-upload` — File upload
+- `number-input` — Number input [Free]
+- `rich-text-toolbar` — Rich text toolbar
+- `copy-field` — Copy field [Free]
+- `address-autocomplete` — Address autocomplete
+- `signature-pad` — Signature pad
+- `amount-input` — Amount input
+- `keypad` — Keypad
+- `markdown-editor` — Markdown editor
+- `url-input` — URL input
+- `fluid-stepper` — Fluid stepper
+- `duration-input` — Duration input
+- `unit-input` — Unit input
+- `passkey-sign-in` — Passkey sign-in
+- `email-link-sign-in` — Email link sign-in
+- `upload-stack` — Upload stack
+- `natural-date` — Natural date field
+- `formula-field` — Formula field
+- `merge-fields` — Merge fields
+
+### 5. Choice (43)
+- `checkbox` — Checkbox [Free]
+- `switch` — Switch [Free]
+- `segmented-control` — Segmented control
+- `radio-group` — Radio group [Free]
+- `combobox` — Combobox [Free]
+- `date-picker` — Date picker
+- `filter-chips` — Filter chips [Free]
+- `time-slot-picker` — Time slot picker
+- `slider` — Slider
+- `quantity-stepper` — Quantity stepper [Free]
+- `permission-matrix` — Permission matrix
+- `histogram-range` — Histogram range
+- `rating` — Rating [Free]
+- `theme-toggle` — Theme toggle [Free]
+- `step-slider` — Step slider [Free]
+- `wheel-picker` — Wheel picker
+- `color-picker` — Color picker
+- `date-strip` — Date strip
+- `people-picker` — People picker
+- `value-stepper` — Value stepper
+- `color-swatch` — Color swatch
+- `time-zone-picker` — Time zone picker
+- `emoji-picker` — Emoji picker
+- `date-range-picker` — Date range picker
+- `toggle-group` — Toggle group
+- `label-picker` — Label picker
+- `likert-scale` — Likert scale
+- `poll` — Poll
+- `checkbox-tree` — Checkbox tree
+- `transfer-list` — Transfer list
+- `icon-picker` — Icon picker
+- `country-select` — Country select
+- `fluid-slider` — Fluid slider
+- `fluid-segmented` — Fluid segmented
+- `fluid-switch` — Fluid switch
+- `tune-panel` — Tune panel
+- `recurrence-picker` — Repeat picker
+- `business-hours` — Opening hours
+- `period-picker` — Compare periods
+- `cascade-select` — Cascade select
+- `multi-select` — Multi select
+- `allocation-bar` — Allocation bar
+- `daylight-dial` — Daylight dial
+
+### 6. Navigation (23)
+- `tabs` — Tabs [Free]
+- `accordion` — Accordion [Free]
+- `filter-bar` — Filter bar
+- `sidebar-nav` — Sidebar nav
+- `tree-view` — Tree view [Free]
+- `pagination` — Pagination [Free]
+- `app-switcher` — App switcher
+- `breadcrumbs` — Breadcrumbs [Free]
+- `form-wizard` — Form wizard
+- `mega-menu` — Mega menu
+- `dock` — Dock
+- `scroll-spy-toc` — Scroll-spy TOC
+- `vertical-stepper` — Vertical stepper
+- `bottom-tab-bar` — Bottom tab bar
+- `page-header` — Page header
+- `doc-outline` — Doc outline
+- `tabs-overflow` — Tabs overflow
+- `jump-back-in` — Jump back in
+- `index-scrubber` — Index scrubber
+- `sidebar-ai-chat` — AI chat sidebar
+- `sidebar-agents` — Agents sidebar
+- `sidebar-dev` — Dev sidebar
+- `sidebar-inbox` — Inbox sidebar
+
+### 7. Overlays (24)
+- `tooltip` — Tooltip [Free]
+- `dialog` — Dialog
+- `dropdown-menu` — Dropdown menu
+- `command-palette` — Command palette
+- `popover` — Popover [Free]
+- `notification-center` — Notification center
+- `lightbox` — Lightbox
+- `bottom-sheet` — Bottom sheet
+- `side-sheet` — Side sheet
+- `coachmark` — Coachmark
+- `hover-card` — Hover card
+- `context-menu` — Context menu
+- `image-cropper` — Image cropper
+- `display-options` — Display options
+- `shortcuts-dialog` — Shortcuts dialog
+- `action-sheet` — Action sheet
+- `confirm-delete` — Confirm delete
+- `floating-toolbar` — Floating toolbar
+- `move-to-folder` — Move to folder
+- `feedback-widget` — Feedback button
+- `whats-new` — What’s new
+- `cookie-choices` — Cookie choices
+- `permission-ask` — Permission ask
+- `session-timeout` — Session timeout
+
+### 8. Feedback (21)
+- `badge` — Badge [Free]
+- `alert-banner` — Alert banner [Free]
+- `progress` — Progress [Free]
+- `empty-state` — Empty state [Free]
+- `toast` — Toast
+- `skeleton` — Skeleton [Free]
+- `onboarding-checklist` — Onboarding checklist
+- `status-icon` — Status icon [Free]
+- `usage-meter` — Usage meter
+- `priority-icon` — Priority icon [Free]
+- `date-chip` — Date chip [Free]
+- `forecast-alert` — Forecast alert
+- `toast-stack` — Toast stack
+- `status-page` — Status page
+- `upload-queue` — Upload queue
+- `countdown-timer` — Countdown timer
+- `save-status` — Save status
+- `update-ready` — Update ready
+- `last-updated` — Last updated
+- `form-errors` — Error summary
+- `unsaved-changes` — Unsaved changes
+
+### 9. Data display (70)
+- `data-table` — Data table
+- `stat-card` — Stat card [Free]
+- `timeline` — Timeline [Free]
+- `brand-mark` — Brand mark [Free]
+- `kbd` — Kbd [Free]
+- `leaderboard` — Leaderboard [Free]
+- `avatar` — Avatar [Free]
+- `settings-row` — Settings row
+- `week-calendar` — Week calendar
+- `code-block` — Code block [Free]
+- `gantt-chart` — Gantt chart
+- `org-chart` — Org chart
+- `sortable-list` — Sortable list [Free]
+- `sparkline-table` — Sparkline table
+- `audio-player` — Audio player [Free]
+- `rolling-number` — Rolling number [Free]
+- `resizable-panels` — Resizable panels
+- `avatar-stack` — Avatar stack [Free]
+- `api-key-row` — API key row
+- `month-calendar` — Month calendar
+- `cohort-table` — Cohort table
+- `file-manager` — File manager
+- `gantt-row` — Gantt row
+- `integration-card` — Integration card
+- `carousel` — Carousel
+- `cycle-card` — Cycle card
+- `expandable-table` — Expandable table
+- `swipe-row` — Swipe row
+- `profile-header` — Profile header
+- `json-viewer` — JSON viewer
+- `elastic-list` — Elastic list
+- `key-value-list` — Key value list
+- `editable-grid` — Editable grid
+- `swipe-deck` — Swipe deck
+- `comparison-table` — Comparison table
+- `contact-card` — Contact card
+- `review-summary` — Review summary
+- `storage-meter` — Storage meter
+- `estimate-calculator` — Estimate calculator
+- `day-strip` — Day strip
+- `dose-list` — Dose list
+- `compare-slider` — Compare slider
+- `seat-map` — Seat map
+- `stat-row` — Stat row
+- `floor-plan` — Floor plan
+- `building-facade` — Building facade
+- `stock-runway` — Stock runway
+- `day-agenda` — Day agenda
+- `resource-timeline` — Resource timeline
+- `itinerary` — Itinerary
+- `episode-waveform` — Episode waveform
+- `queue-forecast` — Queue forecast
+- `document-fields` — Document fields
+- `inspection-checklist` — Inspection checklist
+- `room-conditions` — Room conditions
+- `latency-card` — Latency card
+- `error-breakdown` — Most errored
+- `spreadsheet` — Spreadsheet
+- `goals` — Goals
+- `filter-builder` — Filter builder
+- `trip-timeline` — Trip timeline
+- `saved-views` — Saved views
+- `column-profile` — Column profile
+- `pivot-table` — Pivot table
+- `quick-add` — Quick add
+- `record-merge` — Merge records
+- `search-tokens` — Search with filters
+- `sort-builder` — Sort order
+- `column-merge` — Merge two columns
+- `export-panel` — Export
+
+### 10. Charts (62)
+- `forecast-chart` — Forecast chart
+- `grouped-bar` — Grouped bar [Free]
+- `activity-heatmap` — Activity heatmap
+- `dot-globe` — Dot globe
+- `treemap` — Treemap
+- `compare-bars` — Compare bars [Free]
+- `bullet-chart` — Bullet chart
+- `threshold-gauge` — Threshold gauge
+- `scatter-plot` — Scatter plot
+- `candlestick` — Candlestick
+- `dot-map` — Dot map
+- `waffle-chart` — Waffle chart
+- `ring-stats` — Ring stats [Free]
+- `donut-chart` — Donut chart [Free]
+- `portfolio-chart` — Portfolio chart
+- `funnel-chart` — Funnel chart
+- `since-last-visit` — Since last visit
+- `sankey-chart` — Sankey chart
+- `hour-heatmap` — Hour heatmap
+- `radar-chart` — Radar chart
+- `uptime-bars` — Uptime bars
+- `waterfall-chart` — Waterfall chart
+- `annotated-line` — Annotated line
+- `stacked-area` — Stacked area
+- `multi-line` — Multi-line chart
+- `box-plot` — Box plot
+- `bar-race` — Bar race
+- `bubble-chart` — Bubble chart
+- `lollipop-chart` — Lollipop chart
+- `step-line` — Step line
+- `radial-bar` — Radial bar
+- `stream-graph` — Stream graph
+- `dumbbell-chart` — Dumbbell chart
+- `area-range` — Area range
+- `slope-chart` — Slope chart
+- `metric-morph` — Metric morph
+- `medication-effect` — Medication effect
+- `dual-axis-line` — Dual-axis line
+- `labeled-lines` — Labeled lines
+- `kpi-card` — KPI card
+- `power-flow` — Power flow
+- `state-tile-map` — State tile map
+- `sleep-stages` — Sleep stages
+- `line-flow` — Line flow
+- `anomaly-bars` — Anomaly bars
+- `packed-bubbles` — Packed bubbles
+- `hex-heatmap` — Hex heat map
+- `audience-hours` — Audience hours
+- `level-meter` — Level meter
+- `swap-impact` — Swap impact
+- `post-rhythm` — Post rhythm
+- `score-breakdown` — Score breakdown
+- `bump-chart` — Bump chart
+- `beeswarm-chart` — Beeswarm
+- `pareto-chart` — Pareto chart
+- `quadrant-chart` — Quadrant
+- `correlation-matrix` — Correlation matrix
+- `flame-graph` — Flame graph
+- `ridgeline-chart` — Ridgeline
+- `chord-diagram` — Chord diagram
+- `sunburst-chart` — Sunburst
+- `control-chart` — Control chart
+
+### 11. Developer (10)
+- `install-tabs` — Install command
+- `env-vars` — Environment variables
+- `webhook-log` — Webhook log
+- `commit-graph` — Commit graph
+- `test-results` — Test results
+- `db-schema` — Database schema
+- `request-inspector` — API request
+- `cron-builder` — Cron builder
+- `bundle-size` — Bundle size
+- `rate-limits` — Rate limits
+
+### 12. Account (15)
+- `sign-in-options` — Sign-in options
+- `two-step-setup` — Two-step setup
+- `recovery-codes` — Recovery codes
+- `signed-in-devices` — Signed-in devices
+- `account-switcher` — Account switcher
+- `bulk-invite` — Bulk invite
+- `role-picker` — Role picker
+- `seat-usage` — Seat usage
+- `status-picker` — Status picker
+- `out-of-office` — Out of office
+- `notification-preferences` — Notification preferences
+- `locale-picker` — Language and region
+- `contrast-check` — Contrast checker
+- `avatar-upload` — Avatar upload
+- `username-field` — Username field
+
+### 13. Collaboration (22)
+- `kanban-board` — Kanban board
+- `comment-thread` — Comment thread
+- `activity-feed` — Activity feed
+- `issue-list` — Issue list
+- `roadmap-timeline` — Roadmap timeline
+- `document-card` — Document card
+- `board-card` — Board card
+- `project-card` — Project card
+- `property-panel` — Property panel
+- `issue-row` — Issue row
+- `version-history` — Version history
+- `reaction-bar` — Reaction bar
+- `live-cursors` — Live cursors
+- `approval-chain` — Approval chain
+- `presence-bar` — Presence bar
+- `comment-pins` — Comment pins
+- `shift-schedule` — Shift schedule
+- `subtask-list` — Subtask list
+- `standup-card` — Standup card
+- `kudos-card` — Kudos card
+- `pipeline-board` — Pipeline board
+- `skill-matrix` — Skill matrix
+
+### 14. Commerce (23)
+- `product-card` — Product card
+- `cart-summary` — Cart summary
+- `receipt` — Receipt
+- `pricing-table` — Pricing table
+- `payment-picker` — Payment picker
+- `order-tracker` — Order tracker
+- `subscription-manager` — Subscription manager
+- `supplier-compare` — Supplier compare
+- `pricing-calculator` — Pricing calculator
+- `order-summary` — Order summary
+- `cart-item` — Cart item
+- `billing-plan-card` — Billing plan card
+- `coupon-input` — Coupon input
+- `shipping-options` — Shipping options
+- `variant-picker` — Variant picker
+- `refund-request` — Refund request
+- `price-calendar` — Price calendar
+- `address-map` — Address map
+- `customer-note` — Customer note
+- `cancel-plan` — Cancel plan
+- `trial-status` — Trial status
+- `feature-gate` — Feature gate
+- `credit-top-up` — Credit top-up
+
+### 15. Finance (25)
+- `swap-card` — Swap card
+- `balance-card` — Balance card
+- `transaction-list` — Transaction list
+- `watchlist` — Watchlist
+- `invoice-editor` — Invoice editor
+- `budget-bars` — Budget bars
+- `payment-card` — Payment card
+- `wallet-stack` — Wallet stack
+- `spend-limit` — Spend limit
+- `recurring-bills` — Recurring bills
+- `invoice-list` — Invoice list
+- `payout-schedule` — Payout schedule
+- `currency-converter` — Currency converter
+- `expense-split` — Expense split
+- `loan-calculator` — Loan calculator
+- `stock-ticker` — Stock ticker
+- `tax-summary` — Tax summary
+- `send-amount` — Send amount
+- `pay-stub` — Pay stub
+- `cash-flow` — Cash flow
+- `category-spend` — Category spend
+- `runway-forecast` — Runway forecast
+- `receipt-match` — Receipt match
+- `position-card` — Position card
+- `savings-goals` — Savings goals
+
+### 16. Health (14)
+- `vitals-panel` — Vitals panel
+- `appointment-booker` — Appointment booker
+- `lab-results` — Lab results
+- `care-plan` — Care plan
+- `patient-summary` — Patient summary
+- `symptom-log` — Symptom log
+- `claim-status` — Insurance claims
+- `visit-waiting-room` — Video visit waiting room
+- `nutrition-tracker` — Nutrition tracker
+- `sleep-trend` — Sleep trend
+- `distance-goal` — Distance goal
+- `run-week` — Running week
+- `glucose-day` — Glucose day
+- `meal-impact` — Meal impact
+
+### 17. HR (9)
+- `leave-balance` — Leave balance
+- `hiring-pipeline` — Hiring pipeline
+- `people-directory` — People directory
+- `payroll-run` — Payroll run
+- `performance-review` — Performance review
+- `benefits-enrollment` — Benefits enrollment
+- `headcount-plan` — Headcount plan
+- `onboarding-tracker` — New hire onboarding
+- `engagement-survey` — Engagement survey
+
+### 18. Rental (4)
+- `unit-occupancy` — Unit occupancy
+- `rent-roll` — Rent roll
+- `lease-timeline` — Lease timeline
+- `maintenance-requests` — Maintenance requests
+
+### 19. Education (5)
+- `course-progress` — Course progress
+- `gradebook` — Gradebook
+- `quiz-builder` — Quiz builder
+- `rubric-grading` — Rubric grading
+- `attendance-sheet` — Attendance sheet
+
+### 20. Logistics (5)
+- `shipment-list` — Shipments
+- `fleet-status` — Fleet status
+- `dock-schedule` — Dock schedule
+- `route-stops` — Route stops
+- `pick-list` — Pick list
+
+### 21. Hospitality (5)
+- `room-grid` — Room availability
+- `housekeeping-board` — Housekeeping board
+- `guest-folio` — Guest folio
+- `kitchen-tickets` — Kitchen tickets
+- `table-waitlist` — Table waitlist
+
+### 22. Marketing (21)
+- `testimonial-card` — Testimonial card
+- `announcement-pill` — Announcement pill [Free]
+- `copy-prompt-box` — Copy-prompt box [Free]
+- `cta-banner` — CTA banner [Free]
+- `faq-list` — FAQ list
+- `steps-card` — Steps card
+- `testimonial-wall` — Testimonial wall [Free]
+- `feature-tabs` — Feature tabs [Free]
+- `feature-grid` — Feature grid
+- `stats-band` — Stats band [Free]
+- `metric-strip` — Metric strip [Free]
+- `changelog-entry` — Changelog entry [Free]
+- `newsletter-signup` — Newsletter signup [Free]
+- `sticky-signup` — Sticky signup [Free]
+- `waitlist-form` — Waitlist form [Free]
+- `campaign-table` — Campaign table
+- `audience-builder` — Audience builder
+- `tracked-links` — Tracked links
+- `content-calendar` — Content calendar
+- `referral-card` — Referral card
+- `feature-requests` — Feature requests
+
+### 23. Effects (19)
+- `ascii-globe` — ASCII globe
+- `confetti` — Confetti [Free]
+- `ascii-text` — ASCII text
+- `ascii-image` — ASCII image
+- `ascii-loader` — ASCII loader
+- `ascii-field` — ASCII field
+- `content-resolve` — Content resolve [Free]
+- `spotlight-card` — Spotlight card
+- `text-scramble` — Text scramble
+- `shiny-text` — Shiny text
+- `tilt-card` — Tilt card
+- `dot-field` — Dot field
+- `bubble-cluster` — Bubble cluster
+- `typewriter-text` — Typewriter text
+- `ripple-button` — Ripple button
+- `magnetic-button` — Magnetic button
+- `poof-remove` — Poof remove
+- `instant-print` — Instant print
+- `pixel-grid` — Pixel grid
